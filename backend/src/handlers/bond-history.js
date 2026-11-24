@@ -4,8 +4,10 @@ import { upsertRows } from '../db/sql.js';
 import { error, isValidThorAddress, json } from '../lib/http.js';
 import {
   hasBondHistoryValue,
+  isBondHistoryRowFreshForNodes,
   isPoisonedBondHistoryRow,
-  isTransientHistoricalFetchError
+  isTransientHistoricalFetchError,
+  normalizeBondNodeAddresses
 } from '../shared/bond-history.js';
 import { enqueueBondHistoryRefresh } from '../shared/bond-history-refresh-queue.js';
 import { fetchStockPrices } from '../shared/stock-prices.js';
@@ -39,7 +41,7 @@ async function getCurrentNodeAddresses(bondAddress) {
     }
   }
 
-  return nodeAddresses;
+  return normalizeBondNodeAddresses(nodeAddresses);
 }
 
 function normalizeBondTxEvent(bondAddress, action) {
@@ -248,8 +250,8 @@ async function getAllNodeAddresses(bondAddress) {
   }
 
   return {
-    current: currentNodes,
-    all: Array.from(nodeSet),
+    current: normalizeBondNodeAddresses(currentNodes),
+    all: normalizeBondNodeAddresses(Array.from(nodeSet)),
     currentNodesSinceHeight: earliestCurrentBondHeight === Infinity ? 0 : earliestCurrentBondHeight,
     bondTxEvents,
     discoveryComplete,
@@ -312,14 +314,41 @@ function earliestPositiveHeight(rows) {
   return heights.length > 0 ? Math.min(...heights) : 0;
 }
 
+function recordedNodeAddresses(rows) {
+  for (let index = (rows || []).length - 1; index >= 0; index -= 1) {
+    const normalized = normalizeBondNodeAddresses(rows[index]?.node_addresses);
+    if (normalized.length > 0) {
+      return normalized;
+    }
+  }
+  return [];
+}
+
 function inferHasHistoricalFromCache({
   discoveredHasHistorical,
   currentRows,
   historicalRows,
-  legacyRows
+  legacyRows,
+  bondTxEvents = []
 }) {
   if (discoveredHasHistorical) {
     return true;
+  }
+
+  const currentNodeAddresses = recordedNodeAddresses(currentRows);
+  if (currentNodeAddresses.length > 0) {
+    const currentNodeSet = new Set(currentNodeAddresses);
+    if ((bondTxEvents || []).some((event) => {
+      const node = String(event?.node_address || '').trim().toLowerCase();
+      return node.startsWith('thor1') && !currentNodeSet.has(node);
+    })) {
+      return true;
+    }
+    if ((historicalRows || []).some((row) => (
+      normalizeBondNodeAddresses(row?.node_addresses).some((node) => !currentNodeSet.has(node))
+    ))) {
+      return true;
+    }
   }
 
   const currentFirstHeight = earliestPositiveHeight(currentRows);
@@ -382,7 +411,20 @@ function cachedHistoryResponse({
   });
 }
 
-export async function handleBondHistory(request, url) {
+const BOND_HISTORY_SELECT_COLUMNS =
+  'churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee, node_addresses';
+
+export async function handleBondHistory(request, url, options = {}) {
+  const queryImpl = options.query || query;
+  const getClientImpl = options.getClient || getClient;
+  const getAllNodeAddressesImpl = options.getAllNodeAddresses || getAllNodeAddresses;
+  const enqueueRefreshImpl = options.enqueueBondHistoryRefresh || enqueueBondHistoryRefresh;
+  const loadBondTxEventsImpl = options.loadBondTxEvents || ((address) => loadBondTxEvents(address));
+  const backfillOperatorFeesImpl = options.backfillOperatorFees || backfillOperatorFees;
+  const fetchChurnsImpl = options.fetchChurns || fetchChurns;
+  const processChurnImpl = options.processChurn || processChurn;
+  const fetchRatesJsonImpl = options.fetchRatesJson || fetchRatesJson;
+
   const bondAddress = (url.searchParams.get('bond_address') || '').trim().toLowerCase();
   const includeHistorical = url.searchParams.get('include_historical') === 'true';
   const includeBondTxs = url.searchParams.get('include_bond_txs') === 'true';
@@ -395,16 +437,16 @@ export async function handleBondHistory(request, url) {
     return error('Invalid bond_address parameter', 400);
   }
 
-  const cachedResult = await query(
-    `select churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee
+  const cachedResult = await queryImpl(
+    `select ${BOND_HISTORY_SELECT_COLUMNS}
      from bond_history
      where bond_address = $1
        and scope = $2
      order by churn_height asc`,
     [bondAddress, scope]
   );
-  const legacyResult = await query(
-    `select churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee
+  const legacyResult = await queryImpl(
+    `select ${BOND_HISTORY_SELECT_COLUMNS}
      from bond_history
      where bond_address = $1
        and scope = $2
@@ -413,8 +455,8 @@ export async function handleBondHistory(request, url) {
   );
   const historicalResult = scope === BOND_HISTORY_SCOPE_HISTORICAL
     ? { rows: cachedResult.rows || [] }
-    : await query(
-      `select churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee
+    : await queryImpl(
+      `select ${BOND_HISTORY_SELECT_COLUMNS}
        from bond_history
        where bond_address = $1
          and scope = $2
@@ -423,8 +465,8 @@ export async function handleBondHistory(request, url) {
     );
   const currentResult = scope === BOND_HISTORY_SCOPE_CURRENT
     ? { rows: cachedResult.rows || [] }
-    : await query(
-      `select churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee
+    : await queryImpl(
+      `select ${BOND_HISTORY_SELECT_COLUMNS}
        from bond_history
        where bond_address = $1
          and scope = $2
@@ -439,7 +481,7 @@ export async function handleBondHistory(request, url) {
 
   if (refreshMode === 'status') {
     if (cached.length > 0) {
-      const cachedBondTxEvents = includeBondTxs ? await loadBondTxEvents(bondAddress) : [];
+      const cachedBondTxEvents = includeBondTxs ? await loadBondTxEventsImpl(bondAddress) : [];
       return cachedHistoryResponse({
         bondAddress,
         cachedRows: cached,
@@ -447,7 +489,8 @@ export async function handleBondHistory(request, url) {
           discoveredHasHistorical: false,
           currentRows: currentCached,
           historicalRows: historicalCached,
-          legacyRows: legacyCached
+          legacyRows: legacyCached,
+          bondTxEvents: cachedBondTxEvents
         }),
         minHeight: 0,
         bondTxEvents: cachedBondTxEvents,
@@ -471,19 +514,20 @@ export async function handleBondHistory(request, url) {
   // reserved for the worker and operational repair tooling.
   if (refreshMode !== 'sync') {
     try {
-      await enqueueBondHistoryRefresh({
+      await enqueueRefreshImpl({
         bondAddress,
         scope,
         includeBondTxs
       });
 
       if (cached.length > 0) {
-        const cachedBondTxEvents = includeBondTxs ? await loadBondTxEvents(bondAddress) : [];
+        const cachedBondTxEvents = includeBondTxs ? await loadBondTxEventsImpl(bondAddress) : [];
         const hasHistorical = inferHasHistoricalFromCache({
           discoveredHasHistorical: false,
           currentRows: currentCached,
           historicalRows: historicalCached,
-          legacyRows: legacyCached
+          legacyRows: legacyCached,
+          bondTxEvents: cachedBondTxEvents
         });
         return cachedHistoryResponse({
           bondAddress,
@@ -512,7 +556,7 @@ export async function handleBondHistory(request, url) {
     } catch (queueError) {
       console.warn(`[bond-history] unable to queue refresh for ${bondAddress}: ${queueError.message}`);
       if (cached.length > 0) {
-        const cachedBondTxEvents = includeBondTxs ? await loadBondTxEvents(bondAddress) : [];
+        const cachedBondTxEvents = includeBondTxs ? await loadBondTxEventsImpl(bondAddress) : [];
         return cachedHistoryResponse({
           bondAddress,
           cachedRows: cached,
@@ -520,7 +564,8 @@ export async function handleBondHistory(request, url) {
             discoveredHasHistorical: false,
             currentRows: currentCached,
             historicalRows: historicalCached,
-            legacyRows: legacyCached
+            legacyRows: legacyCached,
+            bondTxEvents: cachedBondTxEvents
           }),
           minHeight: 0,
           bondTxEvents: cachedBondTxEvents,
@@ -539,9 +584,12 @@ export async function handleBondHistory(request, url) {
     bondTxEvents,
     discoveryComplete,
     discoveryError
-  } = await getAllNodeAddresses(bondAddress);
-  const discoveredHasHistorical = allNodes.length > currentNodes.length;
-  const nodeAddresses = includeHistorical ? allNodes : currentNodes;
+  } = await getAllNodeAddressesImpl(bondAddress);
+  const normalizedCurrentNodes = normalizeBondNodeAddresses(currentNodes);
+  const normalizedAllNodes = normalizeBondNodeAddresses(allNodes);
+  const discoveredHasHistorical = normalizedAllNodes.length > normalizedCurrentNodes.length;
+  const nodeAddresses = includeHistorical ? normalizedAllNodes : normalizedCurrentNodes;
+  const targetNodesAuthoritative = !includeHistorical || discoveryComplete;
 
   if (includeHistorical && !discoveredHasHistorical && !discoveryComplete) {
     const fallbackRows = historicalCached.length > 0 ? historicalCached : legacyCached;
@@ -565,22 +613,27 @@ export async function handleBondHistory(request, url) {
     discoveredHasHistorical,
     currentRows: currentCached,
     historicalRows: historicalCached,
-    legacyRows: legacyCached
+    legacyRows: legacyCached,
+    bondTxEvents
   });
-
-  const cachedHeights = new Set(
-    cached
-      .filter((row) => row.user_bond != null)
-      .map((row) => Number(row.churn_height))
-  );
 
   if (nodeAddresses.length === 0) {
     return error('No active bonds found for this address', 404);
   }
 
-  const feeBackfill = await backfillOperatorFees(bondAddress, nodeAddresses, cached);
+  const freshCached = cached.filter((row) => (
+    isBondHistoryRowFreshForNodes(row, nodeAddresses, { authoritative: targetNodesAuthoritative })
+  ));
+  const staleCached = cached.filter((row) => (
+    !isBondHistoryRowFreshForNodes(row, nodeAddresses, { authoritative: targetNodesAuthoritative })
+  ));
+  const freshHeights = new Set(freshCached.map((row) => Number(row.churn_height)));
+  const staleHeights = new Set(staleCached.map((row) => Number(row.churn_height)));
+  const cachedByHeight = new Map(cached.map((row) => [Number(row.churn_height), row]));
+
+  const feeBackfill = await backfillOperatorFeesImpl(bondAddress, nodeAddresses, freshCached);
   if (feeBackfill.updated.length) {
-    const dbClient = await getClient();
+    const dbClient = await getClientImpl();
     try {
       await upsertRows(dbClient, 'bond_history', feeBackfill.updated.map((row) => ({
         bond_address: bondAddress, scope, ...row
@@ -592,7 +645,7 @@ export async function handleBondHistory(request, url) {
 
   let allChurns = [];
   try {
-    allChurns = await fetchChurns();
+    allChurns = await fetchChurnsImpl();
   } catch (churnError) {
     if (cached.length > 0 && isTransientHistoricalFetchError(churnError)) {
       console.warn(
@@ -617,8 +670,8 @@ export async function handleBondHistory(request, url) {
     timestampSec: Math.floor(Number(churn.date) / 1e9)
   }));
 
-  const uncached = churns.filter((churn) => !cachedHeights.has(churn.height));
-  if (uncached.length === 0) {
+  const uncached = churns.filter((churn) => !freshHeights.has(churn.height));
+  if (uncached.length === 0 && staleCached.length === 0) {
     return cachedHistoryResponse({
       bondAddress,
       cachedRows: cached,
@@ -636,21 +689,35 @@ export async function handleBondHistory(request, url) {
   uncached.sort((left, right) => right.height - left.height);
   const zeroThreshold = includeHistorical ? 5 : 2;
   const newRows = [];
+  const recomputedHeights = new Set();
+  const emptyStaleHeights = new Set();
+  let scanIncomplete = false;
   let refreshPartial = !discoveryComplete || (!feeBackfill.complete && !feeBackfill.continuing);
   let consecutiveZero = 0;
-  const ratesJson = await fetchRatesJson();
+  const ratesJson = await fetchRatesJsonImpl();
 
   for (const churn of uncached) {
-    const result = await processChurn(bondAddress, nodeAddresses, churn.height, churn.timestampSec, ratesJson);
+    const existingRatesJson = cachedByHeight.get(churn.height)?.rates_json ?? ratesJson;
+    const result = await processChurnImpl(
+      bondAddress,
+      nodeAddresses,
+      churn.height,
+      churn.timestampSec,
+      existingRatesJson
+    );
     if (!result) {
       console.warn(
         `[bond-history] stopping historical backfill after transient fetch failure for ${bondAddress} at churn ${churn.height}`
       );
+      scanIncomplete = true;
       refreshPartial = true;
       break;
     }
 
     if (!hasBondHistoryValue(result)) {
+      if (staleHeights.has(churn.height)) {
+        emptyStaleHeights.add(churn.height);
+      }
       consecutiveZero += 1;
       if (consecutiveZero >= zeroThreshold) {
         break;
@@ -661,27 +728,54 @@ export async function handleBondHistory(request, url) {
     }
 
     if (result.operator_fee == null) refreshPartial = true;
+    recomputedHeights.add(churn.height);
     newRows.push({
       bond_address: bondAddress,
       scope,
-      ...result
+      ...result,
+      node_addresses: nodeAddresses
     });
   }
 
-  if (newRows.length > 0) {
-    const dbClient = await getClient();
+  const deletedStaleHeights = new Set(emptyStaleHeights);
+  if (!scanIncomplete && targetNodesAuthoritative) {
+    for (const height of staleHeights) {
+      if (!recomputedHeights.has(height)) {
+        deletedStaleHeights.add(height);
+      }
+    }
+  }
+
+  if (newRows.length > 0 || deletedStaleHeights.size > 0) {
+    const dbClient = await getClientImpl();
     try {
-      await upsertRows(dbClient, 'bond_history', newRows, {
-        conflictColumns: ['bond_address', 'scope', 'churn_height'],
-        jsonColumns: ['rates_json']
-      });
+      await dbClient.query('begin');
+      if (newRows.length > 0) {
+        await upsertRows(dbClient, 'bond_history', newRows, {
+          conflictColumns: ['bond_address', 'scope', 'churn_height'],
+          jsonColumns: ['rates_json']
+        });
+      }
+      if (deletedStaleHeights.size > 0) {
+        await dbClient.query(
+          `delete from bond_history
+           where bond_address = $1
+             and scope = $2
+             and churn_height = any($3::bigint[])`,
+          [bondAddress, scope, Array.from(deletedStaleHeights)]
+        );
+      }
+      await dbClient.query('commit');
+    } catch (writeError) {
+      await dbClient.query('rollback');
+      throw writeError;
     } finally {
       dbClient.release();
     }
   }
 
   const allData = [
-    ...cached,
+    ...cached.filter((row) => !deletedStaleHeights.has(Number(row.churn_height))),
     ...newRows.map((row) => ({
       churn_height: row.churn_height,
       churn_timestamp: row.churn_timestamp,
@@ -689,7 +783,8 @@ export async function handleBondHistory(request, url) {
       user_bond: row.user_bond,
       rune_price: row.rune_price,
       rates_json: row.rates_json,
-      operator_fee: row.operator_fee
+      operator_fee: row.operator_fee,
+      node_addresses: row.node_addresses
     }))
   ];
 
@@ -698,19 +793,21 @@ export async function handleBondHistory(request, url) {
     byHeight.set(Number(row.churn_height), row);
   }
 
-  const history = Array.from(byHeight.values())
-    .sort((left, right) => Number(left.churn_height) - Number(right.churn_height))
-    .map((row) => normalizeHistoryRows([row])[0]);
+  const historyWithNodes = Array.from(byHeight.values())
+    .sort((left, right) => Number(left.churn_height) - Number(right.churn_height));
 
-  while (history.length > 0 && history[0].rune_stack === 0) {
-    history.shift();
+  while (historyWithNodes.length > 0 && Number(historyWithNodes[0].rune_stack) === 0) {
+    historyWithNodes.shift();
   }
+
+  const history = normalizeHistoryRows(historyWithNodes);
 
   const responseHasHistorical = inferHasHistoricalFromCache({
     discoveredHasHistorical,
-    currentRows: scope === BOND_HISTORY_SCOPE_CURRENT ? history : currentCached,
-    historicalRows: scope === BOND_HISTORY_SCOPE_HISTORICAL ? history : historicalCached,
-    legacyRows: legacyCached
+    currentRows: scope === BOND_HISTORY_SCOPE_CURRENT ? historyWithNodes : currentCached,
+    historicalRows: scope === BOND_HISTORY_SCOPE_HISTORICAL ? historyWithNodes : historicalCached,
+    legacyRows: legacyCached,
+    bondTxEvents
   });
 
   const payload = {

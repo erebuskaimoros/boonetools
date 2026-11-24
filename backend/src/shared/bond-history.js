@@ -11,6 +11,57 @@ export function isPoisonedBondHistoryRow(row) {
   return !hasBondHistoryValue(row);
 }
 
+export function normalizeBondNodeAddresses(nodeAddresses) {
+  return [...new Set(
+    (nodeAddresses || [])
+      .map((address) => String(address || '').trim().toLowerCase())
+      .filter((address) => address.startsWith('thor1'))
+  )].sort();
+}
+
+export function matchesBondNodeSet(cachedNodeAddresses, targetNodeAddresses) {
+  if (!Array.isArray(cachedNodeAddresses) || cachedNodeAddresses.length === 0) {
+    return false;
+  }
+
+  const cached = normalizeBondNodeAddresses(cachedNodeAddresses);
+  const target = normalizeBondNodeAddresses(targetNodeAddresses);
+  return cached.length > 0
+    && cached.length === target.length
+    && cached.every((address, index) => address === target[index]);
+}
+
+/**
+ * Determine whether a cached bond_history row is still valid for the target
+ * node set. When the target set is authoritative (always true for `current`,
+ * and true for `historical` once Midgard bond-action discovery is complete),
+ * the row must match the exact node set (and pre-migration NULL rows are
+ * refreshed once). When `historical` discovery is degraded, preserve cached
+ * rows unless the partial target set already includes a node missing from the
+ * row's recorded node set.
+ */
+export function isBondHistoryRowFreshForNodes(row, targetNodeAddresses, options = {}) {
+  if (!row || row.user_bond == null) {
+    return false;
+  }
+
+  const target = normalizeBondNodeAddresses(targetNodeAddresses);
+  if (target.length === 0) {
+    return false;
+  }
+
+  if (options.authoritative !== false) {
+    return matchesBondNodeSet(row.node_addresses, target);
+  }
+
+  if (!Array.isArray(row.node_addresses) || row.node_addresses.length === 0) {
+    return true;
+  }
+
+  const cachedSet = new Set(normalizeBondNodeAddresses(row.node_addresses));
+  return target.every((address) => cachedSet.has(address));
+}
+
 export function calculateBondHistoryRow({
   bondAddress,
   nodePayloads,
