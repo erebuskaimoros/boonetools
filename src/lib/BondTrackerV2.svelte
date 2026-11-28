@@ -28,7 +28,7 @@
   import { fromBaseUnit } from '$lib/utils/blockchain';
   import { getChurnState, getNodes, getLeaveStatus, LEAVE_STATUS } from '$lib/utils/nodes';
   import { estimateCurrentChurnYields } from '$lib/bond-tracker/apy.js';
-  import { selectReusableBondNode } from '$lib/bond-tracker/shared-nodes.js';
+  import { selectReusableBondNode, validateBondNodes } from '$lib/bond-tracker/shared-nodes.js';
   import { calculateAPR, calculateAPY } from '$lib/utils/calculations';
   import { LoadingBar, StatusIndicator, ActionButton, Toast, RefreshIcon, BookmarkIcon, CopyIcon, CurrencySelector } from '$lib/components';
   import { get } from 'svelte/store';
@@ -225,18 +225,6 @@
         };
       })
       .filter(Boolean);
-  }
-
-  function validateBondNodes(nodes) {
-    if (!Array.isArray(nodes) || nodes.some((node) => (
-      !node?.node_address || (node.bond_providers?.providers !== null && !Array.isArray(node.bond_providers?.providers))
-      || (node.bond_providers.providers || []).some((provider) => (
-        !provider?.bond_address || !/^\d+$/.test(String(provider.bond ?? ''))
-      ))
-    ))) {
-      throw new Error('Current bond data is unavailable. Please try again.');
-    }
-    return nodes;
   }
 
   function resetCurrentBond() {

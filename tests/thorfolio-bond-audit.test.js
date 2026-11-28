@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { loadTrackedAddresses, STORAGE_KEY } from '../src/lib/position-tracker/addresses.js';
 import * as addresses from '../src/lib/position-tracker/addresses.js';
-import { selectReusableBondNode } from '../src/lib/bond-tracker/shared-nodes.js';
+import { isEmptyUnknownNode, selectReusableBondNode } from '../src/lib/bond-tracker/shared-nodes.js';
 
 const A = 'thor12a6ggkqsmxdlwgqr9tfev2u32jc8x9pn4530hc';
 const B = 'thor1lhufh0mwasa0lk9udppdegmvnkgqt08f0m9p5g';
@@ -109,6 +109,7 @@ test('current bonds reject stale shared snapshots and use live nodes', async () 
   const live = { ...stale, node_address: 'live' };
   let calls = 0;
   const loader = runInNewContext(`${dataSource}\n({ loadNodes })`, {
+    isEmptyUnknownNode,
     selectReusableBondNode,
     booneToolsApi: { get: async () => ({ value: [stale], stale: true, field_meta: { status: 'cached', fetched_at: new Date(Date.now() - 600000).toISOString() } }) },
     getNodes: async () => { calls += 1; return [live]; }
@@ -129,6 +130,7 @@ test('current bonds reuse fresh complete snapshots and reject expired or incompl
   ]) {
     let calls = 0;
     const loader = runInNewContext(`${dataSource}\n({ loadNodes })`, {
+      isEmptyUnknownNode,
       selectReusableBondNode,
       booneToolsApi: { get: async () => snapshot },
       getNodes: async () => { calls += 1; return [{ ...node, node_address: 'live' }]; }
@@ -143,10 +145,35 @@ test('current bonds reuse fresh complete snapshots and reject expired or incompl
 test('fresh standby nodes with null providers are valid without current awards', async () => {
   const node = { node_address: A, status: 'Standby', bond_providers: { providers: null, node_operator_fee: '2000' } };
   const loader = runInNewContext(`${dataSource}\n({ loadNodes })`, {
+    isEmptyUnknownNode,
     selectReusableBondNode,
     booneToolsApi: { get: async () => ({ value: [node], field_meta: { status: 'fresh', fetched_at: new Date().toISOString() } }) },
     getNodes: async () => { throw new Error('An empty provider list should not force another network request'); }
   });
   const result = await loader.loadNodes();
   assert.equal(result[0], node);
+});
+
+test('fresh snapshots ignore empty Unknown placeholder nodes but reject placeholder-only payloads', async () => {
+  const node = { node_address: A, status: 'Active', current_award: '1', bond_providers: { providers: [], node_operator_fee: '1000' } };
+  const unknownStub = { node_address: '', status: 'Unknown', total_bond: '0', current_award: '0', bond_providers: { providers: null, node_operator_fee: '0' } };
+  const freshMeta = { status: 'cached', fetched_at: new Date().toISOString() };
+
+  const reuseLoader = runInNewContext(`${dataSource}\n({ loadNodes })`, {
+    isEmptyUnknownNode,
+    selectReusableBondNode,
+    booneToolsApi: { get: async () => ({ value: [node, unknownStub], field_meta: freshMeta }) },
+    getNodes: async () => { throw new Error('Empty Unknown placeholders should not bypass a fresh snapshot'); }
+  });
+  assert.deepEqual(await reuseLoader.loadNodes(), [node]);
+
+  let fallbackCalls = 0;
+  const onlyStubsLoader = runInNewContext(`${dataSource}\n({ loadNodes })`, {
+    isEmptyUnknownNode,
+    selectReusableBondNode,
+    booneToolsApi: { get: async () => ({ value: [unknownStub], field_meta: freshMeta }) },
+    getNodes: async () => { fallbackCalls += 1; return [node]; }
+  });
+  assert.deepEqual(await onlyStubsLoader.loadNodes(), [node]);
+  assert.equal(fallbackCalls, 1);
 });

@@ -5,7 +5,7 @@
 
 import { booneToolsApi, midgard, thornode } from '../api/index.js';
 import { getChurnState, getLeaveStatus, getNodes } from '../utils/nodes.js';
-import { selectReusableBondNode } from '../bond-tracker/shared-nodes.js';
+import { isEmptyUnknownNode, selectReusableBondNode } from '../bond-tracker/shared-nodes.js';
 import { fromBaseUnit } from '../utils/blockchain.js';
 import { isThorAddress } from './addresses.js';
 import {
@@ -44,6 +44,7 @@ function isNotFound(error) {
 }
 
 function reusableSnapshotNode(node, meta) {
+  if (isEmptyUnknownNode(node)) return true;
   const providers = node?.bond_providers?.providers;
   if (!node?.node_address || (providers !== null && !Array.isArray(providers))) return false;
   if ((providers || []).some((provider) => !provider?.bond_address || !/^\d+$/.test(String(provider.bond ?? '')))) return false;
@@ -67,7 +68,8 @@ export async function loadNodes({ fresh = false, blockHeight = 0, fetchImpl = gl
     const nodes = snapshot?.value;
     if (!snapshot?.stale && Array.isArray(nodes) && nodes.length
       && nodes.every((node) => reusableSnapshotNode(node, snapshot.field_meta))) {
-      return nodes;
+      const usable = nodes.filter((node) => !isEmptyUnknownNode(node));
+      if (usable.length) return usable;
     }
   } catch {
     // fall through to THORNode

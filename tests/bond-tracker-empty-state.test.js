@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'svelte/compiler';
+import { validateBondNodes } from '../src/lib/bond-tracker/shared-nodes.js';
 
 const source = readFileSync(new URL('../src/lib/BondTrackerV2.svelte', import.meta.url), 'utf8');
 const script = parse(source).instance.content;
@@ -61,6 +62,7 @@ function createTracker({ savedAddress = '', search = '', getSnapshot, getNodes, 
       throw new Error(`Unexpected request: ${route}`);
     } },
     getNodes: getNodes || (async () => { throw new Error('Node provider unavailable'); }),
+    validateBondNodes,
     getAddressSuffix: (address) => address.slice(-4),
     get: () => 'USD', currentCurrency: {},
     onMount() {}, onDestroy() {},
@@ -158,12 +160,21 @@ test('an unavailable snapshot can still resolve an empty position through the no
   assert.equal(tracker.state().historyLoading, false);
 });
 
-test('THORNode null provider lists are valid nodes without a provider position', async () => {
-  const { tracker } = createTracker({ getSnapshot: async () => ({ value: [{
-    node_address: 'thor1standby',
-    status: 'Standby',
-    bond_providers: { providers: null, node_operator_fee: '2000' }
-  }] }) });
+test('THORNode null provider lists and empty Unknown placeholders do not fail bond lookup', async () => {
+  const { tracker } = createTracker({ getSnapshot: async () => ({ value: [
+    {
+      node_address: 'thor1standby',
+      status: 'Standby',
+      bond_providers: { providers: null, node_operator_fee: '2000' }
+    },
+    {
+      node_address: '',
+      status: 'Unknown',
+      total_bond: '0',
+      current_award: '0',
+      bond_providers: { providers: null, node_operator_fee: '0' }
+    }
+  ] }) });
   await tracker.fetchBondData();
   assert.equal(tracker.state().noCurrentBonds, true);
   assert.equal(tracker.state().bondDataError, null);
