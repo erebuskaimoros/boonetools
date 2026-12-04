@@ -21,6 +21,7 @@ import { loadBurnTrackerLiveOverlay } from '../src/shared/burn-tracker-store.js'
 import { repairSystemIncomePolBlocks } from '../src/shared/system-income-pol-repair.js';
 import { buildBurnTrackerReadModel } from '../src/shared/burn-tracker.js';
 import { runBurnTrackerBackfill, runBurnTrackerScheduler } from '../src/jobs/burn-tracker.js';
+import { MidgardBudgetDeferredError } from '../src/lib/midgard-request-budget.js';
 
 test('Burn Tracker selects only the Midgard income_burn lane and preserves base-unit precision', () => {
   const interval = {
@@ -413,4 +414,91 @@ test('SIPOL repair extracts rewards.income_burn from /block_results with zero ex
   assert.equal(savedBlocks.find((row) => row.height === 27_636_623).income_burn_e8, '55');
   assert.equal(savedBlocks.find((row) => row.height === 27_636_624).income_burn_e8, '0');
   assert.equal(savedHeaders.length, 1);
+});
+
+test('Burn Tracker handles MidgardBudgetDeferredError during current-day fallback without crashing and still publishes read model with deferral warning', async () => {
+  const deferredError = new MidgardBudgetDeferredError({
+    providerKey: 'midgard:gateway.liquify.com:test',
+    retryAt: '2026-12-05T00:00:00.000Z',
+    reason: 'total-day',
+    now: Date.parse('2026-12-04T23:01:00.000Z')
+  });
+  let syncStateSaved = null;
+  let pendingMidgardCalls = 0;
+  let allTimeCalls = 0;
+  let upserts = 0;
+  let publishedModel = null;
+
+  const result = await runBurnTrackerScheduler({
+    now: new Date('2026-12-04T23:01:00.000Z'),
+    lockRunner: async (_key, fn) => fn({ id: 'db' }),
+    ingest: (client, opts) => ingestBurnTrackerHistory(client, {
+      ...opts,
+      configuredStartDate: '2026-12-03',
+      getSyncState: async () => ({
+        last_completed_day: '2026-12-03',
+        stats_json: {
+          current_day: '2026-12-04',
+          current_day_source: 'liquify-midgard-earnings-live',
+          current_day_through_height: 0,
+          all_time_burn_e8: '350',
+          reconciled_at: '2026-12-04T01:00:00.000Z'
+        }
+      }),
+      loadPendingDays: async () => ['2026-12-03'],
+      loadCurrentDayBlocks: async () => ({ complete: false, reason: 'block_gap' }),
+      fetchCurrent: async () => { throw deferredError; },
+      fetchMidgardHealth: async () => { pendingMidgardCalls += 1; throw deferredError; },
+      fetchAllTime: async () => { allTimeCalls += 1; throw deferredError; },
+      loadTotals: async () => ({ complete: true, completed_burn_e8: '300', current_burn_e8: '50' }),
+      upsert: async (_c, rows) => { upserts += rows.length; return rows.length; },
+      updateSyncState: async (_c, state) => { syncStateSaved = state; }
+    }),
+    publish: async (opts) => {
+      publishedModel = await opts.build();
+      return { ok: true, model: publishedModel };
+    },
+    buildReadModel: (client, opts) => buildBurnTrackerReadModel(client, {
+      ...opts,
+      startDate: '2026-12-03',
+      loadDays: async () => [
+        { day: '2026-12-03', burn_e8: '300', rune_price_usd: '1.0', partial: false, source: 'liquify-midgard-earnings' },
+        {
+          day: '2026-12-04',
+          burn_e8: '50',
+          rune_price_usd: '1.0',
+          interval_end: '2026-12-04T22:21:10.000Z',
+          updated_at: '2026-12-04T22:21:17.000Z',
+          partial: true,
+          source: 'liquify-midgard-earnings-live'
+        }
+      ],
+      loadCoverage: async () => ({ observed_days: 2, source_updated_at: '2026-12-04T22:21:17.000Z' }),
+      getSyncState: async () => ({
+        last_completed_day: syncStateSaved.lastCompletedDay,
+        last_error: syncStateSaved.lastError,
+        stats_json: syncStateSaved.stats,
+        updated_at: '2026-12-04T23:01:00.000Z'
+      }),
+      getCoreSnapshot: async () => ({
+        payload: {
+          mimir: { SYSTEMINCOMEBURNRATEBPS: 500 },
+          constants: { int_64_values: { SystemIncomeBurnRateBps: 1 } },
+          rune_supply: { amount: { denom: 'rune', amount: '35400000000000000' } },
+          source_updated_at: '2026-12-04T23:00:00.000Z'
+        }
+      })
+    })
+  });
+
+  assert.equal(result.published, true);
+  assert.equal(result.current_day_deferred, true);
+  assert.equal(upserts, 0);
+  assert.equal(pendingMidgardCalls, 0);
+  assert.equal(allTimeCalls, 0);
+  assert.match(syncStateSaved.lastError, /Midgard request deferred by shared budget.*total-day/);
+  assert.equal(syncStateSaved.stats.current_day_deferred, true);
+  assert.equal(publishedModel.generatedAt, '2026-12-04T23:01:00.000Z');
+  assert.equal(publishedModel.payload.as_of, '2026-12-04T22:21:10.000Z');
+  assert.ok(publishedModel.payload.warnings.some((w) => /total-day/.test(w)));
 });

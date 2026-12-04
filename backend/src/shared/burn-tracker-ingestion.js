@@ -1,5 +1,7 @@
 import { config } from '../lib/config.js';
+import { isMidgardBudgetDeferred } from '../lib/midgard-request-budget.js';
 import { sleep } from '../lib/utils.js';
+import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
 import { fetchMidgard, fetchMidgardHealth, MIDGARD_BASES } from './midgard.js';
 import { coreSnapshotValue, getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 import {
@@ -124,6 +126,15 @@ function provisionalCoreRunePriceUsd(core) {
   return Number.isFinite(numeric) && numeric > 0 ? numeric.toFixed(8) : null;
 }
 
+function isMidgardDeferralError(error) {
+  return isMidgardBudgetDeferred(error)
+    || String(error?.code || '').startsWith('MIDGARD_BUDGET_')
+    || error?.name === 'MidgardBudgetDeferredError'
+    || error?.name === 'ProviderCooldownError'
+    || error?.code === 'PROVIDER_COOLDOWN'
+    || isProviderRateLimitError(error);
+}
+
 export async function ingestBurnTrackerHistory(client, options = {}) {
   const now = nowDate(options.now);
   const today = dateKey(now);
@@ -190,13 +201,24 @@ export async function ingestBurnTrackerHistory(client, options = {}) {
     }
   }
   // Persist live work independently: an archive or audit failure must not discard it.
+  let currentDeferred = false;
   if (!current) {
-    current = await (options.fetchCurrent || fetchBurnTrackerCurrentDay)({ ...options, client, now });
-    current.partial = true;
-    current.completed_at = null;
+    try {
+      current = await (options.fetchCurrent || fetchBurnTrackerCurrentDay)({ ...options, client, now });
+      current.partial = true;
+      current.completed_at = null;
+    } catch (error) {
+      if (!isMidgardDeferralError(error)) {
+        throw error;
+      }
+      currentDeferred = true;
+      errors.push(error?.message || String(error));
+    }
   }
-  written += await upsert(client, [current]);
-  if (pending.length || options.full) {
+  if (current) {
+    written += await upsert(client, [current]);
+  }
+  if (!currentDeferred && (pending.length || options.full)) {
     try {
       const requested = options.full
         ? Array.from({ length: Math.max(0, Math.round((unixStart(today) - unixStart(configuredStart)) / 86400)) },
@@ -252,18 +274,26 @@ export async function ingestBurnTrackerHistory(client, options = {}) {
   const reconcileInterval = Math.max(60000, Number(options.reconcileIntervalMs ?? config.burnTrackerReconcileIntervalMs) || 86400000);
   const reconciledAt = Date.parse(previousStats.reconciled_at || '');
   let audit = {};
-  if (options.full || !totals.complete || !Number.isFinite(reconciledAt) || now.getTime() - reconciledAt >= reconcileInterval) {
+  if (!currentDeferred && (options.full || !totals.complete || !Number.isFinite(reconciledAt) || now.getTime() - reconciledAt >= reconcileInterval)) {
     try {
       const allTime = await (options.fetchAllTime || fetchBurnTrackerAllTime)({ ...options, client });
       audit = { all_time_burn_e8: allTime.burn_e8, reconciled_at: now.toISOString(),
         reconciliation_delta_e8: derivedTotal === null ? null : (BigInt(allTime.burn_e8) - BigInt(derivedTotal)).toString() };
     } catch (error) { errors.push(`Burn reconciliation: ${error?.message || error}`); }
   }
-  const stats = { ...previousStats, ...audit, pages, rows: completed.length + 1, upserted: written,
+  const previousCurrentToday = previousStats.current_day === today;
+  const stats = { ...previousStats, ...audit, pages, rows: completed.length + (current ? 1 : 0), upserted: written,
     current_day: today, current_day_partial: true, source: 'liquify-midgard-earnings',
-    current_day_source: current.source || 'liquify-midgard-earnings-live',
-    current_day_through_height: currentThroughHeight,
-    current_day_through_time: currentThroughTime,
+    current_day_source: current
+      ? (current.source || 'liquify-midgard-earnings-live')
+      : (previousCurrentToday ? String(previousStats.current_day_source || '') : ''),
+    current_day_through_height: current
+      ? currentThroughHeight
+      : (previousCurrentToday ? Math.max(0, Math.trunc(Number(previousStats.current_day_through_height)) || 0) : 0),
+    current_day_through_time: current
+      ? currentThroughTime
+      : (previousCurrentToday ? (previousStats.current_day_through_time || null) : null),
+    current_day_deferred: currentDeferred,
     ...(currentFallbackReason ? { current_day_fallback_reason: currentFallbackReason } : { current_day_fallback_reason: '' }),
     derived_total_burn_e8: derivedTotal, baseline_complete: totals.complete,
     pending_days: Math.max(0, pending.length - completed.length) };

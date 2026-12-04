@@ -456,6 +456,8 @@ export function createRapidSwapWsProcessor(options = {}) {
 
   let lastBlockHeight = 0;
   let lastBlockReceivedAt = 0;
+  let contiguousSinceHeight = 0;
+  let contiguousThroughHeight = 0;
   let blocksProcessed = 0;
   let streamingSwapEventsSeen = 0;
   let rapidSwapsIngested = 0;
@@ -830,6 +832,18 @@ export function createRapidSwapWsProcessor(options = {}) {
 
     pruneInFlight(parsed.height);
 
+    if (parsed.height > 0) {
+      if (contiguousThroughHeight <= 0) {
+        contiguousSinceHeight = parsed.height;
+        contiguousThroughHeight = parsed.height;
+      } else if (parsed.height === contiguousThroughHeight + 1) {
+        contiguousThroughHeight = parsed.height;
+      } else if (parsed.height > contiguousThroughHeight + 1) {
+        contiguousSinceHeight = parsed.height;
+        contiguousThroughHeight = parsed.height;
+      }
+    }
+
     return {
       height: parsed.height,
       ingested,
@@ -840,7 +854,14 @@ export function createRapidSwapWsProcessor(options = {}) {
     };
   }
 
-  async function repairGap({ fromHeight, toHeight, client, signal, maxBlocks = defaultRepairMaxBlocks } = {}) {
+  async function repairGap({
+    fromHeight,
+    toHeight,
+    client,
+    signal,
+    maxBlocks = defaultRepairMaxBlocks,
+    updateWatermark = true
+  } = {}) {
     const start = Math.max(1, safeInt(fromHeight, 0));
     const end = Math.max(0, safeInt(toHeight, 0));
     if (start <= 0 || end < start) {
@@ -885,7 +906,7 @@ export function createRapidSwapWsProcessor(options = {}) {
       }
 
       lastRepairedHeight = Math.max(lastRepairedHeight, boundedEnd);
-      if (!truncated) {
+      if (!truncated && updateWatermark !== false) {
         await advanceWatermark(dbClient, {
           height: boundedEnd,
           observedAt: new Date().toISOString(),
@@ -909,6 +930,8 @@ export function createRapidSwapWsProcessor(options = {}) {
       ws_mode: 'finalize_block_events',
       last_block: lastBlockHeight,
       last_block_received_at: lastBlockReceivedAt > 0 ? new Date(lastBlockReceivedAt).toISOString() : null,
+      contiguous_since_height: contiguousSinceHeight > 0 ? contiguousSinceHeight : null,
+      contiguous_through_height: contiguousThroughHeight > 0 ? contiguousThroughHeight : null,
       blocks_processed: blocksProcessed,
       streaming_swap_events_seen: streamingSwapEventsSeen,
       rapid_swaps_ingested: rapidSwapsIngested,
@@ -949,6 +972,7 @@ export async function repairRapidSwapBlockGap(client, options = {}) {
     toHeight: options.toHeight,
     client,
     signal: options.signal,
-    maxBlocks: options.maxBlocks
+    maxBlocks: options.maxBlocks,
+    updateWatermark: options.updateWatermark
   });
 }

@@ -23,7 +23,7 @@ export async function handleBurnTracker(request, _url, options = {}) {
   const getLiveOverlay = options.getLiveOverlay
     || ((since, overlayOptions) => loadBurnTrackerLiveOverlay({ query }, since, overlayOptions));
   const overlay = await getLiveOverlay(
-    model.generatedAt || model.payload?.as_of,
+    model.payload?.as_of || model.generatedAt,
     snapshotHeight > 0 ? { afterHeight: snapshotHeight } : {}
   );
   const payload = applyBurnTrackerLiveOverlay(model.payload || {}, overlay);

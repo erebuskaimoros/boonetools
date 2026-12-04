@@ -97,6 +97,8 @@ export function buildRapidSwapHeartbeatStats(baseStats = {}, rapidStats = rapidS
     ...baseStats,
     last_block: baseStats.last_block || rapidStats.last_block || 0,
     last_block_received_at: baseStats.last_block_received_at || rapidStats.last_block_received_at || null,
+    contiguous_since_height: rapidStats.contiguous_since_height ?? baseStats.contiguous_since_height ?? null,
+    contiguous_through_height: rapidStats.contiguous_through_height ?? baseStats.contiguous_through_height ?? null,
     blocks_processed: baseStats.blocks_processed ?? rapidStats.blocks_processed ?? 0,
     streaming_swap_events_seen: Math.max(
       Number(baseStats.streaming_swap_events_seen) || 0,
@@ -436,7 +438,8 @@ function enqueueRapidSwapBlock(data, { blockHeight, blockTime, prevBlockHeight }
         && (blockHeight - prevBlockHeight - 1) <= RAPID_SWAP_RECONNECT_REPAIR_MAX_BLOCKS) {
         await rapidSwapWs.repairGap({
           fromHeight: prevBlockHeight + 1,
-          toHeight: blockHeight - 1
+          toHeight: blockHeight - 1,
+          updateWatermark: false
         }).catch((error) => {
           log(`Rapid swap reconnect gap repair ${prevBlockHeight + 1}..${blockHeight - 1}: ${error.message}`);
         });

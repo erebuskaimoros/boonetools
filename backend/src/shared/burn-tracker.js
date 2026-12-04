@@ -116,13 +116,19 @@ export async function buildBurnTrackerReadModel(client, options = {}) {
   const snapshotThroughTime = snapshotThroughHeight > 0
     ? (sync?.stats_json?.current_day_through_time || generatedAt)
     : null;
+  const currentRow = storedByDay.get(endDate) || null;
+  const currentDayDeferred = sync?.stats_json?.current_day === endDate
+    && Boolean(sync?.stats_json?.current_day_deferred);
+  const deferredBaselineTime = currentDayDeferred && snapshotThroughHeight === 0
+    ? (sourceTime(currentRow?.interval_end) || sourceTime(currentRow?.updated_at) || `${endDate}T00:00:00.000Z`)
+    : null;
   const currentDaySource = sync?.stats_json?.current_day === endDate
     ? String(sync?.stats_json?.current_day_source || '')
     : '';
   return {
     payload: {
       schema_version: BURN_TRACKER_SCHEMA_VERSION,
-      as_of: snapshotThroughTime || generatedAt,
+      as_of: snapshotThroughTime || deferredBaselineTime || generatedAt,
       summary: {
         total_burned_e8: displayTotal,
         current_supply_e8: supply,

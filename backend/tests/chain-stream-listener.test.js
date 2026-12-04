@@ -206,11 +206,15 @@ test('heartbeat stat builders expose ws_mode, latest_swap_action, and pool swap 
   }, {
     ws_mode: 'finalize_block_events',
     last_block: 28953510,
+    contiguous_since_height: 28953469,
+    contiguous_through_height: 28953509,
     rapid_swaps_ingested: 5,
     thornode_tx_lookups: 1,
     latest_swap_action: { height: 28953510, time: '2026-12-04T19:16:00.000Z' }
   });
   assert.equal(rapidHeartbeat.ws_mode, 'finalize_block_events');
+  assert.equal(rapidHeartbeat.contiguous_since_height, 28953469);
+  assert.equal(rapidHeartbeat.contiguous_through_height, 28953509);
   assert.deepEqual(rapidHeartbeat.latest_swap_action, { height: 28953510, time: '2026-12-04T19:16:00.000Z' });
   assert.equal(rapidHeartbeat.rapid_swaps_ingested, 5);
   assert.equal(rapidHeartbeat.stream_status, 'running');

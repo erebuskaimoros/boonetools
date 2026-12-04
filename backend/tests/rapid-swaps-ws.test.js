@@ -531,3 +531,69 @@ test('createRapidSwapWsProcessor defers to rapid_swap_candidates with preserved 
   assert.equal(candidates[0].hint.raw_hint.swap_slip_bps, '18');
   assert.equal(candidates[0].hint.raw_hint.affiliate, 'dx');
 });
+
+test('createRapidSwapWsProcessor tracks contiguous_since_height and contiguous_through_height across healed and unhealed gaps', async () => {
+  const watermarks = [];
+  let failAtHeight = 0;
+
+  const processor = createRapidSwapWsProcessor({
+    client: { query: async () => ({ rows: [] }) },
+    getPriceIndex: async () => SAMPLE_PRICE_INDEX,
+    resolveTx: async () => null,
+    advanceWatermark: async (_client, info) => { watermarks.push(info); },
+    rpcRequest: async (_path, params) => {
+      if (params.height === failAtHeight) {
+        throw new Error(`rpc unavailable at ${params.height}`);
+      }
+      return { result: { height: String(params.height), finalize_block_events: [] } };
+    }
+  });
+
+  const emptyBlock = (height) => ({
+    block: { header: { height: String(height), time: '2026-12-04T20:00:00.000Z' } },
+    result_finalize_block: { events: [] }
+  });
+
+  assert.equal(processor.getStats().contiguous_since_height, null);
+  assert.equal(processor.getStats().contiguous_through_height, null);
+
+  // First accepted block initializes span
+  await processor.processBlock(emptyBlock(500));
+  assert.equal(processor.getStats().contiguous_since_height, 500);
+  assert.equal(processor.getStats().contiguous_through_height, 500);
+
+  // Consecutive block advances contiguous_through_height
+  await processor.processBlock(emptyBlock(501));
+  assert.equal(processor.getStats().contiguous_since_height, 500);
+  assert.equal(processor.getStats().contiguous_through_height, 501);
+
+  // Duplicate/out-of-order block does not break or regress contiguous span
+  await processor.processBlock(emptyBlock(501));
+  assert.equal(processor.getStats().contiguous_since_height, 500);
+  assert.equal(processor.getStats().contiguous_through_height, 501);
+
+  // Healed reconnect gap (502..504) with updateWatermark: false preserves contiguous_since_height and does not jump DB watermark
+  await processor.repairGap({ fromHeight: 502, toHeight: 504, updateWatermark: false });
+  await processor.processBlock(emptyBlock(505));
+  assert.equal(processor.getStats().contiguous_since_height, 500);
+  assert.equal(processor.getStats().contiguous_through_height, 505);
+  assert.equal(watermarks.length, 0);
+
+  // Unhealed disconnect gap where repair fails midway (507 throws), followed by block 509, resets span to [509..509]
+  failAtHeight = 507;
+  await assert.rejects(
+    () => processor.repairGap({ fromHeight: 506, toHeight: 508, updateWatermark: false }),
+    /rpc unavailable at 507/
+  );
+  assert.equal(processor.getStats().contiguous_since_height, 500);
+  assert.equal(processor.getStats().contiguous_through_height, 506);
+
+  await processor.processBlock(emptyBlock(509));
+  assert.equal(processor.getStats().contiguous_since_height, 509);
+  assert.equal(processor.getStats().contiguous_through_height, 509);
+
+  // Direct large unrepaired jump (e.g. > maxBlocks) resets span to new height
+  await processor.processBlock(emptyBlock(700));
+  assert.equal(processor.getStats().contiguous_since_height, 700);
+  assert.equal(processor.getStats().contiguous_through_height, 700);
+});

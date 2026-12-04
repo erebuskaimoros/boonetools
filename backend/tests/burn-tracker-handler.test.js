@@ -84,3 +84,35 @@ test('Burn Tracker handler passes snapshot through_height to height-anchored liv
   assert.equal(response.body.summary.total_burned_e8, '120');
   assert.equal(response.body.live.through_height, 28_000_505);
 });
+
+test('Burn Tracker handler anchors time-based live overlay at payload.as_of when Midgard refresh was deferred', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { handleBurnTracker } = await import('../src/handlers/burn-tracker.js');
+  const overlayArgs = [];
+  const model = {
+    key: 'system-income-burn:v1',
+    schemaVersion: 1,
+    payload: {
+      as_of: '2026-12-04T22:21:10.000Z',
+      summary: { total_burned_e8: '350', current_supply_e8: '1000', burn_rate_bps: 500 },
+      daily: [{ day: '2026-12-04', burn_e8: '50', cumulative_burn_e8: '350', partial: true }],
+      warnings: ['Burn ingestion: Midgard request deferred by shared budget until 2026-12-05T00:00:00.000Z (total-day)']
+    },
+    etag: 'stored-deferred',
+    generatedAt: '2026-12-04T23:01:00.000Z',
+    publishedAt: '2026-12-04T23:01:00.000Z',
+    ageSeconds: 5,
+    stale: false
+  };
+  const response = await handleBurnTracker({ headers: {} }, null, {
+    getReadModel: async () => model,
+    getLiveOverlay: async (since, options) => {
+      overlayArgs.push({ since, options });
+      return { days: [{ day: '2026-12-04', burn_e8: '25' }], through_height: 28_955_520, through_time: '2026-12-04T23:01:05.000Z' };
+    }
+  });
+  assert.deepEqual(overlayArgs, [{ since: '2026-12-04T22:21:10.000Z', options: {} }]);
+  assert.equal(response.body.summary.total_burned_e8, '375');
+  assert.equal(response.body.stale, false);
+  assert.ok(response.body.warnings.some((w) => /total-day/.test(w)));
+});

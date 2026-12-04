@@ -164,12 +164,35 @@ export function buildSchedulerScanPlan(syncState, wsListenerState, options = {})
   const nowMs = Number(options.nowMs ?? Date.now());
   const hasCanonicalState = Number(syncState?.last_scanned_height || 0) > 0;
   const canonicalLagging = Boolean(syncState?.stats_json?.lagging);
-  const wsBlockStreamMode = wsListenerState?.stats_json?.ws_mode === 'finalize_block_events';
-  const wsLastBlock = Math.max(0, Math.trunc(Number(wsListenerState?.stats_json?.last_block || 0)));
+  const wsStats = wsListenerState?.stats_json && typeof wsListenerState.stats_json === 'object'
+    ? wsListenerState.stats_json
+    : {};
+  const wsBlockStreamMode = wsStats.ws_mode === 'finalize_block_events';
+  const wsLastBlock = Math.max(0, Math.trunc(Number(wsStats.last_block || 0)));
+  const rawContiguousSince = Number(wsStats.contiguous_since_height);
+  const wsContiguousSince = Number.isFinite(rawContiguousSince) && rawContiguousSince > 0
+    ? Math.trunc(rawContiguousSince)
+    : null;
+  const rawContiguousThrough = Number(wsStats.contiguous_through_height);
+  const wsContiguousThrough = Number.isFinite(rawContiguousThrough) && rawContiguousThrough > 0
+    ? Math.trunc(rawContiguousThrough)
+    : wsLastBlock;
   const lastScannedHeight = Math.max(0, Math.trunc(Number(syncState?.last_scanned_height || 0)));
-  const wsGapBlocks = wsLastBlock > 0 && lastScannedHeight > 0 && wsLastBlock > lastScannedHeight
-    ? wsLastBlock - lastScannedHeight
-    : 0;
+
+  let wsGapFromHeight = 0;
+  let wsGapToHeight = 0;
+  let wsGapBlocks = 0;
+  if (wsContiguousSince != null) {
+    if (lastScannedHeight > 0 && wsContiguousSince > lastScannedHeight + 1) {
+      wsGapFromHeight = lastScannedHeight + 1;
+      wsGapToHeight = wsContiguousSince - 1;
+      wsGapBlocks = wsGapToHeight - wsGapFromHeight + 1;
+    }
+  } else if (wsContiguousThrough > 0 && lastScannedHeight > 0 && wsContiguousThrough > lastScannedHeight) {
+    wsGapFromHeight = lastScannedHeight + 1;
+    wsGapToHeight = wsContiguousThrough;
+    wsGapBlocks = wsContiguousThrough - lastScannedHeight;
+  }
 
   const wsHealthy = shouldSkipRapidSwapCanonicalScanForHealthyListener(wsListenerState, {
     nowMs,
@@ -185,6 +208,10 @@ export function buildSchedulerScanPlan(syncState, wsListenerState, options = {})
       wsHealthy: true,
       wsBlockStreamMode,
       wsLastBlock,
+      wsContiguousSince,
+      wsContiguousThrough,
+      wsGapFromHeight,
+      wsGapToHeight,
       wsGapBlocks,
       nextScanAt: new Date(nowMs + (options.scanIntervalMs ?? config.rapidSwapsCanonicalScanIntervalMs)).toISOString(),
       head: null,
@@ -447,22 +474,41 @@ export async function runRapidSwapsScheduler(options = {}) {
         }).catch(() => safeStats(syncState).source_status || null);
 
         let rpcGapRepair = null;
+        let rpcGapRepairFailed = false;
         const lastScannedHeight = Math.max(0, Math.trunc(Number(syncState?.last_scanned_height || 0)));
         const wsLastBlock = scanPlan.wsLastBlock || 0;
+        const wsContiguousSince = scanPlan.wsContiguousSince ?? null;
+        const wsContiguousThrough = scanPlan.wsContiguousThrough || wsLastBlock;
+        const wsGapFromHeight = scanPlan.wsGapFromHeight || 0;
+        const wsGapToHeight = scanPlan.wsGapToHeight || 0;
         const wsGapBlocks = scanPlan.wsGapBlocks || 0;
 
-        if (wsLastBlock > 0 && lastScannedHeight > 0 && wsGapBlocks > 0 && wsGapBlocks <= WS_RPC_GAP_REPAIR_MAX_BLOCKS) {
-          rpcGapRepair = await repairGap(client, {
-            fromHeight: lastScannedHeight + 1,
-            toHeight: wsLastBlock,
-            maxBlocks: WS_RPC_GAP_REPAIR_MAX_BLOCKS
-          }).catch((repairError) => ({ error: repairError?.message || String(repairError) }));
+        if (wsGapBlocks > 0 && wsGapFromHeight > 0 && wsGapToHeight >= wsGapFromHeight) {
+          if (wsGapBlocks <= WS_RPC_GAP_REPAIR_MAX_BLOCKS) {
+            rpcGapRepair = await repairGap(client, {
+              fromHeight: wsGapFromHeight,
+              toHeight: wsGapToHeight,
+              maxBlocks: WS_RPC_GAP_REPAIR_MAX_BLOCKS
+            }).catch((repairError) => ({ error: repairError?.message || String(repairError) }));
+            if (rpcGapRepair?.error || rpcGapRepair?.truncated) {
+              rpcGapRepairFailed = true;
+            }
+          } else {
+            rpcGapRepair = {
+              skipped: true,
+              reason: 'gap_exceeds_max_blocks',
+              fromHeight: wsGapFromHeight,
+              toHeight: wsGapToHeight,
+              gapBlocks: wsGapBlocks,
+              maxBlocks: WS_RPC_GAP_REPAIR_MAX_BLOCKS
+            };
+          }
         }
 
         const nowIso = new Date().toISOString();
-        if (wsLastBlock > 0) {
+        if (wsContiguousThrough > 0 && !rpcGapRepairFailed) {
           await advanceWatermark(client, {
-            height: wsLastBlock,
+            height: wsContiguousThrough,
             observedAt: nowIso,
             sourceStatus,
             clearLagging: true
@@ -505,6 +551,9 @@ export async function runRapidSwapsScheduler(options = {}) {
             candidates_pruned: candidatesPruned,
             rapid_swaps_upserted: pendingResolution.upsertRows.length + Number(rpcGapRepair?.ingested || 0),
             ws_last_block: wsLastBlock,
+            ws_contiguous_since_height: wsContiguousSince,
+            ws_contiguous_through_height: wsContiguousThrough,
+            ws_gap_blocks: wsGapBlocks,
             rpc_gap_repair: rpcGapRepair,
             source_status: sourceStatus
           }

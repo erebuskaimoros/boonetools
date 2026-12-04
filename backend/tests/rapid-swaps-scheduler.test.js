@@ -192,3 +192,202 @@ test('runRapidSwapsScheduler performs 0 Midgard calls, repairs short WS gaps via
   assert.equal(result.stats.candidates_pruned, 5);
   assert.equal(result.stats.rapid_swaps_upserted, 2);
 });
+
+test('runRapidSwapsScheduler makes 0 RPC calls on contiguous WS blocks and advances watermark to contiguous_through_height', async () => {
+  const nowMs = Date.parse('2026-12-04T22:05:00Z');
+  let repairCalls = 0;
+  let midgardScanCalls = 0;
+  let watermarkArgs = null;
+
+  const fakeClient = {
+    query: async (sql, params) => {
+      if (sql.includes('insert into rapid_swap_job_runs')) return { rows: [{ id: 'job-zero-gap' }] };
+      if (sql.includes('from rapid_swap_sync_state')) {
+        return {
+          rows: [{
+            sync_key: 'rapid-swaps-canonical',
+            last_scanned_height: 28955000,
+            last_scanned_at: '2026-12-04T22:00:00Z',
+            stats_json: { lagging: true }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_job_runs') && params?.[0] === 'rapid-swaps-ws-listener') {
+        return {
+          rows: [{
+            finished_at: '2026-12-04T22:04:50Z',
+            status: 'running',
+            stats_json: {
+              ws_mode: 'finalize_block_events',
+              last_block: 28955046,
+              contiguous_since_height: 28954547,
+              contiguous_through_height: 28955045,
+              last_block_received_at: '2026-12-04T22:04:55Z',
+              uptime_seconds: 3600,
+              blocks_processed: 500
+            }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_candidates')) return { rows: [{ count: '0' }] };
+      return { rows: [] };
+    }
+  };
+
+  const result = await runRapidSwapsScheduler({
+    nowMs,
+    lockRunner: async (_key, fn) => fn(fakeClient),
+    getThorNodeCoreSnapshot: async () => ({
+      payload: { mimir: {}, inbound_addresses: [], lastblock: [{ thorchain: 28955046 }] }
+    }),
+    fetchRapidSwapSourceStatus: async () => ({ status: 'active', midgard: { status: 'ws_active' } }),
+    fetchRapidSwapRows: async () => { midgardScanCalls += 1; return { rows: [] }; },
+    repairRapidSwapBlockGap: async () => { repairCalls += 1; return { repairedBlocks: 0, ingested: 0 }; },
+    advanceRapidSwapSyncWatermark: async (_client, args) => { watermarkArgs = args; return null; },
+    pruneResolvedRapidSwapCandidates: async () => 0
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.stats.skip_reason, 'listener_healthy');
+  assert.equal(midgardScanCalls, 0);
+  assert.equal(repairCalls, 0);
+  assert.equal(result.stats.ws_gap_blocks, 0);
+  assert.equal(result.stats.rpc_gap_repair, null);
+  assert.equal(watermarkArgs.height, 28955045);
+  assert.equal(watermarkArgs.clearLagging, true);
+});
+
+test('runRapidSwapsScheduler repairs only the pre-span missing blocks [last_scanned+1 .. contiguous_since-1] and advances watermark to contiguous_through', async () => {
+  const nowMs = Date.parse('2026-12-04T22:10:00Z');
+  let repairArgs = null;
+  let watermarkArgs = null;
+
+  const fakeClient = {
+    query: async (sql, params) => {
+      if (sql.includes('insert into rapid_swap_job_runs')) return { rows: [{ id: 'job-pre-gap' }] };
+      if (sql.includes('from rapid_swap_sync_state')) {
+        return {
+          rows: [{
+            sync_key: 'rapid-swaps-canonical',
+            last_scanned_height: 28955000,
+            last_scanned_at: '2026-12-04T22:00:00Z',
+            stats_json: { lagging: true }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_job_runs') && params?.[0] === 'rapid-swaps-ws-listener') {
+        return {
+          rows: [{
+            finished_at: '2026-12-04T22:09:50Z',
+            status: 'running',
+            stats_json: {
+              ws_mode: 'finalize_block_events',
+              last_block: 28955100,
+              contiguous_since_height: 28955025,
+              contiguous_through_height: 28955099,
+              last_block_received_at: '2026-12-04T22:09:55Z',
+              uptime_seconds: 1200,
+              blocks_processed: 75
+            }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_candidates')) return { rows: [{ count: '0' }] };
+      return { rows: [] };
+    }
+  };
+
+  const result = await runRapidSwapsScheduler({
+    nowMs,
+    lockRunner: async (_key, fn) => fn(fakeClient),
+    getThorNodeCoreSnapshot: async () => ({
+      payload: { mimir: {}, inbound_addresses: [], lastblock: [{ thorchain: 28955100 }] }
+    }),
+    fetchRapidSwapSourceStatus: async () => ({ status: 'active', midgard: { status: 'ws_active' } }),
+    repairRapidSwapBlockGap: async (_client, args) => {
+      repairArgs = args;
+      return { repairedBlocks: 24, ingested: 1, deferred: 0, truncated: false, reachedHeight: 28955024 };
+    },
+    advanceRapidSwapSyncWatermark: async (_client, args) => { watermarkArgs = args; return null; },
+    pruneResolvedRapidSwapCandidates: async () => 0
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.stats.ws_gap_blocks, 24);
+  assert.deepEqual(repairArgs, { fromHeight: 28955001, toHeight: 28955024, maxBlocks: 150 });
+  assert.equal(watermarkArgs.height, 28955099);
+  assert.equal(watermarkArgs.clearLagging, true);
+  assert.equal(result.stats.rapid_swaps_upserted, 1);
+});
+
+test('runRapidSwapsScheduler handles pre-span gap > maxBlocks without RPC loop and preserves watermark on transient repair failure', async () => {
+  const nowMs = Date.parse('2026-12-04T22:15:00Z');
+
+  // 1. Pre-span gap > 150 blocks (e.g. first rollout): 0 RPC calls, advances watermark to contiguous_through so next tick is 0-gap
+  let largeGapRepairCalls = 0;
+  let largeGapWatermark = null;
+  const makeClient = (lastScannedHeight, wsSince, wsThrough) => ({
+    query: async (sql, params) => {
+      if (sql.includes('insert into rapid_swap_job_runs')) return { rows: [{ id: 'job-edge' }] };
+      if (sql.includes('from rapid_swap_sync_state')) {
+        return {
+          rows: [{
+            sync_key: 'rapid-swaps-canonical',
+            last_scanned_height: lastScannedHeight,
+            last_scanned_at: '2026-12-04T20:00:00Z',
+            stats_json: { lagging: true }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_job_runs') && params?.[0] === 'rapid-swaps-ws-listener') {
+        return {
+          rows: [{
+            finished_at: '2026-12-04T22:14:50Z',
+            status: 'running',
+            stats_json: {
+              ws_mode: 'finalize_block_events',
+              last_block: wsThrough,
+              contiguous_since_height: wsSince,
+              contiguous_through_height: wsThrough,
+              last_block_received_at: '2026-12-04T22:14:55Z',
+              uptime_seconds: 1200,
+              blocks_processed: 100
+            }
+          }]
+        };
+      }
+      if (sql.includes('from rapid_swap_candidates')) return { rows: [{ count: '0' }] };
+      return { rows: [] };
+    }
+  });
+
+  const largeGapResult = await runRapidSwapsScheduler({
+    nowMs,
+    lockRunner: async (_key, fn) => fn(makeClient(28946669, 28954547, 28955100)),
+    getThorNodeCoreSnapshot: async () => ({ payload: { mimir: {}, inbound_addresses: [], lastblock: [{ thorchain: 28955100 }] } }),
+    fetchRapidSwapSourceStatus: async () => ({ status: 'active', midgard: { status: 'ws_active' } }),
+    repairRapidSwapBlockGap: async () => { largeGapRepairCalls += 1; return {}; },
+    advanceRapidSwapSyncWatermark: async (_client, args) => { largeGapWatermark = args; return null; },
+    pruneResolvedRapidSwapCandidates: async () => 0
+  });
+  assert.equal(largeGapRepairCalls, 0);
+  assert.equal(largeGapResult.stats.rpc_gap_repair.skipped, true);
+  assert.equal(largeGapResult.stats.rpc_gap_repair.reason, 'gap_exceeds_max_blocks');
+  assert.equal(largeGapWatermark.height, 28955100);
+  assert.equal(largeGapWatermark.clearLagging, true);
+
+  // 2. Bounded gap <= 150 where RPC repair fails transiently: does NOT advance watermark over the un-repaired gap
+  let failedWatermarkCalls = 0;
+  const failedRepairResult = await runRapidSwapsScheduler({
+    nowMs,
+    lockRunner: async (_key, fn) => fn(makeClient(28955000, 28955025, 28955100)),
+    getThorNodeCoreSnapshot: async () => ({ payload: { mimir: {}, inbound_addresses: [], lastblock: [{ thorchain: 28955100 }] } }),
+    fetchRapidSwapSourceStatus: async () => ({ status: 'active', midgard: { status: 'ws_active' } }),
+    repairRapidSwapBlockGap: async () => { throw new Error('rpc 503'); },
+    advanceRapidSwapSyncWatermark: async () => { failedWatermarkCalls += 1; return null; },
+    pruneResolvedRapidSwapCandidates: async () => 0
+  });
+  assert.equal(failedRepairResult.ok, true);
+  assert.equal(failedRepairResult.stats.rpc_gap_repair.error, 'rpc 503');
+  assert.equal(failedWatermarkCalls, 0);
+});
