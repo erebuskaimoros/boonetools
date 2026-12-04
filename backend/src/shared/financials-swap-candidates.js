@@ -1,4 +1,3 @@
-import { config } from '../lib/config.js';
 import { priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-pricing.js';
 export { priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-pricing.js';
 import { midgardActionTimestampSeconds } from '../../../shared/dynamic-fees/affiliate-volume.js';
@@ -231,7 +230,7 @@ export async function loadSwapVerificationCandidates(client, now, rankLimit) {
  * Local windows are independent rankings: filtering the UTC top 12 would lose
  * a small high-fee swap when another part of that UTC day is busier. */
 export async function verifyFinancialSwapCandidates(client, { getJson, now = Date.now, maxRequests = 5, signal,
-  poolScopes = false, selection = null, wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
+  poolScopes = false, selection = null, wsSwapPricing = false } = {}) {
   if (signal?.aborted) return 0;
   const atStart = now();
   const pause = await readFinancialSwapVerificationPause(client, atStart);
@@ -408,7 +407,7 @@ export const financialSwapLedgerCovers = (startedAt, dayOrBounds) =>
 
 /** Select the whole exact start-time window, then price and rank it. */
 export async function readFinancialSwapLedgerDay(client, dayOrBounds, now = Date.now(),
-  { wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
+  { wsSwapPricing = false } = {}) {
   const pause = await readFinancialSwapVerificationPause(client, now);
   const from = typeof dayOrBounds === 'string' ? Date.parse(`${dayOrBounds}T00:00:00Z`) / 1000 : dayOrBounds.from;
   const to = typeof dayOrBounds === 'string' ? from + 86400 : dayOrBounds.to;

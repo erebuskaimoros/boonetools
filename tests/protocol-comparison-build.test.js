@@ -15,3 +15,12 @@ test('Vite comparison plugin loads without backend-only packages or production c
   assert.ok(!imports.includes('dotenv'));
   assert.ok(!imports.includes('pg'));
 });
+
+test('Vite financials plugin loads without backend-only packages', async () => {
+  const result = await build({ entryPoints: ['scripts/dev-financials.mjs'],
+    bundle: true, platform: 'node', format: 'esm', packages: 'external',
+    metafile: true, write: false });
+  const imports = Object.values(result.metafile.outputs).flatMap(output => output.imports.map(entry => entry.path));
+  assert.ok(!imports.includes('dotenv'), `Dev financials plugin statically imports dotenv: ${imports.join(', ')}`);
+  assert.ok(!imports.includes('pg'), `Dev financials plugin statically imports pg: ${imports.join(', ')}`);
+});

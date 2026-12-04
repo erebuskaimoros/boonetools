@@ -457,7 +457,7 @@ async function readFinancialSwapLedgerHead(db) {
 
 /** A covered day ranks verified stream candidates directly from the finalized
  * block ledger without waiting for or triggering Midgard day-detail scans. */
-async function ledgerPayload(db, day, payload, now, bounds, ledgerStart) {
+async function ledgerPayload(db, day, payload, now, bounds, ledgerStart, { wsSwapPricing = false } = {}) {
   if (!financialSwapLedgerCovers(ledgerStart, bounds)) return null;
   const savedThrough = payload?.through ? Date.parse(payload.through) / 1000 : NaN;
   const headMs = await readFinancialSwapLedgerHead(db);
@@ -469,7 +469,7 @@ async function ledgerPayload(db, day, payload, now, bounds, ledgerStart) {
     throughSec = Math.min(bounds.to, savedThrough);
   }
   if (!Number.isFinite(throughSec) || throughSec <= bounds.from) return null;
-  const ledger = await readFinancialSwapLedgerDay(db, { ...bounds, to: throughSec }, now);
+  const ledger = await readFinancialSwapLedgerDay(db, { ...bounds, to: throughSec }, now, { wsSwapPricing });
   const pending = ledger.pending.length;
   const base = payload ? { ...payload, through: iso(throughSec), partial: throughSec < bounds.to } : {
     day, timeZone: bounds.timeZone || 'UTC', windowFrom: iso(bounds.from), windowTo: iso(bounds.to),
@@ -500,7 +500,9 @@ export async function readFinancialDay(day, options = {}) {
   const row = rows[0];
   const ledgerStart = await readFinancialSwapLedgerStart(db);
   const ledger = financialSwapLedgerCovers(ledgerStart, bounds)
-    ? await ledgerPayload(db, day, row?.payload_json || null, now, bounds, ledgerStart) : null;
+    ? await ledgerPayload(db, day, row?.payload_json || null, now, bounds, ledgerStart, {
+      wsSwapPricing: Boolean(options.wsSwapPricing)
+    }) : null;
   const payload = ledger || row?.payload_json;
   const complete = financialDaySnapshotComplete(day, payload);
   const settlement = financialDaySettlement(day, payload);

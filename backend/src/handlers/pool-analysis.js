@@ -1,3 +1,4 @@
+import { config } from '../lib/config.js';
 import { error, json } from '../lib/http.js';
 import { createReadModelEtag } from '../shared/read-models.js';
 import {
@@ -20,10 +21,15 @@ export async function handlePoolAnalysisSwaps(_request, url, options = {}) {
   const model = await (options.getReadModel || getPoolAnalysisReadModel)();
   if (!model) return error('Pool Analysis is warming', 503, { 'Cache-Control': 'no-store', 'Retry-After': '30' });
   if (!model.payload?.pools?.some(pool => pool.asset === asset)) return error('Pool is not present in the current pool set', 404);
-  const readDay = options.readDay || (async (...args) => {
+  const readDay = options.readDay || (async (poolAsset, poolDay, readOptions = {}) => {
     const { pool } = await import('../db/pool.js');
     const client = await pool.connect();
-    try { return await readFinancialPoolSwapDay(client, ...args); }
+    try {
+      return await readFinancialPoolSwapDay(client, poolAsset, poolDay, {
+        ...readOptions,
+        wsSwapPricing: options.wsSwapPricing ?? config.financialsWsSwapPricingEnabled
+      });
+    }
     finally { client.release(); }
   });
   const payload = await readDay(asset, day, { timeZone: bounds.timeZone || 'UTC', now });

@@ -1,4 +1,3 @@
-import { config } from '../lib/config.js';
 import { financialCalendarWindow } from '../../../shared/financials/day-window.js';
 import { priceFinancialSwapRows } from './financials-swap-pricing.js';
 import { readFinancialSwapVerificationPause, financialSwapVerificationSchedule } from './financials-swap-verification-pause.js';
@@ -53,7 +52,7 @@ const order = (a, b) => (b.feeUsd ?? -1) - (a.feeUsd ?? -1) || b.feeRune - a.fee
 /** Database-only day detail. It is deliberately incapable of backfilling a
  * missing day: pool fees exist only from the new finalized-event capture. */
 export async function readFinancialPoolSwapDay(client, asset, day, { timeZone = 'UTC', now = Date.now(),
-  wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
+  wsSwapPricing = false } = {}) {
   const bounds = financialCalendarWindow(day, now, timeZone);
   const zone = bounds.timeZone || 'UTC';
   const windowFrom = new Date(bounds.from * 1000).toISOString(), windowTo = new Date(bounds.to * 1000).toISOString();

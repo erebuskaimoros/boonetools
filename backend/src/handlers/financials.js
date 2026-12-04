@@ -1,4 +1,5 @@
 import { FINANCIALS_RANGES } from '../../../shared/financials/model.js';
+import { config } from '../lib/config.js';
 import { error, json } from '../lib/http.js';
 import { createReadModelEtag, getReadModel } from '../shared/read-models.js';
 import { ageFinancialsPayload, financialsModelKey } from '../shared/financials-read-model.js';
@@ -23,7 +24,12 @@ export async function handleFinancials(_request, url, options = {}) {
     let timeZone;
     try { timeZone = financialDetailDay(day, options.now?.() ?? Date.now(), url.searchParams.get('timeZone') ?? 'UTC').timeZone || 'UTC'; }
     catch (failure) { return error(failure.message, 400); }
-    const detail = await (options.readDay || readFinancialDay)(day, { timeZone });
+    const detail = await (options.readDay
+      ? options.readDay(day, { timeZone })
+      : readFinancialDay(day, {
+        timeZone,
+        wsSwapPricing: options.wsSwapPricing ?? config.financialsWsSwapPricingEnabled
+      }));
     return json(detail, 200, { 'Cache-Control': 'no-store' });
   }
   const range = url.searchParams.get('range') || '30d';
