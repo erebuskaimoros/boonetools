@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { parseConsolidatedChainBlock } from '../src/shared/chain-stream.js';
-import {
+process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
+
+const { parseConsolidatedChainBlock } = await import('../src/shared/chain-stream.js');
+const {
   buildRapidSwapHeartbeatStats,
   buildSharedListenerStats,
   processConsolidatedBlock,
   resetWsCoverageOnOpen
-} from '../src/listener.js';
-import { ingestPoolAnalysisHistory } from '../src/shared/pool-analysis-ingestion.js';
-import { POOL_ANALYSIS_WS_SOURCE } from '../src/shared/pool-analysis-block-swaps.js';
+} = await import('../src/listener.js');
+const { ingestPoolAnalysisHistory } = await import('../src/shared/pool-analysis-ingestion.js');
+const { POOL_ANALYSIS_WS_SOURCE } = await import('../src/shared/pool-analysis-block-swaps.js');
 
 function swapEvent(attrs) {
   return {
