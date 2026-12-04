@@ -111,21 +111,179 @@ export async function updateBurnTrackerSyncState(client, state = {}) {
   );
 }
 
-export async function loadBurnTrackerLiveOverlay(client, since) {
-  const baseline = new Date(since || '');
-  if (!Number.isFinite(baseline.getTime())) {
-    return { days: [], through_height: 0, through_time: null };
+const BLOCK_TIP_MAX_AGE_MS = 15 * 60 * 1000;
+
+function nextUtcDay(day) {
+  const start = Date.parse(`${String(day).slice(0, 10)}T00:00:00.000Z`);
+  return new Date(start + 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Sum exact per-block rewards.income_burn observations for a UTC day across
+ * durable system_income_pol_blocks and live chain_block_headers. Returns
+ * complete=true only when contiguous observed coverage is proven from the
+ * exact pre-midnight boundary block through the fresh known chain tip.
+ */
+export async function loadBurnTrackerCurrentDayBlocks(client, day, options = {}) {
+  if (!client || typeof client.query !== 'function') {
+    return { complete: false, reason: 'no_db_client' };
   }
-  const increments = await client.query(
-    `select (block_time at time zone 'UTC')::date::text as day,
-            sum(system_income_burn_e8)::text as burn_e8
-     from chain_block_headers
-     where block_time > $1::timestamptz
-       and system_income_burn_e8 is not null
-     group by (block_time at time zone 'UTC')::date
-     order by day`,
-    [baseline.toISOString()]
+  const dayKey = String(day || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
+    return { complete: false, reason: 'invalid_day' };
+  }
+  const nowMs = Number(
+    options.now instanceof Date
+      ? options.now.getTime()
+      : typeof options.now === 'function'
+        ? new Date(options.now()).getTime()
+        : Number.isFinite(Number(options.now))
+          ? Number(options.now)
+          : Date.now()
   );
+  const maxTipAgeMs = Math.max(60_000, Number(options.maxTipAgeMs) || BLOCK_TIP_MAX_AGE_MS);
+  const dayStartIso = `${dayKey}T00:00:00.000Z`;
+  const dayEndIso = `${nextUtcDay(dayKey)}T00:00:00.000Z`;
+  const { rows } = await client.query(
+    `with known_blocks as (
+       select height, block_time, system_income_burn_e8 as burn_e8
+       from chain_block_headers
+       where block_time >= $1::timestamptz - interval '1 hour'
+         and block_time < $2::timestamptz
+       union all
+       select height, block_time, income_burn_e8 as burn_e8
+       from system_income_pol_blocks
+       where block_time >= $1::timestamptz - interval '1 hour'
+         and block_time < $2::timestamptz
+     ), merged as (
+       select height,
+              max(block_time) as block_time,
+              max(burn_e8) as burn_e8
+       from known_blocks
+       group by height
+     ), prev_boundary as (
+       select height, block_time
+       from merged
+       where block_time < $1::timestamptz
+       order by height desc
+       limit 1
+     ), tip_block as (
+       select height, block_time
+       from merged
+       order by height desc
+       limit 1
+     ), day_observed as (
+       select min(height) as first_height,
+              max(height) as last_height,
+              count(*)::integer as observed_blocks,
+              coalesce(sum(burn_e8), 0)::text as burn_e8,
+              max(block_time) as through_time
+       from merged
+       where block_time >= $1::timestamptz
+         and block_time < $2::timestamptz
+         and burn_e8 is not null
+     )
+     select (select height::text from prev_boundary) as previous_height,
+            (select block_time from prev_boundary) as previous_time,
+            (select height::text from tip_block) as tip_height,
+            (select block_time from tip_block) as tip_time,
+            day_observed.first_height::text as first_height,
+            day_observed.last_height::text as last_height,
+            day_observed.observed_blocks,
+            day_observed.burn_e8,
+            day_observed.through_time
+     from day_observed`,
+    [dayStartIso, dayEndIso]
+  );
+  const row = rows[0] || {};
+  const previousHeight = Math.max(0, Math.trunc(Number(row.previous_height)) || 0);
+  const tipHeight = Math.max(0, Math.trunc(Number(row.tip_height)) || 0);
+  const tipTimeMs = Date.parse(String(row.tip_time || ''));
+  const firstHeight = Math.max(0, Math.trunc(Number(row.first_height)) || 0);
+  const lastHeight = Math.max(0, Math.trunc(Number(row.last_height)) || 0);
+  const observedBlocks = Math.max(0, Math.trunc(Number(row.observed_blocks)) || 0);
+  if (previousHeight <= 0 || tipHeight <= 0 || !Number.isFinite(tipTimeMs)) {
+    return { complete: false, reason: 'missing_boundary', previous_height: previousHeight, tip_height: tipHeight };
+  }
+  if (nowMs - tipTimeMs > maxTipAgeMs) {
+    return { complete: false, reason: 'stale_tip', tip_height: tipHeight, tip_time: new Date(tipTimeMs).toISOString() };
+  }
+  const expectedBlocks = Math.max(0, tipHeight - previousHeight);
+  if (expectedBlocks === 0) {
+    return {
+      complete: true,
+      day: dayKey,
+      burn_e8: '0',
+      first_height: previousHeight,
+      last_height: previousHeight,
+      through_height: previousHeight,
+      through_time: new Date(tipTimeMs).toISOString(),
+      observed_blocks: 0,
+      expected_blocks: 0
+    };
+  }
+  const contiguous = firstHeight === previousHeight + 1
+    && lastHeight === tipHeight
+    && observedBlocks === expectedBlocks
+    && /^\d+$/.test(String(row.burn_e8 ?? ''));
+  if (!contiguous) {
+    return {
+      complete: false,
+      reason: 'block_gap',
+      previous_height: previousHeight,
+      first_height: firstHeight,
+      last_height: lastHeight,
+      tip_height: tipHeight,
+      observed_blocks: observedBlocks,
+      expected_blocks: expectedBlocks
+    };
+  }
+  return {
+    complete: true,
+    day: dayKey,
+    burn_e8: BigInt(row.burn_e8).toString(),
+    first_height: firstHeight,
+    last_height: lastHeight,
+    through_height: lastHeight,
+    through_time: new Date(Date.parse(String(row.through_time || row.tip_time))).toISOString(),
+    observed_blocks: observedBlocks,
+    expected_blocks: expectedBlocks
+  };
+}
+
+export async function loadBurnTrackerLiveOverlay(client, since, options = {}) {
+  const afterHeight = Math.max(
+    0,
+    Math.trunc(Number(options.afterHeight ?? (since && typeof since === 'object' ? since.afterHeight : 0))) || 0
+  );
+  let increments;
+  if (afterHeight > 0) {
+    increments = await client.query(
+      `select (block_time at time zone 'UTC')::date::text as day,
+              sum(system_income_burn_e8)::text as burn_e8
+       from chain_block_headers
+       where height > $1::bigint
+         and system_income_burn_e8 is not null
+       group by (block_time at time zone 'UTC')::date
+       order by day`,
+      [afterHeight]
+    );
+  } else {
+    const baseline = new Date(since || '');
+    if (!Number.isFinite(baseline.getTime())) {
+      return { days: [], through_height: 0, through_time: null };
+    }
+    increments = await client.query(
+      `select (block_time at time zone 'UTC')::date::text as day,
+              sum(system_income_burn_e8)::text as burn_e8
+       from chain_block_headers
+       where block_time > $1::timestamptz
+         and system_income_burn_e8 is not null
+       group by (block_time at time zone 'UTC')::date
+       order by day`,
+      [baseline.toISOString()]
+    );
+  }
   const latest = await client.query(
     `select height::text as height, block_time
      from chain_block_headers
@@ -135,7 +293,7 @@ export async function loadBurnTrackerLiveOverlay(client, since) {
   const head = latest.rows[0] || {};
   return {
     days: increments.rows,
-    through_height: Math.max(0, Math.trunc(Number(head.height)) || 0),
+    through_height: Math.max(afterHeight, Math.trunc(Number(head.height)) || 0),
     through_time: head.block_time || null
   };
 }

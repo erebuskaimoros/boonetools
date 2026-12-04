@@ -2,9 +2,12 @@
   import { onMount, onDestroy } from 'svelte';
   import TerminalAlert from '../components/terminal/TerminalAlert.svelte';
   import { booneToolsApi } from '../api/boonetools.js';
+  import { createVisiblePoll } from '../utils/visible-poll.js';
   import { PROTOCOLS, COMPARISON_METHODOLOGY, NEAR_NET_SUPPLY_METHOD, comparisonStartDay, formatComparisonMonth, formatComparisonUsd } from '../../../shared/protocol-fee-comparison/model.js';
   import { comparisonDisplayMonths } from './time-series.js';
-  let payload, Chart, error = '', loading = true, hidden = [], timer, request, destroyed = false, generation = 0;
+  const NORMAL_POLL_MS = 5 * 60_000;
+  const WARMING_POLL_MS = 60_000;
+  let payload, Chart, error = '', loading = true, hidden = [], poll, lastLoadedAt = 0, request, destroyed = false, generation = 0;
   $: displayMonths = comparisonDisplayMonths(payload?.daily || [], payload?.months || [], {
     fromDay: payload?.fromDay, throughDay: payload?.throughDay
   });
@@ -13,7 +16,7 @@
   $: thorchainRewardAccounting = payload?.methodology === COMPARISON_METHODOLOGY;
   async function load() {
     const current = ++generation;
-    request?.abort(); request = new AbortController(); clearTimeout(timer);
+    request?.abort(); request = new AbortController();
     try {
       let result;
       if (import.meta.env.DEV) {
@@ -27,10 +30,16 @@
         if (!destroyed && current === generation) Chart = component;
       }
     } catch (failure) { if (!destroyed && current === generation && failure.name !== 'AbortError') error = failure.message || 'Monthly comparison unavailable'; }
-    finally { if (!destroyed && current === generation) { loading = false; timer = setTimeout(load, 60_000); } }
+    finally { if (!destroyed && current === generation) { loading = false; lastLoadedAt = Date.now(); } }
   }
-  onMount(() => { void load(); });
-  onDestroy(() => { destroyed = true; clearTimeout(timer); request?.abort(); });
+  onMount(() => {
+    void load();
+    poll = createVisiblePoll(() => {
+      const interval = payload?.acquisitionInProgress ? WARMING_POLL_MS : NORMAL_POLL_MS;
+      if (Date.now() - lastLoadedAt >= interval) return load();
+    }, { intervalMs: WARMING_POLL_MS, immediate: false });
+  });
+  onDestroy(() => { destroyed = true; poll?.stop(); request?.abort(); });
 </script>
 
 <section class="comparison" aria-labelledby="comparison-title" aria-busy={loading}>

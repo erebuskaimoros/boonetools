@@ -723,7 +723,7 @@ integration('v2 discovery durably resumes, reparses cached blocks once, deduplic
   await db.query('update rujira_base_fee_events set rune_price_usd = 0.6, liquidity_fee_usd = liquidity_fee_rune * 0.6');
   assert.equal((await coverage()).feesReady, true);
   await ingestRujiraBaseFeeActionPages(db, { ...settings, fetchForwardPage: async request => {
-    assert.deepEqual(request, { fromHeight: 28558676 });
+    assert.deepEqual(request, { fromHeight: 28558677 });
     return { actions: [action], meta: { prevPageToken: '' } };
   } });
   assert.equal((await db.query('select status from rujira_base_fee_blocks where height = 28558676')).rows[0].status, 'fetched', 'same candidate is not requeued after the current parser has processed it');
@@ -806,4 +806,178 @@ integration('dashboard distinguishes unpriced positive fees from true zero acros
   assert.equal(recovered.meta.pricingComplete, true);
   assert.equal(recovered.daily.at(-1).cumulative_usd, 8.7);
   assert.equal(recovered.weekly.at(-1).cumulative_usd, 8.7);
+});
+
+test('recordRujiraBaseFeeWsBlock transactionally commits events + ws_verified_height and rolls back on error', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { recordRujiraBaseFeeWsBlock, RUJIRA_BASE_FEE_WS_SYNC_KEY } = await import(
+    '../src/shared/rujira-base-fees.js'
+  );
+
+  const txLog = [];
+  let wsParams = null;
+  const okClient = {
+    async query(sql, params = []) {
+      const normalized = sql.trim().toLowerCase();
+      if (normalized === 'begin' || normalized === 'commit' || normalized === 'rollback') {
+        txLog.push(normalized);
+        return { rows: [] };
+      }
+      if (sql.includes('insert into rujira_base_fee_sync_state')) {
+        wsParams = params;
+        return {
+          rows: [{
+            ws_verified_height: String(params[1]),
+            stats_json: { generation: 2, contiguous_blocks: 10 }
+          }]
+        };
+      }
+      return { rows: [], rowCount: 1 };
+    }
+  };
+
+  const emptyBlock = await recordRujiraBaseFeeWsBlock(okClient, {
+    header: { height: 28600001, blockTime: '2026-10-20T12:00:00.000Z' },
+    baseFees: { events: [], scan: {} },
+    data: { block: { data: { txs: [] } }, result_finalize_block: { events: [], tx_results: [] } }
+  });
+  assert.deepEqual(txLog, ['begin', 'commit']);
+  assert.equal(emptyBlock.complete, true);
+  assert.equal(emptyBlock.wsVerifiedHeight, 28600001);
+  assert.equal(wsParams[0], RUJIRA_BASE_FEE_WS_SYNC_KEY);
+  assert.equal(wsParams[3], true);
+
+  // Incomplete tx_results marks complete=false so ws_verified_height does not advance blindly.
+  const incompleteBlock = await recordRujiraBaseFeeWsBlock(okClient, {
+    header: { height: 28600002, blockTime: '2026-10-20T12:00:06.000Z' },
+    baseFees: { events: [], scan: {} },
+    data: { block: { data: { txs: ['tx1'] } }, result_finalize_block: { events: [], tx_results: [] } }
+  });
+  assert.equal(incompleteBlock.complete, false);
+  assert.equal(wsParams[3], false);
+
+  // Failure during persistence rolls back the transaction.
+  const rollbackLog = [];
+  const failingClient = {
+    async query(sql) {
+      const normalized = sql.trim().toLowerCase();
+      if (normalized === 'begin' || normalized === 'commit' || normalized === 'rollback') {
+        rollbackLog.push(normalized);
+        return { rows: [] };
+      }
+      throw new Error('disk full');
+    }
+  };
+  await assert.rejects(
+    () => recordRujiraBaseFeeWsBlock(failingClient, {
+      header: { height: 28600003, blockTime: '2026-10-20T12:00:12.000Z' },
+      baseFees: { events: [], scan: {} },
+      data: { block: { data: { txs: [] } }, result_finalize_block: { events: [], tx_results: [] } }
+    }),
+    /disk full/
+  );
+  assert.deepEqual(rollbackLog, ['begin', 'rollback']);
+});
+
+test('generated-fee action polling gates Midgard on contiguous WS coverage, advances fromHeight to max_height + 1, and dedupes /health', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const {
+    ingestRujiraBaseFeeActionPages,
+    ingestRujiraBaseFeeSources
+  } = await import('../src/shared/rujira-base-fees.js');
+
+  const nowMs = Date.parse('2026-10-20T12:00:00Z');
+  const healthyWsState = {
+    ws_verified_height: 28600500,
+    stats_json: {
+      generation: 3,
+      contiguous_blocks: 400,
+      contiguous_since_height: 28600100,
+      last_block_time: '2026-10-20T11:59:54Z'
+    }
+  };
+  const completeSyncState = {
+    next_page_token: '',
+    complete: true,
+    rate_limited_until: null,
+    ws_verified_height: 28600200,
+    updated_at: '2026-10-20T08:00:00Z',
+    stats_json: {
+      ws_generation: 3,
+      last_midgard_reconciled_at: '2026-10-20T08:00:00Z',
+      head_catchup: {
+        direction: 'forward',
+        next_page_token: '',
+        floor_height: 28600000,
+        watermark_height: 28600150,
+        max_height: 28600150,
+        complete: true
+      }
+    }
+  };
+
+  // Contiguous WS within 24h skips Midgard /actions and /health completely.
+  let forwardCalls = 0;
+  let healthCalls = 0;
+  const skippedClient = createActionIngestClient({ syncState: completeSyncState, maxHeight: 28600500 });
+  const skipped = await ingestRujiraBaseFeeActionPages(skippedClient, {
+    contractKey: RUJIRA_VS_CONTRACTS[1].key,
+    now: nowMs,
+    wsState: healthyWsState,
+    requestDelayMs: 0,
+    fetchForwardPage: async () => { forwardCalls += 1; return { actions: [], meta: {} }; },
+    fetchMidgardHealth: async () => { healthCalls += 1; return { database: true, inSync: true, lastAggregated: { height: 28600500 } }; }
+  });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'ws_contiguous');
+  assert.equal(skipped.ws_verified_height, 28600500);
+  assert.equal(forwardCalls, 0);
+  assert.equal(healthCalls, 0);
+
+  // WS generation bump (reconnect/gap) triggers reconciliation and starts at max_height + 1 (28600151).
+  const gapRequests = [];
+  const gapClient = createActionIngestClient({ syncState: completeSyncState, maxHeight: 28600500 });
+  const gapResult = await ingestRujiraBaseFeeActionPages(gapClient, {
+    contractKey: RUJIRA_VS_CONTRACTS[1].key,
+    now: nowMs,
+    wsState: { ...healthyWsState, stats_json: { ...healthyWsState.stats_json, generation: 4 } },
+    requestDelayMs: 0,
+    fetchForwardPage: async (request) => {
+      gapRequests.push(request);
+      return { actions: [], meta: { prevPageToken: '' } };
+    },
+    fetchMidgardHealth: async () => {
+      healthCalls += 1;
+      return { database: true, inSync: true, lastAggregated: { height: 28600500 } };
+    }
+  });
+  assert.equal(gapResult.skipped, undefined);
+  assert.deepEqual(gapRequests, [{ fromHeight: 28600151 }]);
+  assert.equal(healthCalls, 1);
+
+  // Multi-contract reconciliation shares a single /health lookup across all 3 VS contracts.
+  let sharedHealthCalls = 0;
+  const multiClient = createActionIngestClient({
+    syncState: {
+      ...completeSyncState,
+      stats_json: {
+        ...completeSyncState.stats_json,
+        last_midgard_reconciled_at: '2026-10-19T10:00:00Z'
+      }
+    },
+    maxHeight: 28600500
+  });
+  await ingestRujiraBaseFeeSources(multiClient, {
+    headMaxPages: 6,
+    maxPages: 0,
+    requestDelayMs: 0,
+    now: nowMs,
+    wsState: healthyWsState,
+    fetchForwardPage: async () => ({ actions: [], meta: { prevPageToken: '' } }),
+    fetchMidgardHealth: async () => {
+      sharedHealthCalls += 1;
+      return { database: true, inSync: true, lastAggregated: { height: 28600500 } };
+    }
+  });
+  assert.equal(sharedHealthCalls, 1, 'all 3 VS contracts must share one /health lookup per run');
 });

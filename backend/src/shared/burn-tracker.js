@@ -110,10 +110,19 @@ export async function buildBurnTrackerReadModel(client, options = {}) {
     core?.payload?.source_updated_at,
     sync?.updated_at
   );
+  const snapshotThroughHeight = sync?.stats_json?.current_day === endDate
+    ? Math.max(0, Math.trunc(Number(sync?.stats_json?.current_day_through_height)) || 0)
+    : 0;
+  const snapshotThroughTime = snapshotThroughHeight > 0
+    ? (sync?.stats_json?.current_day_through_time || generatedAt)
+    : null;
+  const currentDaySource = sync?.stats_json?.current_day === endDate
+    ? String(sync?.stats_json?.current_day_source || '')
+    : '';
   return {
     payload: {
       schema_version: BURN_TRACKER_SCHEMA_VERSION,
-      as_of: generatedAt,
+      as_of: snapshotThroughTime || generatedAt,
       summary: {
         total_burned_e8: displayTotal,
         current_supply_e8: supply,
@@ -131,10 +140,21 @@ export async function buildBurnTrackerReadModel(client, options = {}) {
       },
       sources: {
         burns: 'liquify-midgard-earnings:income_burn',
-        rune_price: 'liquify-midgard-earnings:runePriceUSD',
+        ...(currentDaySource === 'thorchain-ws-rewards-live' ? { live_burns: 'liquify-ws:rewards.income_burn' } : {}),
+        rune_price: currentDaySource === 'thorchain-ws-rewards-live'
+          ? 'liquify-midgard-earnings:runePriceUSD+thornode-core:rune_price_in_tor'
+          : 'liquify-midgard-earnings:runePriceUSD',
         supply: 'thornode-core:rune_supply',
         burn_rate: `thornode-core:${rate.source}`
       },
+      ...(snapshotThroughHeight > 0 ? {
+        live: {
+          per_block: true,
+          through_height: snapshotThroughHeight,
+          through_time: snapshotThroughTime,
+          overlay_burn_e8: '0'
+        }
+      } : {}),
       warnings
     },
     generatedAt,

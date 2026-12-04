@@ -1,7 +1,11 @@
 import { thornode } from '../api/thornode.js';
 import { midgard } from '../api/midgard.js';
 import { fromBaseUnit, normalizeAsset } from '$lib/utils/blockchain.js';
+import { thorchainChartDataProvider } from './chart-data.js';
 import { actionDateToMs, normalizeMarketTradeAction } from './model.js';
+
+export const DEFAULT_HISTORY_MAX_PAGES = 2;
+export const DEFAULT_WALLET_ORDER_MAX_PAGES = 5;
 
 function normalizeLimitSwapsResponse(data) {
   if (Array.isArray(data)) {
@@ -261,16 +265,24 @@ function getRelevantMarketHistoryAssets(sourceAsset, targetAsset) {
   return [];
 }
 
-async function fetchAssetUsdPriceLookup(asset, fromMs, toMs) {
+async function fetchAssetUsdPriceLookup(asset, fromMs, toMs, options = {}) {
   const normalizedAsset = normalizeAsset(asset);
   if (!normalizedAsset || !(toMs > 0)) return () => null;
 
+  const getCachedCandles = options.getCachedCandles
+    || ((targetAsset, startMs, endMs) => thorchainChartDataProvider.getCachedAssetCandles(targetAsset, startMs, endMs));
+  const cachedCandles = getCachedCandles(asset, fromMs, toMs);
+  if (Array.isArray(cachedCandles) && cachedCandles.length > 0) {
+    return createUsdPriceLookup(cachedCandles);
+  }
+
   const params = getHistoryParams(fromMs, toMs);
+  const requestOptions = options.fresh ? { cache: false } : {};
 
   try {
     const data = normalizedAsset === 'THOR.RUNE'
-      ? await midgard.getRuneHistory(params, { cache: false })
-      : await midgard.getPoolHistory(asset, params, { cache: false });
+      ? await midgard.getRuneHistory(params, requestOptions)
+      : await midgard.getPoolHistory(asset, params, requestOptions);
     const candles = normalizeUsdHistory(data, normalizedAsset === 'THOR.RUNE' ? 'rune' : 'pool');
     return createUsdPriceLookup(candles);
   } catch (error) {
@@ -385,6 +397,7 @@ export async function fetchAllLimitSwaps(options = {}) {
 export async function fetchWalletPairOrders(addresses, sourceAsset, targetAsset, options = {}) {
   const {
     limit = 100,
+    maxPages = DEFAULT_WALLET_ORDER_MAX_PAGES,
     sortBy = 'created_height',
     sortOrder = 'desc'
   } = options;
@@ -392,12 +405,14 @@ export async function fetchWalletPairOrders(addresses, sourceAsset, targetAsset,
   const uniqueAddresses = Array.from(new Set((addresses || []).filter(Boolean)));
   if (uniqueAddresses.length === 0) return [];
 
+  const pageLimit = Math.max(1, Math.trunc(Number(maxPages) || DEFAULT_WALLET_ORDER_MAX_PAGES));
   const swaps = [];
 
   for (const sender of uniqueAddresses) {
     let offset = 0;
+    let pageCount = 0;
 
-    while (true) {
+    while (pageCount < pageLimit) {
       const { limitSwaps, pagination } = await fetchLimitSwapsPage({
         offset: String(offset),
         limit: String(limit),
@@ -405,6 +420,7 @@ export async function fetchWalletPairOrders(addresses, sourceAsset, targetAsset,
         sort_by: sortBy,
         sort_order: sortOrder
       });
+      pageCount += 1;
 
       if (limitSwaps.length === 0) break;
 
@@ -424,9 +440,10 @@ async function fetchTradeHistoryForPair(sourceAsset, targetAsset, options = {}) 
     addresses = [],
     limit = 50,
     pageSize = 50,
-    maxPages = 10,
+    maxPages = DEFAULT_HISTORY_MAX_PAGES,
     txTypes = [],
-    assetFilters = [sourceAsset, targetAsset]
+    assetFilters = [sourceAsset, targetAsset],
+    fresh = false
   } = options;
 
   const filteredAddresses = Array.from(new Set((addresses || []).filter(Boolean)));
@@ -451,7 +468,7 @@ async function fetchTradeHistoryForPair(sourceAsset, targetAsset, options = {}) 
       params.txType = txTypes.join(',');
     }
 
-    const data = await midgard.getActions(params, { cache: false });
+    const data = await midgard.getActions(params, fresh ? { cache: false } : {});
     const pageActions = Array.isArray(data?.actions) ? data.actions : [];
 
     if (pageActions.length === 0) break;
@@ -484,10 +501,12 @@ export async function fetchPairMarketHistory(sourceAsset, targetAsset, options =
   const {
     limit = 50,
     pageSize = 50,
-    maxPages = 10,
+    maxPages = DEFAULT_HISTORY_MAX_PAGES,
     fallbackSourcePriceUsd = null,
     fallbackTargetPriceUsd = null,
-    relevantAssets = null
+    relevantAssets = null,
+    fresh = false,
+    getCachedCandles
   } = options;
 
   const marketHistoryAssets = dedupeAssets(
@@ -503,12 +522,12 @@ export async function fetchPairMarketHistory(sourceAsset, targetAsset, options =
   const perPage = Math.min(pageSize, 50);
 
   while (actions.length < limit && pageCount < maxPages) {
-      const data = await midgard.getActions({
+    const data = await midgard.getActions({
       type: 'swap',
       asset: marketHistoryAssets.join(','),
       limit: String(perPage),
       offset: String(offset)
-    }, { cache: false });
+    }, fresh ? { cache: false } : {});
     const pageActions = Array.isArray(data?.actions) ? data.actions : [];
 
     if (pageActions.length === 0) break;
@@ -537,8 +556,8 @@ export async function fetchPairMarketHistory(sourceAsset, targetAsset, options =
   const toMs = Math.max(...actionDatesMs, Date.now());
 
   const [getSourcePriceUsdAt, getTargetPriceUsdAt] = await Promise.all([
-    fetchAssetUsdPriceLookup(sourceAsset, fromMs, toMs),
-    fetchAssetUsdPriceLookup(targetAsset, fromMs, toMs)
+    fetchAssetUsdPriceLookup(sourceAsset, fromMs, toMs, { fresh, getCachedCandles }),
+    fetchAssetUsdPriceLookup(targetAsset, fromMs, toMs, { fresh, getCachedCandles })
   ]);
 
   return dedupedActions

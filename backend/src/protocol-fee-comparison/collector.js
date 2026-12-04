@@ -169,6 +169,7 @@ function daysSourceMethod(cache, startDay, endDay, key, field, fallback) {
 export async function collectComparison({ cache = emptyComparisonCache(), request, walletQuery, save = async () => {},
   now = Date.now(), startDay = comparisonStartDay(now), log = () => {}, chainflipReader, maxFlipDays = 400,
   nearNetSupplyReader = collectNearNetSupply, maxRunMs = COMPARISON_MAX_RUN_MS, clock = Date.now, rewardAccounting = {},
+  sharedThorchainEarnings = null,
   wait = (milliseconds, { signal }) => waitForTimeout(milliseconds, undefined, { signal }) } = {}) {
   if (cache.version !== 1) throw new Error('Unsupported protocol comparison cache');
   if (!(Number.isFinite(maxRunMs) && maxRunMs > 0)) throw new Error('Comparison runtime budget must be positive and finite');
@@ -226,10 +227,26 @@ export async function collectComparison({ cache = emptyComparisonCache(), reques
   }
   try {
     await source('THORChain', async () => {
+      if (sharedThorchainEarnings && typeof sharedThorchainEarnings === 'object') {
+        for (const day of days) {
+          const row = sharedThorchainEarnings[day];
+          if (!row) continue;
+          const fees = String(row.liquidityFees ?? '');
+          const rewards = String(row.blockRewards ?? '');
+          const price = finite(row.runePriceUSD);
+          if (/^\d+$/.test(fees) && /^-?\d+$/.test(rewards) && price > 0) {
+            put(day, { earnings: { liquidityFees: fees, blockRewards: rewards, runePriceUSD: String(row.runePriceUSD) } });
+          }
+        }
+      }
+      const missingDays = days.filter((day) => cache.days[day]?.earnings == null);
+      // Do not hit Midgard /health or re-fetch trailing 7d when every completed
+      // day in the window is already cached or hydrated from Financials.
+      if (!missingDays.length) return;
       const health = await healthWithRetry();
       const watermark = Number(health?.lastAggregated?.timestamp);
       if (!(watermark > 0)) throw new Error('Missing aggregation watermark');
-      for (let from = dayTime(firstMissing('earnings')); from < dayTime(endDay); from += 60 * DAY_MS) {
+      for (let from = dayTime(missingDays[0]); from < dayTime(endDay); from += 60 * DAY_MS) {
         const to = Math.min(from + 60 * DAY_MS, dayTime(endDay));
         const result = await request(`/history/earnings?interval=day&from=${from / 1000}&to=${to / 1000}`, { service: 'midgard' });
         if (!Array.isArray(result.intervals)) throw new Error('Missing daily earnings');

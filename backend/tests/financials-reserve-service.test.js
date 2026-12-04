@@ -60,11 +60,11 @@ test('the live tail waits to share one anchor while backlog and aged tails proce
   assert.equal(waiting.result.complete, true);
 
   // A tail that has waited long enough, or grown to a full batch, is anchored once.
-  const aged = await repair([live(28204120, 6_000), live(28204119, 121_000)]);
+  const aged = await repair([live(28204120, 6_000), live(28204119, 301_000)]);
   assert.deepEqual(aged.anchors, [28204120]);
-  const full = await repair(Array.from({ length: 20 }, (_, index) => live(28204150 - index, 6_000)));
+  const full = await repair(Array.from({ length: 50 }, (_, index) => live(28204150 - index, 6_000)));
   assert.deepEqual(full.anchors, [28204150]);
-  assert.equal(full.result.reconstructed, 20);
+  assert.equal(full.result.reconstructed, 50);
 });
 
 test('a repeated unsupported observation is deferred in one bounded database write', async () => {
@@ -179,4 +179,91 @@ test('cancellation and chunk budgets bound anchor work, and explicit date filter
   assert.equal(limited.reconstructed, 1);
   assert.equal(calls, 1);
   assert.equal(db.reads.at(-1)[1], 1791331200);
+});
+
+test('F9-M forward-replays with zero RPC anchors inside the checksum window, then verifies hourly and rolls back on mismatch', async () => {
+  const startMs = Date.parse('2026-10-30T03:00:00Z');
+  const prevAnchor = anchor(28204115);
+  const prevEvidence = {
+    method: METHOD,
+    anchor: prevAnchor,
+    post_block_reserve_balance_e8: prevAnchor.reserveBalanceE8,
+    verified_anchor_height: 28204115,
+    verified_anchor_at: new Date(startMs).toISOString(),
+    reconstructed_at: new Date(startMs).toISOString()
+  };
+  const nextRows = [
+    { ...row(28204118), block_time_s: (startMs + 6 * 60_000) / 1000 },
+    { ...row(28204117), block_time_s: (startMs + 5 * 60_000) / 1000 },
+    { ...row(28204116), block_time_s: (startMs + 1 * 60_000) / 1000, prev_height: '28204115', prev_evidence: prevEvidence }
+  ];
+
+  // Case 1: Within 1h / 720-block checksum window -> forward replay with 0 RPC calls!
+  const dbForward = database(nextRows);
+  let rpcCalls = 0;
+  const fwdResult = await repairFinancialReserveEmissions(dbForward, {
+    now: () => startMs + 10 * 60_000,
+    liveBatchBlocks: 3,
+    fetchAnchor: async () => { rpcCalls++; throw new Error('must not call RPC inside checksum window'); }
+  });
+  assert.equal(rpcCalls, 0);
+  assert.equal(fwdResult.reconstructed, 3);
+  assert.equal(fwdResult.forwardReplayed, 3);
+  assert.equal(dbForward.writes.length, 3);
+  assert.equal(dbForward.writes[0].emissions_evidence.verified_anchor_height, 28204115);
+  assert.equal(dbForward.writes[0].emissions_evidence.forward_from_height, 28204115);
+  const expectedPost28204118 = (BigInt(prevAnchor.reserveBalanceE8) + 3n * 9995178n).toString();
+  assert.equal(dbForward.writes.find(w => w.height === 28204118).emissions_evidence.post_block_reserve_balance_e8, expectedPost28204118);
+
+  // Case 2: After 1h elapsed -> periodic RPC checksum runs and matches -> resets verified_anchor_height!
+  const dbChecksumOk = database(nextRows);
+  const checksumAnchors = [];
+  const okResult = await repairFinancialReserveEmissions(dbChecksumOk, {
+    now: () => startMs + 65 * 60_000,
+    liveBatchBlocks: 3,
+    fetchAnchor: async (h) => {
+      checksumAnchors.push(h);
+      return { ...anchor(h), reserveBalanceE8: expectedPost28204118 };
+    }
+  });
+  assert.deepEqual(checksumAnchors, [28204118]);
+  assert.equal(okResult.checksumsVerified, 1);
+  assert.equal(okResult.reconstructed, 3);
+  assert.equal(dbChecksumOk.writes[0].emissions_evidence.verified_anchor_height, 28204118);
+
+  // Case 3: Checksum mismatch -> falls back to exact backward replay and invalidates unverified intermediate blocks!
+  const mismatchPrevEvidence = {
+    ...prevEvidence,
+    verified_anchor_height: 28204100 // intermediate unverified blocks 28204101..28204115 exist
+  };
+  const mismatchRows = [
+    { ...row(28204118), block_time_s: (startMs + 6 * 60_000) / 1000 },
+    { ...row(28204117), block_time_s: (startMs + 5 * 60_000) / 1000 },
+    { ...row(28204116), block_time_s: (startMs + 1 * 60_000) / 1000, prev_height: '28204115', prev_evidence: mismatchPrevEvidence }
+  ];
+  const invalidations = [];
+  const baseDb = database(mismatchRows);
+  const mismatchDb = {
+    ...baseDb,
+    async query(sql, values) {
+      if (/set reserve_emissions_e8 = null/i.test(sql)) {
+        invalidations.push(values);
+        return { rowCount: 15 };
+      }
+      return baseDb.query(sql, values);
+    }
+  };
+  const alteredBalance = (BigInt(expectedPost28204118) + 99999999999n).toString();
+  const mismatchResult = await repairFinancialReserveEmissions(mismatchDb, {
+    now: () => startMs + 65 * 60_000,
+    liveBatchBlocks: 3,
+    fetchAnchor: async (h) => ({ ...anchor(h), reserveBalanceE8: alteredBalance })
+  });
+  assert.equal(mismatchResult.checksumMismatches, 1);
+  assert.equal(mismatchResult.reconstructed, 3);
+  assert.equal(baseDb.writes[0].emissions_evidence.checksum_mismatch.expectedBalanceE8, expectedPost28204118);
+  assert.equal(baseDb.writes[0].emissions_evidence.checksum_mismatch.actualBalanceE8, alteredBalance);
+  assert.equal(invalidations.length, 1, 'intermediate unverified forward-replayed blocks invalidated for re-anchoring');
+  assert.equal(invalidations[0][0], 28204100);
+  assert.equal(invalidations[0][1], 28204116);
 });

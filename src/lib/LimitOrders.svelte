@@ -3,6 +3,7 @@
   import { fade, fly } from 'svelte/transition';
   import { thornode } from './api/thornode.js';
   import { subscribeChainHeads } from './api/chain-stream.js';
+  import { createVisiblePoll } from './utils/visible-poll.js';
   import {
     fetchDashboard,
     fetchPairOrders,
@@ -113,29 +114,40 @@
   let cancellingTxId = null;
 
   // Polling
-  let pollInterval;
-  const POLL_INTERVAL_MS = 20000;
-  const REALTIME_REFRESH_DEBOUNCE_MS = 2500;
+  let orderbookPoll = null;
+  let historyPoll = null;
+  const POLL_INTERVAL_MS = 30_000;
+  const HISTORY_POLL_INTERVAL_MS = 60_000;
+  const REALTIME_REFRESH_DEBOUNCE_MS = 30_000;
   let chainHeadSubscription = null;
   let realtimeRefreshTimer = null;
+  let lastRealtimeRefreshAt = 0;
   let rpcLastBlock = 0;
 
   onMount(async () => {
-    await loadData();
+    await loadData(false, { includeHistory: true });
     loadMemolessAssets();
-    pollInterval = setInterval(() => loadData(true), POLL_INTERVAL_MS);
+    orderbookPoll = createVisiblePoll(
+      () => loadData(true, { includeHistory: false }),
+      { intervalMs: POLL_INTERVAL_MS, immediate: false }
+    );
+    historyPoll = createVisiblePoll(
+      () => refreshSelectedPairHistory(true),
+      { intervalMs: HISTORY_POLL_INTERVAL_MS, immediate: false }
+    );
     connectChainHeadStream();
   });
 
   onDestroy(() => {
-    if (pollInterval) clearInterval(pollInterval);
+    orderbookPoll?.stop();
+    historyPoll?.stop();
     if (toastTimer) clearTimeout(toastTimer);
     if (marketQuoteTimer) clearTimeout(marketQuoteTimer);
     if (realtimeRefreshTimer) clearTimeout(realtimeRefreshTimer);
     disconnectChainHeadStream();
   });
 
-  async function loadData(silent = false) {
+  async function loadData(silent = false, { includeHistory = !silent } = {}) {
     if (!silent) loading = true;
     error = null;
     try {
@@ -163,7 +175,7 @@
       }
 
       if (selectedPair) {
-        await refreshSelectedPairData(true);
+        await refreshSelectedPairData(true, { includeHistory });
       }
     } catch (err) {
       error = err.message;
@@ -171,37 +183,92 @@
     loading = false;
   }
 
-  async function loadPairOrders(pair, silent = false) {
+  async function loadPairMarketHistory(pair) {
+    if (!pair?.sourceAsset || !pair?.targetAsset) {
+      marketHistoryRows = [];
+      return;
+    }
+    try {
+      marketHistoryRows = await fetchPairMarketHistory(pair.sourceAsset, pair.targetAsset, {
+        limit: 50,
+        fallbackSourcePriceUsd: pair?.sourcePriceUsd ?? null,
+        fallbackTargetPriceUsd: pair?.targetPriceUsd ?? null,
+        relevantAssets: pair?.historyAssets ?? []
+      });
+    } catch (err) {
+      console.warn('Failed to load pair market history:', err);
+    }
+  }
+
+  async function loadWalletTradeHistory(pair) {
+    if (!pair?.sourceAsset || !pair?.targetAsset || connectedWalletAddresses.length === 0) {
+      walletTradeActions = [];
+      return;
+    }
+    try {
+      walletTradeActions = await fetchWalletTradeHistory(
+        connectedWalletAddresses,
+        pair.sourceAsset,
+        pair.targetAsset,
+        {
+          limit: 50,
+          assetFilters: pair?.historyAssets ?? [pair.sourceAsset, pair.targetAsset]
+        }
+      );
+    } catch (err) {
+      console.warn('Failed to load wallet trade history:', err);
+    }
+  }
+
+  async function refreshSelectedPairHistory(silent = true) {
+    if (!selectedPair) return;
+    if (!silent) loadingPairDetails = true;
+    await Promise.all([
+      loadPairMarketHistory(selectedPair),
+      loadWalletTradeHistory(selectedPair)
+    ]);
+    if (!silent) loadingPairDetails = false;
+  }
+
+  async function loadPairOrders(pair, silent = false, { includeHistory = true } = {}) {
     if (!silent) loadingPairDetails = true;
     try {
       const sourceAsset = pair?.sourceAsset ?? '';
       const targetAsset = pair?.targetAsset ?? '';
-      const [nextPairOrders, nextMarketHistoryRows] = await Promise.all([
+      const tasks = [
         fetchPairOrders(sourceAsset, targetAsset, {
           limit: 200,
           pairVariants: pair?.queuePairs ?? []
-        }),
-        fetchPairMarketHistory(sourceAsset, targetAsset, {
-          limit: 50,
-          fallbackSourcePriceUsd: pair?.sourcePriceUsd ?? null,
-          fallbackTargetPriceUsd: pair?.targetPriceUsd ?? null,
-          relevantAssets: pair?.historyAssets ?? []
         })
-      ]);
+      ];
+      if (includeHistory) {
+        tasks.push(
+          fetchPairMarketHistory(sourceAsset, targetAsset, {
+            limit: 50,
+            fallbackSourcePriceUsd: pair?.sourcePriceUsd ?? null,
+            fallbackTargetPriceUsd: pair?.targetPriceUsd ?? null,
+            relevantAssets: pair?.historyAssets ?? []
+          })
+        );
+      }
+
+      const [nextPairOrders, nextMarketHistoryRows] = await Promise.all(tasks);
 
       pairOrders = nextPairOrders;
-      marketHistoryRows = nextMarketHistoryRows;
+      if (includeHistory) {
+        marketHistoryRows = nextMarketHistoryRows;
+      }
       orderBook = buildOrderBook(nextPairOrders, sourceAsset, targetAsset, priceIndex);
     } catch (err) {
       console.warn('Failed to load pair orders:', err);
       pairOrders = [];
-      marketHistoryRows = [];
+      if (includeHistory) marketHistoryRows = [];
       orderBook = null;
     }
     loadingPairDetails = false;
   }
 
-  async function loadWalletActivity(pair, silent = false) {
+  async function loadWalletActivity(pair, silent = false, { includeHistory = true } = {}) {
     if (!silent) loadingWalletActivity = true;
 
     if (connectedWalletAddresses.length === 0) {
@@ -214,31 +281,38 @@
     try {
       const sourceAsset = pair?.sourceAsset ?? '';
       const targetAsset = pair?.targetAsset ?? '';
-      const [nextWalletPairOrders, nextWalletTradeActions] = await Promise.all([
-        fetchWalletPairOrders(connectedWalletAddresses, sourceAsset, targetAsset, { limit: 100 }),
-        fetchWalletTradeHistory(connectedWalletAddresses, sourceAsset, targetAsset, {
-          limit: 50,
-          assetFilters: pair?.historyAssets ?? [sourceAsset, targetAsset]
-        })
-      ]);
+      const tasks = [
+        fetchWalletPairOrders(connectedWalletAddresses, sourceAsset, targetAsset, { limit: 100 })
+      ];
+      if (includeHistory) {
+        tasks.push(
+          fetchWalletTradeHistory(connectedWalletAddresses, sourceAsset, targetAsset, {
+            limit: 50,
+            assetFilters: pair?.historyAssets ?? [sourceAsset, targetAsset]
+          })
+        );
+      }
+      const [nextWalletPairOrders, nextWalletTradeActions] = await Promise.all(tasks);
 
       walletPairOrders = nextWalletPairOrders;
-      walletTradeActions = nextWalletTradeActions;
+      if (includeHistory) {
+        walletTradeActions = nextWalletTradeActions;
+      }
     } catch (err) {
       console.warn('Failed to load wallet activity:', err);
       walletPairOrders = [];
-      walletTradeActions = [];
+      if (includeHistory) walletTradeActions = [];
     }
 
     loadingWalletActivity = false;
   }
 
-  async function refreshSelectedPairData(silent = false) {
+  async function refreshSelectedPairData(silent = false, options = {}) {
     if (!selectedPair) return;
 
     await Promise.all([
-      loadPairOrders(selectedPair, silent),
-      loadWalletActivity(selectedPair, silent)
+      loadPairOrders(selectedPair, silent, options),
+      loadWalletActivity(selectedPair, silent, options)
     ]);
   }
 
@@ -276,10 +350,16 @@
   }
 
   function scheduleRealtimeRefresh() {
-    if (realtimeRefreshTimer) clearTimeout(realtimeRefreshTimer);
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (realtimeRefreshTimer) return;
+    const elapsed = Date.now() - lastRealtimeRefreshAt;
+    const delay = Math.max(2500, REALTIME_REFRESH_DEBOUNCE_MS - elapsed);
     realtimeRefreshTimer = setTimeout(() => {
-      loadData(true);
-    }, REALTIME_REFRESH_DEBOUNCE_MS);
+      realtimeRefreshTimer = null;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      lastRealtimeRefreshAt = Date.now();
+      loadData(true, { includeHistory: false });
+    }, delay);
   }
 
   function connectChainHeadStream() {
@@ -1036,6 +1116,7 @@
 
   // 24h stats for header
   let pairStats24h = null;
+  let last24hStatsPairKey = '';
   async function load24hStats(pair) {
     if (!pair?.sourceAsset || !pair?.targetAsset) { pairStats24h = null; return; }
     try {
@@ -1050,7 +1131,14 @@
       pairStats24h = { high, low, change, lastPrice: last.close };
     } catch { pairStats24h = null; }
   }
-  $: if (selectedPair) load24hStats(selectedPair);
+  $: {
+    const nextPairKey = selectedPair ? `${selectedPair.sourceAsset}|${selectedPair.targetAsset}` : '';
+    if (nextPairKey !== last24hStatsPairKey) {
+      last24hStatsPairKey = nextPairKey;
+      if (selectedPair) load24hStats(selectedPair);
+      else pairStats24h = null;
+    }
+  }
   $: orderBookCenterPrice = orderBook?.midPrice ?? marketRatio ?? null;
   $: summaryTotalOrders = Number(summary?.total_limit_swaps ?? 0);
   $: summaryTotalValueUsd = fromBaseUnit(summary?.total_value_usd ?? 0);
@@ -1180,7 +1268,7 @@
 
     <!-- ===== CHART (Left, Row 2) ===== -->
       <div class="trade__graph" class:mobile-hidden={mobilePanel !== 'chart'}>
-      <ThorchainPairChart pair={selectedPair} marketPrice={marketRatio} refreshKey={lastUpdated ? lastUpdated.getTime() : 0} />
+      <ThorchainPairChart pair={selectedPair} marketPrice={marketRatio} />
       </div>
 
     <!-- ===== PAIRS DRAWER (overlay) ===== -->

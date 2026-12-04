@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  getRapidSwapAffiliateFromMemo,
+  getRapidSwapDestinationAddressFromMemo,
   parseStreamingParamsFromMemo,
   isRapidSwapAction,
   normalizeRapidSwapHintAction,
@@ -280,4 +282,62 @@ test('rankRapidSwapsByUsd sorts by comparable route volume and limits the result
     rankRapidSwapsByUsd(rows, 2).map((row) => row.tx_id),
     ['largest-route', 'rune-pair']
   );
+});
+
+test('memo helpers extract affiliate codes and strip optional refund addresses from destination', () => {
+  assert.equal(
+    getRapidSwapDestinationAddressFromMemo('=:BTC.BTC:bc1dest/0xrefund:0/0/4:v0:50'),
+    'bc1dest'
+  );
+  assert.equal(getRapidSwapAffiliateFromMemo('=:BTC.BTC:bc1dest:0/0/4:v0:50'), 'v0');
+  assert.equal(getRapidSwapAffiliateFromMemo('=:e:0xabc:100/0/4:sto:0'), 'sto');
+  assert.equal(getRapidSwapAffiliateFromMemo('=<:ETH.ETH:0xabc:100/0/5:t/v0:10/5'), 't/v0');
+  assert.equal(getRapidSwapAffiliateFromMemo('=:ETH.ETH:0xabc:100/0/5'), '');
+});
+
+test('normalizeRapidSwapHintAction rejects 100%-refunded streaming swaps and preserves WS fees, slip, affiliate, and provenance', () => {
+  const refunded = normalizeRapidSwapHintAction({
+    tx_id: 'REFUNDED_1',
+    deposit: '15000000 ZEC~ZEC',
+    in: '0 ZEC~ZEC',
+    out: '0 AVAX~AVAX',
+    action_height: 100,
+    last_height: 100,
+    memo: '=:AVAX~AVAX:thor1dest:0/0/3',
+    raw_hint: { interval: 0, quantity: 3, count: 3 }
+  }, {}, { priceIndex: { prices: new Map([['ZEC.ZEC', 100], ['AVAX.AVAX', 10]]) } });
+  assert.equal(refunded, null);
+
+  const partialRapid = normalizeRapidSwapHintAction({
+    tx_id: 'PARTIAL_1',
+    source: 'ws',
+    deposit: '15000000 ZEC~ZEC',
+    in: '10000000 ZEC~ZEC',
+    out: '99500000 AVAX~AVAX',
+    net_out: '99000000 AVAX~AVAX',
+    action_height: 100,
+    last_height: 101,
+    memo: '=:AVAX~AVAX:thor1dest/thor1refund:0/0/10:dx:50',
+    source_address: 'thor1src',
+    liquidity_fee_base: '39828474',
+    swap_slip_bps: '22',
+    raw_hint: { interval: 0, quantity: 10, count: 5 }
+  }, {}, {
+    actionDate: '2026-12-04T19:00:00.000Z',
+    observedAt: '2026-12-04T19:00:06.000Z',
+    priceIndex: { prices: new Map([['ZEC.ZEC', 100], ['AVAX.AVAX', 10]]) }
+  });
+
+  assert.ok(partialRapid);
+  assert.equal(partialRapid.tx_id, 'PARTIAL_1');
+  assert.equal(partialRapid.blocks_used, 2);
+  assert.equal(partialRapid.streaming_count, 5);
+  assert.equal(partialRapid.streaming_quantity, 10);
+  assert.equal(partialRapid.affiliate, 'dx');
+  assert.equal(partialRapid.destination_address, 'thor1dest');
+  assert.equal(partialRapid.output_amount_base, '99000000');
+  assert.equal(partialRapid.liquidity_fee_base, '39828474');
+  assert.equal(partialRapid.swap_slip_bps, 22);
+  assert.equal(partialRapid.action_date, '2026-12-04T19:00:00.000Z');
+  assert.equal(partialRapid.raw_action.source, 'ws');
 });

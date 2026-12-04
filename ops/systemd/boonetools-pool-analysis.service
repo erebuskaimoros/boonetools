@@ -1,6 +1,6 @@
 [Unit]
 Description=BooneTools Pool Analysis Refresh
-After=network-online.target docker.service boonetools-api.service boonetools-thornode-core-snapshot.service
+After=network-online.target docker.service boonetools-api.service boonetools-thornode-core-snapshot.service boonetools-chain-stream-listener.service
 Wants=network-online.target docker.service
 
 [Service]

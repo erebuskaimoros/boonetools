@@ -4,7 +4,9 @@ import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-poo
 import { config } from '../lib/config.js';
 import { providerLifecycleHooks } from './provider-cooldown.js';
 import { parseFinancialReserveObservation } from './financials-reserve-emissions.js';
-import { decodedEventText as decoded, parseFinancialSwapCandidates, parseFinancialPoolSwapFees } from './financials-swap-candidates.js';
+import {
+  decodedEventText as decoded, eventAttributes, parseFinancialSwapCandidates, parseFinancialPoolSwapFees
+} from './financials-swap-candidates.js';
 
 // First positive finalized payout, verified with Liquify's ascending indexed
 // `rev_share.payout > 0` block search on 2026-10-13. Earlier intervals have no
@@ -21,6 +23,44 @@ function rpcError(details, fallback = 'REVSHARE RPC response failed') {
   const error = new Error([details.message || fallback, detail].filter(Boolean).join(': '));
   error.archiveUnavailable = /height.*not available|lowest height|no archive/i.test(error.message);
   return error;
+}
+
+const FIXED_REWARD_KEYS = [
+  'bond_reward', 'dev_fund_reward', 'income_burn', 'tcy_stake_reward', 'marketing_fund_reward', 'pol_reserve_reward'
+];
+
+function parseBlockRewardsBreakdown(events) {
+  let eventCount = 0;
+  let breakdown = null;
+  for (const event of events || []) {
+    if (decoded(event?.type).toLowerCase() !== 'rewards') continue;
+    eventCount++;
+    if (eventCount > 1) return null;
+    const attributes = eventAttributes(event);
+    const mode = attributes.get('mode');
+    if (mode && mode !== 'EndBlock') return null;
+    let allRewards = 0n;
+    const fixed = {};
+    for (const [key, value] of attributes) {
+      if (key === 'mode' || key === 'msg_index') continue;
+      if (!/^\d+$/.test(value ?? '')) return null;
+      const amount = BigInt(value);
+      allRewards += amount;
+      if (FIXED_REWARD_KEYS.includes(key)) fixed[key] = amount.toString();
+    }
+    if (FIXED_REWARD_KEYS.some(key => fixed[key] === undefined)) return null;
+    breakdown = {
+      bondRewardE8: fixed.bond_reward,
+      allRewardsE8: allRewards.toString(),
+      devFundRewardE8: fixed.dev_fund_reward,
+      incomeBurnE8: fixed.income_burn,
+      tcyStakeRewardE8: fixed.tcy_stake_reward,
+      marketingFundRewardE8: fixed.marketing_fund_reward,
+      polReserveRewardE8: fixed.pol_reserve_reward,
+      rewardsObserved: true
+    };
+  }
+  return breakdown;
 }
 
 // REVSHARE is paid in EndBlock, before the rewards allocations observed by
@@ -43,7 +83,7 @@ export function parseFinancialRevshareBlock(payload = {}, expectedHeight) {
   let total = 0n;
   for (const event of events || []) {
     if (decoded(event.type).toLowerCase() !== 'rev_share') continue;
-    const attributes = new Map((event.attributes || []).map(({ key, value }) => [decoded(key), decoded(value)]));
+    const attributes = eventAttributes(event);
     const payout = attributes.get('payout');
     if (!/^\d+$/.test(payout ?? '')) throw new Error(`Invalid REVSHARE payout at block ${height}`);
     total += BigInt(payout);
@@ -52,7 +92,9 @@ export function parseFinancialRevshareBlock(payload = {}, expectedHeight) {
   let reserveObservationError = '';
   try { reserveObservation = parseFinancialReserveObservation(payload, height); }
   catch (error) { reserveObservationError = error.message; }
+  const rewardsBreakdown = parseBlockRewardsBreakdown(events);
   return { height, revshareE8: total.toString(), reserveObservation,
+    ...(rewardsBreakdown ? { rewardsBreakdown } : {}),
     ...(reserveObservationError ? { reserveObservationError } : {}),
     swapCandidates: parseFinancialSwapCandidates(events), poolSwapFees: parseFinancialPoolSwapFees(events) };
 }
@@ -73,10 +115,29 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
         || emissionsMethod !== 'historical-reserve-formula-v1')) {
       throw new Error('Invalid finalized REVSHARE observation');
     }
+    const rewards = observation.rewardsBreakdown ?? null;
+    const rewardInt = value => value == null ? null : /^\d+$/.test(String(value)) ? BigInt(String(value)).toString() : null;
+    const bondRewardE8 = rewardInt(rewards?.bondRewardE8 ?? observation.bondRewardE8 ?? observation.bond_reward_e8);
+    const allRewardsE8 = rewardInt(rewards?.allRewardsE8 ?? observation.allRewardsE8 ?? observation.all_rewards_e8);
+    const devFundRewardE8 = rewardInt(rewards?.devFundRewardE8 ?? observation.devFundRewardE8 ?? observation.dev_fund_reward_e8);
+    const incomeBurnE8 = rewardInt(rewards?.incomeBurnE8 ?? observation.incomeBurnE8 ?? observation.income_burn_e8);
+    const tcyStakeRewardE8 = rewardInt(rewards?.tcyStakeRewardE8 ?? observation.tcyStakeRewardE8 ?? observation.tcy_stake_reward_e8);
+    const marketingFundRewardE8 = rewardInt(rewards?.marketingFundRewardE8 ?? observation.marketingFundRewardE8 ?? observation.marketing_fund_reward_e8);
+    const polReserveRewardE8 = rewardInt(rewards?.polReserveRewardE8 ?? observation.polReserveRewardE8 ?? observation.pol_reserve_reward_e8);
+    const rewardsObserved = Boolean(bondRewardE8 !== null && allRewardsE8 !== null
+      && (rewards?.rewardsObserved ?? observation.rewardsObserved ?? observation.rewards_observed ?? true));
     return { height, block_time: new Date(timestamp).toISOString(), revshare_e8: BigInt(value).toString(),
       reserve_observation: reserveObservation,
       reserve_emissions_e8: reserveEmissions === null ? null : BigInt(reserveEmissions).toString(),
       emissions_method: reserveEmissions === null ? null : emissionsMethod,
+      bond_reward_e8: rewardsObserved ? bondRewardE8 : null,
+      all_rewards_e8: rewardsObserved ? allRewardsE8 : null,
+      dev_fund_reward_e8: rewardsObserved ? devFundRewardE8 : null,
+      income_burn_e8: rewardsObserved ? incomeBurnE8 : null,
+      tcy_stake_reward_e8: rewardsObserved ? tcyStakeRewardE8 : null,
+      marketing_fund_reward_e8: rewardsObserved ? marketingFundRewardE8 : null,
+      pol_reserve_reward_e8: rewardsObserved ? polReserveRewardE8 : null,
+      rewards_observed: rewardsObserved,
       source: String(observation.source || 'thorchain-rpc:rev_share.payout') };
   });
   const swaps = new Map(), fees = new Map(), poolFees = new Map(), poolBlocks = new Map();
@@ -92,7 +153,8 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
         || !/^\d+$/.test(swap.runeValueE8 ?? '')) continue;
       const { height, block_time: seenAt } = rows[index];
       fees.set(`${height}:${swap.txId}`, { tx_id: swap.txId, height,
-        fee_rune_e8: /^\d+$/.test(swap.feeRuneE8 ?? '') ? swap.feeRuneE8 : null });
+        fee_rune_e8: /^\d+$/.test(swap.feeRuneE8 ?? '') ? swap.feeRuneE8 : null,
+        swapped_rune_e8: /^\d+$/.test(swap.swappedRuneE8 ?? '') ? swap.swappedRuneE8 : null });
       swaps.set(swap.txId, mergeSwapCandidate(swaps.get(swap.txId), { tx_id: swap.txId, day: seenAt.slice(0, 10),
         first_height: height, first_seen_at: seenAt, input_asset: swap.inputAsset, input_e8: swap.inputE8,
         rune_value_e8: swap.runeValueE8, output_asset: swap.outputAsset || '', streaming: Boolean(swap.streaming),
@@ -120,20 +182,24 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
        select tx_id, asset, sum(fee_rune_e8) from inserted_pool_fees group by tx_id, asset
        on conflict (asset, tx_id) do update set fee_rune_e8 = current.fee_rune_e8 + excluded.fee_rune_e8
      ), inserted_fees as (
-       insert into financials_swap_fee_blocks (tx_id, height, fee_rune_e8)
-       select tx_id, height, fee_rune_e8 from jsonb_to_recordset($3::jsonb)
-         as incoming(tx_id text, height bigint, fee_rune_e8 numeric)
-       on conflict (tx_id, height) do nothing returning tx_id, fee_rune_e8
+       insert into financials_swap_fee_blocks (tx_id, height, fee_rune_e8, swapped_rune_e8)
+       select tx_id, height, fee_rune_e8, swapped_rune_e8 from jsonb_to_recordset($3::jsonb)
+         as incoming(tx_id text, height bigint, fee_rune_e8 numeric, swapped_rune_e8 numeric)
+       on conflict (tx_id, height) do nothing returning tx_id, fee_rune_e8, swapped_rune_e8
      ), fee_totals as (
-       select tx_id, case when bool_and(fee_rune_e8 is not null) then sum(fee_rune_e8) end as fee_rune_e8
+       select tx_id,
+         case when bool_and(fee_rune_e8 is not null) then sum(fee_rune_e8) end as fee_rune_e8,
+         case when bool_and(swapped_rune_e8 is not null) then sum(swapped_rune_e8) end as swapped_rune_e8
        from inserted_fees group by tx_id
      ), swap_candidates as (
        insert into financials_swap_candidates as candidate (
          tx_id, day, first_height, first_seen_at, input_asset, input_e8, rune_value_e8, output_asset,
-         streaming, started, complete, completed_at, fee_rune_e8
+         streaming, started, complete, completed_at, fee_rune_e8, swapped_rune_e8
        )
        select incoming.tx_id, day, first_height, first_seen_at, input_asset, input_e8, rune_value_e8, output_asset,
-         streaming, started, complete, completed_at, case when totals.tx_id is null then 0 else totals.fee_rune_e8 end
+         streaming, started, complete, completed_at,
+         case when totals.tx_id is null then 0 else totals.fee_rune_e8 end,
+         case when totals.tx_id is null then 0 else totals.swapped_rune_e8 end
        from jsonb_to_recordset($2::jsonb) as incoming (
          tx_id text, day date, first_height bigint, first_seen_at timestamptz, input_asset text, input_e8 numeric,
          rune_value_e8 numeric, output_asset text, streaming boolean, started boolean, complete boolean, completed_at timestamptz
@@ -155,22 +221,39 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
              case when sizing.incoming then excluded.completed_at else candidate.completed_at end
            from (select excluded.complete and not candidate.complete as incoming) as sizing),
          streaming = candidate.streaming or excluded.streaming,
-         fee_rune_e8 = candidate.fee_rune_e8 + excluded.fee_rune_e8
+         fee_rune_e8 = candidate.fee_rune_e8 + excluded.fee_rune_e8,
+         swapped_rune_e8 = candidate.swapped_rune_e8 + excluded.swapped_rune_e8
      )
      insert into financials_reward_blocks as current (
-       height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method
+       height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method,
+       bond_reward_e8, all_rewards_e8, dev_fund_reward_e8, income_burn_e8, tcy_stake_reward_e8,
+       marketing_fund_reward_e8, pol_reserve_reward_e8, rewards_observed
      )
-     select height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method
+     select height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method,
+       bond_reward_e8, all_rewards_e8, dev_fund_reward_e8, income_burn_e8, tcy_stake_reward_e8,
+       marketing_fund_reward_e8, pol_reserve_reward_e8, rewards_observed
      from jsonb_to_recordset($1::jsonb) as incoming (
        height bigint, block_time timestamptz, revshare_e8 numeric, source text,
-       reserve_observation jsonb, reserve_emissions_e8 numeric, emissions_method text
+       reserve_observation jsonb, reserve_emissions_e8 numeric, emissions_method text,
+       bond_reward_e8 numeric, all_rewards_e8 numeric, dev_fund_reward_e8 numeric, income_burn_e8 numeric,
+       tcy_stake_reward_e8 numeric, marketing_fund_reward_e8 numeric, pol_reserve_reward_e8 numeric,
+       rewards_observed boolean
      )
      on conflict (height) do update set
        reserve_observation = coalesce(current.reserve_observation, excluded.reserve_observation),
        reserve_emissions_e8 = coalesce(current.reserve_emissions_e8, excluded.reserve_emissions_e8),
-       emissions_method = case when current.reserve_emissions_e8 is null then excluded.emissions_method else current.emissions_method end
+       emissions_method = case when current.reserve_emissions_e8 is null then excluded.emissions_method else current.emissions_method end,
+       bond_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.bond_reward_e8 else current.bond_reward_e8 end,
+       all_rewards_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.all_rewards_e8 else current.all_rewards_e8 end,
+       dev_fund_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.dev_fund_reward_e8 else current.dev_fund_reward_e8 end,
+       income_burn_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.income_burn_e8 else current.income_burn_e8 end,
+       tcy_stake_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.tcy_stake_reward_e8 else current.tcy_stake_reward_e8 end,
+       marketing_fund_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.marketing_fund_reward_e8 else current.marketing_fund_reward_e8 end,
+       pol_reserve_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.pol_reserve_reward_e8 else current.pol_reserve_reward_e8 end,
+       rewards_observed = current.rewards_observed or excluded.rewards_observed
      where current.reserve_observation is null and excluded.reserve_observation is not null
-        or current.reserve_emissions_e8 is null and excluded.reserve_emissions_e8 is not null`,
+        or current.reserve_emissions_e8 is null and excluded.reserve_emissions_e8 is not null
+        or not current.rewards_observed and excluded.rewards_observed`,
     [JSON.stringify(rows), JSON.stringify([...swaps.values()]), JSON.stringify([...fees.values()]),
       JSON.stringify([...poolBlocks.values()]), JSON.stringify([...poolFees.values()])]
   );

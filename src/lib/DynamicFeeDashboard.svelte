@@ -125,6 +125,7 @@
   let epochTransactionsCache = {};
   let epochTransactionsLoading = false;
   let epochTransactionsError = null;
+  let epochTransactionsTruncated = false;
   let activeEpochRequestKey = '';
 
   $: records = model?.records || [];
@@ -663,6 +664,7 @@
     epochTransactions = [];
     epochTransactionsLoading = false;
     epochTransactionsError = null;
+    epochTransactionsTruncated = false;
   }
 
   async function loadEpochTransactions(record, point) {
@@ -688,10 +690,13 @@
 
     selectedEpoch = selection;
     epochTransactionsError = null;
+    epochTransactionsTruncated = false;
     activeEpochRequestKey = requestKey;
 
     if (!range.live && epochTransactionsCache[requestKey]) {
-      epochTransactions = epochTransactionsCache[requestKey];
+      const cached = epochTransactionsCache[requestKey];
+      epochTransactions = cached.transactions;
+      epochTransactionsTruncated = cached.truncated;
       epochTransactionsLoading = false;
       return;
     }
@@ -716,13 +721,15 @@
         errorMessage: 'Failed to load pair-level epoch transactions'
       });
       const normalized = Array.isArray(payload?.transactions) ? payload.transactions : [];
+      const truncated = Boolean(payload?.truncated);
       if (activeEpochRequestKey !== requestKey) return;
 
       epochTransactions = normalized;
+      epochTransactionsTruncated = truncated;
       if (!range.live) {
         epochTransactionsCache = {
           ...epochTransactionsCache,
-          [requestKey]: normalized
+          [requestKey]: { transactions: normalized, truncated }
         };
       }
     } catch (err) {
@@ -1342,6 +1349,9 @@
             <span>{epochTransactionsError}</span>
           </div>
         {:else if epochTransactions.length}
+          {#if epochTransactionsTruncated}
+            <div class="block-meta">Showing a bounded sample of swaps for this epoch.</div>
+          {/if}
           <div class="transaction-list">
             {#each epochTransactions as transaction}
               <article class="transaction-row">

@@ -8,8 +8,94 @@ import { loadRujiraRunePrices } from './rujira-rune-prices.js';
 
 const NAMESPACE = 'visitor-snapshot:v1';
 const VALID_AFFILIATE = /^[a-z0-9._-]{1,128}$/i;
+const WHITELIST_PREFIX = 'DYNAMICFEE-WHITELIST-';
+const DEFAULT_EPOCH_BLOCKS = 14400;
 export const VISITOR_SNAPSHOT_KINDS = ['dynamic-fees', 'vault', 'affiliate-history'];
-const ttl = (kind) => kind === 'affiliate-history' ? 15 * 60_000 : 60_000;
+const SNAPSHOT_TTL_MS = Object.freeze({
+  'affiliate-history': 15 * 60_000,
+  vault: 180_000,
+  'dynamic-fees': 120_000
+});
+const VAULT_L1_BALANCE_TTL_MS = 90_000;
+const ttl = (kind) => SNAPSHOT_TTL_MS[kind] || 120_000;
+
+function extractMimirPositiveInt(mimir, targetKey, fallback) {
+  if (!mimir || typeof mimir !== 'object') return fallback;
+  const upper = targetKey.toUpperCase();
+  for (const [key, value] of Object.entries(mimir)) {
+    if (key.toUpperCase() !== upper) continue;
+    const parsed = Math.trunc(Number(value));
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function extractLastBlockHeight(lastblock) {
+  if (Array.isArray(lastblock)) {
+    const thor = lastblock.find((entry) => entry?.thorchain !== undefined);
+    const height = Math.trunc(Number(thor?.thorchain ?? 0));
+    if (Number.isFinite(height) && height > 0) return height;
+    const first = lastblock.find((entry) => entry?.last_observed_in !== undefined);
+    const fallback = Math.trunc(Number(first?.last_observed_in ?? 0));
+    return Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
+  }
+  const height = Math.trunc(Number(
+    lastblock?.thorchain ?? lastblock?.height ?? lastblock?.block_height ?? 0
+  ));
+  return Number.isFinite(height) && height > 0 ? height : 0;
+}
+
+export function extractDynamicFeeAllowlist(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const affiliates = new Set();
+  const pairsByAffiliate = new Map();
+
+  function addAffiliate(value) {
+    const normalized = String(value || '').trim().toLowerCase();
+    if (!normalized || !VALID_AFFILIATE.test(normalized)) return '';
+    affiliates.add(normalized);
+    return normalized;
+  }
+
+  function addPair(thorname, pair) {
+    const affiliate = addAffiliate(thorname);
+    const normalizedPair = String(pair || '').trim().toUpperCase();
+    if (!affiliate || !normalizedPair) return;
+    if (!pairsByAffiliate.has(affiliate)) pairsByAffiliate.set(affiliate, new Set());
+    pairsByAffiliate.get(affiliate).add(normalizedPair);
+  }
+
+  for (const key of Object.keys(payload.mimir || {})) {
+    if (key.toUpperCase().startsWith(WHITELIST_PREFIX)) {
+      addAffiliate(key.slice(WHITELIST_PREFIX.length));
+    }
+  }
+  for (const entry of Array.isArray(payload.recordsResponse?.entries) ? payload.recordsResponse.entries : []) {
+    addPair(entry?.thorname, entry?.pair);
+  }
+  for (const entry of Array.isArray(payload.currentResponse?.entries) ? payload.currentResponse.entries : []) {
+    addPair(entry?.thorname, entry?.pair);
+  }
+  for (const [thorname, detail] of Object.entries(payload.detailsByThorname || {})) {
+    addAffiliate(thorname);
+    for (const pairEntry of Array.isArray(detail?.pairs) ? detail.pairs : []) {
+      addPair(thorname, pairEntry?.pair);
+    }
+  }
+
+  return {
+    affiliates,
+    pairsByAffiliate,
+    epochBlocks: extractMimirPositiveInt(payload.mimir, 'L1DynamicFeeEpochBlocks', DEFAULT_EPOCH_BLOCKS),
+    blockHeight: extractLastBlockHeight(payload.lastblock)
+  };
+}
+
+export async function loadDynamicFeeAllowlist(client, options = {}) {
+  const loader = options.loadAcquisition || loadAcquisition;
+  const record = await loader(client, NAMESPACE, 'dynamic-fees', { allowStale: true });
+  return record?.payload ? extractDynamicFeeAllowlist(record.payload) : null;
+}
 
 export function visitorSnapshotKey(kind, params = {}) {
   if (!VISITOR_SNAPSHOT_KINDS.includes(kind)) throw new Error('Invalid visitor snapshot kind');
@@ -63,7 +149,7 @@ export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
     const todayMs = Date.parse(`${day}T00:00:00Z`);
     const starts = Array.from({ length: 400 }, (_, index) => new Date(todayMs - index * 86400000).toISOString().slice(0, 10));
     const prices = await (options.loadRunePrices || loadRujiraRunePrices)(client, starts, { interval: 'day', fetchMidgard: fetchHistory });
-    const mutablePriceExpiries = prices.rows.filter((row) => !row.completed).map((row) => Date.parse(row.observedAt || '') + 5 * 60_000).filter(Number.isFinite);
+    const mutablePriceExpiries = prices.rows.filter((row) => !row.completed).map((row) => Date.parse(row.observedAt || '') + ttl(kind)).filter(Number.isFinite);
     return { earningsRows: earnings.payload, runePriceRows: prices.rows.map((row) => row.source_json), pending_prices: prices.pending_buckets, field_meta: {
       earnings: { fetched_at: earnings.observedAt, expires_at: earnings.expiresAt },
       rune_prices: { fetched_at: prices.rows.map((row) => row.observedAt).filter(Boolean).sort().at(-1) || null,
@@ -81,15 +167,16 @@ export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
     fieldMeta[field] = { ...meta, expires_at: Number.isFinite(observedMs) ? new Date(observedMs + cadence).toISOString() : core.freshUntil || null };
   }
   if (kind === 'vault') {
-    const vaults = await current('vaults', '/thorchain/vaults/asgard', Array.isArray);
-    const tradeUnits = await current('trade_units', '/thorchain/trade/units', Array.isArray);
-    const securedAssets = await current('secured_assets', '/thorchain/securedassets', Array.isArray);
+    const vaultTtl = ttl('vault');
+    const vaults = await current('vaults', '/thorchain/vaults/asgard', Array.isArray, vaultTtl);
+    const tradeUnits = await current('trade_units', '/thorchain/trade/units', Array.isArray, vaultTtl);
+    const securedAssets = await current('secured_assets', '/thorchain/securedassets', Array.isArray, vaultTtl);
     // Amounts change every block. Key only the custody targets, then reattach the
     // latest accounting below instead of storing a new large cache row per tick.
     const targets = vaults.map(vault => ({ pub_key: vault.pub_key, addresses: vault.addresses,
       routers: vault.routers, assets: (vault.coins || []).map(coin => coin.asset).sort() }));
     const identity = createHash('sha256').update(JSON.stringify({ targets, assets: payload.pools.map(pool => pool.asset).sort() })).digest('hex');
-    const l1 = await acquire(client, { namespace: 'vault-l1-balances:v1', identity, ttlMs: 60_000,
+    const l1 = await acquire(client, { namespace: 'vault-l1-balances:v1', identity, ttlMs: VAULT_L1_BALANCE_TTL_MS,
       source: 'independent-l1', validate: value => Array.isArray(value?.vaults),
       load: () => (options.collectVaultBalances || collectVaultBalances)(vaults, payload.pools, options) });
     fieldMeta.l1_balances = { fetched_at: l1.payload.observed_at, expires_at: l1.payload.expires_at };
@@ -112,8 +199,9 @@ export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
       inboundAddresses: payload.inbound_addresses, field_meta: fieldMeta };
   }
   if (kind !== 'dynamic-fees') throw new Error('Invalid visitor snapshot kind');
-  const recordsResponse = await current('records', '/thorchain/dynamic_l1_fees', (value) => Array.isArray(value?.entries));
-  const currentResponse = await current('current', '/thorchain/dynamic_l1_fees_current', (value) => value && typeof value === 'object', 30_000);
+  const dynamicFeeTtl = ttl('dynamic-fees');
+  const recordsResponse = await current('records', '/thorchain/dynamic_l1_fees', (value) => Array.isArray(value?.entries), dynamicFeeTtl);
+  const currentResponse = await current('current', '/thorchain/dynamic_l1_fees_current', (value) => value && typeof value === 'object', dynamicFeeTtl);
   const thornames = [...new Set(recordsResponse.entries.map((row) => String(row.thorname || '').toLowerCase()).filter(Boolean))];
   const detailsByThorname = {};
   let pendingDetails = 0;
@@ -151,7 +239,17 @@ export async function refreshVisitorSnapshots(client, options = {}) {
       const now = new Date();
       const sourceTimes = Object.values(payload.field_meta || {}).map((meta) => Date.parse(meta?.fetched_at || '')).filter(Number.isFinite);
       const observedAt = sourceTimes.length ? new Date(Math.min(...sourceTimes)).toISOString() : now.toISOString();
-      const sourceExpiries = Object.values(payload.field_meta || {}).map((meta) => Date.parse(meta?.expires_at || '')).filter(Number.isFinite);
+      // Exclude fast-ticking/open-day diagnostic fields that would clamp the
+      // shared snapshot expiry far below its intended cadence.
+      const excludedExpiryFields = request.kind === 'dynamic-fees'
+        ? new Set(['lastblock'])
+        : request.kind === 'affiliate-history'
+          ? new Set(['rune_prices'])
+          : new Set();
+      const sourceExpiries = Object.entries(payload.field_meta || {})
+        .filter(([field]) => !excludedExpiryFields.has(field))
+        .map(([, meta]) => Date.parse(meta?.expires_at || ''))
+        .filter(Number.isFinite);
       const expiresAt = new Date(Math.min(now.getTime() + ttl(request.kind), ...sourceExpiries)).toISOString();
       await saveAcquisition(client, { namespace: NAMESPACE, identity: request.snapshot_key,
         payload, source: 'shared-provider-observations', observedAt,

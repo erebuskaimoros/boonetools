@@ -1,7 +1,7 @@
 import { query } from '../db/pool.js';
 import { error, json, parseIntegerParam } from '../lib/http.js';
 import { toIsoString } from '../lib/utils.js';
-import { fetchNodes } from '../shared/thornode.js';
+import { coreSnapshotValue, getThorNodeCoreSnapshot } from '../shared/thornode-core-snapshot.js';
 
 function normalizePerWindow(row, windows) {
   const input = Array.isArray(row.per_window) ? row.per_window : [];
@@ -120,7 +120,9 @@ function rankRows(rows, minParticipation, activeNodeSet) {
     }));
 }
 
-export async function handleNodeopLeaderboard(_request, url) {
+export async function handleNodeopLeaderboard(_request, url, options = {}) {
+  const queryImpl = options.query || query;
+  const getCoreSnapshot = options.getCoreSnapshot || getThorNodeCoreSnapshot;
   const windows = parseIntegerParam(url.searchParams.get('windows'), 10, { min: 1, max: 10 });
   const listOnly = parseBooleanFlag(url.searchParams.get('list_only'));
   const minParticipation = parseIntegerParam(url.searchParams.get('min_participation'), 3, {
@@ -128,21 +130,29 @@ export async function handleNodeopLeaderboard(_request, url) {
     max: windows + 1
   });
 
-  const [materializedResult, churnHeightsResult, currentNodes] = await Promise.all([
-    query(
+  const [materializedResult, churnHeightsResult, coreSnapshot] = await Promise.all([
+    queryImpl(
       `select node_address, as_of, computed_windows, per_window
        from nodeop_leaderboard_latest
        order by rank asc`
     ),
-    query(
+    queryImpl(
       `select height
        from nodeop_churn_events
        order by height desc
        limit $1`,
       [windows + 1]
     ),
-    fetchNodes()
+    getCoreSnapshot({ allowStale: true }).catch(() => null)
   ]);
+
+  const currentNodes = coreSnapshotValue(coreSnapshot, 'nodes');
+  if (!Array.isArray(currentNodes)) {
+    return error('Shared THORNode node snapshot is warming up. Retrying shortly.', 503, {
+      'Retry-After': '15',
+      'Cache-Control': 'no-store'
+    });
+  }
 
   const churnHeights = churnHeightsResult.rows
     .map((row) => Number(row?.height) || 0)
@@ -153,7 +163,7 @@ export async function handleNodeopLeaderboard(_request, url) {
     return error('No churn boundary available for current-window leaderboard.', 500);
   }
 
-  const boundaryResult = await query(
+  const boundaryResult = await queryImpl(
     `select height, node_address, slash_points, status
      from nodeop_boundary_snapshots
      where height = any($1::bigint[])`,

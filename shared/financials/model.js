@@ -119,11 +119,13 @@ export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, r
     const bond = bonds[day];
     const runePriceUsd = positive(income?.runePriceUSD);
     const incomeRune = amount(income?.earnings);
+    const swapCountRaw = integerAmount(swap?.totalCount);
     points.push({
       day,
       volumeRune: amount(swap?.totalVolume),
       // Midgard swap USD is denominated in cents, valued at execution time.
       volumeUsd: amount(swap?.totalVolumeUSD, 100),
+      swapCount: swapCountRaw === null ? null : Number(swapCountRaw),
       incomeRune,
       incomeUsd: incomeRune === null || runePriceUsd === null ? null : incomeRune * runePriceUsd,
       feesRune: amount(income?.liquidityFees),

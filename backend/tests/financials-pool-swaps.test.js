@@ -47,7 +47,7 @@ async function database(run) {
     for (const migration of ['043_chain_block_headers.sql','051_pool_analysis.sql','054_system_income_pol.sql',
       '066_pool_analysis_intraday_snapshots.sql','067_financials_reward_accounting.sql','068_financials_day_details.sql',
       '072_financials_background_rosters.sql','073_financials_swap_candidates.sql','075_financials_local_fee_rankings.sql',
-      '076_financials_fee_candidates.sql','077_financials_pool_swap_fees.sql', '078_financials_verification_pause.sql']) {
+      '076_financials_fee_candidates.sql','077_financials_pool_swap_fees.sql', '078_financials_verification_pause.sql', '084_financials_ws_intraday.sql']) {
       const sql = await readFile(new URL(`../migrations/${migration}`,import.meta.url),'utf8');
       await client.query(sql.replace(/^\s*(begin|commit);\s*$/gim,'').replaceAll('public.',''));
     }
@@ -61,12 +61,12 @@ async function save(client, blocks) {
   for (const item of blocks) await client.query(`insert into system_income_pol_blocks(height,block_time,source)
     values($1,$2,'test') on conflict do nothing`,[item.height,item.blockTime]);
 }
-const now = Date.parse('2026-10-29T08:10:00Z');
+const now = Date.parse('2026-10-29T08:12:00Z');
 
 test('capture starts at rollout, persists both pool legs once, and discloses the partial first local day',postgres,async()=>database(async client=>{
   const blocks=[block(1,'2026-10-29T07:59:59Z',[event('old','ZEC.ZEC',9000000000)]),
     block(2,'2026-10-29T08:01:00Z',[event('route','BTC.BTC',100000000),event('route','ZEC.ZEC',300000000)]),
-    block(3,'2026-10-29T08:10:00Z')];
+    block(3,'2026-10-29T08:12:00Z')];
   await save(client,blocks);await save(client,[...blocks].reverse());
   assert.deepEqual((await client.query('select asset,fee_rune_e8::text from financials_swap_pool_fees order by asset')).rows,
     [{asset:'BTC.BTC',fee_rune_e8:'100000000'},{asset:'ZEC.ZEC',fee_rune_e8:'300000000'}]);
@@ -83,11 +83,18 @@ test('capture starts at rollout, persists both pool legs once, and discloses the
   assert.equal((await client.query("select count(*)::int as n from financials_pool_swap_windows where day='2026-10-28'")).rows[0].n,0);
 }));
 
-test('a pool leader outside the global top 25 is checked within the same bounded request budget',postgres,async()=>database(async client=>{
-  const events=Array.from({length:30},(_,i)=>event(`big-${i}`,'BTC.BTC',10000000000+i));
+test('unviewed pools are not proactively verified; opening a pool verifies its leader within the bounded budget',postgres,async()=>database(async client=>{
+  const events=Array.from({length:16},(_,i)=>event(`big-${i}`,'BTC.BTC',10000000000+i));
   await save(client,[block(10,'2026-10-29T08:01:00Z',[...events,event('small-pool-leader','ZEC.ZEC',100000000)])]);
   await client.query("update financials_swap_candidates set status='verified',verified_row=jsonb_build_object('feeRune',100) where tx_id like 'BIG-%'");
   const calls=[];
+  await verifyFinancialSwapCandidates(client,{poolScopes:true,now:()=>now,maxRequests:5,getJson:async route=>{
+    const id=new URL(route,'https://test.invalid').searchParams.get('txid');calls.push(id);return {actions:[action(id)]};
+  }});
+  assert.deepEqual(calls,[],'unviewed pool leaders outside global top 12 must not spend Midgard calls proactively');
+  // Opening the pool registers an on-demand window; next pass verifies its leader.
+  const initial=await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-29',{now});
+  assert.equal(initial.pendingSwaps,1);
   await verifyFinancialSwapCandidates(client,{poolScopes:true,now:()=>now,maxRequests:1,getJson:async route=>{
     const id=new URL(route,'https://test.invalid').searchParams.get('txid');calls.push(id);return {actions:[action(id)]};
   }});
@@ -117,7 +124,8 @@ test('late stream completion accumulates only its pool fees and keeps the origin
     block(12,'2026-10-30T04:01:00Z',[event('stream','ZEC.ZEC',300000000,3,3),{type:'streaming_swap',attributes:
       Object.entries({tx_id:'stream',deposit:'300000000000 THOR.RUNE',out:'300000000 ZEC.ZEC'}).map(([key,value])=>({key,value}))}])];
   await save(client,[...blocks].reverse());await save(client,blocks);
-  const lateNow=Date.parse('2026-10-30T04:10:00Z');
+  const lateNow=Date.parse('2026-10-30T04:12:00Z');
+  await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-29',{timeZone:'America/New_York',now:lateNow});
   await verifyFinancialSwapCandidates(client,{poolScopes:true,now:()=>lateNow,getJson:async()=>({actions:[action('STREAM','600000000')]})});
   const before=await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-29',{timeZone:'America/New_York',now:lateNow});
   const after=await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-30',{timeZone:'America/New_York',now:lateNow});
@@ -134,6 +142,7 @@ test('missing or unattributed blocks stay explicit and unverified zero-fee swaps
 
 test('a budget-deferred pool leader remains eligible after the recent-day horizon without scanning history',postgres,async()=>database(async client=>{
   await save(client,[block(10,'2026-10-29T08:01:00Z',[event('late','ZEC.ZEC',100000000)])]);
+  await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-29',{now});
   await verifyFinancialSwapCandidates(client,{poolScopes:true,now:()=>now,getJson:async()=>{
     throw Object.assign(new Error('budget'),{code:'MIDGARD_BUDGET_DEFERRED',skipProvider:true});
   }});
@@ -218,7 +227,7 @@ test('the shared verification pause covers new pool arrivals and clears after an
   assert.equal((await client.query('select verification_deferred_until from financials_swap_ledger')).rows[0].verification_deferred_until,null);
 }));
 
-test('a long-lived collector reuses its candidate selection between passes and refreshes it after five minutes',async()=>{
+test('a long-lived collector reuses its candidate selection between passes and refreshes it after fifteen minutes',async()=>{
   const from=new Date('2026-10-29T00:00:00Z'),to=new Date('2026-10-30T00:00:00Z');
   const row=tx_id=>({tx_id,status:'observed',checks:0,next_check_at:null,complete:true,completed_at:new Date('2026-10-29T08:01:00Z'),
     first_seen_at:new Date('2026-10-29T08:01:00Z'),fee_rune_e8:tx_id==='A'?'300000000':'200000000',verified_row:null,
@@ -235,7 +244,7 @@ test('a long-lived collector reuses its candidate selection between passes and r
   await pass(now);await pass(now+30_000);
   // The second pass sees A as verified from the first and moves to B without re-ranking in SQL.
   assert.deepEqual(calls,['A','B']);assert.equal(selections,1);
-  await pass(now+5*60_000+1);assert.equal(selections,2);
+  await pass(now+15*60_000+1);assert.equal(selections,2);
 });
 
 test('a production-sized unverified backlog stays bounded in verification and both day reads',postgres,async()=>database(async client=>{
@@ -243,6 +252,9 @@ test('a production-sized unverified backlog stays bounded in verification and bo
   const limit=4*FINANCIAL_SWAP_CANDIDATE_RANK,backlog=3000;
   await save(client,[block(10,'2026-10-29T08:01:00Z',[...Array.from({length:backlog},(_,i)=>event(`bulk-${i}`,'ZEC.ZEC',1000+i)),
     event('leader','ZEC.ZEC',900000000),event('other-pool','BTC.BTC',1)])]);
+  // Register on-demand pool windows for ZEC.ZEC and BTC.BTC before verifying pool scopes.
+  await readFinancialPoolSwapDay(client,'ZEC.ZEC','2026-10-29',{now});
+  await readFinancialPoolSwapDay(client,'BTC.BTC','2026-10-29',{now});
   const utcDay=row=>new Date(row.window_from).toISOString()==='2026-10-29T00:00:00.000Z';
   const pool=(await loadPoolSwapVerificationCandidates(client,now,limit)).filter(utcDay);
   const zec=pool.filter(row=>row.pool_asset==='ZEC.ZEC');
@@ -277,3 +289,37 @@ test('a pool candidate set larger than the engine argument limit is still verifi
   }});
   assert.deepEqual(calls,['DUE']);assert.equal(checked,1);
 });
+
+test('F6B settles WS-priced pool swaps without Midgard lookups when enabled', postgres, async () => database(async client => {
+  const leg = (id, pool, coin, emit, fee) => ({ type: 'swap', attributes: Object.entries({
+    id, pool, coin, emit_asset: emit, liquidity_fee_in_rune: fee,
+    streaming_swap_count: '1', streaming_swap_quantity: '1'
+  }).map(([key, value]) => ({ key, value })) });
+  await save(client, [
+    block(99, '2026-10-29T07:59:55Z'),
+    block(100, '2026-10-29T08:01:00Z', [
+      leg('WSPOOL', 'BTC.BTC', '100000000 BTC.BTC', '50000000000 THOR.RUNE', '500000000'),
+      leg('WSPOOL', 'ETH.ETH', '50000000000 THOR.RUNE', '1000000000 ETH.ETH', '600000000')
+    ]),
+    block(101, '2026-10-29T08:02:00Z')
+  ]);
+  let midgardCalls = 0;
+  const pool = await readFinancialPoolSwapDay(client, 'ETH.ETH', '2026-10-29', {
+    now: Date.parse('2026-10-29T08:02:30Z'),
+    wsSwapPricing: true
+  });
+  assert.equal(pool.pendingSwaps, 0);
+  assert.equal(pool.swaps.length, 1);
+  assert.equal(pool.swaps[0].txId, 'WSPOOL');
+  assert.equal(pool.swaps[0].feeRune, 6);
+  assert.equal(pool.swaps[0].feeUsd, 3);
+  assert.ok(Math.abs(pool.swaps[0].volumeUsd - 505 * 0.5) < 1e-6);
+  const checked = await verifyFinancialSwapCandidates(client, {
+    now: () => Date.parse('2026-10-29T08:15:00Z'),
+    poolScopes: true,
+    wsSwapPricing: true,
+    getJson: async () => { midgardCalls++; return { actions: [] }; }
+  });
+  assert.equal(checked, 0);
+  assert.equal(midgardCalls, 0);
+}));

@@ -7,13 +7,27 @@ import { getReadModel, publishReadModel } from '../shared/read-models.js';
 import { buildComparisonPayload, collectComparison, emptyComparisonCache } from '../protocol-fee-comparison/collector.js';
 import { createComparisonRequest } from '../../../shared/protocol-fee-comparison/request.js';
 import { readFinancialRewardAccountingDays } from '../shared/financials-reward-source.js';
+import { FINANCIALS_DAILY_EARNINGS_NAMESPACE } from './financials.js';
+import { fetchMidgardHealth } from '../shared/midgard.js';
 import { config } from '../lib/config.js';
 import { createBackendProviderServices } from '../lib/provider-services.js';
 
-export function comparisonRequest(client, { transport = requestFromProviders, midgardBases = config.midgardUrls } = {}) {
-  return createComparisonRequest({ transport,
+export function comparisonRequest(client, { transport = requestFromProviders, midgardBases = config.midgardUrls,
+  sharedHealth = fetchMidgardHealth } = {}) {
+  const baseRequest = createComparisonRequest({ transport,
     services: createBackendProviderServices({ transport, services: { midgard: midgardBases } }),
     hooks: client ? providerLifecycleHooks({ client, scope: 'protocol-fee-comparison' }) : {} });
+  return (route, options = {}) => {
+    if (route === '/health' && options?.service === 'midgard'
+      && client && typeof client.query === 'function' && typeof sharedHealth === 'function') {
+      return sharedHealth(client, {
+        bases: midgardBases,
+        signal: options.signal,
+        fetchMidgard: () => baseRequest('/health', options)
+      });
+    }
+    return baseRequest(route, options);
+  };
 }
 
 export async function runProtocolFeeComparison(options = {}) {
@@ -21,6 +35,13 @@ export async function runProtocolFeeComparison(options = {}) {
     const now = options.now ?? Date.now();
     const cached = await loadAcquisition(client, COMPARISON_MODEL_KEY, 'collector', { allowStale: true });
     const cache = cached?.payload || emptyComparisonCache();
+    const sharedEarningsObs = options.rebuildOnly ? null
+      : await loadAcquisition(client, FINANCIALS_DAILY_EARNINGS_NAMESPACE, 'completed', { allowStale: true }).catch(() => null);
+    const sharedThorchainEarnings = options.sharedThorchainEarnings ?? (
+      sharedEarningsObs?.payload?.schema === FINANCIALS_DAILY_EARNINGS_NAMESPACE
+      && sharedEarningsObs.payload.days && typeof sharedEarningsObs.payload.days === 'object'
+        ? sharedEarningsObs.payload.days : null
+    );
     // Share the finalized reward ledger with Financials. This read-only overlay
     // neither refetches blocks nor rewrites immutable Midgard observations.
     const rewardAccounting = await (options.rewardAccountingReader || readFinancialRewardAccountingDays)(client, {
@@ -51,6 +72,7 @@ export async function runProtocolFeeComparison(options = {}) {
     // representing recovery as a successfully completed source refresh.
     await publish(checkpointPayload(cache, cached?.observedAt || new Date(now).toISOString()));
     const result = await (options.collector || collectComparison)({ cache, now, rewardAccounting,
+      sharedThorchainEarnings,
       maxRunMs: options.maxRunMs, clock: options.clock,
       request: comparisonRequest(client),
       log: (message) => console.log(JSON.stringify({ type: 'protocol_fee_comparison', message })),

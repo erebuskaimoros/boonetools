@@ -11,8 +11,15 @@ export function priceFinancialSwapRowsAtPrices(rows, prices = []) {
     const feeRune = typeof row.feeRune === 'number' && Number.isFinite(row.feeRune) && row.feeRune >= 0 ? row.feeRune : null;
     const amount = feeRune !== null && runePrice !== null ? feeRune * runePrice : null;
     const feeUsd = Number.isFinite(amount) ? amount : null;
-    return { ...row, feeUsd, feeRate: feeUsd !== null && typeof row.volumeUsd === 'number' && row.volumeUsd > 0
-      ? feeUsd / row.volumeUsd : null };
+    const wsVolume = typeof row.volumeUsd !== 'number' && typeof row.swappedRune === 'number'
+      && Number.isFinite(row.swappedRune) && row.swappedRune > 0 && runePrice !== null
+      ? row.swappedRune * runePrice : null;
+    const volumeUsd = typeof row.volumeUsd === 'number' && Number.isFinite(row.volumeUsd) ? row.volumeUsd
+      : Number.isFinite(wsVolume) ? wsVolume : null;
+    const { swappedRune, ...rest } = row;
+    return { ...rest, ...(volumeUsd !== null || Object.hasOwn(row, 'volumeUsd') ? { volumeUsd } : {}),
+      feeUsd, feeRate: feeUsd !== null && typeof volumeUsd === 'number' && volumeUsd > 0
+        ? feeUsd / volumeUsd : null };
   });
 }
 

@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildVisitorSnapshot, refreshVisitorSnapshots } from '../src/shared/visitor-snapshots.js';
+import {
+  buildVisitorSnapshot,
+  extractDynamicFeeAllowlist,
+  refreshVisitorSnapshots
+} from '../src/shared/visitor-snapshots.js';
+import { handleDynamicFeeHistory } from '../src/handlers/visitor-snapshots.js';
 
 const observedAt = '2026-09-02T10:00:00Z';
 const core = { payload: { mimir: {}, lastblock: [{ thorchain: '100' }], pools: [], network: {}, nodes: [], inbound_addresses: [], field_meta: Object.fromEntries(['mimir', 'lastblock', 'pools', 'network', 'nodes', 'inbound_addresses'].map((key) => [key, { status: 'fresh', fetched_at: observedAt }])) } };
@@ -104,4 +109,86 @@ test('cached L1 observations compare against the latest THORNode amounts without
   assert.equal(collected, 1);
   assert.equal(updated.vaults[0].coins[0].thornode_amount, '90');
   assert.equal(updated.vaults[0].coins[0].amount, '80');
+});
+
+test('refreshVisitorSnapshots ignores fast-ticking lastblock and open-day rune_prices expiries', async () => {
+  const now = Date.now();
+  const storedExpiries = {};
+  const client = {
+    query: async (sql, values) => {
+      if (sql.includes('select * from visitor_snapshot_requests')) {
+        return {
+          rows: [
+            { kind: 'dynamic-fees', snapshot_key: 'dynamic-fees', params_json: {} },
+            { kind: 'affiliate-history', snapshot_key: 'affiliate-history:ss:2026-10-20', params_json: { affiliate: 'ss' } }
+          ]
+        };
+      }
+      if (sql.includes('insert into source_observations as current')) {
+        storedExpiries[values[1]] = Date.parse(values[5]);
+        return { rows: [{ namespace: values[0], identity: values[1], payload_json: JSON.parse(values[2]), source: values[3], observed_at: values[4], expires_at: values[5], completed_at: values[6], metadata_json: JSON.parse(values[7]) }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  await refreshVisitorSnapshots(client, {
+    build: async (kind) => {
+      if (kind === 'dynamic-fees') {
+        return {
+          field_meta: {
+            lastblock: { fetched_at: new Date(now).toISOString(), expires_at: new Date(now + 10_000).toISOString() },
+            current: { fetched_at: new Date(now).toISOString(), expires_at: new Date(now + 120_000).toISOString() }
+          }
+        };
+      }
+      return {
+        field_meta: {
+          earnings: { fetched_at: new Date(now).toISOString(), expires_at: new Date(now + 15 * 60_000).toISOString() },
+          rune_prices: { fetched_at: new Date(now).toISOString(), expires_at: new Date(now + 60_000).toISOString() }
+        }
+      };
+    }
+  });
+
+  assert.ok(storedExpiries['dynamic-fees'] >= now + 110_000, 'lastblock 10s expiry must not clamp dynamic-fees snapshot');
+  assert.ok(storedExpiries['affiliate-history:ss:2026-10-20'] >= now + 14 * 60_000, 'rune_prices expiry must not clamp affiliate-history snapshot');
+});
+
+test('handleDynamicFeeHistory allowlists affiliates against dynamic-fees snapshot before enqueueing', async () => {
+  const allowlist = extractDynamicFeeAllowlist({
+    mimir: { 'DYNAMICFEE-WHITELIST-SS': 1, L1DynamicFeeEpochBlocks: 14400 },
+    lastblock: [{ thorchain: '25000000' }],
+    recordsResponse: { entries: [{ thorname: 't', pair: 'THOR.RUNE|BTC.BTC' }] }
+  });
+  assert.equal(allowlist.affiliates.has('ss'), true);
+  assert.equal(allowlist.affiliates.has('t'), true);
+  assert.equal(allowlist.pairsByAffiliate.get('t').has('THOR.RUNE|BTC.BTC'), true);
+
+  let readCalls = 0;
+  const fakeClient = { query: async () => ({ rows: [] }), release() {} };
+
+  const rejected = await handleDynamicFeeHistory({}, new URL('http://127.0.0.1/dynamic-fee-history?affiliate=unknown'), {
+    getClient: async () => fakeClient,
+    loadAllowlist: async () => allowlist,
+    readSnapshot: async () => { readCalls += 1; return {}; }
+  });
+  assert.equal(rejected.status, 404);
+  assert.equal(readCalls, 0);
+
+  const warming = await handleDynamicFeeHistory({}, new URL('http://127.0.0.1/dynamic-fee-history?affiliate=ss'), {
+    getClient: async () => fakeClient,
+    loadAllowlist: async () => null,
+    readSnapshot: async () => { readCalls += 1; return {}; }
+  });
+  assert.equal(warming.status, 503);
+  assert.equal(readCalls, 0);
+
+  const allowed = await handleDynamicFeeHistory({}, new URL('http://127.0.0.1/dynamic-fee-history?affiliate=SS'), {
+    getClient: async () => fakeClient,
+    loadAllowlist: async () => allowlist,
+    readSnapshot: async () => { readCalls += 1; return { earningsRows: [], stale: false }; }
+  });
+  assert.equal(allowed.status, 200);
+  assert.equal(readCalls, 1);
 });

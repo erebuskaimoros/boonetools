@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { BinaryWriter } from 'cosmjs-types/binary.js';
 import {
   appendFinancialsLivePoint, buildFinancialsPoints, buildLiveFinancialsPoint, dailyBondingApr, daySeconds, financialsWindow,
   FINANCIALS_START_DAY, summarizeFinancials
 } from '../../shared/financials/model.js';
-import { decodeActiveBond, fetchFinancialBondDay, fetchFinancialHistory, fetchFinancialLiveTotals, findFinancialClosingBlock } from '../src/shared/financials-history.js';
-import { createFinancialsService } from '../src/shared/financials-service.js';
+import {
+  createFinancialLiveBucketStore, decodeActiveBond, fetchFinancialBondDay, fetchFinancialHistory, fetchFinancialLiveTotals, findFinancialClosingBlock
+} from '../src/shared/financials-history.js';
+import { createFinancialsService, shouldRefreshCompletedFinancialDay } from '../src/shared/financials-service.js';
 
 const DAY = 86400;
 const from = daySeconds('2026-08-01');
@@ -379,4 +384,146 @@ test('Live service refreshes at bucket boundaries, coalesces tabs, survives outa
     assert.equal(recovered.points.at(-1).incomeUsd, null, 'first five-minute bucket has not completed');
     assert.equal(recovered.points.find((point) => point.day === '2026-09-10').incomeUsd, 2, 'yesterday is replaced with completed daily history');
   } finally { await service.stop(); }
+});
+
+test('Shared live 5min bucket store fetches delta count=1 ticks and propagates swapCount into daily points', async () => {
+  let clock = Date.parse('2026-09-10T00:10:25Z');
+  const fiveMinCalls = [];
+  const liveBuckets = createFinancialLiveBucketStore();
+  const service = createFinancialsService({
+    now: () => clock,
+    requestSpacingMs: 0,
+    liveBuckets,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/health')) return Response.json({ inSync: true, lastAggregated: { timestamp: clock / 1000, height: 100000 } });
+      if (url.includes('/actions?')) return Response.json({ actions: [] });
+      const params = new URL(url, 'https://provider.invalid').searchParams;
+      const step = params.get('interval') === '5min' ? 300 : DAY;
+      if (step === 300) fiveMinCalls.push({ path: new URL(url, 'https://provider.invalid').pathname, from: Number(params.get('from')), count: Number(params.get('count')) });
+      const start = Number(params.get('from'));
+      return Response.json({ intervals: Array.from({ length: Number(params.get('count')) }, (_, i) => ({
+        startTime: String(start + i * step), endTime: String(start + (i + 1) * step),
+        totalVolume: '100000000', totalVolumeUSD: '200', totalCount: '7',
+        earnings: '100000000', liquidityFees: '60000000', blockRewards: '40000000', bondingEarnings: '50000000', runePriceUSD: '2'
+      })) });
+    }
+  });
+  try {
+    const first = await service.getHistory();
+    assert.equal(first.points[0].swapCount, 7);
+    assert.equal(first.points.at(-1).swapCount, 14, 'two 5min buckets * 7 swaps');
+    assert.deepEqual(fiveMinCalls.map(c => c.count), [2, 2]);
+    clock = Date.parse('2026-09-10T00:15:25Z');
+    const next = await service.getHistory();
+    assert.equal(next.points.at(-1).swapCount, 21, 'third 5min bucket summed onto cached prefix');
+    assert.deepEqual(fiveMinCalls.slice(2).map(c => c.count), [1, 1], 'second tick fetches count=1 delta only');
+    const completed = await service.getCompletedEarnings();
+    assert.equal(completed.schema, 'financials-daily-earnings:v1');
+    assert.equal(completed.days['2026-09-09']?.liquidityFees, '60000000');
+    assert.equal(completed.days['2026-09-09']?.blockRewards, '40000000');
+  } finally { await service.stop(); }
+});
+
+test('shouldRefreshCompletedFinancialDay gates yesterday at 15m/6h and today-2d at 24h', () => {
+  const windowTo = daySeconds('2026-09-10');
+  const yesterday = windowTo - DAY;
+  const twoDaysAgo = windowTo - 2 * DAY;
+  const older = windowTo - 3 * DAY;
+
+  const earlyUtc = Date.parse('2026-09-10T00:30:00Z');
+  assert.equal(shouldRefreshCompletedFinancialDay(yesterday, { fetchedAt: earlyUtc - 10 * 60_000 }, windowTo, earlyUtc), false);
+  assert.equal(shouldRefreshCompletedFinancialDay(yesterday, { fetchedAt: earlyUtc - 16 * 60_000 }, windowTo, earlyUtc), true);
+
+  const midDayUtc = Date.parse('2026-09-10T12:00:00Z');
+  assert.equal(shouldRefreshCompletedFinancialDay(yesterday, { fetchedAt: midDayUtc - 2 * 3600_000 }, windowTo, midDayUtc), false);
+  assert.equal(shouldRefreshCompletedFinancialDay(yesterday, { fetchedAt: midDayUtc - 6 * 3600_000 }, windowTo, midDayUtc), true);
+  assert.equal(shouldRefreshCompletedFinancialDay(twoDaysAgo, { fetchedAt: midDayUtc - 12 * 3600_000 }, windowTo, midDayUtc), false);
+  assert.equal(shouldRefreshCompletedFinancialDay(twoDaysAgo, { fetchedAt: midDayUtc - 24 * 3600_000 }, windowTo, midDayUtc), true);
+  assert.equal(shouldRefreshCompletedFinancialDay(older, { fetchedAt: midDayUtc - 48 * 3600_000 }, windowTo, midDayUtc), false);
+});
+
+test('fetchFinancialBondDay uses local readClosingBlock with zero Midgard /actions calls and falls back cleanly', async () => {
+  const routes = [];
+  const encodedNodes = nodeResponse([{ status: 'Active', bond: '50000000000', since: 100 }]);
+  const getJson = async (route, opts) => {
+    routes.push(`${opts?.service || 'midgard'}:${route}`);
+    if (opts?.service === 'rpc') {
+      const height = new URL(route, 'https://rpc.invalid').searchParams.get('height');
+      return { result: { response: { code: 0, height, value: encodedNodes } } };
+    }
+    if (route.includes('/actions?')) return { actions: [{ height: '2000', date: String((from + DAY - 1) * 1e9) }] };
+    throw new Error(`Unexpected route ${route}`);
+  };
+  const viaLocal = await fetchFinancialBondDay(from, {
+    getJson,
+    readClosingBlock: async () => ({ height: 1500, timestamp: from + DAY - 2, blockTimeVerified: true })
+  });
+  assert.equal(viaLocal.height, 1500);
+  assert.equal(viaLocal.activeBondE8, '50000000000');
+  assert.equal(routes.filter(r => r.includes('/actions')).length, 0, 'no Midgard /actions call when ledger proves closing block');
+
+  const viaFallback = await fetchFinancialBondDay(from, {
+    getJson,
+    readClosingBlock: async () => null
+  });
+  assert.equal(viaFallback.height, 2000);
+  assert.equal(viaFallback.activeBondE8, '50000000000');
+  assert.equal(routes.filter(r => r.includes('/actions')).length, 1, 'falls back to Midgard /actions when ledger returns null');
+});
+
+test('Financials service uses readLiveBond for today and persists archiveFloor across restart', async () => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'financial-archive-'));
+  const clock = Date.parse('2026-09-10T00:15:25Z');
+  let actionsCalls = 0;
+  let rpcCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/health')) return Response.json({ inSync: true, lastAggregated: { timestamp: clock / 1000, height: 100000 } });
+    if (url.includes('/actions?')) { actionsCalls++; return Response.json({ actions: [] }); }
+    if (url.includes('abci_query')) { rpcCalls++; return Response.json({ result: { response: { code: 0, value: nodeResponse([]) } } }); }
+    const params = new URL(url, 'https://provider.invalid').searchParams;
+    const step = params.get('interval') === '5min' ? 300 : DAY;
+    const start = Number(params.get('from'));
+    return Response.json({ intervals: Array.from({ length: Number(params.get('count')) }, (_, i) => ({
+      startTime: String(start + i * step), endTime: String(start + (i + 1) * step),
+      totalVolume: '100000000', totalVolumeUSD: '200', earnings: '100000000',
+      liquidityFees: '60000000', blockRewards: '40000000', bondingEarnings: '50000000', runePriceUSD: '2'
+    })) });
+  };
+  let service = createFinancialsService({
+    cacheDir,
+    now: () => clock,
+    requestSpacingMs: 0,
+    fetchImpl,
+    readLiveBond: async () => ({
+      activeBondE8: '100000000000',
+      activeNodes: 100,
+      height: 100000,
+      timestamp: Math.floor(clock / 1000),
+      blockTimeVerified: false,
+      source: 'thornode-core:nodes',
+      fetchedAt: new Date(clock).toISOString()
+    })
+  });
+  try {
+    await service.refreshLive();
+    await new Promise(resolve => setImmediate(resolve));
+    const first = await service.getSnapshot('30d');
+    assert.ok(first.points.at(-1).bondingApr > 0, 'live today APR computed from readLiveBond');
+    assert.equal(actionsCalls, 0, 'readLiveBond avoids Midgard /actions for live bond');
+    assert.equal(rpcCalls, 0, 'readLiveBond avoids RPC abci_query for live bond');
+    await service.stop();
+
+    service = createFinancialsService({
+      cacheDir,
+      now: () => clock,
+      requestSpacingMs: 0,
+      fetchImpl,
+      readLiveBond: async () => null
+    });
+    const restored = await service.getSnapshot('30d');
+    assert.equal(restored.points.length, 30);
+  } finally {
+    await service.stop();
+    await rm(cacheDir, { recursive: true, force: true });
+  }
 });

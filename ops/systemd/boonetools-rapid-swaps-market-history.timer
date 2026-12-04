@@ -1,10 +1,9 @@
 [Unit]
-Description=Refresh BooneTools Rapid Swaps market history every thirty minutes
+Description=Refresh BooneTools Rapid Swaps market history hourly after UTC close
 
 [Timer]
-OnActiveSec=45s
-OnUnitActiveSec=30min
-AccuracySec=1min
+OnCalendar=*:02:00
+AccuracySec=30s
 Persistent=true
 Unit=boonetools-rapid-swaps-market-history.service
 

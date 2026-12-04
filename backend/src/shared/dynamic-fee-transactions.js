@@ -9,9 +9,9 @@ import { fetchMidgardActions } from './midgard.js';
 import { fetchThorchainRpc } from './rpc.js';
 
 const PAGE_LIMIT = 50;
-const MAX_PAGES = 500;
+export const MAX_PAGES = 15;
 const BLOCK_FETCH_CONCURRENCY = 8;
-const MAX_BLOCKS_PER_REQUEST = 2500;
+export const MAX_BLOCKS_PER_REQUEST = 150;
 
 function actionTxId(action) {
   return String(action?.in?.[0]?.txID || action?.txID || '').trim().toUpperCase();
@@ -49,15 +49,19 @@ export async function fetchDynamicFeeActions({
   asset,
   fromHeight,
   toHeight = Number.MAX_SAFE_INTEGER,
-  fetchActions = fetchMidgardActions
+  fetchActions = fetchMidgardActions,
+  maxPages = MAX_PAGES,
+  cooldownClient,
+  onTruncated
 }) {
   const actions = [];
   const seenPageTokens = new Set();
   const seenActions = new Set();
+  const pageLimit = Math.max(1, Math.trunc(Number(maxPages) || MAX_PAGES));
   let prevPageToken = '';
 
-  for (let page = 0; page < MAX_PAGES; page += 1) {
-    const payload = await fetchActions({
+  for (let page = 0; page < pageLimit; page += 1) {
+    const queryParams = {
       type: 'swap',
       affiliate,
       asset,
@@ -65,7 +69,10 @@ export async function fetchDynamicFeeActions({
       ...(prevPageToken
         ? { prevPageToken }
         : { fromHeight: String(fromHeight) })
-    });
+    };
+    const payload = cooldownClient
+      ? await fetchActions(queryParams, { cooldownClient })
+      : await fetchActions(queryParams);
     const pageActions = Array.isArray(payload?.actions) ? payload.actions : [];
     let reachedUpperBound = false;
     for (const action of pageActions) {
@@ -94,24 +101,30 @@ export async function fetchDynamicFeeActions({
     seenPageTokens.add(prevPageToken);
   }
 
-  throw new Error('Transaction result exceeded the safe pagination limit');
+  onTruncated?.('pages');
+  return actions;
 }
 
-export function getDynamicFeeEventHeights(actions, pair, range) {
+export function getDynamicFeeEventHeights(actions, pair, range, options = {}) {
   const heights = new Set();
+  const maxBlocks = Math.max(1, Math.trunc(Number(options.maxBlocks) || MAX_BLOCKS_PER_REQUEST));
+  let truncated = false;
 
   for (const action of Array.isArray(actions) ? actions : []) {
     if (!actionOverlapsRange(action, range) || !actionMatchesPair(action, pair)) continue;
     const startHeight = Math.max(range.startHeight, Math.trunc(Number(action?.height) || 0));
     const endHeight = Math.min(range.endHeight, actionEndHeight(action));
     for (let height = startHeight; height <= endHeight; height += 1) {
-      heights.add(height);
-      if (heights.size > MAX_BLOCKS_PER_REQUEST) {
-        throw new Error(`Selected transactions span more than ${MAX_BLOCKS_PER_REQUEST} blocks`);
+      if (!heights.has(height) && heights.size >= maxBlocks) {
+        truncated = true;
+        break;
       }
+      heights.add(height);
     }
+    if (truncated) break;
   }
 
+  if (truncated) options.onTruncated?.('blocks');
   return [...heights].sort((left, right) => left - right);
 }
 
@@ -119,11 +132,22 @@ export async function buildDynamicFeeEpochTransactions({
   actions,
   pair,
   range,
-  fetchBlockResults = (height) => fetchThorchainRpc('/block_results', { height })
+  cooldownClient,
+  maxBlocks = MAX_BLOCKS_PER_REQUEST,
+  truncated = false,
+  fetchBlockResults = (height) => fetchThorchainRpc(
+    '/block_results',
+    { height },
+    cooldownClient ? { cooldownClient } : {}
+  )
 }) {
   const matchingActions = (Array.isArray(actions) ? actions : [])
     .filter((action) => actionOverlapsRange(action, range) && actionMatchesPair(action, pair));
-  const heights = getDynamicFeeEventHeights(matchingActions, pair, range);
+  let blocksTruncated = false;
+  const heights = getDynamicFeeEventHeights(matchingActions, pair, range, {
+    maxBlocks,
+    onTruncated: () => { blocksTruncated = true; }
+  });
   const blockResults = await runConcurrent(
     heights,
     BLOCK_FETCH_CONCURRENCY,
@@ -151,7 +175,8 @@ export async function buildDynamicFeeEpochTransactions({
     }),
     scanned_block_count: heights.length,
     matched_swap_event_count: Object.values(pairLegTotalsByTxId)
-      .reduce((sum, totals) => sum + Number(totals.eventCount || 0), 0)
+      .reduce((sum, totals) => sum + Number(totals.eventCount || 0), 0),
+    truncated: Boolean(truncated || blocksTruncated)
   };
 }
 
@@ -162,19 +187,29 @@ export async function getDynamicFeeEpochTransactions({
   range,
   epochBlocks,
   fetchActions,
-  fetchBlockResults
+  fetchBlockResults,
+  cooldownClient,
+  maxPages = MAX_PAGES,
+  maxBlocks = MAX_BLOCKS_PER_REQUEST
 }) {
+  let pagesTruncated = false;
   const actions = await fetchDynamicFeeActions({
     affiliate,
     asset,
     fromHeight: Math.max(1, range.startHeight - epochBlocks),
     toHeight: range.endHeight,
-    fetchActions
+    fetchActions,
+    maxPages,
+    cooldownClient,
+    onTruncated: () => { pagesTruncated = true; }
   });
   return buildDynamicFeeEpochTransactions({
     actions,
     pair,
     range,
-    fetchBlockResults
+    fetchBlockResults,
+    cooldownClient,
+    maxBlocks,
+    truncated: pagesTruncated
   });
 }

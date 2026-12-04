@@ -1,4 +1,5 @@
 import { withAdvisoryLock } from '../db/lock.js';
+import { config } from '../lib/config.js';
 import { refreshVisitorSnapshots } from '../shared/visitor-snapshots.js';
 import { refreshAffiliateQueue } from '../shared/dynamic-fee-affiliate-ingestion.js';
 import { loadAcquisition } from '../shared/acquisition-cache.js';
@@ -12,6 +13,10 @@ export const STABLE_SWAP_BACKFILL_PAGES_PER_RUN = 1;
 // A provider deferral or failure in this optional history lane is recorded on
 // its state row and never fails the job, which serves visitors first.
 async function runStableSwapBackfill(client, options) {
+  const enabled = options.stableSwapBackfillEnabled ?? (config.stableSwapBackfillEnabled === true);
+  if (!enabled) {
+    return { status: 'disabled', pages: 0, days_completed: 0, swaps: 0 };
+  }
   try {
     const result = await (options.advanceStableSwapBackfill || advanceStableSwapBackfill)(client,
       { maxPages: STABLE_SWAP_BACKFILL_PAGES_PER_RUN });

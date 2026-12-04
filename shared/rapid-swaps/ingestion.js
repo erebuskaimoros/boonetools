@@ -165,10 +165,14 @@ export function summarizeRapidSwapCanonicalScan(options = {}) {
   });
   const headScan = options.headScan || {};
   const catchupScan = options.catchupScan || null;
+  const overlapBlocks = Math.max(0, Math.trunc(safeNumber(options.overlapBlocks, 0)));
   const previousLastScannedHeight = Math.max(0, Math.trunc(safeNumber(syncState?.last_scanned_height, 0)));
   const previousStats = safeStats(syncState);
+  const previousCatchupOriginHeight = Math.max(0, Math.trunc(safeNumber(previousStats.catchup_origin_height, 0)));
   const headStopBelowHeight = Math.max(0, Math.trunc(safeNumber(plan?.head?.stopBelowHeight, 0)));
   const headHighestHeight = Math.max(0, Math.trunc(safeNumber(headScan.highestHeight, 0)));
+  const headLowestHeight = Math.max(0, Math.trunc(safeNumber(headScan.lowestHeight, 0)));
+  const catchupHighestHeight = Math.max(0, Math.trunc(safeNumber(catchupScan?.highestHeight, 0)));
   const headReachedKnownRows = Boolean(headScan.stoppedEarly);
   const headLagging = headStopBelowHeight > 0
     && !Boolean(headScan.reachedStopHeight)
@@ -195,43 +199,80 @@ export function summarizeRapidSwapCanonicalScan(options = {}) {
     : false;
   const headSkippedForCatchupOnly = Boolean(plan?.catchup) && !plan?.head;
 
+  // Check whether a finished catch-up scan actually joins contiguously with a
+  // lagging head scan. If headScan.lowestHeight sits above the top of the
+  // completed catch-up window, there is an unscanned gap between them: never
+  // jump lastScannedHeight across that hole; promote headScan.nextPageToken
+  // as the next catch-up cursor instead.
+  const completedCatchupTopHeight = Math.max(
+    previousLastScannedHeight,
+    previousCatchupOriginHeight,
+    catchupHighestHeight
+  );
+  const headMeetsCompletedCatchup = headLowestHeight > 0
+    && completedCatchupTopHeight > 0
+    && headLowestHeight <= completedCatchupTopHeight + 1;
+  const promoteHeadAfterCatchup = Boolean(catchupScan)
+    && catchupReachedFloor
+    && headLagging
+    && !headMeetsCompletedCatchup;
+
   let lagging = false;
   let catchupNextPageToken = '';
   let catchupStopBelowHeight = 0;
+  let catchupOriginHeight = 0;
 
   if (catchupScan) {
-    lagging = catchupLagging;
-    catchupNextPageToken = catchupLagging ? safeString(catchupScan.nextPageToken) : '';
-    catchupStopBelowHeight = catchupLagging ? activeCatchupStopBelowHeight : 0;
+    if (catchupLagging) {
+      lagging = true;
+      catchupNextPageToken = safeString(catchupScan.nextPageToken);
+      catchupStopBelowHeight = activeCatchupStopBelowHeight;
+      catchupOriginHeight = previousCatchupOriginHeight || catchupHighestHeight;
+    } else if (promoteHeadAfterCatchup) {
+      lagging = true;
+      catchupNextPageToken = safeString(headScan.nextPageToken);
+      catchupStopBelowHeight = Math.max(0, completedCatchupTopHeight - overlapBlocks);
+      catchupOriginHeight = headHighestHeight;
+    }
   } else if (headLagging) {
     lagging = true;
     catchupNextPageToken = safeString(headScan.nextPageToken);
     catchupStopBelowHeight = headStopBelowHeight;
+    catchupOriginHeight = headHighestHeight;
   }
 
-  const canAdvanceWatermark = headStopBelowHeight === 0
+  const canAdvanceWatermarkToHead = headStopBelowHeight === 0
     || Boolean(headScan.reachedStopHeight)
     || headReachedKnownRows
-    || (headLagging && catchupReachedFloor)
+    || (headLagging && catchupReachedFloor && headMeetsCompletedCatchup)
     || (headSkippedForCatchupOnly && catchupReachedFloor);
 
+  const nextLastScannedHeight = canAdvanceWatermarkToHead
+    ? Math.max(
+        previousLastScannedHeight,
+        headSkippedForCatchupOnly ? previousCatchupOriginHeight : headHighestHeight
+      )
+    : promoteHeadAfterCatchup
+      ? Math.max(previousLastScannedHeight, completedCatchupTopHeight)
+      : previousLastScannedHeight;
+
   return {
-    lastScannedHeight: canAdvanceWatermark
-      ? Math.max(previousLastScannedHeight, headHighestHeight)
-      : previousLastScannedHeight,
+    lastScannedHeight: nextLastScannedHeight,
     lagging,
     stats: {
       stop_below_height: headStopBelowHeight,
       highest_height_seen: headHighestHeight,
-      lowest_height_seen: Math.max(0, Math.trunc(safeNumber(headScan.lowestHeight, 0))),
+      lowest_height_seen: headLowestHeight,
       reached_stop_height: Boolean(headScan.reachedStopHeight),
       lagging,
       next_page_token: catchupNextPageToken,
       catchup_next_page_token: catchupNextPageToken,
       catchup_stop_below_height: catchupStopBelowHeight,
-      catchup_highest_height_seen: Math.max(0, Math.trunc(safeNumber(catchupScan?.highestHeight, 0))),
+      catchup_origin_height: catchupOriginHeight,
+      catchup_highest_height_seen: catchupHighestHeight,
       catchup_lowest_height_seen: Math.max(0, Math.trunc(safeNumber(catchupScan?.lowestHeight, 0))),
       catchup_reached_stop_height: catchupReachedFloor,
+      catchup_promoted_head: promoteHeadAfterCatchup,
       catchup_loaded_from_state: Boolean(plan?.catchup && activeCatchupNextPageToken),
       head_scanned_pages: Math.max(0, Math.trunc(safeNumber(headScan.scannedPages, 0))),
       head_scanned_actions: Math.max(0, Math.trunc(safeNumber(headScan.scannedActions, 0))),

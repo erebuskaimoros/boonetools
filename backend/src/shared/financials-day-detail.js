@@ -329,11 +329,12 @@ export async function readFinancialPoolWindow(db, assets, { from, through }) {
   if (!assets.length || through <= from) return [];
   const firstDay = iso(from).slice(0, 10), lastDay = iso(through - 1).slice(0, 10);
   const [{ rows: daily }, { rows: prefixes }] = await Promise.all([
-    db.query(`select asset, day::text, volume_rune_e8::text, volume_usd_e2::text,
+    db.query(`select asset, day::text, volume_rune_e8::text, volume_usd_e2::text, rune_price_usd::text,
       interval_start, interval_end, partial, source, to_jsonb(daily)->>'completed_at' as completed_at
       from pool_analysis_daily daily where asset = any($1::text[]) and day between $2::date and $3::date`, [assets, firstDay, lastDay]),
-    db.query(`select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text
-      from pool_analysis_intraday_snapshots where asset = any($1::text[]) and bucket_end = any($2::timestamptz[])`,
+    db.query(`select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text,
+      to_jsonb(snap)->>'source' as source, to_jsonb(snap)->>'rune_price_usd' as rune_price_usd
+      from pool_analysis_intraday_snapshots snap where asset = any($1::text[]) and bucket_end = any($2::timestamptz[])`,
     [assets, [iso(from), iso(through)]])
   ]);
   const days = new Map(daily.map(row => [`${row.asset}:${String(row.day).slice(0, 10)}`, row]));
@@ -345,16 +346,40 @@ export async function readFinancialPoolWindow(db, assets, { from, through }) {
     let cursor = from, rune = 0n, usd = 0n, valid = true;
     while (cursor < through) {
       const midnight = Math.floor(cursor / DAY) * DAY, end = Math.min(midnight + DAY, through);
-      const startValues = cursor === midnight ? [0n, 0n] : values(heads.get(`${asset}:${cursor}`));
-      let endValues;
+      const startRow = cursor === midnight ? null : heads.get(`${asset}:${cursor}`);
+      const startValues = cursor === midnight ? [0n, 0n] : values(startRow);
+      const startSource = startRow?.source || 'liquify-midgard-swaps';
+      let endValues, endSource, tailPriceUsd = null;
       if (end === midnight + DAY) {
         const row = days.get(`${asset}:${iso(midnight).slice(0, 10)}`);
         endValues = row && !row.partial && row.completed_at && row.source === 'liquify-midgard-swaps'
           && Date.parse(row.interval_start) / 1000 === midnight && Date.parse(row.interval_end) / 1000 === end
           ? values(row) : null;
-      } else endValues = values(heads.get(`${asset}:${end}`));
-      if (!startValues || !endValues || endValues.some((value, index) => value < startValues[index])) { valid = false; break; }
-      rune += endValues[0] - startValues[0]; usd += endValues[1] - startValues[1]; cursor = end;
+        endSource = row?.source || 'liquify-midgard-swaps';
+        tailPriceUsd = positive(row?.rune_price_usd) ? Number(row.rune_price_usd) : null;
+      } else {
+        const row = heads.get(`${asset}:${end}`);
+        endValues = values(row);
+        endSource = row?.source || 'liquify-midgard-swaps';
+        tailPriceUsd = positive(row?.rune_price_usd) ? Number(row.rune_price_usd) : null;
+      }
+      if (!startValues || !endValues || endValues[0] < startValues[0]) { valid = false; break; }
+      const tailRune = endValues[0] - startValues[0];
+      let tailUsd;
+      if (cursor > midnight && startSource !== endSource) {
+        // Cross-oracle tail guard: WS block rollups (on-chain rune_price_in_tor)
+        // and Midgard sealed days can diverge ~1-1.5% in USD even when RUNE
+        // volume matches to 0 e8. Value a negative/zero-RUNE USD diff safely.
+        if (tailRune === 0n) tailUsd = 0n;
+        else if (endValues[1] >= startValues[1]) tailUsd = endValues[1] - startValues[1];
+        else if (tailPriceUsd !== null && Number.isFinite(Number(tailRune) * tailPriceUsd / 1e6)) {
+          tailUsd = BigInt(Math.max(0, Math.round(Number(tailRune) * tailPriceUsd / 1e6)));
+        } else { valid = false; break; }
+      } else {
+        if (endValues[1] < startValues[1]) { valid = false; break; }
+        tailUsd = endValues[1] - startValues[1];
+      }
+      rune += tailRune; usd += tailUsd; cursor = end;
     }
     if (valid) totals.push({ asset, volumeRune: Number(rune) / 1e8, volumeUsd: Number(usd) / 100 });
   }
@@ -422,15 +447,38 @@ async function financialDayPools(db, bounds, payload, now) {
     complete: false, missingPools: assets, stale: true, fallback: false } };
 }
 
-/** A covered day ranks verified stream candidates instead of the saved scan's
- * swaps. Unverified top candidates stay disclosed as pending; the saved
- * horizon, pool totals and acquisition state are unchanged. */
-async function ledgerPayload(db, day, payload, now) {
-  const bounds = financialDetailDay(day, now, payload.timeZone || 'UTC');
-  if (!financialSwapLedgerCovers(await readFinancialSwapLedgerStart(db), bounds)) return null;
-  const ledger = await readFinancialSwapLedgerDay(db, { ...bounds, to: Date.parse(payload.through) / 1000 }, now);
+async function readFinancialSwapLedgerHead(db) {
+  try {
+    const { rows = [] } = await db.query('select max(block_time) as head_time from financials_reward_blocks');
+    const ms = rows[0]?.head_time ? new Date(rows[0].head_time).getTime() : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  } catch { return null; }
+}
+
+/** A covered day ranks verified stream candidates directly from the finalized
+ * block ledger without waiting for or triggering Midgard day-detail scans. */
+async function ledgerPayload(db, day, payload, now, bounds, ledgerStart) {
+  if (!financialSwapLedgerCovers(ledgerStart, bounds)) return null;
+  const savedThrough = payload?.through ? Date.parse(payload.through) / 1000 : NaN;
+  const headMs = await readFinancialSwapLedgerHead(db);
+  let throughSec = NaN;
+  if (headMs !== null && headMs >= bounds.to * 1000) throughSec = bounds.to;
+  else if (headMs !== null && Math.floor(headMs / 1000) + 1 > bounds.from) {
+    throughSec = Math.min(bounds.to, Math.max(Math.floor(headMs / 1000) + 1, Number.isFinite(savedThrough) ? savedThrough : 0));
+  } else if (Number.isFinite(savedThrough) && savedThrough > bounds.from) {
+    throughSec = Math.min(bounds.to, savedThrough);
+  }
+  if (!Number.isFinite(throughSec) || throughSec <= bounds.from) return null;
+  const ledger = await readFinancialSwapLedgerDay(db, { ...bounds, to: throughSec }, now);
   const pending = ledger.pending.length;
-  const merged = { ...payload, swapSource: 'finalized-block-ledger', swaps: topSwaps(ledger.swaps), pendingSwaps: pending, unpricedSwaps: ledger.unpriced.length,
+  const base = payload ? { ...payload, through: iso(throughSec), partial: throughSec < bounds.to } : {
+    day, timeZone: bounds.timeZone || 'UTC', windowFrom: iso(bounds.from), windowTo: iso(bounds.to),
+    runePrices: [], through: iso(throughSec), observedAt: new Date(now).toISOString(),
+    partial: throughSec < bounds.to, swaps: [], pools: [],
+    swapRankingBasis: 'liquidity-fees-usd', swapSource: 'finalized-block-ledger',
+    swapVolumeBasis: 'input-notional-usd', poolVolumeBasis: 'executed-leg-usd', source: 'finalized-block-ledger'
+  };
+  const merged = { ...base, swapSource: 'finalized-block-ledger', swaps: topSwaps(ledger.swaps), pendingSwaps: pending, unpricedSwaps: ledger.unpriced.length,
     excludedSwaps: [...ledger.pending.map(txId => ({ txId, kind: 'pending' })), ...ledger.unpriced.map(txId => ({ txId, kind: 'unpriced' }))],
     exclusionsIncomplete: false, settlement: { status: pending ? 'pending' : 'complete', checkedAt: ledger.checkedAt,
       nextCheckAt: ledger.nextCheckAt, ...(ledger.deferred ? { deferred: true, deferredReason: ledger.deferredReason } : {}),
@@ -450,7 +498,9 @@ export async function readFinancialDay(day, options = {}) {
     returning payload_json, state_json->>'phase' as phase, state_json->>'pages' as pages, last_error, available_at`,
   [day, timeZone, financialLocalDay(now, timeZone) === day, iso(from), iso(bounds.to)]);
   const row = rows[0];
-  const ledger = row?.payload_json ? await ledgerPayload(db, day, row.payload_json, now) : null;
+  const ledgerStart = await readFinancialSwapLedgerStart(db);
+  const ledger = financialSwapLedgerCovers(ledgerStart, bounds)
+    ? await ledgerPayload(db, day, row?.payload_json || null, now, bounds, ledgerStart) : null;
   const payload = ledger || row?.payload_json;
   const complete = financialDaySnapshotComplete(day, payload);
   const settlement = financialDaySettlement(day, payload);
@@ -465,11 +515,11 @@ export async function readFinancialDay(day, options = {}) {
   // Ledger reads price every candidate before choosing their winners above.
   return { day, timeZone, windowFrom: iso(from), windowTo: iso(bounds.to), ...(payload || {}), ...poolRanking, loading: !payload,
     ...(complete ? { finalized: financialDaySnapshotFinalized(day, payload, now), settlement } : {}),
-    refreshing: Boolean(payload && !complete && new Date(row.available_at).getTime() <= now),
-    retryAt: working && row?.last_error ? new Date(row.available_at).toISOString() : null,
-    deferred: Boolean(working && row?.last_error && new Date(row.available_at).getTime() > now),
-    progress: { phase: settlement?.status === 'pending' ? 'settlement' : complete ? 'done' : row?.phase || (row?.payload_json ? 'done' : 'queued'), pages: Number(row?.pages) || 0 },
-    error: working ? row?.last_error || '' : '' };
+    refreshing: Boolean(!ledger && payload && !complete && new Date(row.available_at).getTime() <= now),
+    retryAt: !ledger && working && row?.last_error ? new Date(row.available_at).toISOString() : null,
+    deferred: Boolean(!ledger && working && row?.last_error && new Date(row.available_at).getTime() > now),
+    progress: { phase: settlement?.status === 'pending' ? 'settlement' : complete ? 'done' : ledger ? 'live' : row?.phase || (row?.payload_json ? 'done' : 'queued'), pages: ledger ? 0 : Number(row?.pages) || 0 },
+    error: !ledger && working ? row?.last_error || '' : '' };
 }
 
 // Eligibility examines retained IDs, never a bare count. CASE protects older
@@ -485,15 +535,26 @@ export async function refreshFinancialDayQueue(client, options = {}) {
   if (options.signal?.aborted) return;
   const now = options.now?.() ?? Date.now();
   const today = new Date(now).toISOString().slice(0, 10);
-  // UTC stays maintained without a viewer. A local roster is adopted on read
-  // and finishes after its viewer leaves; historical scans retain leases.
-  await client.query(`insert into financials_day_rankings (day, time_zone, background, available_at)
-    select $1::date, 'UTC', true, $2::timestamptz
-    union all select day, time_zone, true, available_at from financials_day_rankings
-      where not background and ((day = ($3::timestamptz at time zone time_zone)::date - 1 and ${incompleteDaySql})
+  const ledgerStart = await readFinancialSwapLedgerStart(client);
+  const todayCovered = financialSwapLedgerCovers(ledgerStart, financialDetailDay(today, now, 'UTC'));
+  // UTC stays maintained without a viewer for pre-ledger days. Once the
+  // finalized-block swap ledger covers a day, reads derive swaps from Postgres
+  // and pools from Pool Analysis directly with zero Midgard day-detail calls.
+  if (!todayCovered) {
+    await client.query(`insert into financials_day_rankings (day, time_zone, background, available_at)
+      select $1::date, 'UTC', true, $2::timestamptz
+      union all select day, time_zone, true, available_at from financials_day_rankings
+        where not background and ((day = ($3::timestamptz at time zone time_zone)::date - 1 and ${incompleteDaySql})
+          or (not ${incompleteDaySql} and ${retainedPendingSql}))
+      on conflict (day, time_zone) do update set background = true where not financials_day_rankings.background`,
+    [today, new Date(financialDayRosterReadyAt(today, now)).toISOString(), new Date(now).toISOString()]);
+  } else {
+    await client.query(`update financials_day_rankings set background = true
+      where not background and ((day = ($1::timestamptz at time zone time_zone)::date - 1 and ${incompleteDaySql})
         or (not ${incompleteDaySql} and ${retainedPendingSql}))
-    on conflict (day, time_zone) do update set background = true where not financials_day_rankings.background`,
-  [today, new Date(financialDayRosterReadyAt(today, now)).toISOString(), new Date(now).toISOString()]);
+        and coalesce(window_start, day::timestamp at time zone time_zone) < $2::timestamptz`,
+    [new Date(now).toISOString(), new Date(ledgerStart).toISOString()]);
+  }
   const { rows } = await client.query(`select day::text, time_zone, state_json, payload_json, requested_at, background from (
       select *, row_number() over (partition by case when not ${incompleteDaySql} then 3
         when background and day = case when time_zone = 'UTC' then $1::date
@@ -502,15 +563,20 @@ export async function refreshFinancialDayQueue(client, options = {}) {
       from financials_day_rankings where available_at <= $2::timestamptz
         and (background or requested_at > $2::timestamptz - interval '2 minutes')
         and (${incompleteDaySql} or ${settlementDueSql})
+        and ($3::timestamptz is null or coalesce(window_start, day::timestamp at time zone time_zone) < $3::timestamptz)
     ) candidates where lane_rank = 1
-    order by last_worked_at nulls first, available_at, requested_at, day, time_zone limit 4`, [today, new Date(now).toISOString()]);
-  const jobs = rows.filter(row => financialDayNeedsWork(row.day, row.payload_json, now)).map(row => ({
+    order by last_worked_at nulls first, available_at, requested_at, day, time_zone limit 4`,
+  [today, new Date(now).toISOString(), ledgerStart === null ? null : new Date(ledgerStart).toISOString()]);
+  const jobs = rows.filter(row => {
+    const tz = row.time_zone || 'UTC';
+    if (ledgerStart !== null && financialSwapLedgerCovers(ledgerStart, financialDetailDay(row.day, now, tz))) return false;
+    return financialDayNeedsWork(row.day, row.payload_json, now);
+  }).map(row => ({
     ...row, timeZone: row.time_zone || 'UTC', requestedAt: row.requested_at ? new Date(row.requested_at).getTime() : now,
     state: row.state_json || financialDayStateFromSnapshot(row.day, row.payload_json, now)
   }));
   const trackedPools = jobs.length ? new Set((await client.query('select asset from pool_analysis_sync_state')).rows
     .map(row => row.asset).filter(Boolean)) : undefined;
-  const ledgerStart = jobs.length ? await readFinancialSwapLedgerStart(client) : null;
   const maxRequests = Math.max(1, Math.min(10, Number(options.maxRequests) || 10));
   let requests = 0;
   while (jobs.length && requests < maxRequests && !options.signal?.aborted) {

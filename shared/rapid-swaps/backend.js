@@ -129,10 +129,11 @@ export async function fetchThorchainTx(txId) {
 
 export async function fetchRapidSwapPriceIndex(options = {}) {
   const core = options.coreSnapshot?.payload || options.coreSnapshot || null;
-  if (core && coreSnapshotStale(options.coreSnapshot, ['network', 'pools'])) {
+  if (core && !options.allowStaleCore && coreSnapshotStale(options.coreSnapshot, ['network', 'pools'])) {
     throw new Error('Durable THORNode core snapshot is stale');
   }
-  const [network, pools] = core
+  const hasCorePrices = Boolean(core?.network && Array.isArray(core?.pools));
+  const [network, pools] = hasCorePrices
     ? [core.network, core.pools]
     : await Promise.all([
         fetchThorchain('/thorchain/network'),
@@ -201,14 +202,14 @@ function normalizeLatestSwapAction(action) {
   }
 
   const dateMs = midgardTimestampToMillis(action.date);
-  const txId = safeString(action?.in?.[0]?.txID || action?.txID);
+  const txId = safeString(action?.in?.[0]?.txID || action?.txID || action?.tx_id);
 
   return {
     height: Math.max(0, Math.trunc(safeNumber(action.height, 0))),
     date: dateMs > 0 ? new Date(dateMs).toISOString() : '',
     status: safeString(action.status),
-    source_asset: safeString(action?.in?.[0]?.coins?.[0]?.asset),
-    target_asset: safeString(action?.out?.[0]?.coins?.[0]?.asset),
+    source_asset: safeString(action?.in?.[0]?.coins?.[0]?.asset || action?.source_asset),
+    target_asset: safeString(action?.out?.[0]?.coins?.[0]?.asset || action?.target_asset),
     tx_id: txId
   };
 }
@@ -301,9 +302,11 @@ export function classifyRapidSwapSourceStatus(parts = {}) {
     ? 'rate_limited'
     : fetchErrors.midgard
       ? 'error'
-      : latestSwapAction
-        ? 'ok'
-        : 'empty';
+      : parts.midgardSkippedWsActive
+        ? 'ws_active'
+        : latestSwapAction
+          ? 'ok'
+          : 'empty';
 
   return {
     status: halted ? 'halted_idle' : fetchErrors.thornode || fetchErrors.midgard ? 'degraded' : 'active',
@@ -326,13 +329,31 @@ export function classifyRapidSwapSourceStatus(parts = {}) {
   };
 }
 
+function normalizeWsLatestSwapAction(action) {
+  if (!action || typeof action !== 'object') return null;
+  const height = Math.max(0, Math.trunc(safeNumber(action.height, 0)));
+  const dateMs = midgardTimestampToMillis(action.date);
+  if (height <= 0 && dateMs <= 0) return null;
+  return {
+    height,
+    date: dateMs > 0 ? new Date(dateMs).toISOString() : '',
+    status: safeString(action.status) || 'success',
+    source_asset: safeString(action.source_asset),
+    target_asset: safeString(action.target_asset),
+    tx_id: safeString(action.tx_id)
+  };
+}
+
 export async function fetchRapidSwapSourceStatus(options = {}) {
   const observedAt = new Date().toISOString();
   const core = options.coreSnapshot?.payload || options.coreSnapshot || null;
   const coreStale = core
     ? coreSnapshotStale(options.coreSnapshot, ['mimir', 'inbound_addresses', 'lastblock'])
     : false;
-  const midgardResult = (await Promise.allSettled([fetchMidgardActions({ limit: 1 })]))[0];
+  const skipMidgardProbe = Boolean(options.skipMidgardProbe);
+  const midgardResult = skipMidgardProbe
+    ? { status: 'fulfilled', value: { actions: [] } }
+    : (await Promise.allSettled([fetchMidgardActions({ limit: 1 })]))[0];
   const [mimirResult, inboundResult, lastblockResult] = core
     ? [
         { status: 'fulfilled', value: core.mimir || {} },
@@ -351,14 +372,18 @@ export async function fetchRapidSwapSourceStatus(options = {}) {
     settledError(inboundResult),
     settledError(lastblockResult)
   ].filter(Boolean);
+  const latestSwapAction = skipMidgardProbe
+    ? normalizeWsLatestSwapAction(options.wsLatestSwapAction)
+    : (settledValue(midgardResult, { actions: [] })?.actions?.[0] || null);
 
   return classifyRapidSwapSourceStatus({
     observedAt,
     mimir: settledValue(mimirResult, {}),
     inboundAddresses: settledValue(inboundResult, []),
     lastblock: settledValue(lastblockResult, []),
-    latestSwapAction: settledValue(midgardResult, { actions: [] })?.actions?.[0] || null,
-    midgardRateLimited: midgardResult.status === 'rejected' && isRapidSwapRateLimitError(midgardResult.reason),
+    latestSwapAction,
+    midgardSkippedWsActive: skipMidgardProbe,
+    midgardRateLimited: !skipMidgardProbe && midgardResult.status === 'rejected' && isRapidSwapRateLimitError(midgardResult.reason),
     errors: {
       thornode: coreStale
         ? 'Durable THORNode core snapshot is stale'
@@ -368,13 +393,22 @@ export async function fetchRapidSwapSourceStatus(options = {}) {
   });
 }
 
-export async function enrichRapidSwapHint(hintInput = {}) {
+function hasCachedObservedTx(hint) {
+  const observed = hint?.raw_hint?.observed_tx;
+  if (!observed || typeof observed !== 'object') return false;
+  return Number(observed.consensus_height || 0) > 0 || Boolean(observed?.observed_tx?.tx?.id);
+}
+
+export async function enrichRapidSwapHint(hintInput = {}, options = {}) {
   const hint = normalizeRapidSwapHint(hintInput);
   if (!hint.tx_id) {
     return hint;
   }
 
-  const observedTx = await fetchThorchainTx(hint.tx_id).catch(() => null);
+  const fetchTx = typeof options.fetchTx === 'function' ? options.fetchTx : fetchThorchainTx;
+  const observedTx = hasCachedObservedTx(hint)
+    ? hint.raw_hint.observed_tx
+    : await fetchTx(hint.tx_id).catch(() => null);
   if (!observedTx) {
     return hint;
   }
@@ -413,16 +447,26 @@ export async function resolveRapidSwapHint(hintInput = {}, options = {}) {
   );
   const recentScanMaxPages = Math.max(1, Math.trunc(options.recentScanMaxPages || 6));
 
-  const hint = await enrichRapidSwapHint(hintInput);
-  const syntheticAction = buildRapidSwapSyntheticAction(hint, hint?.raw_hint?.observed_tx || null, {
-    observedAt
-  });
-  const directRow = normalizeRapidSwapHintAction(hint, hint?.raw_hint?.observed_tx || null, {
+  const hint = options.skipTxFetch
+    ? normalizeRapidSwapHint(hintInput)
+    : await enrichRapidSwapHint(hintInput, { fetchTx: options.fetchTx });
+  const observedTx = hint?.raw_hint?.observed_tx || null;
+  const buildOptions = {
     observedAt,
+    ...(options.actionDate ? { actionDate: options.actionDate } : {}),
+    ...(options.source ? { source: options.source } : {})
+  };
+  const syntheticAction = buildRapidSwapSyntheticAction(hint, observedTx || {}, buildOptions);
+  const directRow = normalizeRapidSwapHintAction(hint, observedTx || {}, {
+    ...buildOptions,
     priceIndex
   });
   if (directRow) {
-    return { row: directRow, hint, resolvedBy: 'thornode_tx' };
+    return {
+      row: directRow,
+      hint,
+      resolvedBy: options.skipTxFetch && !observedTx ? 'ws_block_events' : 'thornode_tx'
+    };
   }
   if (syntheticAction) {
     return {

@@ -15,6 +15,20 @@ function readInt(name, fallback) {
   return Number.isFinite(value) ? Math.trunc(value) : fallback;
 }
 
+function readNonNegativeInt(name, fallback) {
+  const raw = optional(process.env[name]);
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && Math.trunc(value) >= 0 ? Math.trunc(value) : fallback;
+}
+
+function readPositiveInt(name, fallback) {
+  const raw = optional(process.env[name]);
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && Math.trunc(value) >= 1 ? Math.trunc(value) : fallback;
+}
+
 function optional(value) {
   return String(value || '').trim();
 }
@@ -49,9 +63,10 @@ const bifrostScannerInfoUrl = optional(process.env.BIFROST_SCANNER_INFO_URL)
   || 'https://vanaheimex.com/api/nodesInfo';
 const binanceApiBaseUrl = optional(process.env.BINANCE_API_BASE_URL) || 'https://data-api.binance.vision';
 const cmcApiKey = optional(process.env.CMC_API_KEY || process.env.CMC_PRO_API_KEY);
+const isProduction = optional(process.env.NODE_ENV).toLowerCase() === 'production';
 const providerCooldownEnabled = readBool(
   'PROVIDER_COOLDOWN_ENABLED',
-  optional(process.env.NODE_ENV).toLowerCase() === 'production'
+  isProduction
 );
 
 export const config = Object.freeze({
@@ -129,7 +144,11 @@ export const config = Object.freeze({
   rapidSwapsMaxCandidateAttempts: readInt('RAPID_SWAPS_MAX_CANDIDATE_ATTEMPTS', 12),
   rapidSwapsPendingCandidateBatch: readInt('RAPID_SWAPS_PENDING_CANDIDATE_BATCH', 100),
   rapidSwapsListenerBlockStallMs: readInt('RAPID_SWAPS_LISTENER_BLOCK_STALL_SECONDS', 3 * 60) * 1000,
-  rapidSwapsWsIngestionEnabled: readBool('RAPID_SWAPS_WS_INGESTION_ENABLED', false),
+  rapidSwapsWsIngestionEnabled: readBool('RAPID_SWAPS_WS_INGESTION_ENABLED', isProduction),
+  stableSwapBackfillEnabled: readBool('STABLE_SWAP_BACKFILL_ENABLED', false),
+  nodeopSchedulerEnabled: readBool('NODEOP_SCHEDULER_ENABLED', false),
+  financialsWsIntradayEnabled: readBool('FINANCIALS_WS_INTRADAY_ENABLED', isProduction),
+  financialsWsSwapPricingEnabled: readBool('FINANCIALS_WS_SWAP_PRICING_ENABLED', isProduction),
   rapidSwapsHistoryStartTime: optional(process.env.RAPID_SWAPS_HISTORY_START_TIME) || '2026-04-01T00:00:00Z',
   appLayerLiveStateTtlMs: readInt('APP_LAYER_LIVE_STATE_TTL_SECONDS', 2 * 60) * 1000,
   appLayerStaticStateTtlMs: readInt('APP_LAYER_STATIC_STATE_TTL_SECONDS', 15 * 60) * 1000,
@@ -201,6 +220,11 @@ export const config = Object.freeze({
   poolAnalysisConcurrency: readInt('POOL_ANALYSIS_CONCURRENCY', 2),
   poolAnalysisHistoryRequestLimit: readInt('POOL_ANALYSIS_HISTORY_REQUEST_LIMIT', 20),
   poolAnalysisCoreMaxAgeMs: readInt('POOL_ANALYSIS_CORE_MAX_AGE_MS', 300000),
+  poolAnalysisWsRollupsEnabled: readBool('POOL_ANALYSIS_WS_ROLLUPS_ENABLED', isProduction),
+  poolAnalysisSwapRepairMaxBlocks: readNonNegativeInt('POOL_ANALYSIS_SWAP_REPAIR_MAX_BLOCKS', 300),
+  poolAnalysisSwapRepairBudgetMs: readPositiveInt('POOL_ANALYSIS_SWAP_REPAIR_BUDGET_MS', 30000),
+  poolAnalysisSwapBlockRetentionDays: readPositiveInt('POOL_ANALYSIS_SWAP_BLOCK_RETENTION_DAYS', 45),
+  poolAnalysisSwapPriceMaxAgeMs: readPositiveInt('POOL_ANALYSIS_SWAP_PRICE_MAX_AGE_MS', 300000),
   polTrackerStartDate: optional(process.env.POL_TRACKER_START_DATE) || '2025-02-01',
   polTrackerThornodeUrls: readList('POL_TRACKER_THORNODE_URLS', [
     thornodeArchiveUrl,

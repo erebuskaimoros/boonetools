@@ -564,3 +564,123 @@ test('legacy fallback preserves completed settlement work when Midgard pricing i
   assert.equal(result.block_scan.events, 2);
   assert.match(result.pricing.error, /cooling down during price refresh/);
 });
+
+test('Midgard candidate polling skips when WS coverage is contiguous and runs on WS generation change or 24h reconcile', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { ingestRujiraReservePaymentMidgardCandidates } = await import(
+    '../src/shared/rujira-reserve-payments.js'
+  );
+
+  const nowMs = Date.parse('2026-10-20T12:00:00Z');
+  function createStubClient(syncState, collectorState) {
+    const saved = [];
+    return {
+      saved,
+      async query(sql, params = []) {
+        if (sql.includes('from rujira_reserve_payment_sync_state')) {
+          return { rows: syncState ? [syncState] : [] };
+        }
+        if (sql.includes('from app_layer_collector_event_state')) {
+          return { rows: collectorState ? [collectorState] : [] };
+        }
+        if (sql.includes('insert into "rujira_reserve_payment_sync_state"')) {
+          saved.push({
+            sync_key: params[0],
+            complete: params[3],
+            stats_json: JSON.parse(params[6])
+          });
+        }
+        return { rows: [], rowCount: 1 };
+      }
+    };
+  }
+
+  let fetchCount = 0;
+  const fetchActions = async () => {
+    fetchCount += 1;
+    return { actions: [], meta: { nextPageToken: '' } };
+  };
+
+  // Contiguous WS coverage with matching generation within 24h -> 0 Midgard calls.
+  const skippedClient = createStubClient(
+    {
+      next_page_token: '',
+      complete: true,
+      rate_limited_until: null,
+      updated_at: '2026-10-20T06:00:00Z',
+      stats_json: {
+        ws_generation: 4,
+        last_midgard_scan_at: '2026-10-20T06:00:00Z'
+      }
+    },
+    {
+      last_height: 28000500,
+      last_block_time: '2026-10-20T11:59:50Z',
+      generation: 4,
+      contiguous_blocks: 120
+    }
+  );
+  const skipped = await ingestRujiraReservePaymentMidgardCandidates(skippedClient, {
+    now: nowMs,
+    fetchActions
+  });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'ws_contiguous');
+  assert.equal(fetchCount, 0);
+
+  // WS reconnect/gap bumps generation -> triggers immediate Midgard head refresh.
+  const gapClient = createStubClient(
+    {
+      next_page_token: '',
+      complete: true,
+      rate_limited_until: null,
+      updated_at: '2026-10-20T06:00:00Z',
+      stats_json: {
+        ws_generation: 4,
+        last_midgard_scan_at: '2026-10-20T06:00:00Z'
+      }
+    },
+    {
+      last_height: 28000600,
+      last_block_time: '2026-10-20T11:59:50Z',
+      generation: 5,
+      contiguous_blocks: 20
+    }
+  );
+  const afterGap = await ingestRujiraReservePaymentMidgardCandidates(gapClient, {
+    now: nowMs,
+    fetchActions
+  });
+  assert.equal(afterGap.skipped, undefined);
+  assert.equal(afterGap.pages, 1);
+  assert.equal(afterGap.ws_generation, 5);
+  assert.equal(fetchCount, 1);
+  assert.equal(gapClient.saved.at(-1).stats_json.ws_generation, 5);
+  assert.equal(gapClient.saved.at(-1).stats_json.last_midgard_scan_at, '2026-10-20T12:00:00.000Z');
+
+  // 24h elapsed since last reconcile -> runs periodic reconciliation even with contiguous WS.
+  const reconcileClient = createStubClient(
+    {
+      next_page_token: '',
+      complete: true,
+      rate_limited_until: null,
+      updated_at: '2026-10-19T11:00:00Z',
+      stats_json: {
+        ws_generation: 5,
+        last_midgard_scan_at: '2026-10-19T11:00:00Z'
+      }
+    },
+    {
+      last_height: 28000600,
+      last_block_time: '2026-10-20T11:59:50Z',
+      generation: 5,
+      contiguous_blocks: 14000
+    }
+  );
+  const reconciled = await ingestRujiraReservePaymentMidgardCandidates(reconcileClient, {
+    now: nowMs,
+    fetchActions
+  });
+  assert.equal(reconciled.pages, 1);
+  assert.equal(fetchCount, 2);
+});

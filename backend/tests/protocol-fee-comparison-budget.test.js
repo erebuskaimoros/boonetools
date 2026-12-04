@@ -37,9 +37,10 @@ test('comparison retries a transient Midgard health failure before abandoning th
 });
 
 function healthFixture(healthResponse, extra = {}) {
-  let currentTime = Date.parse('2026-11-04T00:20:00Z'), healthCalls = 0;
+  let currentTime = Date.parse('2026-11-05T00:20:00Z'), healthCalls = 0;
   const calls = [], waits = [], cache = emptyComparisonCache();
-  const start = Date.parse('2026-11-03') / 1000;
+  const cachedStart = Date.parse('2026-11-03') / 1000;
+  const missingStart = Date.parse('2026-11-04') / 1000;
   const earnings = { liquidityFees: '100', blockRewards: '50', runePriceUSD: '0.6' };
   cache.days['2026-11-03'] = { earnings: { ...earnings }, preserved: 'verified checkpoint' };
   const options = { cache, now: currentTime, startDay: '2026-11-03', maxFlipDays: 0,
@@ -48,21 +49,21 @@ function healthFixture(healthResponse, extra = {}) {
     request: async (route, requestOptions) => {
       calls.push(route);
       if (route === '/health') return healthResponse(++healthCalls, currentTime, requestOptions);
-      if (route.startsWith('/history/earnings?')) return { intervals: [{ startTime: start, endTime: start + 86400, ...earnings }] };
-      if (route.includes('/summary/fees/')) return { totalDataChart: [[start, 10]] };
+      if (route.startsWith('/history/earnings?')) return { intervals: [{ startTime: missingStart, endTime: missingStart + 86400, ...earnings }] };
+      if (route.includes('/summary/fees/')) return { totalDataChart: [[cachedStart, 10], [missingStart, 10]] };
       if (route.includes('/chart/')) return { coins: {} };
       throw new Error(`Unexpected fixture route ${route}`);
     }, ...extra
   };
   return { cache, calls, waits, options, healthCalls: () => healthCalls };
 }
-const readyHealth = () => ({ lastAggregated: { timestamp: Date.parse('2026-11-04') / 1000 } });
+const readyHealth = () => ({ lastAggregated: { timestamp: Date.parse('2026-11-05') / 1000 } });
 
 test('real comparison HTTP 500 records a service cooldown and retries through normal admission after expiry', async t => {
-  let currentTime = Date.parse('2026-11-04T00:20:00Z');
+  let currentTime = Date.parse('2026-11-05T00:20:00Z');
   const base = 'https://gateway.liquify.com/api=comparison-health-test/v2';
   const requests = [], waits = [], breakers = new Map(), failures = [], admissions = [];
-  const start = Date.parse('2026-11-03') / 1000;
+  const start = Date.parse('2026-11-04') / 1000;
   t.mock.method(Date, 'now', () => currentTime);
   const client = { query: async (sql, params) => {
     if (sql.includes('select provider_key')) {
@@ -170,7 +171,7 @@ test('successive service cooldowns cannot exceed the cumulative two-minute wait 
 });
 
 test('health retry refuses quota deferrals, gateway cooldowns, Retry-After, long cooldowns and permanent failures', async () => {
-  const now = Date.parse('2026-11-04T00:20:00Z');
+  const now = Date.parse('2026-11-05T00:20:00Z');
   const errors = [
     new ProviderCooldownError('service:midgard.test/v2:health', new Date(now + 121_000).toISOString()),
     new ProviderCooldownError('global:midgard.test', new Date(now + 30_000).toISOString()),
@@ -354,4 +355,99 @@ test('real source failures still fail the job after publishing checkpointed prog
     collector: async () => ({ payload: fixture.payload, sourceErrors: ['NEAR HTTP 429'], deferred: true })
   }), /NEAR HTTP 429/);
   assert.equal(fixture.published.at(-1), fixture.payload);
+});
+
+test('collectComparison hydrates missing THORChain days from shared Financials earnings with zero Midgard calls', async () => {
+  const now = Date.parse('2026-11-05T00:20:00Z');
+  const cache = emptyComparisonCache();
+  const midgardCalls = [];
+  const startA = Date.parse('2026-11-03') / 1000;
+  const startB = Date.parse('2026-11-04') / 1000;
+  const result = await collectComparison({
+    cache,
+    now,
+    startDay: '2026-11-03',
+    maxFlipDays: 0,
+    sharedThorchainEarnings: {
+      '2026-11-03': { liquidityFees: '110', blockRewards: '55', runePriceUSD: '0.61' },
+      '2026-11-04': { liquidityFees: '120', blockRewards: '60', runePriceUSD: '0.62' }
+    },
+    nearNetSupplyReader: async () => [],
+    walletQuery: async () => ({ rows: [{ day: '2026-11-03', frontend_near: 0, other_near: 1 }] }),
+    request: async (route, opts) => {
+      if (opts?.service === 'midgard' || route.startsWith('/')) {
+        midgardCalls.push(route);
+        throw new Error(`Unexpected Midgard call ${route}`);
+      }
+      if (route.includes('/summary/fees/')) return { totalDataChart: [[startA, 10], [startB, 11]] };
+      if (route.includes('/chart/')) return { coins: {} };
+      throw new Error(`Unexpected route ${route}`);
+    }
+  });
+  assert.deepEqual(midgardCalls, []);
+  assert.deepEqual(result.sourceErrors, []);
+  assert.deepEqual(cache.days['2026-11-03'].earnings, { liquidityFees: '110', blockRewards: '55', runePriceUSD: '0.61' });
+  assert.deepEqual(cache.days['2026-11-04'].earnings, { liquidityFees: '120', blockRewards: '60', runePriceUSD: '0.62' });
+});
+
+test('collectComparison skips Midgard completely when all closed THORChain days are already cached', async () => {
+  const now = Date.parse('2026-11-05T00:20:00Z');
+  const cache = emptyComparisonCache();
+  const earnings = { liquidityFees: '100', blockRewards: '50', runePriceUSD: '0.6' };
+  cache.days['2026-11-03'] = { earnings: { ...earnings } };
+  cache.days['2026-11-04'] = { earnings: { ...earnings } };
+  const midgardCalls = [];
+  const startA = Date.parse('2026-11-03') / 1000;
+  const startB = Date.parse('2026-11-04') / 1000;
+  const result = await collectComparison({
+    cache,
+    now,
+    startDay: '2026-11-03',
+    maxFlipDays: 0,
+    nearNetSupplyReader: async () => [],
+    walletQuery: async () => ({ rows: [{ day: '2026-11-03', frontend_near: 0, other_near: 1 }] }),
+    request: async (route, opts) => {
+      if (opts?.service === 'midgard' || route.startsWith('/')) {
+        midgardCalls.push(route);
+        throw new Error(`Unexpected Midgard call ${route}`);
+      }
+      if (route.includes('/summary/fees/')) return { totalDataChart: [[startA, 10], [startB, 11]] };
+      if (route.includes('/chart/')) return { coins: {} };
+      throw new Error(`Unexpected route ${route}`);
+    }
+  });
+  assert.deepEqual(midgardCalls, []);
+  assert.deepEqual(result.sourceErrors, []);
+});
+
+test('runProtocolFeeComparison loads financials-daily-earnings:v1 from source_observations and passes it to collector', async () => {
+  const fixture = jobFixture();
+  const sharedPayload = {
+    schema: 'financials-daily-earnings:v1',
+    watermark: Date.parse('2026-09-02T00:00:00Z') / 1000,
+    days: {
+      '2026-09-01': { liquidityFees: '200000000', blockRewards: '100000000', runePriceUSD: '1' }
+    }
+  };
+  let seenShared = null;
+  const client = {
+    query: async (sql, args = []) => {
+      if (/from source_observations/i.test(sql) && args[0] === 'financials-daily-earnings:v1') {
+        return { rows: [{ payload_json: sharedPayload }] };
+      }
+      if (/insert into api_read_models/i.test(sql)) {
+        return { rows: [{ model_key: args[0], payload_json: args[2] }] };
+      }
+      return { rows: [] };
+    }
+  };
+  await runProtocolFeeComparison({
+    now: fixture.now,
+    lockRunner: async (_key, run) => run(client),
+    collector: async options => {
+      seenShared = options.sharedThorchainEarnings;
+      return { payload: fixture.payload, sourceErrors: [], deferred: false };
+    }
+  });
+  assert.deepEqual(seenShared, sharedPayload.days);
 });

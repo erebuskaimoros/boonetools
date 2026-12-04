@@ -384,3 +384,53 @@ test('mergeRapidSwapRowsByTxId keeps the latest row for each tx id', () => {
     { tx_id: 'b', input_estimated_usd: 2 }
   ]);
 });
+
+test('summarizeRapidSwapCanonicalScan promotes headScan nextPageToken instead of skipping unlinked gaps when catch-up finishes', () => {
+  const syncState = {
+    last_scanned_height: 5000,
+    stats_json: {
+      lagging: true,
+      catchup_next_page_token: 'old-cursor',
+      catchup_stop_below_height: 3200,
+      catchup_origin_height: 6000,
+      lagging_started_at: '2026-04-01T12:00:00.000Z'
+    }
+  };
+  const plan = buildRapidSwapCanonicalScanPlan({
+    syncState,
+    overlapBlocks: 1800,
+    headMaxPages: 200,
+    catchupMaxPages: 80
+  });
+
+  // Head scan only covered [8980..9000] while catchup finished [3100..5999],
+  // leaving an unlinked gap [6001..8979]. Must NOT jump lastScannedHeight to 9000!
+  const summary = summarizeRapidSwapCanonicalScan({
+    syncState,
+    plan,
+    overlapBlocks: 1800,
+    headScan: {
+      highestHeight: 9000,
+      lowestHeight: 8980,
+      reachedStopHeight: false,
+      nextPageToken: 'cursor-below-8980',
+      scannedPages: 1,
+      scannedActions: 50
+    },
+    catchupScan: {
+      highestHeight: 5999,
+      lowestHeight: 3100,
+      reachedStopHeight: true,
+      nextPageToken: '',
+      scannedPages: 1,
+      scannedActions: 50
+    }
+  });
+
+  assert.equal(summary.lastScannedHeight, 6000);
+  assert.equal(summary.lagging, true);
+  assert.equal(summary.stats.catchup_next_page_token, 'cursor-below-8980');
+  assert.equal(summary.stats.catchup_stop_below_height, 4200);
+  assert.equal(summary.stats.catchup_origin_height, 9000);
+  assert.equal(summary.stats.catchup_promoted_head, true);
+});

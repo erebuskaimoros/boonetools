@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadRujiraRunePrices } from '../src/shared/rujira-rune-prices.js';
+import {
+  RUJIRA_RUNE_PRICE_OPEN_TTL_MS,
+  loadRujiraRunePrices
+} from '../src/shared/rujira-rune-prices.js';
 const NOW = '2026-09-02T12:00:00Z';
 const base = 'https://midgard.example.invalid/v2';
 const unix = (value) => Date.parse(value) / 1000;
@@ -183,4 +186,36 @@ test('caller cancellation during a recovery wait stops acquisition immediately',
   }), /caller cancelled/);
   assert.equal(r.calls.length, 1);
   assert.equal(f.stored.size, 0);
+});
+
+test('open daily and weekly RUNE buckets default to a 60m TTL and route /health through fetchMidgardHealth', async () => {
+  assert.equal(RUJIRA_RUNE_PRICE_OPEN_TTL_MS, 60 * 60 * 1000);
+  const f = fixture();
+  const healthCalls = [];
+  const fetchMidgardHealth = async (_db, opts) => {
+    healthCalls.push({ bases: opts.bases, minWatermarkMs: opts.minWatermarkMs });
+    return { database: true, inSync: true, lastAggregated: { height: 100, timestamp: unix(NOW) } };
+  };
+
+  const daily = await loadRujiraRunePrices({}, ['2026-09-01', '2026-09-02'], {
+    ...f.options,
+    fetchMidgardHealth
+  });
+  assert.equal(daily.rows.length, 2);
+  const closedDay = daily.rows.find((row) => row.start === '2026-09-01');
+  const openDay = daily.rows.find((row) => row.start === '2026-09-02');
+  assert.equal(closedDay.expiresAt, null);
+  assert.equal(Date.parse(openDay.expiresAt) - Date.parse(NOW), 60 * 60 * 1000);
+  assert.equal(healthCalls.length, 1);
+  assert.equal(healthCalls[0].minWatermarkMs, Date.parse('2026-09-02T00:00:00Z'));
+
+  const weekly = await loadRujiraRunePrices({}, ['2026-08-31'], {
+    ...f.options,
+    interval: 'week',
+    fetchMidgardHealth
+  });
+  assert.equal(weekly.rows.length, 1);
+  assert.equal(weekly.rows[0].completed, false);
+  assert.equal(Date.parse(weekly.rows[0].expiresAt) - Date.parse(NOW), 60 * 60 * 1000);
+  assert.equal(healthCalls.length, 1, 'open-only weekly refresh should not call /health');
 });

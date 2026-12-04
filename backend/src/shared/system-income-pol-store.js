@@ -14,24 +14,26 @@ export async function saveSystemIncomePolBlocks(client, blocks = []) {
     block_time: iso(row.blockTime ?? row.block_time),
     reward_e8: row.rewardE8 ?? row.reward_e8 ?? null,
     system_income_e8: row.systemIncomeE8 ?? row.system_income_e8 ?? null,
+    income_burn_e8: row.incomeBurnE8 ?? row.income_burn_e8 ?? null,
     deployments: row.deployments || [],
     pool_fees: row.poolFees ?? row.pool_fees ?? [],
     source: String(row.source || 'liquify-ws')
   }));
   const result = await client.query(
     `insert into system_income_pol_blocks as current (
-       height, block_time, reward_e8, system_income_e8, deployments, pool_fees, source
+       height, block_time, reward_e8, system_income_e8, income_burn_e8, deployments, pool_fees, source
      )
      select incoming.height, incoming.block_time, incoming.reward_e8, incoming.system_income_e8,
-            incoming.deployments, incoming.pool_fees, incoming.source
+            incoming.income_burn_e8, incoming.deployments, incoming.pool_fees, incoming.source
      from jsonb_to_recordset($1::jsonb) as incoming (
        height bigint, block_time timestamptz, reward_e8 numeric, system_income_e8 numeric,
-       deployments jsonb, pool_fees jsonb, source text
+       income_burn_e8 numeric, deployments jsonb, pool_fees jsonb, source text
      )
      on conflict (height) do update set
        block_time = excluded.block_time,
        reward_e8 = excluded.reward_e8,
        system_income_e8 = excluded.system_income_e8,
+       income_burn_e8 = coalesce(excluded.income_burn_e8, current.income_burn_e8),
        deployments = excluded.deployments,
        pool_fees = excluded.pool_fees,
        source = case when excluded.source = 'liquify-ws' then excluded.source else current.source end,

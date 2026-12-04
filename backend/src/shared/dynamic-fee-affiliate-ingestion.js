@@ -1,4 +1,5 @@
-import { fetchMidgardActions, fetchMidgard, MIDGARD_BASES } from './midgard.js';
+import { loadAcquisition, saveAcquisition } from './acquisition-cache.js';
+import { fetchMidgardActions, fetchMidgardHealth, MIDGARD_BASES } from './midgard.js';
 import {
   buildAffiliateLegVolumeSeries, buildAffiliateTransactionRows,
   getAffiliateActionLegVolumeUsd, midgardActionTimestampSeconds,
@@ -6,7 +7,13 @@ import {
 } from '../../../shared/dynamic-fees/affiliate-volume.js';
 
 const DAY = 86400;
-const REFRESH_MS = 15 * 60_000;
+export const AFFILIATE_REFRESH_MS = 60 * 60_000;
+export const AFFILIATE_TAIL_OVERLAP_SECONDS = 600;
+export const AFFILIATE_DEFAULT_MAX_PAGES = 4;
+export const AFFILIATE_DAILY_MAX_PAGES = 400;
+const ACTIVE_LEASE_INTERVAL = '2 hours';
+const IDLE_BACKOFF_INTERVAL = '60 minutes';
+const DAILY_BUDGET_NAMESPACE = 'dynamic-fee-affiliate-budget:v1';
 const MAX_TRANSACTION_ROWS = 1000;
 const dateKey = (seconds) => new Date(Number(seconds) * 1000).toISOString().slice(0, 10);
 
@@ -53,6 +60,51 @@ async function loadActions(client, state) {
   return rows.map((row) => row.raw_action);
 }
 
+async function resolveIncrementalFetchFrom(client, state, scanUntil) {
+  const scanFrom = Number(state.scan_from);
+  const scanTo = Number(state.scan_to);
+  let scannedThrough = Number(state.scanned_through || 0);
+  if (!(scannedThrough > scanFrom) && client?.query && scanTo - scanFrom === DAY) {
+    const result = await client.query(
+      `select (point_json->>'scanned_through')::bigint as scanned_through
+       from dynamic_fee_affiliate_days
+       where affiliate = $1 and day = $2::date and completed_at is null
+       limit 1`,
+      [state.affiliate, dateKey(scanFrom)]
+    );
+    scannedThrough = Number(result?.rows?.[0]?.scanned_through || 0);
+  }
+  if (scannedThrough > scanFrom) {
+    return Math.max(
+      scanFrom,
+      Math.min(scanUntil, Math.floor(scannedThrough) - AFFILIATE_TAIL_OVERLAP_SECONDS)
+    );
+  }
+  return scanFrom;
+}
+
+async function defaultLoadDailyBudget(client, day) {
+  if (!client?.query) return 0;
+  const record = await loadAcquisition(client, DAILY_BUDGET_NAMESPACE, day, { allowStale: true });
+  return Math.max(0, Math.trunc(Number(record?.payload?.pages_used) || 0));
+}
+
+async function defaultSaveDailyBudget(client, day, pagesUsed) {
+  if (!client?.query) return;
+  const dayStartMs = Date.parse(`${day}T00:00:00Z`);
+  const expiresAt = Number.isFinite(dayStartMs)
+    ? new Date(dayStartMs + 2 * DAY * 1000).toISOString()
+    : new Date(Date.now() + 2 * DAY * 1000).toISOString();
+  await saveAcquisition(client, {
+    namespace: DAILY_BUDGET_NAMESPACE,
+    identity: day,
+    payload: { day, pages_used: Math.max(0, Math.trunc(Number(pagesUsed) || 0)) },
+    source: 'boonetools:affiliate-queue-budget',
+    observedAt: new Date().toISOString(),
+    expiresAt
+  });
+}
+
 async function finishRange(client, state, points) {
   await client.query('begin');
   try {
@@ -71,12 +123,13 @@ async function finishRange(client, state, points) {
 
 /** A fixed range and opaque page cursor survive errors and per-run request budgets. */
 export async function refreshAffiliateRange(client, state, options = {}) {
-  const maxPages = Math.max(1, Math.min(20, Number(options.maxPages) || 10));
+  const maxPages = Math.max(1, Math.min(20, Number(options.maxPages) || AFFILIATE_DEFAULT_MAX_PAGES));
   const fetchActions = options.fetchActions || fetchMidgardActions;
   // A mutable day must scan a fixed source horizon, including after a restart,
   // so new activity cannot keep extending a bounded catch-up run.
   const scanUntil = Math.min(Number(state.scan_to), Number(state.scan_watermark));
   let token = state.page_token || '';
+  const fetchFrom = token ? Number(state.scan_from) : await resolveIncrementalFetchFrom(client, state, scanUntil);
   const seenTokens = new Set(state.seen_tokens_json || []);
   let pages = 0;
   while (pages < maxPages) {
@@ -84,7 +137,7 @@ export async function refreshAffiliateRange(client, state, options = {}) {
       // Midgard's lower time bound is exclusive. Overlap one second and filter
       // locally so a transaction exactly at UTC midnight is still included.
       timestamp: String(scanUntil),
-      ...(token ? { prevPageToken: token } : { fromTimestamp: String(Number(state.scan_from) - 1) })
+      ...(token ? { prevPageToken: token } : { fromTimestamp: String(fetchFrom - 1) })
     }, { bases: [state.source_base], cooldownClient: client });
     if (!Array.isArray(payload?.actions)) throw new Error('Invalid affiliate actions page');
     pages += 1;
@@ -114,16 +167,24 @@ export async function refreshAffiliateRange(client, state, options = {}) {
     const points = buildAffiliateLegVolumeSeries(all, { fromTimestamp: Number(state.scan_from), toTimestamp: Number(state.scan_to) });
     const nowMs = Number(options.nowMs ?? Date.now());
     for (const point of points) {
+      const start = Number(point.startTime);
       const end = Number(point.endTime);
-      const pending = all.some((action) => {
+      let earliestPending = null;
+      for (const action of all) {
         const time = midgardActionTimestampSeconds(action.date);
+        if (time < start || time >= end) continue;
         const price = Number(action?.metadata?.swap?.inPriceUSD);
         const coins = (action.in || []).flatMap((leg) => leg.coins || []);
         const usable = action.status === 'success' && Number.isFinite(price) && price > 0
           && coins.length > 0 && coins.every((coin) => /^\d+$/.test(String(coin.amount ?? '')));
-        return time >= Number(point.startTime) && time < end && !usable;
-      });
+        if (!usable && (earliestPending === null || time < earliestPending)) {
+          earliestPending = time;
+        }
+      }
+      const pending = earliestPending !== null;
+      const coveredEnd = Math.max(start, Math.min(end, Math.floor(scanUntil)));
       point.pending = pending;
+      point.scanned_through = pending ? Math.max(start, Math.min(coveredEnd, earliestPending)) : coveredEnd;
       point.completed_at = !pending && end <= Number(state.scan_watermark) && end <= nowMs / 1000 - 2 * DAY
         ? new Date(nowMs).toISOString() : null;
     }
@@ -134,54 +195,129 @@ export async function refreshAffiliateRange(client, state, options = {}) {
 }
 
 async function nextRange(client, state, nowMs, options = {}) {
-  const { rows } = await client.query(`select d as day
+  const nowSec = Math.floor(nowMs / 1000);
+  const { rows } = await client.query(`select d as day,
+      (p.point_json->>'scanned_through')::bigint as scanned_through,
+      coalesce((p.point_json->>'pending')::boolean, false) as pending
     from generate_series($2::bigint, $3::bigint - 86400, 86400) d
     left join dynamic_fee_affiliate_days p on p.affiliate = $1 and p.day = (to_timestamp(d) at time zone 'UTC')::date
-    where p.day is null or (p.completed_at is null and p.observed_at < $4::timestamptz)
+    where p.day is null
+      or (
+        p.completed_at is null
+        and p.observed_at < $4::timestamptz
+        and (
+          coalesce((p.point_json->>'scanned_through')::bigint, 0) < d + 86400
+          or coalesce((p.point_json->>'pending')::boolean, false) = true
+          or d + 86400 <= $6::bigint
+        )
+      )
     order by case when d >= $5::bigint then 0 else 1 end, d asc`,
-  [state.affiliate, state.requested_from, state.requested_to, new Date(nowMs - REFRESH_MS).toISOString(), Math.floor(nowMs / 1000 / DAY) * DAY - 2 * DAY]);
+  [
+    state.affiliate,
+    state.requested_from,
+    state.requested_to,
+    new Date(nowMs - AFFILIATE_REFRESH_MS).toISOString(),
+    Math.floor(nowSec / DAY) * DAY - 2 * DAY,
+    nowSec - 2 * DAY
+  ]);
   if (!rows.length) return null;
-  const first = Number(rows[0].day);
-  const pending = new Set(rows.map((row) => Number(row.day)));
+  const firstRow = rows[0];
+  const first = Number(firstRow.day);
+  const firstScannedThrough = Number(firstRow.scanned_through || 0);
+  const isIncrementalDay = firstScannedThrough > first;
   let end = first + DAY;
-  while (end - first < 7 * DAY && pending.has(end)) end += DAY;
+  if (!isIncrementalDay) {
+    const coldDays = new Set(
+      rows
+        .filter((row) => !(Number(row.scanned_through || 0) > Number(row.day)))
+        .map((row) => Number(row.day))
+    );
+    while (end - first < 7 * DAY && coldDays.has(end)) end += DAY;
+  }
   const base = (options.bases || MIDGARD_BASES)[0];
-  const health = await (options.fetchMidgard || fetchMidgard)('/health', { bases: [base], cooldownClient: client });
+  const health = await (options.fetchMidgardHealth || fetchMidgardHealth)(client, {
+    base,
+    bases: [base],
+    cooldownClient: client,
+    now: nowMs,
+    ...(options.fetchMidgard ? { fetchMidgard: options.fetchMidgard } : {})
+  });
   const watermark = Number(health?.lastAggregated?.timestamp);
   if (health?.database !== true || health?.inSync !== true || !(Number(health?.lastAggregated?.height) > 0)
     || !(watermark > 0) || watermark > Date.now() / 1000) throw new Error('Midgard aggregation watermark unavailable');
   await client.query(`update dynamic_fee_affiliate_sync set scan_from = $2, scan_to = $3,
     scan_watermark = $4, source_base = $5, page_token = '', seen_tokens_json = '[]', updated_at = now()
     where affiliate = $1`, [state.affiliate, first, end, watermark, base]);
-  return { ...state, scan_from: first, scan_to: end, scan_watermark: watermark, source_base: base, page_token: '', seen_tokens_json: [] };
+  return {
+    ...state,
+    scan_from: first,
+    scan_to: end,
+    scan_watermark: watermark,
+    source_base: base,
+    page_token: '',
+    seen_tokens_json: [],
+    ...(isIncrementalDay ? { scanned_through: firstScannedThrough } : {})
+  };
 }
 
 export async function refreshAffiliateQueue(client, options = {}) {
-  let budget = Math.max(1, Math.min(20, Number(options.maxPages) || 20));
+  const nowMs = Number(options.nowMs ?? Date.now());
+  const todayKey = dateKey(Math.floor(nowMs / 1000));
+  const dailyMaxPages = Math.max(1, Math.trunc(Number(options.dailyMaxPages) || AFFILIATE_DAILY_MAX_PAGES));
+  const loadDailyBudget = options.loadDailyBudget || defaultLoadDailyBudget;
+  const saveDailyBudget = options.saveDailyBudget || defaultSaveDailyBudget;
+  const dailyUsed = await loadDailyBudget(client, todayKey);
+  const remainingDaily = Math.max(0, dailyMaxPages - dailyUsed);
+  if (remainingDaily <= 0) {
+    return {
+      pages: 0,
+      ranges: 0,
+      errors: [],
+      budget_exhausted: true,
+      daily_pages_used: dailyUsed,
+      daily_pages_limit: dailyMaxPages
+    };
+  }
+
+  let budget = Math.min(
+    remainingDaily,
+    Math.max(1, Math.min(20, Number(options.maxPages) || AFFILIATE_DEFAULT_MAX_PAGES))
+  );
   const stats = { pages: 0, ranges: 0, errors: [] };
-  for (let count = 0; count < 20 && budget > 0; count += 1) {
-    const { rows } = await client.query(`select * from dynamic_fee_affiliate_sync
-      where available_at <= now() and requested_at > now() - interval '7 days'
-      order by available_at, requested_at limit 1`);
-    let state = rows[0]; if (!state) break;
-    try {
-      if (!state.scan_from) state = await nextRange(client, state, Number(options.nowMs ?? Date.now()), options);
-      if (!state) {
-        await client.query(`update dynamic_fee_affiliate_sync set available_at = now() + interval '15 minutes' where affiliate = $1`, [rows[0].affiliate]);
-        continue;
+  try {
+    for (let count = 0; count < 20 && budget > 0; count += 1) {
+      const { rows } = await client.query(`select * from dynamic_fee_affiliate_sync
+        where available_at <= now() and requested_at > now() - interval '${ACTIVE_LEASE_INTERVAL}'
+        order by available_at, requested_at limit 1`);
+      let state = rows[0]; if (!state) break;
+      try {
+        if (!state.scan_from) state = await nextRange(client, state, nowMs, options);
+        if (!state) {
+          await client.query(`update dynamic_fee_affiliate_sync set available_at = now() + interval '${IDLE_BACKOFF_INTERVAL}' where affiliate = $1`, [rows[0].affiliate]);
+          continue;
+        }
+        const result = await refreshAffiliateRange(client, state, { ...options, nowMs, maxPages: budget });
+        budget -= result.pages; stats.pages += result.pages; stats.ranges += Number(result.complete);
+      } catch (error) {
+        stats.errors.push({ affiliate: rows[0].affiliate, error: error?.message || String(error) });
+        await client.query(`update dynamic_fee_affiliate_sync set available_at = now() + interval '5 minutes', last_error = $2 where affiliate = $1`,
+        [rows[0].affiliate, error?.message || String(error)]);
+        // A failed request also consumes the request budget; stop this run so a
+        // shared provider outage cannot fan out across every requested affiliate.
+        break;
       }
-      const result = await refreshAffiliateRange(client, state, { ...options, maxPages: budget });
-      budget -= result.pages; stats.pages += result.pages; stats.ranges += Number(result.complete);
-    } catch (error) {
-      stats.errors.push({ affiliate: rows[0].affiliate, error: error?.message || String(error) });
-      await client.query(`update dynamic_fee_affiliate_sync set available_at = now() + interval '5 minutes', last_error = $2 where affiliate = $1`,
-      [rows[0].affiliate, error?.message || String(error)]);
-      // A failed request also consumes the request budget; stop this run so a
-      // shared provider outage cannot fan out across every requested affiliate.
-      break;
+    }
+  } finally {
+    if (stats.pages > 0) {
+      await saveDailyBudget(client, todayKey, dailyUsed + stats.pages);
     }
   }
-  return stats;
+  return {
+    ...stats,
+    budget_exhausted: dailyUsed + stats.pages >= dailyMaxPages,
+    daily_pages_used: dailyUsed + stats.pages,
+    daily_pages_limit: dailyMaxPages
+  };
 }
 
 export async function readAffiliateVolume(client, params) {
@@ -208,7 +344,7 @@ export async function readAffiliateVolume(client, params) {
     legVolumeUsd: points.reduce((sum, row) => sum + row.legVolumeUsd, 0),
     routeVolumeUsd: points.reduce((sum, row) => sum + row.routeVolumeUsd, 0),
     partial: points.length < expected || points.some((point) => point.pending),
-    stale: rows.some((row) => !row.completed_at && Date.parse(row.observed_at) < Date.now() - REFRESH_MS),
+    stale: rows.some((row) => !row.completed_at && Date.parse(row.observed_at) < Date.now() - AFFILIATE_REFRESH_MS),
     coverage: { days_requested: expected, days_available: points.length, days_completed: rows.filter((row) => row.completed_at).length },
     observed_at: rows.length ? new Date(Math.max(...rows.map((row) => Date.parse(row.observed_at)))).toISOString() : null,
     ...(params.includeTransactions ? { transactions: buildAffiliateTransactionRows(transactionRows.slice(0, MAX_TRANSACTION_ROWS).map((row) => row.raw_action), params), transactions_truncated: transactionRows.length > MAX_TRANSACTION_ROWS } : {}),

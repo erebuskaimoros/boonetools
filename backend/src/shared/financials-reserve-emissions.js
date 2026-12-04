@@ -60,22 +60,30 @@ function checkedHeight(value) {
   return height;
 }
 
+const PLAINTEXT_RESERVE_KEYS = new Set([
+  'spender', 'receiver', 'amount', 'version', 'key', 'value', 'mode',
+  'bond_reward', 'dev_fund_reward', 'income_burn', 'tcy_stake_reward', 'marketing_fund_reward', 'pol_reserve_reward'
+]);
+
 function decoded(value) {
   const text = String(value ?? '');
-  if (/^[A-Za-z0-9+/]+=*$/.test(text) && text.length > 1) {
+  if (text.length >= 4 && text.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
     const candidate = Buffer.from(text, 'base64').toString('utf8');
-    if (candidate && /^[\x20-\x7e]+$/.test(candidate)) return candidate;
+    if (candidate && /^[\x20-\x7e]+$/.test(candidate)
+      && Buffer.from(candidate, 'utf8').toString('base64') === text) return candidate;
   }
   return text;
 }
 
 function attributes(event) {
   if (!Array.isArray(event.attributes)) throw new Error('Missing Reserve event attributes');
+  const plaintext = event.attributes.some(item => PLAINTEXT_RESERVE_KEYS.has(String(item?.key ?? '')));
   const result = new Map();
   for (const item of event.attributes) {
-    const key = decoded(item.key);
+    const key = plaintext ? String(item.key ?? '') : decoded(item.key);
     if (result.has(key)) throw new Error(`Duplicate Reserve event attribute ${key}`);
-    result.set(key, decoded(item.value));
+    result.set(key, plaintext ? String(item.value ?? '') : decoded(item.value));
   }
   return result;
 }
@@ -262,6 +270,47 @@ export function replayFinancialReserveEmissions(observations, anchor) {
     height--;
   }
   return { blocks, previousHeight: height, previousReserveBalanceE8: balance.toString(), method: METHOD };
+}
+
+/**
+ * Forward replay from a persisted post-block Reserve balance anchor across
+ * strictly contiguous ascending heights with zero config transitions.
+ * Periodic hourly RPC checksums independently verify the carried balance and
+ * parameters against height-pinned ABCI state.
+ */
+export function replayFinancialReserveEmissionsForward(observationsAscending, previousAnchor) {
+  let expectedHeight = checkedHeight(previousAnchor?.height) + 1;
+  let balance = integer(previousAnchor?.reserveBalanceE8, 'Reserve balance anchor');
+  calculateFinancialReserveEmissionE8(balance.toString(), previousAnchor);
+  if (!Array.isArray(observationsAscending)) throw new Error('Invalid Reserve observations');
+  const blocks = [];
+  for (const observation of observationsAscending) {
+    if (observation?.schemaVersion !== 1 || checkedHeight(observation.height) !== expectedHeight) {
+      throw new Error('Reserve observations must be contiguous ascending heights');
+    }
+    if (!Array.isArray(observation.configChanges) || observation.configChanges.length > 0) {
+      throw new Error('Reserve configuration changed; a verified configuration boundary is required');
+    }
+    if (observation.rewardEventCount !== 1) throw new Error('Exactly one verified rewards event is required');
+    const delta = integer(observation.reserveDeltaE8, 'Reserve block delta', { signed: true });
+    const after = integer(observation.afterRewardsDeltaE8, 'Reserve post-rewards delta', { signed: true });
+    const rewards = integer(observation.rewardTransfersE8, 'Reserve rewards transfers');
+    const postBalance = balance + delta;
+    const atRewards = postBalance - after;
+    const beforeRewards = atRewards + rewards;
+    if (postBalance < 0n || atRewards < 0n || beforeRewards < 0n) {
+      throw new Error('Reconstructed Reserve balance is negative');
+    }
+    blocks.push({
+      height: expectedHeight,
+      reserveEmissionsE8: calculateFinancialReserveEmissionE8(beforeRewards.toString(), previousAnchor),
+      reserveBeforeRewardsE8: beforeRewards.toString(),
+      postBlockReserveBalanceE8: postBalance.toString()
+    });
+    balance = postBalance;
+    expectedHeight++;
+  }
+  return { blocks, finalHeight: expectedHeight - 1, finalReserveBalanceE8: balance.toString(), method: METHOD };
 }
 
 function responseBytes(payload, height) {

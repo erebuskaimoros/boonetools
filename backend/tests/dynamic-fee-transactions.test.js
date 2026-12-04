@@ -1,11 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
+process.env.DATABASE_URL ||= 'postgresql://test:test@127.0.0.1:1/test';
+
+const {
+  MAX_BLOCKS_PER_REQUEST,
+  MAX_PAGES,
   buildDynamicFeeEpochTransactions,
   fetchDynamicFeeActions,
-  getDynamicFeeEventHeights
-} from '../src/shared/dynamic-fee-transactions.js';
+  getDynamicFeeEventHeights,
+  getDynamicFeeEpochTransactions
+} = await import('../src/shared/dynamic-fee-transactions.js');
+const { TtlSingleFlightCache } = await import('../src/lib/ttl-cache.js');
+const {
+  LIVE_CACHE_TTL_MS,
+  LIVE_HEIGHT_SNAP_BLOCKS,
+  handleDynamicFeeTransactions
+} = await import('../src/handlers/dynamic-fee-transactions.js');
 
 function swapAction({
   txId = 'TX-1',
@@ -133,4 +144,98 @@ test('fetchDynamicFeeActions follows opaque Midgard page tokens', async () => {
   assert.deepEqual(actions.map((action) => action.in[0].txID), ['TX-1', 'TX-2']);
   assert.equal(calls[1].prevPageToken, 'opaque-token');
   assert.equal(calls[1].fromHeight, undefined);
+});
+
+test('dynamic fee transaction scans cap pages and blocks gracefully with truncated=true', async () => {
+  assert.equal(MAX_PAGES, 15);
+  assert.equal(MAX_BLOCKS_PER_REQUEST, 150);
+
+  let pageCalls = 0;
+  let blockCalls = 0;
+  const result = await getDynamicFeeEpochTransactions({
+    affiliate: 'ss',
+    asset: 'BTC.BTC',
+    pair: 'THOR.RUNE|BTC.BTC',
+    range: { startHeight: 14401, endHeight: 28800, live: false },
+    epochBlocks: 14400,
+    maxPages: 2,
+    maxBlocks: 3,
+    fetchActions: async () => {
+      pageCalls += 1;
+      return {
+        actions: [swapAction({ txId: `TX-${pageCalls}`, height: 14401, lastHeight: 14410 })],
+        meta: { prevPageToken: `page-${pageCalls}` }
+      };
+    },
+    fetchBlockResults: async () => {
+      blockCalls += 1;
+      return { result: { finalize_block_events: [] } };
+    }
+  });
+
+  assert.equal(pageCalls, 2);
+  assert.equal(blockCalls, 3);
+  assert.equal(result.truncated, true);
+  assert.equal(result.scanned_block_count, 3);
+});
+
+test('handleDynamicFeeTransactions enforces allowlist, epoch alignment, and 50-block live snapping', async () => {
+  assert.equal(LIVE_CACHE_TTL_MS, 180_000);
+  assert.equal(LIVE_HEIGHT_SNAP_BLOCKS, 50);
+
+  const allowlist = {
+    affiliates: new Set(['ss']),
+    pairsByAffiliate: new Map([['ss', new Set(['THOR.RUNE|BTC.BTC'])]]),
+    epochBlocks: 14400,
+    blockHeight: 28873
+  };
+  const calls = [];
+  const stored = new Map();
+  const cache = new TtlSingleFlightCache({ ttlMs: LIVE_CACHE_TTL_MS });
+  const baseOpts = {
+    loadAllowlist: async () => allowlist,
+    requestCache: cache,
+    getCachedResponse: async (key) => stored.get(key) || null,
+    setCachedResponse: async (key, payload, ttlMs) => stored.set(key, { payload, ttlMs }),
+    getTransactions: async (params) => {
+      calls.push(params);
+      return { transactions: [], scanned_block_count: 0, matched_swap_event_count: 0, truncated: true };
+    }
+  };
+
+  // Unknown affiliate or pair -> 404 with 0 upstream work.
+  const badPair = await handleDynamicFeeTransactions(
+    {},
+    new URL('http://127.0.0.1/dynamic-fee-transactions?affiliate=ss&asset=ETH.ETH&pair=THOR.RUNE|ETH.ETH&start_height=14401&end_height=28800&epoch_blocks=14400&live=false'),
+    baseOpts
+  );
+  assert.equal(badPair.status, 404);
+  assert.equal(calls.length, 0);
+
+  // Misaligned start_height -> 400.
+  const misaligned = await handleDynamicFeeTransactions(
+    {},
+    new URL('http://127.0.0.1/dynamic-fee-transactions?affiliate=ss&asset=BTC.BTC&pair=THOR.RUNE|BTC.BTC&start_height=14402&end_height=28800&epoch_blocks=14400&live=false'),
+    baseOpts
+  );
+  assert.equal(misaligned.status, 400);
+  assert.equal(calls.length, 0);
+
+  // Live requests with distinct client end_heights snap to 28850 and share one cache entry.
+  const live1 = await handleDynamicFeeTransactions(
+    {},
+    new URL('http://127.0.0.1/dynamic-fee-transactions?affiliate=ss&asset=BTC.BTC&pair=THOR.RUNE|BTC.BTC&start_height=28801&end_height=28871&epoch_blocks=14400&live=true'),
+    baseOpts
+  );
+  const live2 = await handleDynamicFeeTransactions(
+    {},
+    new URL('http://127.0.0.1/dynamic-fee-transactions?affiliate=ss&asset=BTC.BTC&pair=THOR.RUNE|BTC.BTC&start_height=28801&end_height=28873&epoch_blocks=14400&live=true'),
+    baseOpts
+  );
+  assert.equal(live1.status, 200);
+  assert.equal(live2.status, 200);
+  assert.equal(live1.body.end_height, 28850);
+  assert.equal(live1.body.truncated, true);
+  assert.equal(calls.length, 1);
+  assert.equal(live2.headers['X-Boone-Cache'], 'memory');
 });

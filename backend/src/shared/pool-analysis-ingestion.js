@@ -2,7 +2,7 @@ import { setTimeout as waitForTimeout } from 'node:timers/promises';
 import { fetchPoolAnalysisSnapshot, combinePoolAnalysisSnapshots } from './pool-analysis-rolling.js';
 import { config } from '../lib/config.js';
 import { sleep } from '../lib/utils.js';
-import { fetchMidgard, isMidgardRateLimitError, MIDGARD_BASES } from './midgard.js';
+import { fetchMidgard, fetchMidgardHealth, isMidgardRateLimitError, MIDGARD_BASES } from './midgard.js';
 import { ProviderCooldownError } from './provider-cooldown.js';
 import { coreSnapshotValue, getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 import {
@@ -13,6 +13,13 @@ import {
   parsePoolAnalysisDepthInterval,
   parsePoolAnalysisSwapInterval
 } from './pool-analysis.js';
+import {
+  POOL_ANALYSIS_WS_SOURCE,
+  auditPoolAnalysisDayParity,
+  loadLocalPoolAnalysisWindowFromBlocks,
+  prunePoolAnalysisSwapBlocks,
+  resolveLivePoolAnalysisRollupFromBlocks
+} from './pool-analysis-block-swaps.js';
 import {
   loadPoolAnalysisPendingDays,
   loadPoolAnalysisCompletedDays,
@@ -224,16 +231,30 @@ function healthRetryDelay(error, now) {
     ? Math.max(0, config.providerFailureCooldownMs) : null;
 }
 
-async function historyWatermark(client, options, bases) {
+async function historyWatermark(client, options, bases, { useSharedHealthCache = false, minWatermarkMs = 0 } = {}) {
   const signal = options.signal || options.request?.signal;
   let health, waited = 0;
   for (let attempt = 1; attempt <= HEALTH_MAX_ATTEMPTS; attempt++) {
     signal?.throwIfAborted();
     try {
-      health = await (options.fetchMidgard || fetchMidgard)('/health', {
-        cooldownClient: client, bases, ...(signal ? { signal } : {}),
-        validateResponse: (_path, payload) => !payload || typeof payload !== 'object'
-      });
+      const validateResponse = (_path, payload) => !payload || typeof payload !== 'object';
+      if (useSharedHealthCache) {
+        health = await (options.fetchMidgardHealth || fetchMidgardHealth)(client, {
+          bases,
+          cooldownClient: client,
+          ...(signal ? { signal } : {}),
+          ...(options.fetchMidgard ? { fetchMidgard: options.fetchMidgard } : {}),
+          now: options.healthNow ?? options.now,
+          ...(minWatermarkMs > 0 ? { minWatermarkMs } : {}),
+          force: attempt > 1,
+          validateResponse
+        });
+      } else {
+        health = await (options.fetchMidgard || fetchMidgard)('/health', {
+          cooldownClient: client, bases, ...(signal ? { signal } : {}),
+          validateResponse
+        });
+      }
       signal?.throwIfAborted();
       break;
     } catch (error) {
@@ -287,6 +308,7 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
     const count = await upsert(client, rows, { force: Boolean(options.full) });
     if (lane === 'swaps') upserted += count;
   }
+  const sealedYesterdaySwaps = [];
   async function request(task, watermark = 0, bases) {
     const state = byAsset.get(task.asset)[task.lane];
     state.pages += 1;
@@ -303,54 +325,118 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
       });
       await persist(task.lane, rows);
       state.rows.push(...rows);
+      if (task.lane === 'swaps') {
+        for (const row of rows) {
+          if (row.day === yesterday && row.completed_at) sealedYesterdaySwaps.push(row);
+        }
+      }
       if (task.endDate < today && rows.filter((row) => row.completed_at).length < task.days) {
         state.errors.push(`Incomplete history ${task.startDate}..${task.endDate}`);
       }
     } catch (error) { state.errors.push(error?.message || String(error)); }
   }
 
+  const wsRollupsEnabled = Boolean(
+    options.wsRollups ?? config.poolAnalysisWsRollupsEnabled ?? false
+  );
   let watermark = 0;
   let watermarkError = '';
+  let liveSource = 'liquify-midgard-swaps';
+  let liveFallbackReason = '';
+  let wsRollupStats = null;
+  let wsSucceeded = false;
   const bases = [options.historyBase || MIDGARD_BASES[0]];
   const rollingEdges = new Map();
   if (options.rolling) {
-    try {
-      watermark = await historyWatermark(client, options, bases);
-      // A retry may cross midnight. Keep live prefixes, pending-day selection,
-      // and freshness metadata on the same UTC day after recovery.
-      if (dateKey(new Date(watermark)) > today) {
-        now = new Date(watermark);
-        today = dateKey(now);
-        yesterday = shiftDay(today, -1);
-        startDate = dateKey(options.startDate || (options.full
-          ? config.poolAnalysisStartDate || POOL_ANALYSIS_START_DATE : shiftDay(today, -(recentDays - 1))));
-      }
-    } catch (error) {
-      signal?.throwIfAborted();
-      watermarkError = error?.message || String(error);
-    }
-    await mapWithConcurrency(assets, concurrency, async (asset) => {
-      const state = byAsset.get(asset).swaps;
+    if (wsRollupsEnabled) {
+      let wsResult;
       try {
-        if (!watermark) throw new Error(watermarkError);
-        const cutoff = Math.floor(watermark / 900000) * 900;
-        const cached = await (options.loadRollingEdges || loadPoolAnalysisRollingEdges)(client, asset, cutoff);
-        const onHead = async (head) => {
-          await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, head);
-          const row = { ...head, partial: true, completed_at: null };
-          await persist('swaps', [row]);
-          state.rows.push(row);
-        };
-        const result = cached || await fetchPoolAnalysisSnapshot(asset, cutoff, {
-          ...options, client, bases, onHead, onRequest: () => { state.pages++; }
+        wsResult = await (options.resolveWsRollup || resolveLivePoolAnalysisRollupFromBlocks)(client, {
+          assets,
+          now,
+          signal,
+          coreSnapshot: core,
+          repairMaxBlocks: options.repairMaxBlocks,
+          repairBudgetMs: options.repairBudgetMs,
+          priceMaxAgeMs: options.priceMaxAgeMs,
+          fetchBlockResultsBatch: options.fetchBlockResultsBatch,
+          fetchBlockHeadersRange: options.fetchBlockHeadersRange
         });
-        if (cached) await onHead(cached.head);
-        rollingEdges.set(asset, result);
       } catch (error) {
-        state.errors.push(error?.message || String(error));
-        await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
+        signal?.throwIfAborted();
+        wsResult = { ok: false, fallbackReason: `error:${error?.message || String(error)}` };
       }
-    });
+      wsRollupStats = wsResult?.stats || null;
+      if (wsResult?.ok && wsResult.heads instanceof Map) {
+        wsSucceeded = true;
+        liveSource = wsResult.source || POOL_ANALYSIS_WS_SOURCE;
+        const wsCutoff = wsResult.cutoff;
+        if (dateKey(new Date(wsCutoff * 1000)) > today) {
+          now = new Date(wsCutoff * 1000);
+          today = dateKey(now);
+          yesterday = shiftDay(today, -1);
+          startDate = dateKey(options.startDate || (options.full
+            ? config.poolAnalysisStartDate || POOL_ANALYSIS_START_DATE : shiftDay(today, -(recentDays - 1))));
+        }
+        await mapWithConcurrency(assets, concurrency, async (asset) => {
+          const state = byAsset.get(asset).swaps;
+          try {
+            const head = wsResult.heads.get(asset);
+            if (!head) throw new Error(`Missing WS rollup head for ${asset}`);
+            await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, head);
+            const row = { ...head, partial: true, completed_at: null };
+            await persist('swaps', [row]);
+            state.rows.push(row);
+            rollingEdges.set(asset, { asset, cutoff: wsCutoff, head });
+          } catch (error) {
+            state.errors.push(error?.message || String(error));
+            await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
+          }
+        });
+      } else {
+        liveFallbackReason = wsResult?.fallbackReason || 'ws-unavailable';
+      }
+    }
+
+    if (!wsSucceeded) {
+      try {
+        watermark = await historyWatermark(client, options, bases);
+        // A retry may cross midnight. Keep live prefixes, pending-day selection,
+        // and freshness metadata on the same UTC day after recovery.
+        if (dateKey(new Date(watermark)) > today) {
+          now = new Date(watermark);
+          today = dateKey(now);
+          yesterday = shiftDay(today, -1);
+          startDate = dateKey(options.startDate || (options.full
+            ? config.poolAnalysisStartDate || POOL_ANALYSIS_START_DATE : shiftDay(today, -(recentDays - 1))));
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        watermarkError = error?.message || String(error);
+      }
+      await mapWithConcurrency(assets, concurrency, async (asset) => {
+        const state = byAsset.get(asset).swaps;
+        try {
+          if (!watermark) throw new Error(watermarkError);
+          const cutoff = Math.floor(watermark / 900000) * 900;
+          const cached = await (options.loadRollingEdges || loadPoolAnalysisRollingEdges)(client, asset, cutoff);
+          const onHead = async (head) => {
+            await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, head);
+            const row = { ...head, partial: true, completed_at: null };
+            await persist('swaps', [row]);
+            state.rows.push(row);
+          };
+          const result = cached || await fetchPoolAnalysisSnapshot(asset, cutoff, {
+            ...options, client, bases, onHead, onRequest: () => { state.pages++; }
+          });
+          if (cached) await onHead(cached.head);
+          rollingEdges.set(asset, result);
+        } catch (error) {
+          state.errors.push(error?.message || String(error));
+          await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
+        }
+      });
+    }
   }
 
   // Live work always precedes recovery, so a historical backlog cannot consume
@@ -378,8 +464,16 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
   const limit = options.full ? ranges.length : Math.max(0, Math.trunc(Number(
     options.historyRequestLimit ?? config.poolAnalysisHistoryRequestLimit
   )) || 0);
-  if (!options.rolling && ranges.length && limit > 0) {
-    try { watermark = await historyWatermark(client, options, bases); }
+  if (!watermark && !watermarkError && ranges.length && limit > 0) {
+    const minWatermarkMs = Math.max(
+      ...ranges.map((range) => unixStart(shiftDay(range.endDate, 1)) * 1000)
+    );
+    try {
+      watermark = await historyWatermark(client, options, bases, {
+        useSharedHealthCache: true,
+        minWatermarkMs
+      });
+    }
     catch (error) {
       signal?.throwIfAborted();
       watermarkError = error?.message || String(error);
@@ -400,41 +494,150 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
   };
   const selected = [...rotate(newlyClosed, limit), ...rotate(backlog, available)].slice(0, limit);
   await mapWithConcurrency(selected, concurrency, (task) => request(task, watermark, bases));
+  // Layer 1: batch-load exact Postgres tail slices [from, midnight(from)+86400)
+  // once per non-midnight period boundary so WS-backed rolling windows avoid
+  // cross-oracle subtraction within block retention.
+  const loadLocalWindow = options.loadLocalWindow || loadLocalPoolAnalysisWindowFromBlocks;
+  const tailSlicesByAsset = new Map();
+  let tailSlicesLoadedCount = 0;
+  let local24hBoundariesRecovered = 0;
+  if (wsRollupsEnabled && rollingEdges.size > 0) {
+    const rollingAssets = [...rollingEdges.keys()];
+    const uniqueCutoffs = [...new Set([...rollingEdges.values()].map((edges) => edges.cutoff))];
+    const tailWindows = new Map();
+    for (const cutoff of uniqueCutoffs) {
+      for (const period of POOL_ANALYSIS_TABLE_PERIODS) {
+        const from = cutoff - period.days * 86400;
+        const fromMidnight = Math.floor(from / 86400) * 86400;
+        if (from === fromMidnight) continue;
+        const to = fromMidnight + 86400;
+        tailWindows.set(`${from}:${to}`, { from, to });
+      }
+    }
+    for (const { from, to } of tailWindows.values()) {
+      try {
+        const localTail = await loadLocalWindow(client, {
+          from,
+          to,
+          assets: rollingAssets,
+          priceMaxAgeMs: options.priceMaxAgeMs
+        });
+        if (localTail?.ok && localTail.byAsset instanceof Map) {
+          tailSlicesLoadedCount += 1;
+          for (const [asset, slice] of localTail.byAsset) {
+            if (!tailSlicesByAsset.has(asset)) tailSlicesByAsset.set(asset, []);
+            tailSlicesByAsset.get(asset).push(slice);
+          }
+        }
+      } catch {
+        // Degrade cleanly to Layer 2 boundary subtraction if tail lookup fails.
+      }
+    }
+  }
+
+  const local24hBoundaryPromises = new Map();
+  function loadLocal24hBoundary(boundary) {
+    if (!local24hBoundaryPromises.has(boundary)) {
+      const from = Math.floor(boundary / 86400) * 86400;
+      local24hBoundaryPromises.set(boundary, Promise.resolve().then(() => loadLocalWindow(client, {
+        from,
+        to: boundary,
+        assets: [...rollingEdges.keys()],
+        priceMaxAgeMs: options.priceMaxAgeMs
+      })).catch(() => ({ ok: false })));
+    }
+    return local24hBoundaryPromises.get(boundary);
+  }
+
   // Recover only the exact prefix needed for 24H, even after consecutive missed
   // polls or a cold ledger. Completed daily totals prove the remaining interval;
-  // adjacent polls are neither needed nor interpolated. A successful repair is
-  // durable, and longer periods remain read-only. Stop new
-  // repair calls after a provider rate limit; other live aggregates still publish.
+  // adjacent polls are neither needed nor interpolated. Prefer local Postgres
+  // block reconstruction before Midgard; stop new Midgard repair calls after a
+  // provider rate limit while other live aggregates still publish.
   let repairRateLimited = false;
   await mapWithConcurrency([...rollingEdges], concurrency, async ([asset, edges]) => {
     try {
       const daily = await (options.loadCompletedDays || loadPoolAnalysisCompletedDays)(client, asset, edges.cutoff);
       const prefixes = await (options.loadBoundarySnapshots || loadPoolAnalysisBoundarySnapshots)(client, asset, edges.cutoff, POOL_ANALYSIS_TABLE_PERIODS);
       const recovery = missing24hBoundary(edges.cutoff, daily, prefixes);
-      if (recovery !== null && !repairRateLimited) {
+      if (recovery !== null) {
         const { boundary, completedDay } = recovery;
-        try {
-          const repaired = await fetchPoolAnalysisSnapshot(asset, boundary, {
-            ...options, client, bases,
-            onRequest: () => { byAsset.get(asset).swaps.pages++; }
-          });
-          if (snapshotAmountKeys.some((key) => BigInt(repaired.head[key]) > BigInt(completedDay[key]))) {
-            throw new Error('Recovered prefix exceeds completed-day totals');
+        let recoveredLocally = false;
+        if (wsRollupsEnabled) {
+          const localBoundary = await loadLocal24hBoundary(boundary);
+          const localHead = localBoundary?.ok ? localBoundary.byAsset?.get(asset) : null;
+          const sameOracle = localHead && (localHead.source || 'liquify-midgard-swaps') === (completedDay.source || 'liquify-midgard-swaps');
+          const keysToCheck = sameOracle ? snapshotAmountKeys : ['volume_rune_e8', 'fees_rune_e8'];
+          if (localHead
+            && snapshotAmountKeys.every((key) => nonNegativeBaseString(localHead[key]) !== null)
+            && keysToCheck.every((key) => BigInt(localHead[key]) <= BigInt(completedDay[key]))) {
+            await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, localHead);
+            prefixes.push({ ...localHead, bucket_end: localHead.interval_end });
+            local24hBoundariesRecovered += 1;
+            recoveredLocally = true;
           }
-          await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, repaired.head);
-          prefixes.push({ ...repaired.head, bucket_end: repaired.head.interval_end });
-        } catch (error) {
-          if (isMidgardRateLimitError(error)) repairRateLimited = true;
-          byAsset.get(asset).swaps.errors.push(`24H boundary ${new Date(boundary * 1000).toISOString()}: ${error?.message || String(error)}`);
+        }
+        if (!recoveredLocally && !repairRateLimited) {
+          try {
+            const repaired = await fetchPoolAnalysisSnapshot(asset, boundary, {
+              ...options, client, bases,
+              onRequest: () => { byAsset.get(asset).swaps.pages++; }
+            });
+            if (snapshotAmountKeys.some((key) => BigInt(repaired.head[key]) > BigInt(completedDay[key]))) {
+              throw new Error('Recovered prefix exceeds completed-day totals');
+            }
+            await (options.saveIntradaySnapshot || savePoolAnalysisIntradaySnapshot)(client, repaired.head);
+            prefixes.push({ ...repaired.head, bucket_end: repaired.head.interval_end });
+          } catch (error) {
+            if (isMidgardRateLimitError(error)) repairRateLimited = true;
+            byAsset.get(asset).swaps.errors.push(`24H boundary ${new Date(boundary * 1000).toISOString()}: ${error?.message || String(error)}`);
+          }
         }
       }
-      const periods = combinePoolAnalysisSnapshots(edges, daily, prefixes);
-      await (options.saveRollingSnapshot || savePoolAnalysisRollingSnapshot)(client, asset, periods, new Date(edges.cutoff * 1000).toISOString());
+      const periods = combinePoolAnalysisSnapshots(edges, daily, prefixes, {
+        tailSlices: tailSlicesByAsset.get(asset) || []
+      });
+      const snapshotSource = edges.head?.source === POOL_ANALYSIS_WS_SOURCE
+        ? `${POOL_ANALYSIS_WS_SOURCE}+completed-days`
+        : 'liquify-midgard:exact-swaps+completed-days';
+      await (options.saveRollingSnapshot || savePoolAnalysisRollingSnapshot)(
+        client,
+        asset,
+        periods,
+        new Date(edges.cutoff * 1000).toISOString(),
+        { source: snapshotSource }
+      );
     } catch (error) {
       byAsset.get(asset).swaps.errors.push(error?.message || String(error));
       await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
     }
   });
+
+  let wsParityAudit = null;
+  if (wsRollupsEnabled && sealedYesterdaySwaps.length > 0) {
+    try {
+      wsParityAudit = await (options.auditDayParity || auditPoolAnalysisDayParity)(
+        client,
+        yesterday,
+        sealedYesterdaySwaps
+      );
+    } catch {
+      wsParityAudit = { day: yesterday, covered: false, reason: 'audit-error', compared_pools: 0 };
+    }
+  }
+  let prunedSwapBlocks = 0;
+  if (wsRollupsEnabled && options.pruneSwapBlocks !== false) {
+    try {
+      const prune = await (options.pruneSwapBlocks || prunePoolAnalysisSwapBlocks)(client, {
+        now,
+        retentionDays: options.swapBlockRetentionDays
+      });
+      prunedSwapBlocks = prune?.prunedBlocks || 0;
+    } catch {
+      prunedSwapBlocks = 0;
+    }
+  }
+
   const allStates = [...byAsset.values()];
   for (const [asset, state] of byAsset) {
     const days = state.swaps.rows.map((row) => row.day).sort();
@@ -450,7 +653,9 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
         completed_depth_days: state.depth.rows.filter((row) => row.completed_at).length,
         pending_swap_days: pendingForAsset.filter((row) => row.lane === 'swaps').length - completedDays.length,
         pending_depth_days: pendingForAsset.filter((row) => row.lane === 'depth').length - state.depth.rows.filter((row) => row.completed_at).length,
-        watermark: watermark ? new Date(watermark).toISOString() : null, watermark_error: watermarkError }
+        watermark: watermark ? new Date(watermark).toISOString() : null, watermark_error: watermarkError,
+        live_source: options.rolling ? liveSource : 'liquify-midgard-swaps',
+        live_fallback_reason: liveFallbackReason }
     });
   }
   return {
@@ -464,6 +669,15 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
     failed_depth_pools: allStates.filter((state) => state.depth.errors.length).length,
     historical_requests: selected.length, pending_ranges: ranges.length,
     deferred_ranges: ranges.length - selected.length, watermark_error: watermarkError,
-    live_depth_rows: currentDepth.length
+    live_depth_rows: currentDepth.length,
+    ws_rollups_enabled: wsRollupsEnabled,
+    live_source: options.rolling ? liveSource : 'liquify-midgard-swaps',
+    live_fallback_reason: liveFallbackReason,
+    ws_repaired_blocks: wsRollupStats?.repairedBlocks || 0,
+    ws_missing_blocks: wsRollupStats?.missingBlocks || 0,
+    ws_tail_slices_loaded: tailSlicesLoadedCount,
+    local_24h_boundaries_recovered: local24hBoundariesRecovered,
+    pruned_swap_blocks: prunedSwapBlocks,
+    ws_parity_audit: wsParityAudit
   };
 }

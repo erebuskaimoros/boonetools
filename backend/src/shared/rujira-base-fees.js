@@ -3,7 +3,7 @@ import { query } from '../db/pool.js';
 import { upsertRows } from '../db/sql.js';
 import { config } from '../lib/config.js';
 import { chunkArray, safeNumber, sleep, toIsoString } from '../lib/utils.js';
-import { fetchMidgard } from './midgard.js';
+import { fetchMidgard, fetchMidgardHealth } from './midgard.js';
 import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
 import { loadRujiraRunePrices } from './rujira-rune-prices.js';
 import { fetchThorchainRpc } from './rpc.js';
@@ -14,6 +14,7 @@ import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-poo
 import { RUJIRA_VS_CONTRACTS } from '../../../shared/rujira-contracts.js';
 
 const ACTION_SYNC_KEY = RUJIRA_VS_CONTRACTS[0].syncKey;
+export const RUJIRA_BASE_FEE_WS_SYNC_KEY = 'rujira-base-fee-ws:v1';
 const SWAP_CONTRACTS = new Set(RUJIRA_VS_CONTRACTS.filter(row => row.kind === 'swap').map(row => row.address));
 const ARB_CONTRACTS = new Set(RUJIRA_VS_CONTRACTS.filter(row => row.kind === 'arb').map(row => row.address));
 const ALL_VS_CONTRACTS = new Set(RUJIRA_VS_CONTRACTS.map(row => row.address));
@@ -21,6 +22,8 @@ const PARSER_VERSION = 3;
 const ACTION_PAGE_LIMIT = 50;
 const RPC_REQUEST_TIMEOUT_MS = 10000;
 const HISTORICAL_ACTION_RETRY_MS = 60 * 60 * 1000;
+const MIDGARD_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const WS_COVERAGE_FRESH_MS = 45_000;
 // Midgard scans every block from the forward floor to its tip, so a contract
 // idle for weeks answers slowly (about 20 s for 600,000 blocks) until its
 // watermark is moved up; see FORWARD_WATERMARK_LAG_BLOCKS.
@@ -715,8 +718,11 @@ async function fetchRujiraSwapActionForwardPage({ fromHeight = 0, prevPageToken 
   });
 }
 
-async function fetchRujiraMidgardHeight() {
-  const health = await fetchMidgard('/health', { bases: config.rujiraBaseFeesMidgardUrls });
+async function fetchRujiraMidgardHeight(client = null, options = {}) {
+  const health = await (options.fetchMidgardHealth || fetchMidgardHealth)(client, {
+    bases: config.rujiraBaseFeesMidgardUrls,
+    ...(options.now ? { now: options.now } : {})
+  });
   return health?.inSync === false ? 0 : Number(health?.lastAggregated?.height) || 0;
 }
 
@@ -801,7 +807,7 @@ export async function fetchRujiraBaseFeeRpcBlockResultsBatch(heights, options = 
 
 async function loadActionSyncState(client, syncKey = ACTION_SYNC_KEY) {
   const { rows } = await client.query(
-    `select sync_key, next_page_token, complete, rate_limited_until, updated_at, stats_json
+    `select sync_key, next_page_token, complete, rate_limited_until, updated_at, stats_json, ws_verified_height
      from rujira_base_fee_sync_state
      where sync_key = $1
      limit 1`,
@@ -810,20 +816,175 @@ async function loadActionSyncState(client, syncKey = ACTION_SYNC_KEY) {
   return rows[0] || null;
 }
 
+async function loadRujiraBaseFeeWsState(client) {
+  if (!client || typeof client.query !== 'function') return null;
+  try {
+    const { rows } = await client.query(
+      `select ws_verified_height, stats_json, updated_at
+       from rujira_base_fee_sync_state
+       where sync_key = $1
+       limit 1`,
+      [RUJIRA_BASE_FEE_WS_SYNC_KEY]
+    );
+    return rows[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 async function saveActionSyncState(client, payload, syncKey = ACTION_SYNC_KEY) {
-  await upsertRows(client, 'rujira_base_fee_sync_state', [
-    {
-      sync_key: syncKey,
-      next_page_token: payload.next_page_token || '',
-      complete: Boolean(payload.complete),
-      rate_limited_until: payload.rate_limited_until || null,
-      updated_at: new Date().toISOString(),
-      stats_json: payload.stats_json || {}
-    }
-  ], {
+  const row = {
+    sync_key: syncKey,
+    next_page_token: payload.next_page_token || '',
+    complete: Boolean(payload.complete),
+    rate_limited_until: payload.rate_limited_until || null,
+    updated_at: new Date().toISOString(),
+    stats_json: payload.stats_json || {}
+  };
+  if (payload.ws_verified_height !== undefined) {
+    row.ws_verified_height = Math.max(0, Math.trunc(Number(payload.ws_verified_height) || 0));
+  }
+  await upsertRows(client, 'rujira_base_fee_sync_state', [row], {
     conflictColumns: ['sync_key'],
     jsonColumns: ['stats_json']
   });
+}
+
+function blockHasCompleteTxEvents(rawBlock) {
+  if (!rawBlock || typeof rawBlock !== 'object') return true;
+  const finalize = rawBlock.result_finalize_block || rawBlock.result_end_block;
+  if (!finalize || typeof finalize !== 'object') return true;
+  const txResults = finalize.tx_results ?? finalize.txs_results;
+  const blockTxs = rawBlock.block?.data?.txs;
+  const txEventsComplete = Array.isArray(txResults)
+    && txResults.every((tx) => Number(tx?.code || 0) !== 0 || Array.isArray(tx?.events));
+  return Array.isArray(finalize.events)
+    && txEventsComplete
+    && (!Array.isArray(blockTxs) || blockTxs.length === txResults.length);
+}
+
+export async function resetRujiraBaseFeeWsCoverage(client) {
+  if (!client || typeof client.query !== 'function') return;
+  await client.query(
+    `update rujira_base_fee_sync_state
+     set stats_json = jsonb_set(
+           jsonb_set(coalesce(stats_json, '{}'::jsonb), '{contiguous_blocks}', '0'::jsonb, true),
+           '{generation}',
+           to_jsonb(coalesce((stats_json->>'generation')::bigint, 0) + 1),
+           true
+         ),
+         updated_at = now()
+     where sync_key = $1`,
+    [RUJIRA_BASE_FEE_WS_SYNC_KEY]
+  );
+}
+
+/**
+ * Transactionally persist any parsed Rujira base-fee events for a WebSocket
+ * block and advance the contiguous WS-verified height watermark only on commit.
+ * Designed for direct invocation from backend/src/listener.js.
+ */
+export async function recordRujiraBaseFeeWsBlock(client, parsedBlock = {}, options = {}) {
+  const height = Math.trunc(Number(parsedBlock.height ?? parsedBlock.header?.height) || 0);
+  const blockTime = toIsoString(parsedBlock.blockTime ?? parsedBlock.header?.blockTime ?? options.blockTime);
+  if (height <= 0 || !blockTime) return null;
+  const baseFeePayload = parsedBlock.baseFeePayload ?? parsedBlock.payload ?? null;
+  const parsed = parsedBlock.parsed ?? parsedBlock.baseFees
+    ?? (baseFeePayload ? parseRujiraBaseFeeBlock(height, baseFeePayload, { blockTime }) : { events: [], scan: {} });
+  const complete = typeof parsedBlock.txEventsComplete === 'boolean'
+    ? parsedBlock.txEventsComplete
+    : blockHasCompleteTxEvents(parsedBlock.data ?? options.rawBlock);
+  const runBody = async () => {
+    if (Array.isArray(parsed?.events) && parsed.events.length > 0) {
+      await saveParsedRujiraBaseFeeBlock(client, height, baseFeePayload, {
+        parsed,
+        blockTime,
+        source: options.source || 'liquify-ws',
+        persistEmpty: false
+      });
+    }
+    const { rows } = await client.query(
+      `insert into rujira_base_fee_sync_state as current (
+         sync_key, next_page_token, complete, rate_limited_until, updated_at, stats_json, ws_verified_height
+       )
+       values (
+         $1, '', true, null, now(),
+         jsonb_build_object(
+           'stream', 'rujira-base-fee-ws',
+           'generation', 1,
+           'contiguous_blocks', case when $4::boolean then 1 else 0 end,
+           'contiguous_since_height', case when $4::boolean then $2::bigint else 0 end,
+           'last_block_time', $3::text
+         ),
+         case when $4::boolean then $2::bigint else 0 end
+       )
+       on conflict (sync_key) do update set
+         ws_verified_height = case
+           when $4::boolean then greatest(current.ws_verified_height, $2::bigint)
+           else current.ws_verified_height
+         end,
+         stats_json = jsonb_build_object(
+           'stream', 'rujira-base-fee-ws',
+           'generation', coalesce((current.stats_json->>'generation')::bigint, 1)
+             + case when $4::boolean and $2::bigint = current.ws_verified_height + 1 then 0 else 1 end,
+           'contiguous_blocks', case
+             when $4::boolean and $2::bigint = current.ws_verified_height + 1
+               then coalesce((current.stats_json->>'contiguous_blocks')::integer, 0) + 1
+             when $4::boolean then 1
+             else 0
+           end,
+           'contiguous_since_height', case
+             when $4::boolean and $2::bigint = current.ws_verified_height + 1
+               and coalesce((current.stats_json->>'contiguous_since_height')::bigint, 0) > 0
+               then (current.stats_json->>'contiguous_since_height')::bigint
+             when $4::boolean then $2::bigint
+             else 0
+           end,
+           'last_block_time', $3::text
+         ),
+         updated_at = now()
+       where $2::bigint > current.ws_verified_height or not $4::boolean
+       returning ws_verified_height, stats_json`,
+      [RUJIRA_BASE_FEE_WS_SYNC_KEY, height, blockTime, Boolean(complete)]
+    );
+    const state = rows[0] || {};
+    const events = Array.isArray(parsed?.events) ? parsed.events : [];
+    const includedEvents = events.filter((event) => event.included);
+    return {
+      height,
+      blockTime,
+      complete: Boolean(complete),
+      events: events.length,
+      includedEvents: includedEvents.length,
+      includedFeeRune: includedEvents.reduce((sum, event) => sum + (Number(event.liquidity_fee_rune) || 0), 0),
+      wsVerifiedHeight: Number(state.ws_verified_height) || (complete ? height : 0),
+      generation: Number(state.stats_json?.generation) || 0,
+      contiguousBlocks: Number(state.stats_json?.contiguous_blocks) || 0
+    };
+  };
+
+  if (options.inTransaction) return runBody();
+  await client.query('begin');
+  try {
+    const result = await runBody();
+    await client.query('commit');
+    return result;
+  } catch (error) {
+    await client.query('rollback').catch(() => {});
+    throw error;
+  }
+}
+
+function isBaseFeeWsCoverageHealthy(wsState, nowMs) {
+  const wsHeight = Number(wsState?.ws_verified_height) || 0;
+  const stats = wsState?.stats_json || {};
+  const blockTimeMs = Date.parse(String(stats.last_block_time || ''));
+  return Number(stats.contiguous_blocks) >= 2
+    && wsHeight > 0
+    && Number.isFinite(blockTimeMs)
+    && blockTimeMs > 0
+    && blockTimeMs <= nowMs
+    && nowMs - blockTimeMs <= WS_COVERAGE_FRESH_MS;
 }
 
 function isCooldownActive(syncState) {
@@ -906,6 +1067,7 @@ function actionHeightRange(actions) {
 export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   const contract = RUJIRA_VS_CONTRACTS.find(row => row.key === (options.contractKey || RUJIRA_VS_CONTRACTS[0].key));
   if (!contract) throw new Error('Unknown Rujira VS deployment');
+  const nowMs = Number(typeof options.now === 'function' ? options.now() : options.now ?? Date.now());
   const forwardOnly = contract.key !== RUJIRA_VS_CONTRACTS[0].key;
   const syncState = await loadActionSyncState(client, contract.syncKey);
   const saveState = payload => saveActionSyncState(client, payload, contract.syncKey);
@@ -918,6 +1080,69 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   }
 
   const alreadyComplete = Boolean(syncState?.complete);
+  const previousHeadCatchup = syncState?.stats_json?.head_catchup || {};
+  const hasForwardState = previousHeadCatchup.direction === 'forward';
+  const previousHeadCatchupToken = hasForwardState
+    ? String(previousHeadCatchup.next_page_token || '')
+    : '';
+  const wsState = options.wsState !== undefined
+    ? options.wsState
+    : await loadRujiraBaseFeeWsState(client);
+  const wsHeight = Math.max(0, Number(wsState?.ws_verified_height) || 0);
+  const wsStats = wsState?.stats_json || {};
+  const wsGeneration = Math.max(0, Number(wsStats.generation) || 0);
+  const wsContiguousSince = Math.max(0, Number(wsStats.contiguous_since_height) || 0);
+  const contractWsHeight = Math.max(0, Number(syncState?.ws_verified_height) || 0);
+  const contractWsGeneration = Math.max(0, Number(syncState?.stats_json?.ws_generation) || 0);
+  const lastReconcileMs = Date.parse(
+    String(syncState?.stats_json?.last_midgard_reconciled_at || syncState?.updated_at || '')
+  );
+  const reconcileIntervalMs = Math.max(
+    60_000,
+    Number(options.reconcileIntervalMs) || MIDGARD_RECONCILE_INTERVAL_MS
+  );
+  const wsHealthy = isBaseFeeWsCoverageHealthy(wsState, nowMs);
+  const wsContiguous = wsHealthy
+    && wsGeneration > 0
+    && wsGeneration === contractWsGeneration
+    && contractWsHeight > 0
+    && wsContiguousSince > 0
+    && wsContiguousSince <= contractWsHeight;
+  const withinReconcileWindow = Number.isFinite(lastReconcileMs)
+    && nowMs >= lastReconcileMs
+    && nowMs - lastReconcileMs < reconcileIntervalMs;
+
+  if (alreadyComplete && hasForwardState && previousHeadCatchup.complete === true
+    && !previousHeadCatchupToken && !options.force && wsContiguous && withinReconcileWindow) {
+    const verifiedHeight = Math.max(contractWsHeight, wsHeight);
+    await saveState({
+      next_page_token: '',
+      complete: true,
+      rate_limited_until: null,
+      ws_verified_height: verifiedHeight,
+      stats_json: {
+        ...(syncState?.stats_json || {}),
+        ws_generation: wsGeneration,
+        ws_verified_height: verifiedHeight
+      }
+    });
+    return {
+      contract: contract.key,
+      skipped: true,
+      reason: 'ws_contiguous',
+      request_attempts: 0,
+      pages: 0,
+      actions: 0,
+      heights: 0,
+      head_catchup: { ...previousHeadCatchup, complete: true },
+      next_page_token: '',
+      complete: true,
+      mode: 'ws_gated',
+      ws_verified_height: verifiedHeight,
+      ws_generation: wsGeneration
+    };
+  }
+
   let nextPageToken = alreadyComplete ? '' : String(syncState?.next_page_token || '');
   let complete = alreadyComplete;
   const maxPages = alreadyComplete || forwardOnly
@@ -935,7 +1160,10 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   );
   const fetchPage = options.fetchPage || (token => fetchRujiraSwapActionPage(token, contract));
   const fetchForwardPage = options.fetchForwardPage || (request => fetchRujiraSwapActionForwardPage(request, contract));
-  const fetchMidgardHeight = options.fetchMidgardHeight || fetchRujiraMidgardHeight;
+  const fetchMidgardHeight = options.fetchMidgardHeight || (() => fetchRujiraMidgardHeight(client, {
+    now: nowMs,
+    fetchMidgardHealth: options.fetchMidgardHealth
+  }));
   const sleepFn = options.sleepFn || sleep;
   const requestDelayMs = Math.max(
     0,
@@ -945,11 +1173,6 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   // Midgard can traverse forward from a height with fromHeight/prevPageToken. Keep a
   // durable forward watermark that is independent of websocket-written max heights,
   // otherwise a listener restart can advance the DB tip past an unseen outage gap.
-  const previousHeadCatchup = syncState?.stats_json?.head_catchup || {};
-  const hasForwardState = previousHeadCatchup.direction === 'forward';
-  const previousHeadCatchupToken = hasForwardState
-    ? String(previousHeadCatchup.next_page_token || '')
-    : '';
   const previousHeadWatermark = hasForwardState
     ? Math.max(0, Number(previousHeadCatchup.watermark_height) || 0)
     : 0;
@@ -959,6 +1182,19 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   const previousHeadCatchupMax = hasForwardState
     ? Math.max(previousHeadWatermark, Number(previousHeadCatchup.max_height) || 0)
     : previousHeadWatermark;
+  const observedActionMax = hasForwardState ? Math.max(0, Number(previousHeadCatchup.max_height) || 0) : 0;
+  // When the prior forward scan completed on an actual action height, start at
+  // max_height + 1 so Midgard's inclusive fromHeight does not re-read the same
+  // boundary block and force a second empty trailing page every reconciliation.
+  const nextForwardFloor = previousHeadCatchupToken
+    ? previousHeadCatchupFloor
+    : previousHeadWatermark > 0
+      ? (previousHeadCatchup.complete === true
+          && observedActionMax > 0
+          && previousHeadWatermark === observedActionMax
+        ? previousHeadWatermark + 1
+        : previousHeadWatermark)
+      : previousHeadCatchupFloor;
   const previousBackfill = syncState?.stats_json?.backfill || {};
   const previousBackfillRetryAt = Date.parse(String(previousBackfill.retry_after || ''));
   const stats = {
@@ -981,9 +1217,7 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
       heights: 0,
       min_height: 0,
       max_height: previousHeadCatchupMax,
-      floor_height: previousHeadCatchupToken
-        ? previousHeadCatchupFloor
-        : previousHeadWatermark || previousHeadCatchupFloor,
+      floor_height: nextForwardFloor,
       watermark_height: previousHeadWatermark,
       next_page_token: previousHeadCatchupToken,
       complete: false,
@@ -1085,17 +1319,24 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
 
   if (forwardOnly && headCatchupComplete) complete = true;
 
+  const reconciledAt = headCatchupComplete ? new Date(nowMs).toISOString() : (syncState?.stats_json?.last_midgard_reconciled_at || '');
+  const savedWsHeight = headCatchupComplete && wsHealthy ? Math.max(contractWsHeight, wsHeight) : contractWsHeight;
+  const savedWsGeneration = headCatchupComplete && wsHealthy ? wsGeneration : contractWsGeneration;
+
   // Persist head progress before touching the unrelated historical cursor. A slow
   // old Midgard page must not discard recent outage recovery or starve RPC blocks.
   await saveState({
     next_page_token: alreadyComplete ? '' : nextPageToken,
     complete,
     rate_limited_until: null,
+    ...(wsState ? { ws_verified_height: savedWsHeight } : {}),
     stats_json: {
       ...stats,
       next_page_token: alreadyComplete ? '' : nextPageToken,
       complete,
-      mode: alreadyComplete ? 'head_refresh' : 'backfill'
+      mode: alreadyComplete ? 'head_refresh' : 'backfill',
+      ...(reconciledAt ? { last_midgard_reconciled_at: reconciledAt } : {}),
+      ...(savedWsGeneration > 0 ? { ws_generation: savedWsGeneration, ws_verified_height: savedWsHeight } : {})
     }
   });
 
@@ -1164,11 +1405,14 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
     next_page_token: alreadyComplete ? '' : nextPageToken,
     complete,
     rate_limited_until: null,
+    ...(wsState ? { ws_verified_height: savedWsHeight } : {}),
     stats_json: {
       ...stats,
       next_page_token: alreadyComplete ? '' : nextPageToken,
       complete,
-      mode
+      mode,
+      ...(reconciledAt ? { last_midgard_reconciled_at: reconciledAt } : {}),
+      ...(savedWsGeneration > 0 ? { ws_generation: savedWsGeneration, ws_verified_height: savedWsHeight } : {})
     }
   });
 
@@ -1187,12 +1431,25 @@ export async function ingestRujiraBaseFeeSources(client, options = {}) {
   const order = [...RUJIRA_VS_CONTRACTS.slice(1), RUJIRA_VS_CONTRACTS[0]];
   let remainingHead = Math.max(0, Number(options.headMaxPages ?? config.rujiraBaseFeesMidgardHeadMaxPages) || 0);
   const historyPages = Math.max(0, Number(options.maxPages ?? config.rujiraBaseFeesMidgardMaxPages) || 0);
+  const wsState = options.wsState !== undefined
+    ? options.wsState
+    : await loadRujiraBaseFeeWsState(client);
+  let sharedHeightPromise = null;
+  const fetchMidgardHeight = options.fetchMidgardHeight || (() => {
+    sharedHeightPromise ||= fetchRujiraMidgardHeight(client, {
+      now: options.now,
+      fetchMidgardHealth: options.fetchMidgardHealth
+    });
+    return sharedHeightPromise;
+  });
   const results = [];
   for (const [index, contract] of order.entries()) {
     const allowance = Math.ceil(remainingHead / (order.length - index));
     const result = await ingestRujiraBaseFeeActionPages(client, {
       ...options, contractKey: contract.key, headMaxPages: allowance,
       maxPages: contract.key === RUJIRA_VS_CONTRACTS[0].key ? historyPages : 0,
+      wsState,
+      fetchMidgardHeight,
       ...(options.fetchForwardPage ? { fetchForwardPage: request => options.fetchForwardPage(request, contract) } : {}),
       ...(options.fetchPage ? { fetchPage: token => options.fetchPage(token, contract) } : {})
     });

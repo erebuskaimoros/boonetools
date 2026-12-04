@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createFinancialLiveBucketStore } from '../src/shared/financials-history.js';
+import { createFinancialsService } from '../src/shared/financials-service.js';
 import { createFinancialsHourlyService } from '../src/shared/financials-hourly.js';
 import { handleFinancials } from '../src/handlers/financials.js';
 import { publishFinancialHourlySnapshot } from '../src/jobs/financials.js';
@@ -131,4 +133,75 @@ test('hourly publication reads saved points independently of a pending older-his
     assert.equal(writes[0].payload.points.filter(point => point.volumeUsd !== null).length, 24);
     assert.equal(writes[0].payload.points.at(-1).partial, true);
   } finally { unblock(); await active; await service.stop(); }
+});
+
+test('shared live bucket store eliminates duplicate 5min calls between daily and hourly services and exposes swapCount', async () => {
+  const clock = Date.parse('2026-10-25T05:17:00Z');
+  const fiveMinRoutes = [];
+  const liveBuckets = createFinancialLiveBucketStore();
+  const requestJson = async (route) => {
+    if (route === '/health') return { inSync: true, lastAggregated: { timestamp: clock / 1000 - 60, height: 100 } };
+    if (route.includes('interval=5min')) fiveMinRoutes.push(route);
+    const url = new URL(route, 'https://fixture.invalid');
+    const step = url.searchParams.get('interval') === 'hour' ? 3600 : url.searchParams.get('interval') === '5min' ? 300 : 86400;
+    const from = Number(url.searchParams.get('from'));
+    return { intervals: Array.from({ length: Number(url.searchParams.get('count')) }, (_, index) => ({
+      startTime: String(from + index * step), endTime: String(from + (index + 1) * step),
+      totalVolume: '200000000', totalVolumeUSD: '100', totalCount: '5',
+      earnings: '100000000', liquidityFees: '80000000', blockRewards: '-20000000', bondingEarnings: '50000000', runePriceUSD: '0.5'
+    })) };
+  };
+  const daily = createFinancialsService({
+    now: () => clock,
+    requestSpacingMs: 0,
+    requestJson,
+    liveBuckets,
+    readLiveBond: async () => null
+  });
+  const hourly = createFinancialsHourlyService({
+    now: () => clock,
+    requestJson,
+    liveBuckets
+  });
+  try {
+    await daily.refreshLive();
+    const afterDaily = fiveMinRoutes.length;
+    assert.equal(afterDaily, 2, 'daily acquires 5min swaps + earnings from UTC midnight through 05:15');
+    await hourly.refresh();
+    assert.equal(fiveMinRoutes.length, afterDaily, 'hourly reuses shared 5min buckets with zero extra Midgard calls');
+    const snapshot = await hourly.getSnapshot('24h');
+    assert.equal(snapshot.points[0].swapCount, 5);
+    assert.equal(snapshot.points.at(-1).swapCount, 15, 'three 5min buckets in current hour * 5 swaps');
+  } finally {
+    await hourly.stop();
+    await daily.stop();
+  }
+});
+
+test('hourly refresh skips completed-hour Midgard calls between rollovers and folds H-2+H-1 on hour rollover', async () => {
+  let clock = Date.parse('2026-10-25T05:17:00Z');
+  const routes = [];
+  const service = createFinancialsHourlyService({ now: () => clock, requestJson: fixture(() => clock, routes) });
+  try {
+    // Fill all 720 hours first
+    for (let pass = 0; pass < 7; pass++) {
+      await service.refresh();
+      clock += 60_000;
+    }
+    routes.length = 0;
+    // Advance 20 minutes within the same UTC hour (05:24 -> 05:44): zero completed-hour calls!
+    clock = Date.parse('2026-10-25T05:44:00Z');
+    await service.refresh();
+    assert.equal(routes.filter(route => route.includes('interval=hour')).length, 0, 'no completed-hour refetch inside the same UTC hour');
+
+    // Cross into 06:05 UTC: folds H-2 (04:00) + newly closed H-1 (05:00) into one count=2 call per kind
+    routes.length = 0;
+    clock = Date.parse('2026-10-25T06:05:30Z');
+    await service.refresh();
+    const hourRoutes = routes.filter(route => route.includes('interval=hour'));
+    assert.equal(hourRoutes.length, 2, 'one count=2 call for swaps and one for earnings on hour rollover');
+    assert.ok(hourRoutes.every(route => new URL(route, 'https://fixture.invalid').searchParams.get('count') === '2'));
+  } finally {
+    await service.stop();
+  }
 });

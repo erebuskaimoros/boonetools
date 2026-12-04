@@ -14,13 +14,20 @@ import {
   summarizeRapidSwapCanonicalScan
 } from '../shared/rapid-swaps.js';
 import { mergePendingCandidateBatches } from '../shared/rapid-swap-candidates.js';
-import { upsertRapidSwaps } from '../db/rapid-swaps-store.js';
+import {
+  advanceRapidSwapSyncWatermark,
+  pruneResolvedRapidSwapCandidates,
+  upsertRapidSwaps
+} from '../db/rapid-swaps-store.js';
 import { getThorNodeCoreSnapshot } from '../shared/thornode-core-snapshot.js';
+import { repairRapidSwapBlockGap } from '../shared/rapid-swaps-ws.js';
 
 const SYNC_KEY = 'rapid-swaps-canonical';
 const FRESH_PENDING_CANDIDATE_RATIO = 0.75;
 const LISTENER_HEARTBEAT_GRACE_MS = 3 * 60 * 1000;
 const LISTENER_STABLE_UPTIME_MS = 10 * 60 * 1000;
+const WS_RPC_GAP_REPAIR_MAX_BLOCKS = 150;
+const CANDIDATE_PRUNE_DAYS = 7;
 
 function safeStats(syncState) {
   return syncState?.stats_json && typeof syncState.stats_json === 'object'
@@ -153,21 +160,33 @@ async function loadRecentRapidSwapTxIds(client, limit = 2000) {
   return new Set((rows || []).map((row) => String(row.tx_id || '')).filter(Boolean));
 }
 
-function buildSchedulerScanPlan(syncState, wsListenerState) {
-  const nowMs = Date.now();
+export function buildSchedulerScanPlan(syncState, wsListenerState, options = {}) {
+  const nowMs = Number(options.nowMs ?? Date.now());
   const hasCanonicalState = Number(syncState?.last_scanned_height || 0) > 0;
   const canonicalLagging = Boolean(syncState?.stats_json?.lagging);
+  const wsBlockStreamMode = wsListenerState?.stats_json?.ws_mode === 'finalize_block_events';
+  const wsLastBlock = Math.max(0, Math.trunc(Number(wsListenerState?.stats_json?.last_block || 0)));
+  const lastScannedHeight = Math.max(0, Math.trunc(Number(syncState?.last_scanned_height || 0)));
+  const wsGapBlocks = wsLastBlock > 0 && lastScannedHeight > 0 && wsLastBlock > lastScannedHeight
+    ? wsLastBlock - lastScannedHeight
+    : 0;
 
-  if (hasCanonicalState && !canonicalLagging && shouldSkipRapidSwapCanonicalScanForHealthyListener(wsListenerState, {
+  const wsHealthy = shouldSkipRapidSwapCanonicalScanForHealthyListener(wsListenerState, {
     nowMs,
-    heartbeatGraceMs: LISTENER_HEARTBEAT_GRACE_MS,
-    blockProgressGraceMs: config.rapidSwapsListenerBlockStallMs,
-    stableUptimeMs: LISTENER_STABLE_UPTIME_MS
-  })) {
+    heartbeatGraceMs: options.heartbeatGraceMs ?? LISTENER_HEARTBEAT_GRACE_MS,
+    blockProgressGraceMs: options.blockProgressGraceMs ?? config.rapidSwapsListenerBlockStallMs,
+    stableUptimeMs: options.stableUptimeMs ?? LISTENER_STABLE_UPTIME_MS
+  });
+
+  if (wsHealthy && (wsBlockStreamMode || (hasCanonicalState && !canonicalLagging))) {
     return {
       shouldScan: false,
       skipReason: 'listener_healthy',
-      nextScanAt: new Date(nowMs + config.rapidSwapsCanonicalScanIntervalMs).toISOString(),
+      wsHealthy: true,
+      wsBlockStreamMode,
+      wsLastBlock,
+      wsGapBlocks,
+      nextScanAt: new Date(nowMs + (options.scanIntervalMs ?? config.rapidSwapsCanonicalScanIntervalMs)).toISOString(),
       head: null,
       catchup: null
     };
@@ -176,13 +195,13 @@ function buildSchedulerScanPlan(syncState, wsListenerState) {
   return buildRapidSwapCanonicalScanPlan({
     syncState,
     nowMs,
-    overlapBlocks: config.rapidSwapsHeightOverlapBlocks,
-    headMaxPages: config.rapidSwapsMaxPages,
-    catchupMaxPages: config.rapidSwapsCatchupMaxPages,
-    normalHeadPages: 1,
-    laggingHeadPages: 1,
-    catchupPages: 1,
-    scanIntervalMs: config.rapidSwapsCanonicalScanIntervalMs
+    overlapBlocks: options.overlapBlocks ?? config.rapidSwapsHeightOverlapBlocks,
+    headMaxPages: options.headMaxPages ?? config.rapidSwapsMaxPages,
+    catchupMaxPages: options.catchupMaxPages ?? config.rapidSwapsCatchupMaxPages,
+    normalHeadPages: options.normalHeadPages ?? config.rapidSwapsNormalHeadPages,
+    laggingHeadPages: options.laggingHeadPages ?? config.rapidSwapsLaggingHeadPages,
+    catchupPages: options.catchupPages ?? config.rapidSwapsCatchupPages,
+    scanIntervalMs: options.scanIntervalMs ?? config.rapidSwapsCanonicalScanIntervalMs
   });
 }
 
@@ -386,8 +405,17 @@ async function resolvePendingCandidates(client, priceIndex) {
   };
 }
 
-export async function runRapidSwapsScheduler() {
-  return withAdvisoryLock('boonetools:rapid-swaps-scheduler', async (client) => {
+export async function runRapidSwapsScheduler(options = {}) {
+  const lockRunner = options.lockRunner || withAdvisoryLock;
+  const getCoreSnapshot = options.getThorNodeCoreSnapshot || getThorNodeCoreSnapshot;
+  const fetchSourceStatus = options.fetchRapidSwapSourceStatus || fetchRapidSwapSourceStatus;
+  const fetchPriceIndex = options.fetchRapidSwapPriceIndex || fetchRapidSwapPriceIndex;
+  const fetchRows = options.fetchRapidSwapRows || fetchRapidSwapRows;
+  const repairGap = options.repairRapidSwapBlockGap || repairRapidSwapBlockGap;
+  const pruneCandidates = options.pruneResolvedRapidSwapCandidates || pruneResolvedRapidSwapCandidates;
+  const advanceWatermark = options.advanceRapidSwapSyncWatermark || advanceRapidSwapSyncWatermark;
+
+  return lockRunner('boonetools:rapid-swaps-scheduler', async (client) => {
     let jobId = '';
     let syncState = null;
 
@@ -399,11 +427,96 @@ export async function runRapidSwapsScheduler() {
 
       syncState = await loadSyncState(client);
       const wsListenerState = await loadWsListenerState(client);
-      const scanPlan = buildSchedulerScanPlan(syncState, wsListenerState);
+      const scanPlan = buildSchedulerScanPlan(syncState, wsListenerState, options);
       let effectiveScanPlan = scanPlan;
       let sourceIdleStats = null;
 
       const readyPendingCount = await countReadyPendingCandidates(client);
+
+      if (scanPlan.skipReason === 'listener_healthy') {
+        const coreModel = await getCoreSnapshot({
+          client,
+          allowStale: true,
+          cache: false
+        }).catch(() => null);
+        const wsLatestSwap = wsListenerState?.stats_json?.latest_swap_action || null;
+        const sourceStatus = await fetchSourceStatus({
+          coreSnapshot: coreModel,
+          skipMidgardProbe: true,
+          wsLatestSwapAction: wsLatestSwap
+        }).catch(() => safeStats(syncState).source_status || null);
+
+        let rpcGapRepair = null;
+        const lastScannedHeight = Math.max(0, Math.trunc(Number(syncState?.last_scanned_height || 0)));
+        const wsLastBlock = scanPlan.wsLastBlock || 0;
+        const wsGapBlocks = scanPlan.wsGapBlocks || 0;
+
+        if (wsLastBlock > 0 && lastScannedHeight > 0 && wsGapBlocks > 0 && wsGapBlocks <= WS_RPC_GAP_REPAIR_MAX_BLOCKS) {
+          rpcGapRepair = await repairGap(client, {
+            fromHeight: lastScannedHeight + 1,
+            toHeight: wsLastBlock,
+            maxBlocks: WS_RPC_GAP_REPAIR_MAX_BLOCKS
+          }).catch((repairError) => ({ error: repairError?.message || String(repairError) }));
+        }
+
+        const nowIso = new Date().toISOString();
+        if (wsLastBlock > 0) {
+          await advanceWatermark(client, {
+            height: wsLastBlock,
+            observedAt: nowIso,
+            sourceStatus,
+            clearLagging: true
+          }).catch(() => {});
+        } else if (sourceStatus) {
+          await saveSyncState(client, {
+            last_scanned_height: lastScannedHeight,
+            last_scanned_at: syncState?.last_scanned_at || nowIso,
+            stats_json: mergeSourceStatusIntoStats(safeStats(syncState), sourceStatus)
+          }).catch(() => {});
+        }
+
+        const candidatesPruned = await pruneCandidates(client, {
+          olderThanDays: CANDIDATE_PRUNE_DAYS
+        }).catch(() => 0);
+
+        let pendingResolution = { pendingLoaded: 0, resolved: 0, deferred: 0, errored: 0, upsertRows: [] };
+        if (readyPendingCount > 0) {
+          const priceIndex = await fetchPriceIndex({
+            coreSnapshot: coreModel,
+            allowStaleCore: true
+          });
+          pendingResolution = await resolvePendingCandidates(client, priceIndex);
+          await upsertRapidSwaps(client, pendingResolution.upsertRows);
+        }
+
+        const payload = {
+          job_name: 'rapid-swaps-recent-actions',
+          finished_at: new Date().toISOString(),
+          status: 'success',
+          stats_json: {
+            skipped: true,
+            skip_reason: 'listener_healthy',
+            next_scan_at: scanPlan.nextScanAt,
+            pending_candidates_ready: readyPendingCount,
+            pending_candidates_loaded: pendingResolution.pendingLoaded,
+            candidates_resolved: pendingResolution.resolved,
+            candidates_deferred: pendingResolution.deferred,
+            candidates_errored: pendingResolution.errored,
+            candidates_pruned: candidatesPruned,
+            rapid_swaps_upserted: pendingResolution.upsertRows.length + Number(rpcGapRepair?.ingested || 0),
+            ws_last_block: wsLastBlock,
+            rpc_gap_repair: rpcGapRepair,
+            source_status: sourceStatus
+          }
+        };
+
+        await completeJobRun(client, jobId, payload);
+
+        return {
+          ok: true,
+          stats: payload.stats_json
+        };
+      }
 
       if (!scanPlan.shouldScan && readyPendingCount === 0) {
         const payload = {
@@ -440,12 +553,12 @@ export async function runRapidSwapsScheduler() {
             source_idle_reason: stats.source_idle_reason || 'chain_halted_action_head_unchanged'
           };
         } else {
-          coreModel = await getThorNodeCoreSnapshot({
+          coreModel = await getCoreSnapshot({
             client,
             allowStale: true,
             cache: false
           });
-          sourceStatus = await fetchRapidSwapSourceStatus({ coreSnapshot: coreModel });
+          sourceStatus = await fetchSourceStatus({ coreSnapshot: coreModel });
           sourceStatusFresh = true;
         }
 
@@ -568,20 +681,23 @@ export async function runRapidSwapsScheduler() {
         };
       }
 
-      coreModel ||= await getThorNodeCoreSnapshot({
+      coreModel ||= await getCoreSnapshot({
         client,
         allowStale: true,
         cache: false
       });
-      const priceIndex = await fetchRapidSwapPriceIndex({ coreSnapshot: coreModel });
+      const priceIndex = await fetchPriceIndex({ coreSnapshot: coreModel });
 
       const knownTxIds = await loadRecentRapidSwapTxIds(client);
 
       const pendingResolution = await resolvePendingCandidates(client, priceIndex);
       await upsertRapidSwaps(client, pendingResolution.upsertRows);
+      const candidatesPruned = await pruneCandidates(client, {
+        olderThanDays: CANDIDATE_PRUNE_DAYS
+      }).catch(() => 0);
 
       const headScan = effectiveScanPlan.shouldScan && effectiveScanPlan.head
-        ? await fetchRapidSwapRows({
+        ? await fetchRows({
             maxPages: effectiveScanPlan.head.maxPages,
             knownTxIds,
             stopBelowHeight: effectiveScanPlan.head.stopBelowHeight,
@@ -591,7 +707,7 @@ export async function runRapidSwapsScheduler() {
 
       const catchupScan = effectiveScanPlan.catchup
         && (!effectiveScanPlan.head || (headScan && !headScan.reachedStopHeight && !headScan.stoppedEarly))
-        ? await fetchRapidSwapRows({
+        ? await fetchRows({
             maxPages: effectiveScanPlan.catchup.maxPages,
             nextPageToken: effectiveScanPlan.catchup.nextPageToken,
             stopBelowHeight: effectiveScanPlan.catchup.stopBelowHeight,
@@ -607,8 +723,9 @@ export async function runRapidSwapsScheduler() {
 
       const scanSummary = headScan || catchupScan
         ? summarizeRapidSwapCanonicalScan({
-          syncState,
+            syncState,
             plan: effectiveScanPlan,
+            overlapBlocks: config.rapidSwapsHeightOverlapBlocks,
             headScan,
             catchupScan
           })
@@ -649,6 +766,7 @@ export async function runRapidSwapsScheduler() {
           candidates_resolved: pendingResolution.resolved,
           candidates_deferred: pendingResolution.deferred,
           candidates_errored: pendingResolution.errored,
+          candidates_pruned: candidatesPruned,
           pending_candidates_remaining: pendingCount,
           skipped: !effectiveScanPlan.shouldScan,
           skip_reason: effectiveScanPlan.skipReason,

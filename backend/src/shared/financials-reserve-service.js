@@ -1,8 +1,11 @@
 import {
-  fetchFinancialReserveAnchor, replayFinancialReserveEmissions, reviewedReserveVersionChange
+  fetchFinancialReserveAnchor, replayFinancialReserveEmissions, replayFinancialReserveEmissionsForward,
+  reviewedReserveVersionChange
 } from './financials-reserve-emissions.js';
 
 const METHOD = 'historical-reserve-formula-v1';
+export const RESERVE_CHECKSUM_INTERVAL_MS = 60 * 60_000;
+export const RESERVE_CHECKSUM_MAX_BLOCKS = 720;
 
 function checkedObservation(row) {
   const height = Number(row.height);
@@ -37,13 +40,71 @@ async function deferRows(client, rows, error, { now, retryMs }) {
   );
 }
 
-async function persistReplay(client, rows, replay, anchor, now) {
+function previousReconstructedAnchor(bottomRow) {
+  if (!bottomRow || bottomRow.prev_height == null || !bottomRow.prev_evidence) return null;
+  const prevHeight = Number(bottomRow.prev_height);
+  if (!Number.isSafeInteger(prevHeight) || prevHeight !== Number(bottomRow.height) - 1) return null;
+  const evidence = bottomRow.prev_evidence;
+  const anchor = evidence?.anchor;
+  if (!anchor?.version || !anchor?.emissionCurve || anchor?.reserveMaxCapE8 == null || !anchor?.blocksPerYear) {
+    return null;
+  }
+  let postBalance = null;
+  if (typeof evidence.post_block_reserve_balance_e8 === 'string' && /^\d+$/.test(evidence.post_block_reserve_balance_e8)) {
+    postBalance = evidence.post_block_reserve_balance_e8;
+  } else if (typeof evidence.reserve_before_rewards_e8 === 'string' && /^\d+$/.test(evidence.reserve_before_rewards_e8)
+    && bottomRow.prev_observation?.schemaVersion === 1
+    && /^\d+$/.test(String(bottomRow.prev_observation.rewardTransfersE8 ?? ''))
+    && /^-?\d+$/.test(String(bottomRow.prev_observation.afterRewardsDeltaE8 ?? ''))) {
+    const computed = BigInt(evidence.reserve_before_rewards_e8)
+      - BigInt(bottomRow.prev_observation.rewardTransfersE8)
+      + BigInt(bottomRow.prev_observation.afterRewardsDeltaE8);
+    if (computed >= 0n) postBalance = computed.toString();
+  }
+  if (postBalance === null) return null;
+  const verifiedAnchorHeight = Number(evidence.verified_anchor_height ?? anchor.height);
+  const verifiedAnchorAtIso = evidence.verified_anchor_at ?? evidence.reconstructed_at ?? null;
+  const verifiedAnchorAtMs = verifiedAnchorAtIso ? Date.parse(verifiedAnchorAtIso) : NaN;
+  return {
+    anchor: {
+      ...anchor,
+      height: prevHeight,
+      reserveBalanceE8: postBalance
+    },
+    verifiedAnchorHeight,
+    verifiedAnchorAtIso,
+    verifiedAnchorAtMs
+  };
+}
+
+async function persistReplay(client, rows, replay, anchor, now, meta = {}) {
   const observations = new Map(rows.map((row) => [Number(row.height), row.reserve_observation]));
   const reconstructedAt = new Date(now()).toISOString();
-  const values = replay.blocks.map((block) => ({ height: block.height,
-    reserve_observation: observations.get(block.height), reserve_emissions_e8: block.reserveEmissionsE8,
-    emissions_method: replay.method, emissions_evidence: { method: replay.method, anchor,
-      reserve_before_rewards_e8: block.reserveBeforeRewardsE8, reconstructed_at: reconstructedAt } }));
+  const verifiedAnchorHeight = meta.verifiedAnchorHeight ?? anchor.height;
+  const verifiedAnchorAt = meta.verifiedAnchorAt ?? reconstructedAt;
+  const values = replay.blocks.map((block) => {
+    const obs = observations.get(block.height);
+    const postBalanceE8 = block.postBlockReserveBalanceE8 ?? (
+      BigInt(block.reserveBeforeRewardsE8) - BigInt(obs.rewardTransfersE8) + BigInt(obs.afterRewardsDeltaE8)
+    ).toString();
+    return {
+      height: block.height,
+      reserve_observation: obs,
+      reserve_emissions_e8: block.reserveEmissionsE8,
+      emissions_method: replay.method,
+      emissions_evidence: {
+        method: replay.method,
+        anchor,
+        reserve_before_rewards_e8: block.reserveBeforeRewardsE8,
+        post_block_reserve_balance_e8: postBalanceE8,
+        verified_anchor_height: verifiedAnchorHeight,
+        verified_anchor_at: verifiedAnchorAt,
+        ...(meta.forwardFromHeight != null ? { forward_from_height: meta.forwardFromHeight } : {}),
+        ...(meta.checksumMismatch ? { checksum_mismatch: meta.checksumMismatch } : {}),
+        reconstructed_at: reconstructedAt
+      }
+    };
+  });
   // Amount, reviewed method, immutable observation and height-verified anchor
   // move together in one statement. Concurrent enrichment cannot attach an
   // amount derived from an observation that has since changed.
@@ -65,9 +126,9 @@ async function persistReplay(client, rows, replay, anchor, now) {
 
 // One anchor (three height-pinned RPC queries) covers a whole contiguous run.
 // Wait for the newest run to grow before anchoring it instead of anchoring
-// every live block on its own, unless its oldest block has waited this long.
-export const RESERVE_LIVE_BATCH_BLOCKS = 20;
-export const RESERVE_LIVE_BATCH_MAX_WAIT_MS = 2 * 60_000;
+// every live block on its own, aligned to Financials' 5-minute publish cadence.
+export const RESERVE_LIVE_BATCH_BLOCKS = 50;
+export const RESERVE_LIVE_BATCH_MAX_WAIT_MS = 5 * 60_000;
 
 function invalidAnchor(error) {
   return /unsupported reserve|invalid (?:historical )?reserve|rpc did not return the requested reserve|historical reserve rune balance unavailable/i.test(error.message || '');
@@ -90,8 +151,17 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
   const result = { requested: 0, reconstructed: 0, deferred: 0, chunks: 0, complete: false, errors: [] };
   if (options.signal?.aborted) return result;
   const { rows } = await client.query(
-    `select height::text, reserve_observation, extract(epoch from block_time)::float8 as block_time_s
+    `select height::text, reserve_observation, extract(epoch from block_time)::float8 as block_time_s,
+            prev.prev_height, prev.prev_observation, prev.prev_evidence
      from financials_reward_blocks
+     left join lateral (
+       select p.height::text as prev_height, p.reserve_observation as prev_observation,
+              p.emissions_evidence as prev_evidence
+       from financials_reward_blocks p
+       where p.height = financials_reward_blocks.height - 1
+         and p.emissions_method = $3
+         and p.reserve_emissions_e8 is not null
+     ) prev on true
      where height >= $1 and ($2::bigint is null or block_time >= to_timestamp($2))
        and reserve_observation is not null
        and (reserve_emissions_e8 is null or emissions_method is distinct from $3)
@@ -143,11 +213,108 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
     if (typeof options.getJson !== 'function') throw new Error('Reserve reconstruction requires an allowlisted historical source');
     return fetchFinancialReserveAnchor(height, { getJson: options.getJson });
   });
+  const checksumIntervalMs = Math.max(60_000, Number(options.checksumIntervalMs ?? RESERVE_CHECKSUM_INTERVAL_MS));
+  const checksumMaxBlocks = Math.max(1, Math.trunc(options.checksumMaxBlocks ?? RESERVE_CHECKSUM_MAX_BLOCKS));
+  const forwardReplayEnabled = options.forwardReplay !== false;
   for (const chunk of chunks) {
     if (options.signal?.aborted || now() >= deadline || result.chunks >= maxChunks) break;
     result.chunks++;
+    const topHeight = Number(chunk[0].height);
+    const bottomHeight = Number(chunk.at(-1).height);
+    const prevAnchor = forwardReplayEnabled
+      && chunk.every((row) => !row.reserve_observation.configChanges?.length)
+      ? previousReconstructedAnchor(chunk.at(-1)) : null;
+
+    if (prevAnchor) {
+      let forward = null;
+      try {
+        forward = replayFinancialReserveEmissionsForward(
+          [...chunk].reverse().map((row) => row.reserve_observation),
+          prevAnchor.anchor
+        );
+      } catch {
+        forward = null;
+      }
+      if (forward) {
+        const needsChecksum = !Number.isSafeInteger(prevAnchor.verifiedAnchorHeight)
+          || (topHeight - prevAnchor.verifiedAnchorHeight) >= checksumMaxBlocks
+          || !Number.isFinite(prevAnchor.verifiedAnchorAtMs)
+          || (now() - prevAnchor.verifiedAnchorAtMs) >= checksumIntervalMs;
+        if (!needsChecksum) {
+          const written = await persistReplay(client, chunk, forward, prevAnchor.anchor, now, {
+            verifiedAnchorHeight: prevAnchor.verifiedAnchorHeight,
+            verifiedAnchorAt: prevAnchor.verifiedAnchorAtIso,
+            forwardFromHeight: prevAnchor.anchor.height
+          });
+          result.reconstructed += written;
+          result.forwardReplayed = (result.forwardReplayed || 0) + written;
+          continue;
+        }
+        // Periodic hourly RPC checksum: verify forward-replayed balance and
+        // parameters against height-pinned ABCI state. On any mismatch, fall
+        // back immediately to exact backward replay and invalidate unverified
+        // intermediate forward-replayed blocks so the next pass re-anchors them.
+        let anchor;
+        try { anchor = await fetchAnchor(topHeight); }
+        catch (error) {
+          if (!invalidAnchor(error)) throw error;
+          await deferRows(client, chunk, error, { now, retryMs });
+          result.deferred += chunk.length;
+          if (result.errors.length < 4) result.errors.push(error.message);
+          continue;
+        }
+        const matched = anchor.reserveBalanceE8 === forward.finalReserveBalanceE8
+          && anchor.version === prevAnchor.anchor.version
+          && anchor.emissionCurve === prevAnchor.anchor.emissionCurve
+          && anchor.reserveMaxCapE8 === prevAnchor.anchor.reserveMaxCapE8;
+        if (matched) {
+          const verifiedAt = new Date(now()).toISOString();
+          result.reconstructed += await persistReplay(client, chunk, forward, anchor, now, {
+            verifiedAnchorHeight: topHeight,
+            verifiedAnchorAt: verifiedAt
+          });
+          result.checksumsVerified = (result.checksumsVerified || 0) + 1;
+          continue;
+        }
+        result.checksumMismatches = (result.checksumMismatches || 0) + 1;
+        let replay;
+        try { replay = replayFinancialReserveEmissions(chunk.map((row) => row.reserve_observation), anchor); }
+        catch (error) {
+          await deferRows(client, chunk, error, { now, retryMs });
+          result.deferred += chunk.length;
+          if (result.errors.length < 4) result.errors.push(error.message);
+          continue;
+        }
+        const verifiedAt = new Date(now()).toISOString();
+        result.reconstructed += await persistReplay(client, chunk, replay, anchor, now, {
+          verifiedAnchorHeight: topHeight,
+          verifiedAnchorAt: verifiedAt,
+          checksumMismatch: {
+            expectedBalanceE8: forward.finalReserveBalanceE8,
+            actualBalanceE8: anchor.reserveBalanceE8,
+            prevVerifiedHeight: prevAnchor.verifiedAnchorHeight
+          }
+        });
+        if (Number.isSafeInteger(prevAnchor.verifiedAnchorHeight) && bottomHeight - 1 > prevAnchor.verifiedAnchorHeight) {
+          await client.query(
+            `update financials_reward_blocks
+             set reserve_emissions_e8 = null,
+                 emissions_method = null,
+                 emissions_evidence = jsonb_build_object(
+                   'method', $3::text,
+                   'checksum_mismatch_reverify', true,
+                   'reverify_at', $4::text
+                 )
+             where height > $1 and height < $2 and emissions_method = $3`,
+            [prevAnchor.verifiedAnchorHeight, bottomHeight, METHOD, verifiedAt]
+          );
+        }
+        continue;
+      }
+    }
+
     let anchor;
-    try { anchor = await fetchAnchor(Number(chunk[0].height)); }
+    try { anchor = await fetchAnchor(topHeight); }
     catch (error) {
       if (!invalidAnchor(error)) throw error;
       await deferRows(client, chunk, error, { now, retryMs });
@@ -163,7 +330,10 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
       if (result.errors.length < 4) result.errors.push(error.message);
       continue;
     }
-    result.reconstructed += await persistReplay(client, chunk, replay, anchor, now);
+    result.reconstructed += await persistReplay(client, chunk, replay, anchor, now, {
+      verifiedAnchorHeight: topHeight,
+      verifiedAnchorAt: new Date(now()).toISOString()
+    });
   }
   result.complete = rows.length < limit && result.reconstructed + (result.waiting || 0) === rows.length && result.deferred === 0;
   return result;

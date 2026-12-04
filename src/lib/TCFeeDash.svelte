@@ -123,7 +123,7 @@
     loadSystemIncomeDistribution();
     distributionRefreshTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') loadSystemIncomeDistribution();
-    }, 60_000);
+    }, 300_000);
   });
 
   onDestroy(() => {

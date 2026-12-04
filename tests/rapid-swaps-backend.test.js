@@ -7,8 +7,10 @@ import {
   THORNODE_BASES,
   classifyRapidSwapSourceStatus,
   configureRapidSwapProviderLifecycle,
+  enrichRapidSwapHint,
   fetchMidgardActions,
   fetchRapidSwapRows,
+  fetchRapidSwapSourceStatus,
   getRapidSwapRateLimitCooldownMs,
   isRapidSwapRateLimitError,
   resolveRapidSwapHint
@@ -619,6 +621,81 @@ test('resolveRapidSwapHint marks non-rapid listener candidates as terminal witho
     assert.equal(result.row, null);
     assert.equal(result.terminal, true);
     assert.equal(result.resolvedBy, 'not_rapid');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('enrichRapidSwapHint and resolveRapidSwapHint reuse cached observed_tx instead of calling /thorchain/tx twice', async () => {
+  let txFetches = 0;
+  const fetchTx = async (txId) => {
+    txFetches += 1;
+    return {
+      consensus_height: 100,
+      observed_tx: {
+        tx: {
+          id: txId,
+          from_address: 'bc1source',
+          memo: '=:ETH.ETH:0xdestination:0/0/10:v0:50',
+          coins: [{ asset: 'BTC.BTC', amount: '100000000' }]
+        }
+      }
+    };
+  };
+
+  const enriched = await enrichRapidSwapHint({
+    tx_id: 'DEDUPE_TX',
+    last_height: 102,
+    deposit: '100000000 BTC.BTC',
+    in: '100000000 BTC.BTC',
+    out: '200000000 ETH.ETH',
+    raw_hint: { interval: 0, quantity: 10, count: 10 }
+  }, { fetchTx });
+
+  assert.equal(txFetches, 1);
+
+  const resolved = await resolveRapidSwapHint(enriched, {
+    fetchTx,
+    observedAt: '2026-12-04T19:00:00.000Z',
+    priceIndex: { prices: new Map([['BTC.BTC', 80_000], ['ETH.ETH', 2_000]]), runePriceUsd: 0.5 }
+  });
+
+  assert.equal(txFetches, 1);
+  assert.equal(resolved.resolvedBy, 'thornode_tx');
+  assert.equal(resolved.row?.tx_id, 'DEDUPE_TX');
+  assert.equal(resolved.row?.affiliate, 'v0');
+});
+
+test('fetchRapidSwapSourceStatus skips Midgard /actions?limit=1 probe when WS listener supplies latest_swap_action', async () => {
+  const originalFetch = global.fetch;
+  let fetchCalls = 0;
+  global.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error('Midgard probe must not be called');
+  };
+  try {
+    const status = await fetchRapidSwapSourceStatus({
+      coreSnapshot: {
+        payload: {
+          mimir: { HALTTRADING: 0 },
+          inbound_addresses: [{ chain: 'BTC', halted: false }],
+          lastblock: [{ chain: 'BTC', thorchain: 28953600, last_signed_out: 28953599 }]
+        }
+      },
+      skipMidgardProbe: true,
+      wsLatestSwapAction: {
+        height: 28953599,
+        date: '2026-12-04T19:00:00.000Z',
+        tx_id: 'WS_TX_1',
+        source_asset: 'BTC.BTC',
+        target_asset: 'ETH.ETH'
+      }
+    });
+    assert.equal(fetchCalls, 0);
+    assert.equal(status.status, 'active');
+    assert.equal(status.midgard.status, 'ws_active');
+    assert.equal(status.midgard.latest_swap_action.height, 28953599);
+    assert.equal(status.midgard.latest_swap_action.tx_id, 'WS_TX_1');
   } finally {
     global.fetch = originalFetch;
   }

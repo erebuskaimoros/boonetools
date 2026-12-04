@@ -96,9 +96,10 @@ test('runBondHistoryRefreshQueue processes a claimed job under its address lock'
       assert.equal(key, 'boonetools:bond-history:historical:thor1bond');
       return callback();
     },
-    handleBondHistory: async (_request, url) => {
+    handleBondHistory: async (_request, url, opts) => {
       assert.equal(url.searchParams.get('refresh'), 'sync');
       assert.equal(url.searchParams.get('include_historical'), 'true');
+      assert.equal(opts?.allowSync, true);
       return { status: 200, body: { total: 4, fetched: 2 } };
     },
     complete: async (job, response) => {
@@ -202,4 +203,42 @@ test('a bounded operator-fee backfill continues without consuming failure attemp
   });
   assert.equal(result.status, 'pending');
   assert.equal(result.attempts, 0);
+});
+
+test('runBondHistoryRefreshQueue treats 404 as terminal completed and requeues churn_backfill_pending', async () => {
+  const jobs = [
+    { bond_address: 'thor1empty', scope: 'current', attempts: 1, requested_at: '2026-10-21T00:00:00Z', started_at: '2026-10-21T00:01:00Z' },
+    { bond_address: 'thor1many', scope: 'historical', attempts: 1, requested_at: '2026-10-21T00:00:00Z', started_at: '2026-10-21T00:01:00Z' }
+  ];
+  const completions = [];
+  const result = await runBondHistoryRefreshQueue({
+    batchSize: 2,
+    claim: async () => jobs.shift() || null,
+    withAdvisoryLock: async (_key, cb) => cb(),
+    handleBondHistory: async (_req, url, opts) => {
+      assert.equal(opts?.allowSync, true);
+      if (url.searchParams.get('bond_address') === 'thor1empty') {
+        return { status: 404, body: { error: 'No active bonds found for this address' } };
+      }
+      return { status: 200, body: { total: 20, fetched: 20, churn_backfill_pending: true } };
+    },
+    complete: async (job, outcome) => {
+      completions.push({ address: job.bond_address, outcome });
+      return { ...job, status: outcome.continuing ? 'pending' : 'completed' };
+    },
+    fail: async () => { throw new Error('404 and continuing passes must not fail'); }
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.completed, 1);
+  assert.equal(result.requeued, 1);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(completions[0], {
+    address: 'thor1empty',
+    outcome: { status: 404, total: 0, fetched: 0, continuing: false }
+  });
+  assert.deepEqual(completions[1], {
+    address: 'thor1many',
+    outcome: { status: 200, total: 20, fetched: 20, continuing: true }
+  });
 });

@@ -106,3 +106,41 @@ test('numeric offset zones are rejected while IANA aliases share canonical calen
   assert.deepEqual(financialDetailDay('2026-10-29', now, 'GMT'), financialDetailDay('2026-10-29', now, 'UTC'));
   assert.equal(financialDetailDay('2026-10-29', now, 'Etc/GMT+4').from, seconds('2026-10-29T04:00:00Z'));
 });
+
+test('cross-oracle WS prefix + sealed Midgard day handles USD divergence safely while rejecting RUNE regressions', async () => {
+  const from = seconds('2026-10-29T04:00:00Z'), through = seconds('2026-10-30T04:00:00Z');
+  const makeDb = ({ dailyRune, dailyUsd, dailyPrice = '0.45', prefixSource = 'thorchain-block-swaps',
+    startRune = '90000000000', startUsd = '45000', endPrefixRune = '20000000000', endPrefixUsd = '9000' }) => ({
+    query: async sql => ({
+      rows: sql.includes('pool_analysis_daily') ? [{
+        asset: 'BTC.BTC', day: '2026-10-29', volume_rune_e8: dailyRune, volume_usd_e2: dailyUsd,
+        rune_price_usd: dailyPrice, interval_start: '2026-10-29T00:00:00Z', interval_end: '2026-10-30T00:00:00Z',
+        partial: false, completed_at: '2026-10-30T00:10:00Z', source: 'liquify-midgard-swaps'
+      }] : [
+        { asset: 'BTC.BTC', bucket_end: '2026-10-29T04:00:00Z', volume_rune_e8: startRune, volume_usd_e2: startUsd, source: prefixSource },
+        { asset: 'BTC.BTC', bucket_end: '2026-10-30T04:00:00Z', volume_rune_e8: endPrefixRune, volume_usd_e2: endPrefixUsd, source: prefixSource }
+      ]
+    })
+  });
+  // Positive tail RUNE (100 RUNE) where cross-oracle sealed Midgard USD (44000) < WS prefix USD (45000):
+  // tailUsd valued at sealed day rune_price_usd (100 * 0.45 = $45.00 = 4500 cents) + next-day prefix ($90.00) = $135.00.
+  const crossOracle = await readFinancialPoolWindow(
+    makeDb({ dailyRune: '100000000000', dailyUsd: '44000' }), ['BTC.BTC'], { from, through }
+  );
+  assert.deepEqual(crossOracle, [{ asset: 'BTC.BTC', volumeRune: 300, volumeUsd: 135 }]);
+  // Zero tail RUNE with cross-oracle USD drift -> tailUsd = 0, total = next-day prefix ($90.00).
+  const zeroTail = await readFinancialPoolWindow(
+    makeDb({ dailyRune: '90000000000', dailyUsd: '44000' }), ['BTC.BTC'], { from, through }
+  );
+  assert.deepEqual(zeroTail, [{ asset: 'BTC.BTC', volumeRune: 200, volumeUsd: 90 }]);
+  // True RUNE regression still fails closed even across different sources.
+  const runeRegression = await readFinancialPoolWindow(
+    makeDb({ dailyRune: '80000000000', dailyUsd: '44000' }), ['BTC.BTC'], { from, through }
+  );
+  assert.deepEqual(runeRegression, []);
+  // Same-oracle negative USD delta still fails closed strictly.
+  const sameOracleNeg = await readFinancialPoolWindow(
+    makeDb({ dailyRune: '100000000000', dailyUsd: '44000', prefixSource: 'liquify-midgard-swaps' }), ['BTC.BTC'], { from, through }
+  );
+  assert.deepEqual(sameOracleNeg, []);
+});

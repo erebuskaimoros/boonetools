@@ -12,7 +12,13 @@ import {
 } from '../src/shared/bond-history.js';
 
 process.env.DATABASE_URL ||= 'postgresql://test:test@127.0.0.1:1/test';
-const { handleBondHistory } = await import('../src/handlers/bond-history.js');
+const {
+  BOND_TX_EVENT_SYNC_TTL_MS,
+  MAX_CHURNS_PER_PASS,
+  currentChurns,
+  handleBondHistory,
+  isFreshBondTxSync
+} = await import('../src/handlers/bond-history.js');
 
 test('calculateBondHistoryRow includes earned rewards and operator fee adjustment', () => {
   const row = calculateBondHistoryRow({
@@ -253,7 +259,7 @@ test('handleBondHistory invalidates stale current-scope rows when a retired node
   };
 
   const syncUrl = new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync&include_bond_txs=true`);
-  const firstResponse = await handleBondHistory({ headers: {} }, syncUrl, commonOptions);
+  const firstResponse = await handleBondHistory({ headers: {} }, syncUrl, { ...commonOptions, allowSync: true });
   assert.equal(firstResponse.status, 200);
   assert.equal(firstResponse.body.has_historical, true);
   assert.deepEqual(
@@ -280,7 +286,7 @@ test('handleBondHistory invalidates stale current-scope rows when a retired node
 
   // Second sync with the same node set skips all fresh positive heights (only checks empty tail up to zeroThreshold).
   processedCalls.length = 0;
-  const secondResponse = await handleBondHistory({ headers: {} }, syncUrl, commonOptions);
+  const secondResponse = await handleBondHistory({ headers: {} }, syncUrl, { ...commonOptions, allowSync: true });
   assert.equal(secondResponse.status, 200);
   assert.deepEqual(processedCalls.map((call) => call.height), [100, 50]);
 
@@ -324,6 +330,7 @@ test('handleBondHistory preserves unvisited stale rows when a transient fetch fa
 
   const syncUrl = new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`);
   const response = await handleBondHistory({ headers: {} }, syncUrl, {
+    allowSync: true,
     query: db.query,
     getClient: db.getClient,
     getAllNodeAddresses: async () => ({
@@ -380,6 +387,7 @@ test('handleBondHistory does not invalidate cached historical rows during degrad
   let processed = 0;
   const syncUrl = new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&include_historical=true&refresh=sync`);
   const response = await handleBondHistory({ headers: {} }, syncUrl, {
+    allowSync: true,
     query: db.query,
     getClient: db.getClient,
     getAllNodeAddresses: async () => ({
@@ -461,6 +469,7 @@ test('Postgres bond_history node_addresses migration supports atomic recomputati
     const syncUrl = new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`);
     const processedHeights = [];
     const opts = {
+      allowSync: true,
       query: runQuery,
       getClient,
       getAllNodeAddresses: async () => ({
@@ -527,4 +536,142 @@ test('Postgres bond_history node_addresses migration supports atomic recomputati
     await admin.query(`drop schema if exists ${schema} cascade`);
     await admin.end();
   }
+});
+
+test('handleBondHistory blocks public HTTP refresh=sync, pre-filters non-bonded current addresses, and rate-limits cold historical enqueues', async () => {
+  const db = createMemoryBondHistoryDb();
+  let enqueued = 0;
+
+  const blocked = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`),
+    { query: db.query, enqueueBondHistoryRefresh: async () => { enqueued += 1; } }
+  );
+  assert.equal(blocked.status, 403);
+  assert.equal(enqueued, 0);
+
+  const nonBondedCurrent = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}`),
+    {
+      query: db.query,
+      getCoreNodes: async () => [{ node_address: NODE_PRIMARY, bond_providers: { providers: [] } }],
+      enqueueBondHistoryRefresh: async () => { enqueued += 1; }
+    }
+  );
+  assert.equal(nonBondedCurrent.status, 404);
+  assert.equal(enqueued, 0);
+
+  const coldHistoricalLimited = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&include_historical=true`),
+    {
+      query: db.query,
+      isColdHistoricalEnqueueAllowed: async () => false,
+      enqueueBondHistoryRefresh: async () => { enqueued += 1; }
+    }
+  );
+  assert.equal(coldHistoricalLimited.status, 429);
+  assert.equal(enqueued, 0);
+});
+
+test('currentChurns reuses core snapshot churns and isFreshBondTxSync uses 24h TTL with churn invalidation', async () => {
+  let fallbackCalls = 0;
+  const freshCore = {
+    stale: false,
+    freshUntil: new Date(Date.now() + 60_000).toISOString(),
+    payload: {
+      churns: [{ height: '25000000', date: String(1770000000 * 1e9) }],
+      field_meta: { churns: { status: 'fresh', fetched_at: new Date().toISOString() } }
+    }
+  };
+  const reused = await currentChurns({
+    getCoreSnapshot: async () => freshCore,
+    fetchChurns: async () => { fallbackCalls += 1; return []; }
+  });
+  assert.equal(reused.length, 1);
+  assert.equal(fallbackCalls, 0);
+
+  const fallback = await currentChurns({
+    getCoreSnapshot: async () => null,
+    fetchChurns: async () => { fallbackCalls += 1; return [{ height: '1', date: '1' }]; }
+  });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallbackCalls, 1);
+
+  assert.equal(BOND_TX_EVENT_SYNC_TTL_MS, 24 * 60 * 60 * 1000);
+  const nowMs = Date.parse('2026-10-20T20:00:00Z');
+  const syncedAt = '2026-10-20T08:00:00Z';
+  assert.equal(isFreshBondTxSync({ synced_at: syncedAt, complete: true }, { nowMs }), true);
+  assert.equal(
+    isFreshBondTxSync({ synced_at: syncedAt, complete: true }, { nowMs, latestChurnTimestampMs: Date.parse('2026-10-20T09:00:00Z') }),
+    false,
+    'a newer churn after synced_at must trigger rescan'
+  );
+  assert.equal(
+    isFreshBondTxSync({ synced_at: syncedAt, complete: true }, { nowMs: nowMs + 20 * 60 * 60 * 1000 }),
+    false,
+    'sync older than 24h expires'
+  );
+});
+
+test('handleBondHistory caps processChurn work per pass and preserves unvisited stale rows with churn_backfill_pending', async () => {
+  assert.equal(MAX_CHURNS_PER_PASS, 20);
+  const db = createMemoryBondHistoryDb([
+    {
+      bond_address: BOND_ADDR,
+      scope: 'current',
+      churn_height: 100,
+      churn_timestamp: 1700000100,
+      rune_stack: 10000000000,
+      user_bond: 10000000000,
+      rune_price: 1,
+      rates_json: null,
+      operator_fee: 0,
+      node_addresses: [NODE_PRIMARY, NODE_RETIRED]
+    }
+  ]);
+
+  const processed = [];
+  const res = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`),
+    {
+      allowSync: true,
+      maxChurnsPerPass: 2,
+      query: db.query,
+      getClient: db.getClient,
+      getAllNodeAddresses: async () => ({
+        current: [NODE_PRIMARY],
+        all: [NODE_PRIMARY, NODE_RETIRED],
+        bondTxEvents: [],
+        discoveryComplete: true,
+        discoveryError: ''
+      }),
+      backfillOperatorFees: async () => ({ updated: [], complete: true, continuing: false }),
+      fetchChurns: async () => [100, 200, 300, 400].map((height) => ({
+        height: String(height),
+        date: String((1700000000 + height) * 1e9)
+      })),
+      fetchRatesJson: async () => null,
+      processChurn: async (_addr, _nodes, height, timestampSec) => {
+        processed.push(height);
+        return {
+          churn_height: height,
+          churn_timestamp: timestampSec,
+          rune_stack: 10000000000,
+          user_bond: 10000000000,
+          rune_price: 1,
+          rates_json: null,
+          operator_fee: 0
+        };
+      }
+    }
+  );
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(processed, [400, 300]);
+  assert.equal(res.body.churn_backfill_pending, true);
+  assert.equal(res.body.stale, undefined);
+  assert.ok(db.rows.has(`${BOND_ADDR}:current:100`), 'unvisited stale row preserved until later pass');
 });

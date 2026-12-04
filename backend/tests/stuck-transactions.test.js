@@ -6,6 +6,7 @@ import {
   classifyStuckTransactions,
   fetchSwapQueue
 } from '../src/shared/stuck-transactions.js';
+import { handleStuckTransactions } from '../src/handlers/stuck-transactions.js';
 
 const TX_ID = 'CF8793762848DD0712843397786D8AAB635D94F74334DDC86E1730B071BC0A80';
 const MAIN_COIN = {
@@ -426,4 +427,39 @@ test('swap queue bounds scanning and fails rather than publishing a truncated qu
     return swapQueuePage(endpoint, Array.from({ length: 100 }, (_, i) => ({ tx: { id: `SWAP-${offset + i}` } })), 1_000_000);
   }), /exceeded 200 pages/);
   assert.equal(calls, 200);
+});
+
+test('handleStuckTransactions serves the status-dashboard read model with zero live fetches', async () => {
+  const warming = await handleStuckTransactions({}, new URL('http://127.0.0.1/stuck-transactions'), {
+    getReadModel: async () => null
+  });
+  assert.equal(warming.status, 503);
+  assert.equal(warming.headers['Retry-After'], '30');
+
+  const ok = await handleStuckTransactions({}, new URL('http://127.0.0.1/stuck-transactions'), {
+    getReadModel: async () => ({
+      stale: false,
+      payload: {
+        as_of: '2026-10-20T12:00:00.000Z',
+        network: { height: 25_000_000 },
+        sources: { stuck: { as_of: '2026-10-20T11:59:30.000Z' } },
+        stuck_transactions: {
+          count: 1,
+          transactions: [{ tx_id: TX_ID, chain: 'TRON' }],
+          truncated: false,
+          halted_count: 0,
+          halted_transactions: [],
+          halted_truncated: false,
+          partial: false,
+          failed_lookups: 0,
+          scanned_height: 25_000_000
+        }
+      }
+    })
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.count, 1);
+  assert.equal(ok.body.height, 25_000_000);
+  assert.equal(ok.body.scanned_at, '2026-10-20T11:59:30.000Z');
+  assert.equal(ok.body.stale, false);
 });

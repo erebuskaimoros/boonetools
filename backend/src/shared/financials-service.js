@@ -1,17 +1,41 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { appendFinancialsLivePoint, buildFinancialsPoints, buildLiveFinancialsPoint, daySeconds, financialsWindow, utcDay } from '../../../shared/financials/model.js';
-import { fetchFinancialBondDay, fetchFinancialHistory, fetchFinancialLiveTotals } from './financials-history.js';
+import { createFinancialLiveBucketStore, fetchFinancialBondDay, fetchFinancialHistory } from './financials-history.js';
 import { createProviderServices } from '../../../shared/provider-services.js';
 import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
 
 const CACHE_VERSION = 1;
 const REFRESH_MS = 5 * 60_000;
+const RECENT_CLOSE_WINDOW_MS = 60 * 60_000;
+const RECENT_CLOSE_REFRESH_MS = 15 * 60_000;
+const YESTERDAY_REFRESH_MS = 6 * 60 * 60_000;
+const TWO_DAY_REFRESH_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
 const LIVE_REFRESH_MS = 30_000;
 
+// Completed UTC days only settle briefly after midnight. Refresh yesterday
+// every 15m during the first UTC hour, then every 6h; refresh today-2d at most
+// once per 24h (folded into yesterday's count=2 span when due).
+export function shouldRefreshCompletedFinancialDay(seconds, entry, windowTo, nowMs) {
+  if (!entry) return true;
+  const fetchedAt = Number(entry.fetchedAt) || 0;
+  const sinceFetch = nowMs - fetchedAt;
+  if (seconds === windowTo - 86400) {
+    const sinceClose = nowMs - windowTo * 1000;
+    const ttl = sinceClose < RECENT_CLOSE_WINDOW_MS ? RECENT_CLOSE_REFRESH_MS : YESTERDAY_REFRESH_MS;
+    return sinceFetch >= ttl;
+  }
+  if (seconds === windowTo - 2 * 86400) {
+    return sinceFetch >= TWO_DAY_REFRESH_MS;
+  }
+  return false;
+}
+
 export function createFinancialsService({ cacheDir, fetchImpl, requestJson, readRewardAccounting,
+  readClosingBlock, readLiveBond, readWsLive, liveBuckets,
   now = Date.now, requestSpacingMs = 650, rpcConcurrency = 3 } = {}) {
+  const sharedLiveBuckets = liveBuckets || createFinancialLiveBucketStore();
   const publicRequest = createProviderServices({ defaults: { fetchImpl, timeoutMs: 60_000,
     headers: { Accept: 'application/json', 'x-client-id': 'BooneTools-Financials' } } });
   const request = requestJson || ((path, { service = 'midgard' } = {}) => publicRequest(service, path));
@@ -21,6 +45,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let cooldownUntil = 0;
   let health = null;
   let healthExpires = 0;
+  let wsHeadSec = 0;
   let historyPromise = null;
   let historyError = '';
   let bondPromise = null;
@@ -46,7 +71,12 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     if (!cacheFile) return;
     try {
       const stored = JSON.parse(await readFile(cacheFile, 'utf8'));
-      if (stored.version === CACHE_VERSION && stored.swaps && stored.earnings && stored.bonds) cache = stored;
+      if (stored.version === CACHE_VERSION && stored.swaps && stored.earnings && stored.bonds) {
+        cache = stored;
+        if (typeof stored.archiveFloor === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(stored.archiveFloor)) {
+          archiveFloor = stored.archiveFloor;
+        }
+      }
     } catch { /* A missing or invalid local cache can be rebuilt. */ }
   })();
   let saveQueue = Promise.resolve();
@@ -92,11 +122,13 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   }
 
   function historyIsFresh(window) {
-    if (now() >= healthExpires) return false;
+    // When WS intraday owns live liveness, only poll Midgard /health when a
+    // completed UTC day actually needs acquisition or settlement refresh.
+    if (!readWsLive && now() >= healthExpires) return false;
+    const currentNow = now();
     for (const kind of ['swaps', 'earnings']) {
       for (let seconds = window.from; seconds < window.to; seconds += 86400) {
-        const entry = cache[kind][seconds];
-        if (!entry || seconds >= window.to - 2 * 86400 && now() - entry.fetchedAt > REFRESH_MS) return false;
+        if (shouldRefreshCompletedFinancialDay(seconds, cache[kind][seconds], window.to, currentNow)) return false;
       }
     }
     return true;
@@ -113,12 +145,11 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         if (!Number(health?.lastAggregated?.timestamp)) throw new Error('History source watermark is unavailable');
         healthExpires = now() + REFRESH_MS;
       }
+      const currentNow = now();
       for (const kind of ['swaps', 'earnings']) {
         const missing = [];
         for (let seconds = window.from; seconds < window.to; seconds += 86400) {
-          const row = cache[kind][seconds];
-          // Recently completed buckets can still settle at the indexer.
-          if (!row || seconds >= window.to - 2 * 86400 && now() - row.fetchedAt > REFRESH_MS) missing.push(seconds);
+          if (shouldRefreshCompletedFinancialDay(seconds, cache[kind][seconds], window.to, currentNow)) missing.push(seconds);
         }
         if (!missing.length) continue;
         // Each contiguous missing span is at most 400 intervals per provider call.
@@ -151,9 +182,16 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
 
   function queueLiveBond(snapshot) {
     if (liveBondPromise || snapshot.bond || snapshot.through <= snapshot.from || stopped) return;
-    liveBondPromise = fetchFinancialBondDay(snapshot.from, { getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
-      head: health?.lastAggregated, to: snapshot.through
-    }).then((bond) => {
+    liveBondPromise = (async () => {
+      if (typeof readLiveBond === 'function') {
+        const coreBond = await readLiveBond({ from: snapshot.from, to: snapshot.through }).catch(() => null);
+        if (coreBond?.activeBondE8) return coreBond;
+      }
+      return fetchFinancialBondDay(snapshot.from, {
+        getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
+        head: health?.lastAggregated, to: snapshot.through, readClosingBlock
+      });
+    })().then((bond) => {
       if (live === snapshot) { snapshot.bond = bond; liveBondError = ''; }
     }).catch((error) => {
       if (live === snapshot) liveBondError = error.message;
@@ -165,6 +203,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     // day, especially across UTC midnight or a dev-server restart.
     if (live?.from !== dayStart) {
       live = { from: dayStart, through: dayStart };
+      sharedLiveBuckets.pruneBefore(dayStart);
       liveExpires = 0;
       liveError = '';
       liveBondError = '';
@@ -174,6 +213,19 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     liveExpires = now() + LIVE_REFRESH_MS;
     const work = async () => {
       try {
+        if (typeof readWsLive === 'function') {
+          const ws = await readWsLive({ dayStart, now: now() }).catch(() => null);
+          if (ws && ws.from === dayStart && ws.through >= dayStart) {
+            if (Number(ws.headSec) > 0) wsHeadSec = Math.max(wsHeadSec, Number(ws.headSec));
+            if (ws.through > dayStart && ws.swaps && ws.earnings && (ws.through > live.through || !live.swaps)) {
+              live = { from: dayStart, through: ws.through, swaps: ws.swaps, earnings: ws.earnings, source: 'ws-block-ledger' };
+              liveBondError = '';
+            }
+            liveError = '';
+            queueLiveBond(live);
+            return;
+          }
+        }
         const latest = await getJson('/health', { lane: 'live' });
         const indexed = Number(latest?.lastAggregated?.timestamp);
         if (!Number.isFinite(indexed) || indexed < dayStart) throw new Error('Today is not indexed yet');
@@ -181,7 +233,10 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         healthExpires = now() + REFRESH_MS;
         const through = Math.min(dayStart + 86400, Math.floor(Math.min(indexed, now() / 1000) / 300) * 300);
         if (through > dayStart && through > live.through) {
-          const totals = await fetchFinancialLiveTotals(dayStart, through, { getJson: (path, options) => getJson(path, { ...options, lane: 'live' }) });
+          const totals = await sharedLiveBuckets.acquire(dayStart, through, {
+            getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
+            retainFrom: dayStart
+          });
           live = { from: dayStart, through, ...totals };
           liveBondError = '';
         }
@@ -209,7 +264,10 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         if (cache.bonds[day] || archiveFloor && day <= archiveFloor) continue;
         activeBondDays.add(day);
         try {
-          cache.bonds[day] = await fetchFinancialBondDay(daySeconds(day), { getJson: (path, options) => getJson(path, { ...options, lane: 'archive' }), head: health?.lastAggregated });
+          cache.bonds[day] = await fetchFinancialBondDay(daySeconds(day), {
+            getJson: (path, options) => getJson(path, { ...options, lane: 'archive' }),
+            head: health?.lastAggregated, readClosingBlock
+          });
           archiveFailures = 0;
           bondError = '';
           await save();
@@ -219,7 +277,11 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
           failedDays.set(day, now() + (error.archiveUnavailable || cooldownUntil > now() ? RETRY_MS : 60_000));
           if (error.archiveUnavailable) {
             archiveFailures++;
-            if (archiveFailures >= 3) archiveFloor = day;
+            if (archiveFailures >= 3) {
+              archiveFloor = day;
+              cache.archiveFloor = day;
+              await save();
+            }
           } else archiveFailures = 0;
           // A shared breaker should pause acquisition, not drain thousands of
           // dates through database-only cooldown failures.
@@ -244,16 +306,20 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         rewardAccounting: rewardAccounting[utcDay(window.to)] }), range);
       const aprDays = points.filter((point) => point.bondingApr !== null).length;
       const pending = points.filter((point) => pendingDays.has(point.day)).length;
+      const midgardAsOfSec = Number(health?.lastAggregated?.timestamp) || 0;
+      const asOfSec = Math.max(midgardAsOfSec, wsHeadSec);
+      const wsFresh = wsHeadSec > 0 && now() - wsHeadSec * 1000 <= 15 * 60_000;
+      const midgardInSync = health?.inSync !== false || wsFresh;
       return {
         range, points,
-        asOf: health?.lastAggregated?.timestamp ? new Date(Number(health.lastAggregated.timestamp) * 1000).toISOString() : null,
+        asOf: asOfSec > 0 ? new Date(asOfSec * 1000).toISOString() : null,
         throughDay: utcDay(window.to), historyStart: '2021-04-13',
-        stale: Boolean(historyError) || !health?.lastAggregated?.timestamp || health?.inSync === false || now() - Number(health?.lastAggregated?.timestamp) * 1000 > 15 * 60_000,
+        stale: Boolean(historyError) || !asOfSec || !midgardInSync || now() - asOfSec * 1000 > 15 * 60_000,
         error: historyError,
         live: {
           day: utcDay(currentLive.from), through: currentLive.through > currentLive.from ? new Date(currentLive.through * 1000).toISOString() : null,
           refreshMs: LIVE_REFRESH_MS, intervalSeconds: 300,
-          stale: Boolean(liveError) || health?.inSync === false || now() / 1000 - currentLive.through > 600,
+          stale: Boolean(liveError) || !midgardInSync || now() / 1000 - currentLive.through > 600,
           error: liveError, bondError: liveBondError, bondPending: Boolean(liveBondPromise)
         },
         bonding: { days: aprDays, pending: pending + points.filter((point) => activeBondDays.has(point.day)).length, error: bondError, archiveFloor },
@@ -295,9 +361,31 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     return accountingPromise;
   }
 
+  async function getCompletedEarnings() {
+    await ready;
+    const days = {};
+    for (const entry of Object.values(cache.earnings)) {
+      const row = entry?.row;
+      const start = Number(row?.startTime), end = Number(row?.endTime);
+      if (!Number.isSafeInteger(start) || end - start !== 86400) continue;
+      days[utcDay(start)] = {
+        liquidityFees: row.liquidityFees,
+        blockRewards: row.blockRewards,
+        runePriceUSD: row.runePriceUSD
+      };
+    }
+    return {
+      schema: 'financials-daily-earnings:v1',
+      watermark: Number(health?.lastAggregated?.timestamp) || null,
+      days
+    };
+  }
+
   return {
     refreshHistory,
     refreshRewardAccounting,
+    getCompletedEarnings,
+    liveBuckets: sharedLiveBuckets,
     async refreshLive() { await ready; await refreshLive(financialsWindow('30d', now()).to); },
     async getSnapshot(range = '30d') { await ready; return snapshot(range); },
     async getHistory(range = '30d') {

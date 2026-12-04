@@ -6,7 +6,10 @@ import { DAY_SECONDS, buildFinancialsPoints, buildLiveFinancialsPoint, daySecond
 import { handleFinancials } from '../src/handlers/financials.js';
 import { ageFinancialsPayload } from '../src/shared/financials-read-model.js';
 import { createFinancialsService } from '../src/shared/financials-service.js';
-import { createFinancialsProviderRequest, publishFinancialsSnapshots, runFinancialsCollector } from '../src/jobs/financials.js';
+import {
+  createFinancialsProviderRequest, FINANCIALS_DAILY_EARNINGS_NAMESPACE, nextPhaseAlignedDelayMs,
+  publishFinancialsSnapshots, readFinancialClosingBlockFromLedger, readFinancialLiveBondFromCore, runFinancialsCollector
+} from '../src/jobs/financials.js';
 
 const now = Date.parse('2026-09-10T12:00:00Z');
 const today = daySeconds('2026-09-10');
@@ -244,4 +247,106 @@ test('Reward archive repair and Reserve reconstruction run independently of live
   assert.equal(typeof calls[1][1].getJson, 'function');
   assert.equal(calls[1][1].limit, 5000);
   assert.equal(calls[0][1].signal.aborted, true);
+});
+
+test('nextPhaseAlignedDelayMs aligns 30s/60s to :00:25 and 5m to :00:30', () => {
+  // At 00:00:00 UTC, 30s with 25s offset waits 25s -> 00:00:25
+  assert.equal(nextPhaseAlignedDelayMs(30_000, 25_000, Date.parse('2026-09-10T00:00:00Z')), 25_000);
+  // At 00:00:26 UTC, next 30s slot with 25s offset is 00:00:55 (29s away)
+  assert.equal(nextPhaseAlignedDelayMs(30_000, 25_000, Date.parse('2026-09-10T00:00:26Z')), 29_000);
+  // At 00:05:25 UTC, 5m with 30s offset waits 5s -> 00:05:30
+  assert.equal(nextPhaseAlignedDelayMs(300_000, 30_000, Date.parse('2026-09-10T00:05:25Z')), 5_000);
+  // Exact boundary advances a full interval rather than returning 0
+  assert.equal(nextPhaseAlignedDelayMs(300_000, 30_000, Date.parse('2026-09-10T00:05:30Z')), 300_000);
+});
+
+test('collector charges day-detail /health probes to live budget while keeping /actions on bulk', async () => {
+  const controller = new AbortController();
+  const requests = [];
+  const service = {
+    refreshHistory: async () => {},
+    refreshLive: async () => {},
+    getSnapshot: async range => ({ ...payload, range }),
+    stop: async () => {}
+  };
+  await runFinancialsCollector({
+    service,
+    signal: controller.signal,
+    lockRunner: async (_key, work) => work({}),
+    providerTransport: async options => { requests.push(options); return { inSync: true, actions: [] }; },
+    refreshDayDetails: async (_client, options) => {
+      await options.getJson('/health');
+      await options.getJson('/actions?limit=50');
+      controller.abort();
+    },
+    publish: async () => {}
+  });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].path, '/health');
+  assert.equal(requests[0].midgardBudgetClass, 'live');
+  assert.equal(requests[1].path, '/actions?limit=50');
+  assert.equal(requests[1].midgardBudgetClass, 'bulk');
+});
+
+test('readFinancialClosingBlockFromLedger proves closing height from adjacent blocks and fails closed on gaps', async () => {
+  const dayStart = daySeconds('2026-09-10');
+  const nextMidnightSec = dayStart + DAY_SECONDS;
+  const proven = await readFinancialClosingBlockFromLedger({
+    query: async () => ({
+      rows: [{ height: '28000010', ts: nextMidnightSec - 3 }]
+    })
+  }, { from: dayStart, to: nextMidnightSec });
+  assert.deepEqual(proven, { height: 28000010, timestamp: nextMidnightSec - 3, blockTimeVerified: true });
+
+  const gapped = await readFinancialClosingBlockFromLedger({
+    query: async () => ({ rows: [] })
+  }, { from: dayStart, to: nextMidnightSec });
+  assert.equal(gapped, null, 'missing adjacent closing boundary must return null and fall back');
+});
+
+test('readFinancialLiveBondFromCore sums active total_bond from fresh thornode-core and rejects stale observations', async () => {
+  const freshNow = Date.parse('2026-09-10T12:00:00Z');
+  const makeReader = (observedAt) => async () => ({
+    generatedAt: new Date(observedAt).toISOString(),
+    payload: {
+      lastblock: [{ chain: 'BTC', thorchain: 28500000 }],
+      field_meta: { nodes: { fetched_at: new Date(observedAt).toISOString() } },
+      nodes: [
+        { status: 'Active', total_bond: '100000000000' },
+        { status: 'Active', total_bond: '250000000000' },
+        { status: 'Standby', total_bond: '999000000000' }
+      ]
+    }
+  });
+  const live = await readFinancialLiveBondFromCore({}, { now: () => freshNow, readModel: makeReader(freshNow - 60_000) });
+  assert.equal(live.height, 28500000);
+  assert.equal(live.activeNodes, 2);
+  assert.equal(live.activeBondE8, '350000000000');
+
+  const stale = await readFinancialLiveBondFromCore({}, { now: () => freshNow, readModel: makeReader(freshNow - 20 * 60_000) });
+  assert.equal(stale, null, 'stale thornode-core observation fails closed');
+});
+
+test('publishFinancialsSnapshots persists and coalesces financials-daily-earnings:v1 for protocol-fee-comparison', async () => {
+  const earningsWrites = [];
+  const published = new Map();
+  const earnings = {
+    schema: FINANCIALS_DAILY_EARNINGS_NAMESPACE,
+    watermark: today,
+    days: { '2026-09-09': { liquidityFees: '60000000', blockRewards: '40000000', runePriceUSD: '2' } }
+  };
+  const service = {
+    getSnapshot: async range => ({ ...payload, range }),
+    getCompletedEarnings: () => earnings
+  };
+  const options = {
+    now: () => now,
+    published,
+    publish: async () => {},
+    saveEarnings: async value => earningsWrites.push(value)
+  };
+  await publishFinancialsSnapshots(service, {}, options);
+  await publishFinancialsSnapshots(service, {}, options);
+  assert.equal(earningsWrites.length, 1, 'identical completed daily earnings snapshot coalesces');
+  assert.deepEqual(earningsWrites[0], earnings);
 });

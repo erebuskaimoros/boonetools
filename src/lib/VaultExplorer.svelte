@@ -23,9 +23,11 @@
   let error = null;
   let data = null;
   let lastUpdated = null;
+  let lastVaultPollAt = 0;
   let requestController;
   let warmingPoll;
   let activeTab = 'overview';
+  const NORMAL_VAULT_POLL_MS = 90_000;
 
   // Crosshair hover state
   let hoveredPool = null;
@@ -76,6 +78,7 @@
         showToast = true;
       }
     } finally {
+      lastVaultPollAt = Date.now();
       loading = false;
       refreshing = false;
     }
@@ -93,7 +96,10 @@
     const ageTimer = setInterval(() => { balanceNow = Date.now(); }, 5000);
     warmingPoll = createVisiblePoll(() => {
       balanceNow = Date.now();
-      if (!refreshing && !loading) return loadVaultData(false);
+      if (refreshing || loading) return;
+      const needsWarmup = !data || data.stale || Boolean(balanceDelayLabel);
+      if (!needsWarmup && balanceNow - lastVaultPollAt < NORMAL_VAULT_POLL_MS) return;
+      return loadVaultData(false);
     }, { intervalMs: 15_000, immediate: false });
     return () => { clearInterval(ageTimer); warmingPoll?.stop(); requestController?.abort(); };
   });

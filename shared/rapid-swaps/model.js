@@ -89,6 +89,18 @@ export function getRapidSwapStreamingDetails(action) {
   };
 }
 
+function isExplicitZeroAmount(coin) {
+  if (!coin || coin.amount === undefined || coin.amount === null || coin.amount === '') {
+    return false;
+  }
+  const text = String(coin.amount).trim();
+  if (/^\d+$/.test(text)) {
+    return BigInt(text) <= 0n;
+  }
+  const numeric = Number(text);
+  return Number.isFinite(numeric) && numeric <= 0;
+}
+
 export function isRapidSwapAction(action) {
   if (!action?.metadata?.swap) {
     return false;
@@ -100,6 +112,13 @@ export function isRapidSwapAction(action) {
 
   const details = getRapidSwapStreamingDetails(action);
   if (details.interval !== 0 || details.quantity <= 1) {
+    return false;
+  }
+
+  // Reject 100%-refunded streaming swaps that executed zero volume.
+  const inputCoin = getRapidSwapInputCoin(action);
+  const outputCoin = getRapidSwapOutputCoin(action);
+  if (isExplicitZeroAmount(inputCoin) || isExplicitZeroAmount(outputCoin)) {
     return false;
   }
 
@@ -196,7 +215,24 @@ export function parseRapidSwapCoinString(value) {
 
 export function getRapidSwapDestinationAddressFromMemo(memo) {
   const parts = String(memo || '').split(':');
-  return safeString(parts[2]);
+  const destinationSegment = safeString(parts[2]);
+  if (!destinationSegment) {
+    return '';
+  }
+  // Strip optional `/<refund_address>` suffix (ThorNode memo_swap.go:81).
+  return safeString(destinationSegment.split('/')[0]);
+}
+
+export function getRapidSwapAffiliateFromMemo(memo) {
+  const parts = String(memo || '').split(':');
+  if (parts.length < 5) {
+    return '';
+  }
+  const prefix = safeString(parts[0]).toLowerCase();
+  if (!['=', 's', 'swap', '=<'].includes(prefix)) {
+    return '';
+  }
+  return safeString(parts[4]);
 }
 
 function setAssetPrice(prices, asset, usdPrice) {
@@ -313,23 +349,40 @@ function getObservedTxPrimaryCoin(observedTx) {
   };
 }
 
+function nonNegativeBaseString(value, fallback = '0') {
+  const text = safeString(value);
+  if (/^\d+$/.test(text)) {
+    return BigInt(text).toString();
+  }
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return String(Math.trunc(numeric));
+  }
+  return fallback;
+}
+
 export function buildRapidSwapSyntheticAction(hintInput = {}, observedTx = {}, options = {}) {
   const tx = observedTx?.observed_tx?.tx || {};
-  const memo = safeString(tx.memo || hintInput.memo);
-  const txId = safeString(tx.id || hintInput.tx_id);
+  const rawHint = hintInput?.raw_hint && typeof hintInput.raw_hint === 'object'
+    ? hintInput.raw_hint
+    : {};
+  const memo = safeString(tx.memo || hintInput.memo || rawHint.memo);
+  const txId = safeString(tx.id || hintInput.tx_id || rawHint.tx_id);
   if (!memo || !txId) {
     return null;
   }
 
-  const rawHint = hintInput?.raw_hint && typeof hintInput.raw_hint === 'object'
-    ? hintInput.raw_hint
-    : {};
   const interval = safeNumber(rawHint.interval ?? hintInput.interval, 0);
   const quantity = safeNumber(rawHint.quantity ?? hintInput.quantity, 0);
   const count = safeNumber(rawHint.count ?? hintInput.count, 0);
   const actionHeight = Math.max(
     0,
-    Math.trunc(safeNumber(observedTx?.consensus_height, safeNumber(hintInput.action_height, 0)))
+    Math.trunc(
+      safeNumber(
+        observedTx?.consensus_height,
+        safeNumber(hintInput.action_height ?? rawHint.action_height, 0)
+      )
+    )
   );
   const lastHeight = Math.max(
     actionHeight,
@@ -340,18 +393,44 @@ export function buildRapidSwapSyntheticAction(hintInput = {}, observedTx = {}, o
       )
     )
   );
-  const sourceAddress = safeString(tx.from_address || hintInput.source_address);
-  const destinationAddress = getRapidSwapDestinationAddressFromMemo(memo);
-  const depositedCoin = parseRapidSwapCoinString(hintInput.deposit) || getObservedTxPrimaryCoin(observedTx);
-  const inputCoin = parseRapidSwapCoinString(hintInput.in) || depositedCoin || getObservedTxPrimaryCoin(observedTx);
-  const outputCoin = parseRapidSwapCoinString(hintInput.out);
+  const sourceAddress = safeString(tx.from_address || hintInput.source_address || rawHint.source_address);
+  const destinationAddress = safeString(hintInput.destination_address || rawHint.destination_address)
+    || getRapidSwapDestinationAddressFromMemo(memo);
+  const affiliateAddress = safeString(hintInput.affiliate || rawHint.affiliate)
+    || getRapidSwapAffiliateFromMemo(memo);
+  const liquidityFee = nonNegativeBaseString(
+    hintInput.liquidity_fee_base ?? rawHint.liquidity_fee_base,
+    '0'
+  );
+  const swapSlip = nonNegativeBaseString(
+    hintInput.swap_slip_bps ?? rawHint.swap_slip_bps,
+    '0'
+  );
+  const depositedCoin = parseRapidSwapCoinString(hintInput.deposit ?? rawHint.deposit) || getObservedTxPrimaryCoin(observedTx);
+  const parsedInCoin = parseRapidSwapCoinString(hintInput.in ?? rawHint.in);
+  const inputCoin = parsedInCoin || depositedCoin || getObservedTxPrimaryCoin(observedTx);
+  const grossOutputCoin = parseRapidSwapCoinString(hintInput.out ?? rawHint.out);
+  const netOutputCoin = parseRapidSwapCoinString(hintInput.net_out ?? rawHint.net_out);
+  const primaryOutCoin = netOutputCoin || grossOutputCoin;
+  const fullyRefunded = isExplicitZeroAmount(parsedInCoin || inputCoin)
+    || isExplicitZeroAmount(grossOutputCoin);
   const observedAt = options.observedAt || new Date().toISOString();
+  const actionDate = options.actionDate || hintInput.action_date || rawHint.action_date || observedAt;
+  const isLimitOrder = memo.startsWith('=<') || Boolean(hintInput.is_limit_order || rawHint.is_limit_order);
+  const txType = isLimitOrder ? 'limitOrder' : 'swap';
+  const source = safeString(
+    options.source
+    || hintInput.source
+    || rawHint.source
+    || (observedTx?.observed_tx ? 'thornode' : 'ws')
+  );
 
   return {
-    date: observedAt,
+    source,
+    date: actionDate,
     height: String(actionHeight || lastHeight || 0),
-    status: 'success',
-    txType: 'swap',
+    status: fullyRefunded ? 'refund' : 'success',
+    txType,
     in: [
       {
         address: sourceAddress,
@@ -359,11 +438,11 @@ export function buildRapidSwapSyntheticAction(hintInput = {}, observedTx = {}, o
         coins: inputCoin ? [inputCoin] : []
       }
     ],
-    out: outputCoin
+    out: primaryOutCoin
       ? [
           {
             address: destinationAddress,
-            coins: [outputCoin],
+            coins: [primaryOutCoin],
             height: String(lastHeight || actionHeight || 0)
           }
         ]
@@ -371,10 +450,10 @@ export function buildRapidSwapSyntheticAction(hintInput = {}, observedTx = {}, o
     metadata: {
       swap: {
         memo,
-        liquidityFee: '0',
-        swapSlip: '0',
-        affiliateAddress: '',
-        txType: 'swap',
+        liquidityFee,
+        swapSlip,
+        affiliateAddress,
+        txType,
         streamingSwapMeta: {
           interval: String(interval),
           quantity: String(quantity),
@@ -382,7 +461,7 @@ export function buildRapidSwapSyntheticAction(hintInput = {}, observedTx = {}, o
           lastHeight: String(lastHeight || 0),
           depositedCoin,
           inCoin: inputCoin,
-          outCoin: outputCoin
+          outCoin: grossOutputCoin
         }
       }
     }

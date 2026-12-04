@@ -208,3 +208,48 @@ test('historical bond node acquisition rejects state returned at a different hei
 test('historical bond network acquisition rejects state returned at a different height', async () => {
   await assert.rejects(fetchNetworkAtHeight(99, ignoredHeight), /height|historical/i);
 });
+
+test('Bond action window reuses shared Postgres midgard-health watermark with zero live /health calls', async () => {
+  const through = Date.parse('2026-09-01T12:00:00Z') / 1000;
+  const nowIso = '2026-09-01T12:15:00Z';
+  const nowMs = Date.parse(nowIso);
+  let liveHealthCalls = 0;
+  const cachedHealth = {
+    database: true,
+    inSync: true,
+    lastAggregated: { height: 25_000_000, timestamp: through + 600 }
+  };
+  const client = {
+    query: async (sql, params) => {
+      if (sql.includes('from source_observations') && params?.[0] === 'midgard-health:v1') {
+        return {
+          rows: [{
+            namespace: 'midgard-health:v1',
+            identity: params[1],
+            payload_json: cachedHealth,
+            source: 'midgard:health',
+            observed_at: new Date(nowMs - 5_000).toISOString(),
+            expires_at: new Date(nowMs + 120_000).toISOString(),
+            completed_at: null,
+            metadata_json: {}
+          }]
+        };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const result = await scanBondActionWindow('thor1bond', {
+    client,
+    coveredThrough: through,
+    coveredSourceKey: 'test-provider',
+    sourceKey: 'test-provider',
+    healthNow: nowIso,
+    fetchMidgard: async () => { liveHealthCalls += 1; return cachedHealth; },
+    fetchActions: async () => ({ actions: [] })
+  });
+
+  assert.equal(liveHealthCalls, 0);
+  assert.equal(result.complete, true);
+  assert.equal(result.coveredThrough, through + 600);
+});

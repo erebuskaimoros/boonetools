@@ -1,12 +1,12 @@
 import { loadAcquisition, saveAcquisition, acquisitionSourceKey } from './acquisition-cache.js';
-import { fetchMidgard, MIDGARD_BASES } from './midgard.js';
+import { fetchMidgard, fetchMidgardHealth, MIDGARD_BASES } from './midgard.js';
 import { setTimeout as waitForTimeout } from 'node:timers/promises';
 import { config } from '../lib/config.js';
 import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
 
 const NAMESPACE = 'midgard-rune-history:v1';
 const DAY_MS = 86400000;
-const OPEN_TTL_MS = 300000;
+export const RUJIRA_RUNE_PRICE_OPEN_TTL_MS = 60 * 60 * 1000;
 function day(value) { return new Date(value).toISOString().slice(0, 10); }
 function startMs(value) { return Date.parse(`${day(value)}T00:00:00Z`); }
 const MAX_RECOVERY_RETRIES = 2;
@@ -36,7 +36,9 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   const interval = options.interval === 'week' ? 'week' : 'day';
   const width = interval === 'week' ? 7 * DAY_MS : DAY_MS;
   const base = (options.bases || MIDGARD_BASES)[0];
+  const openTtlMs = Math.max(60_000, Number(options.openTtlMs) || RUJIRA_RUNE_PRICE_OPEN_TTL_MS);
   const fetcher = options.fetchMidgard || fetchMidgard;
+  const healthFetcher = options.fetchMidgardHealth || fetchMidgardHealth;
   const signal = options.signal || options.request?.signal;
   let recoveryRetries = 0, recoveryWaitMs = 0, requests = 0;
   // Share the recovery allowance across health and history ranges. Every retry
@@ -46,6 +48,14 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
       signal?.throwIfAborted();
       try {
         if (route.startsWith('/history/')) requests++;
+        if (route === '/health') {
+          return await healthFetcher(client, {
+            ...settings,
+            now: currentTime,
+            fetchMidgard: fetcher,
+            ...(signal ? { signal } : {})
+          });
+        }
         return await fetcher(route, { ...settings, ...(signal ? { signal } : {}) });
       } catch (error) {
         signal?.throwIfAborted();
@@ -72,7 +82,12 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
     const cached = await load(client, NAMESPACE, identity(bucket), { nowMs, allowStale: false });
     const closed = bucket.to <= nowMs;
     if (cached && validPrice(cached.payload?.price) && (!closed || cached.completedAt)) {
-      rows.push({ ...cached.payload, observedAt: cached.observedAt, completed: Boolean(cached.completedAt) });
+      rows.push({
+        ...cached.payload,
+        observedAt: cached.observedAt,
+        expiresAt: cached.expiresAt || null,
+        completed: Boolean(cached.completedAt)
+      });
     } else missing.push(bucket);
   }
 
@@ -90,12 +105,14 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   const closed = ranges.filter((range) => range.closed);
   const requestLimit = Math.max(1, Number(options.requestLimit) || 2);
   const available = Math.max(0, requestLimit - open.length);
-  const offset = closed.length > available && available > 0 ? Math.floor(nowMs / OPEN_TTL_MS) % closed.length : 0;
+  const offset = closed.length > available && available > 0 ? Math.floor(nowMs / openTtlMs) % closed.length : 0;
   const selected = [...open, ...closed.slice(offset), ...closed.slice(0, offset)].slice(0, requestLimit);
   let watermark = 0;
-  if (selected.some((range) => range.closed)) {
+  const selectedClosed = selected.filter((range) => range.closed);
+  if (selectedClosed.length) {
+    const minWatermarkMs = Math.max(...selectedClosed.map((range) => range.to));
     try {
-      const health = await request('/health', { bases: [base], cooldownClient: client,
+      const health = await request('/health', { bases: [base], cooldownClient: client, minWatermarkMs,
         validateResponse: (_path, value) => !value || typeof value !== 'object' });
       const timestamp = Number(health.lastAggregated?.timestamp) * 1000;
       const receivedNowMs = options.healthNow ? new Date(options.healthNow).getTime() : currentTime().getTime();
@@ -123,14 +140,15 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
           continue;
         }
         const observedAt = currentTime().toISOString();
+        const expiresAt = range.closed ? null : new Date(Date.parse(observedAt) + openTtlMs).toISOString();
         const row = { start: bucket.start, end: bucket.end, price: Number(value.runePriceUSD), source_json: value };
         await save(client, { namespace: NAMESPACE, identity: identity(bucket), payload: row,
           source: 'midgard:history/rune', observedAt,
-          expiresAt: range.closed ? null : new Date(Date.parse(observedAt) + OPEN_TTL_MS).toISOString(),
+          expiresAt,
           completedAt: range.closed ? observedAt : null,
           metadata: { interval, aggregated_through: watermark ? new Date(watermark).toISOString() : null }
         });
-        rows.push({ ...row, observedAt, completed: range.closed });
+        rows.push({ ...row, observedAt, expiresAt, completed: range.closed });
       }
     } catch (error) { signal?.throwIfAborted(); errors.push(error?.message || String(error)); }
   }

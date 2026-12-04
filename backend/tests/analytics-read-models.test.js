@@ -401,7 +401,7 @@ test('swap-history refresh fetches overlap windows and merges them into retained
           }))
         },
         day: {
-          observed_at: '2026-07-20T10:30:00Z',
+          observed_at: '2026-07-19T23:30:00Z',
           intervals: [oldDay, recentDay].map((startTime) => ({
             startTime: String(startTime),
             endTime: String(startTime + 86400),
@@ -453,4 +453,136 @@ test('swap-history provider deadlines keep prior segments without object-string 
   assert.equal(payload.stale, true);
   assert.match(payload.warning, /timed out after 5ms/);
   assert.doesNotMatch(payload.warning, /\[object Object\]/);
+});
+
+test('selectRapidSwapMarketHistory supports >180d day ranges and splices today partial UTC day from hourly buckets', () => {
+  const startDay = Date.parse('2026-04-01T00:00:00Z') / 1000;
+  const yesterday = Date.parse('2026-12-03T00:00:00Z') / 1000;
+  const today = Date.parse('2026-12-04T00:00:00Z') / 1000;
+  const payload = {
+    as_of: '2026-12-04T19:05:00.000Z',
+    source_updated_at: '2026-12-04T19:05:00.000Z',
+    stale: false,
+    segments: {
+      day: {
+        source: 'midgard',
+        observed_at: '2026-12-04T01:02:00.000Z',
+        intervals: [
+          { startTime: String(startDay), endTime: String(startDay + 86400), totalVolumeUSD: '10000', totalCount: '50' },
+          { startTime: String(yesterday), endTime: String(today), totalVolumeUSD: '20000', totalCount: '80' },
+          // Midgard zero-fills today's unfinished UTC day bucket
+          { startTime: String(today), endTime: String(today + 86400), totalVolumeUSD: '0', totalCount: '0' }
+        ]
+      },
+      hour: {
+        source: 'midgard',
+        observed_at: '2026-12-04T19:02:00.000Z',
+        intervals: [
+          { startTime: String(today), endTime: String(today + 3600), totalVolumeUSD: '3500', totalCount: '12' },
+          { startTime: String(today + 3600), endTime: String(today + 7200), totalVolumeUSD: '4500', totalCount: '18' }
+        ]
+      }
+    }
+  };
+
+  // Requesting 247-day span (2026-04-01..2026-12-04T19:05Z) using interval=day succeeds (no 416)
+  // AND splices today's completed hourly buckets onto today's zero-filled day bucket.
+  const selected = selectRapidSwapMarketHistory(payload, {
+    interval: 'day',
+    from: startDay,
+    to: today + 19 * 3600,
+    nowMs: Date.parse('2026-12-04T19:05:00.000Z')
+  });
+  assert.equal(Boolean(selected.unavailable), false);
+  assert.equal(selected.meta.today_spliced_from_hourly, true);
+  assert.equal(selected.meta.source_updated_at, '2026-12-04T19:02:00.000Z');
+  assert.equal(selected.intervals.length, 3);
+  assert.deepEqual(selected.intervals[2], {
+    startTime: String(today),
+    endTime: String(today + 86400),
+    totalVolumeUSD: '8000',
+    totalCount: '30'
+  });
+});
+
+test('buildRapidSwapMarketHistoryPayload gates Midgard refreshes on hour/day boundaries (D1) and reuses Financials read models when swapCount is present (D2)', async () => {
+  const day1 = Date.parse('2026-07-19T00:00:00Z') / 1000;
+  const day2 = Date.parse('2026-07-20T00:00:00Z') / 1000;
+  const hour11 = Date.parse('2026-07-20T11:00:00Z') / 1000;
+
+  // D1: Same UTC hour + day already settled after 01:00 UTC -> 0 Midgard calls
+  const d1Calls = [];
+  const d1Payload = await buildRapidSwapMarketHistoryPayload({
+    now: new Date('2026-07-20T12:35:00Z'),
+    startTime: '2026-07-19T00:00:00Z',
+    previous: {
+      as_of: '2026-07-20T12:05:00.000Z',
+      segments: {
+        hour: {
+          interval: 'hour',
+          source: 'midgard',
+          observed_at: '2026-07-20T12:05:00.000Z',
+          stale: false,
+          intervals: [{ startTime: String(hour11), endTime: String(hour11 + 3600), totalVolumeUSD: '100', totalCount: '4' }]
+        },
+        day: {
+          interval: 'day',
+          source: 'midgard',
+          observed_at: '2026-07-20T01:05:00.000Z',
+          stale: false,
+          intervals: [{ startTime: String(day1), endTime: String(day2), totalVolumeUSD: '500', totalCount: '20' }]
+        }
+      }
+    },
+    fetchMidgard: async (req) => { d1Calls.push(req); throw new Error('should not call Midgard'); }
+  });
+  assert.equal(d1Calls.length, 0);
+  assert.equal(d1Payload.stale, false);
+  assert.equal(d1Payload.segments.hour.reused, true);
+  assert.equal(d1Payload.segments.day.reused, true);
+
+  // D2: Fresh Financials daily + hourly models with swapCount -> 0 Midgard calls even on cold start
+  const d2Calls = [];
+  const d2Payload = await buildRapidSwapMarketHistoryPayload({
+    now: new Date('2026-07-20T12:05:00Z'),
+    startTime: '2026-07-19T00:00:00Z',
+    financialsDaily: {
+      stale: false,
+      sourceUpdatedAt: '2026-07-20T12:00:00.000Z',
+      payload: {
+        stale: false,
+        points: [
+          { day: '2026-07-19', partial: false, volumeUsd: 1234.56, swapCount: 42 },
+          { day: '2026-07-20', partial: true, volumeUsd: 200, swapCount: 8 }
+        ]
+      }
+    },
+    financialsHourly: {
+      stale: false,
+      sourceUpdatedAt: '2026-07-20T12:00:00.000Z',
+      payload: {
+        stale: false,
+        points: [
+          { start: hour11, through: hour11 + 3600, partial: false, volumeUsd: 250.25, swapCount: 9 }
+        ]
+      }
+    },
+    fetchMidgard: async (req) => { d2Calls.push(req); throw new Error('should not call Midgard'); }
+  });
+  assert.equal(d2Calls.length, 0);
+  assert.equal(d2Payload.stale, false);
+  assert.equal(d2Payload.segments.day.source, 'financials-read-model');
+  assert.equal(d2Payload.segments.hour.source, 'financials-read-model');
+  assert.deepEqual(d2Payload.segments.day.intervals, [{
+    startTime: String(day1),
+    endTime: String(day2),
+    totalVolumeUSD: '123456',
+    totalCount: '42'
+  }]);
+  assert.deepEqual(d2Payload.segments.hour.intervals, [{
+    startTime: String(hour11),
+    endTime: String(hour11 + 3600),
+    totalVolumeUSD: '25025',
+    totalCount: '9'
+  }]);
 });

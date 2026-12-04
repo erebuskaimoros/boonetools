@@ -15,6 +15,8 @@ export const THORNODE_CORE_TTL_MS = 45_000;
 export const THORNODE_CORE_LOCK_KEY = 'boonetools:thornode-core';
 
 const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
+const CHURN_BASELINE_CADENCE_MS = 3_600_000;
+const CHURN_FAST_CADENCE_MS = 120_000;
 
 export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'lastblock', path: '/thorchain/lastblock', cadenceMs: 15_000, valid: lastblockValue, provider: 'thornode' },
@@ -23,7 +25,7 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'rune_supply', path: '/cosmos/bank/v1beta1/supply/by_denom?denom=rune', cadenceMs: 60_000, valid: runeSupplyValue, provider: 'thornode' },
   { key: 'node_mimirs', path: '/thorchain/mimir/nodes_all', cadenceMs: 60_000, valid: objectOrArray, provider: 'thornode' },
   { key: 'network', path: '/thorchain/network', cadenceMs: 120_000, valid: objectValue, provider: 'thornode' },
-  { key: 'midgard_network', path: '/network', cadenceMs: 120_000, valid: objectValue, provider: 'midgard' },
+  { key: 'midgard_network', path: '/network', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: objectValue, provider: 'midgard' },
   { key: 'pools', path: '/thorchain/pools', cadenceMs: 120_000, valid: Array.isArray, provider: 'thornode' },
   { key: 'oracle_prices', path: '/thorchain/oracle/prices', cadenceMs: 120_000, valid: oraclePricesValue, provider: 'thornode' },
   { key: 'nodes', path: '/thorchain/nodes', cadenceMs: 300_000, valid: Array.isArray, provider: 'thornode' },
@@ -31,7 +33,7 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'bifrost_scanners', path: '/api/nodesInfo', cadenceMs: 300_000, valid: isBifrostScannerInfo, provider: BIFROST_SCANNER_PROVIDER },
   { key: 'constants', path: '/thorchain/constants', cadenceMs: 900_000, valid: objectValue, provider: 'thornode' },
   { key: 'version', path: '/thorchain/version', cadenceMs: 900_000, valid: objectValue, provider: 'thornode' },
-  { key: 'churns', path: '/churns', cadenceMs: 600_000, valid: Array.isArray, provider: 'midgard' }
+  { key: 'churns', path: '/churns', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: Array.isArray, provider: 'midgard' }
 ]);
 
 function objectValue(value) {
@@ -121,11 +123,60 @@ function previousPayload(modelOrPayload) {
   return modelOrPayload && typeof modelOrPayload === 'object' ? modelOrPayload : null;
 }
 
-function isDue(field, previous, nowMs) {
+function mimirNumber(mimir, key) {
+  if (!mimir || typeof mimir !== 'object') return 0;
+  const entry = Object.entries(mimir).find(([candidate]) => candidate.toUpperCase() === key);
+  const value = Number(entry?.[1]);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function isChurnPaused(mimir, height) {
+  const halt = mimirNumber(mimir, 'HALTCHURNING');
+  return halt === 1 || (halt > 1 && height > 0 && height >= halt);
+}
+
+function churnSignals(source, currentHeight) {
+  const migrating = source?.network?.vaults_migrating === true;
+  const churnInterval = mimirNumber(source?.mimir, 'CHURNINTERVAL');
+  const activeNodes = (Array.isArray(source?.nodes) ? source.nodes : []).filter((node) => node?.status === 'Active');
+  const maxActiveStatusSince = activeNodes.reduce((max, node) => Math.max(max, Number(node?.status_since) || 0), 0);
+  const latestChurnHeight = (Array.isArray(source?.churns) ? source.churns : [])
+    .reduce((max, row) => Math.max(max, Number(row?.height) || 0), 0);
+  const nextChurnHeight = Number(source?.midgard_network?.nextChurnHeight ?? source?.midgard_network?.next_churn_height) || 0;
+  return {
+    migrating,
+    churnInterval,
+    maxActiveStatusSince,
+    latestChurnHeight,
+    nextChurnHeight,
+    paused: isChurnPaused(source?.mimir, currentHeight),
+    currentHeight
+  };
+}
+
+function needsFastChurnRefresh(field, previous, signals) {
+  if (field.key !== 'midgard_network' && field.key !== 'churns') return false;
+  const priorMeta = previous?.field_meta?.[field.key] || {};
+  const migrationActiveOrFlipped = signals.migrating || priorMeta.vaults_migrating === true;
+  const intervalChanged = signals.churnInterval > 0
+    && Number(priorMeta.churn_interval) > 0
+    && signals.churnInterval !== Number(priorMeta.churn_interval);
+  const targetReached = !signals.paused && signals.nextChurnHeight > 0 && signals.currentHeight >= signals.nextChurnHeight;
+  const newerActiveChurn = signals.latestChurnHeight > 0 && signals.maxActiveStatusSince > signals.latestChurnHeight;
+  return migrationActiveOrFlipped || intervalChanged || targetReached || newerActiveChurn;
+}
+
+function isDue(field, previous, nowMs, signals = null) {
   if (!previous || !Object.prototype.hasOwnProperty.call(previous, field.key)) return true;
   if (!field.valid(previous[field.key])) return true;
   const fetchedAt = timestampMs(previous?.field_meta?.[field.key]?.fetched_at);
-  return fetchedAt <= 0 || nowMs - fetchedAt >= field.cadenceMs;
+  if (fetchedAt <= 0) return true;
+  const elapsed = nowMs - fetchedAt;
+  if (elapsed >= field.cadenceMs) return true;
+  if (signals && elapsed >= CHURN_FAST_CADENCE_MS && needsFastChurnRefresh(field, previous, signals)) {
+    return true;
+  }
+  return false;
 }
 
 async function mapWithConcurrency(items, limit, worker) {
@@ -192,6 +243,17 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
       thorSource = await selectThorNodeSource(fetchThor, options, minimumHeight);
     } catch (error) {
       thorSourceError = error;
+    }
+  }
+  const currentHeight = Math.max(
+    lastblockValue(thorSource?.lastblock) ? extractThorHeight(thorSource.lastblock) : 0,
+    previousHeight,
+    knownHeight
+  );
+  const preFetchSignals = churnSignals(previous, currentHeight);
+  for (const field of THORNODE_CORE_FIELDS) {
+    if (field.provider === 'midgard' && !dueFields.includes(field) && isDue(field, previous, nowMs, preFetchSignals)) {
+      dueFields.push(field);
     }
   }
   const results = await mapWithConcurrency(
@@ -269,6 +331,17 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
       };
       payload.errors[result.field.key] = result.error;
       payload.warnings.push(`${result.field.key}: ${result.error}${reused ? '; reused last successful value' : ''}`);
+    }
+  }
+  const observedChurnInterval = mimirNumber(payload.mimir, 'CHURNINTERVAL') || null;
+  const observedMigrating = payload.network?.vaults_migrating === true;
+  for (const key of ['midgard_network', 'churns']) {
+    if (payload.field_meta[key]?.status === 'fresh') {
+      payload.field_meta[key] = {
+        ...payload.field_meta[key],
+        churn_interval: observedChurnInterval,
+        vaults_migrating: observedMigrating
+      };
     }
   }
 

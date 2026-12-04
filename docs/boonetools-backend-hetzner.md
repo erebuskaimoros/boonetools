@@ -36,14 +36,28 @@ BooneTools now has a dedicated Hetzner-hosted backend stack for all current DB-b
 `GET /functions/v1/financials?range=30d` serves protocol-wide daily volume,
 system income, and bonding APR. Ranges are `30d`, `90d`, `1y`, and `all`.
 The independent `boonetools-financials.service` refreshes historical observations
-every five minutes and today's completed five-minute buckets every 30 seconds.
-It publishes four Postgres read models; public reads never call providers.
+every five minutes (phase-aligned to `:00:30/:05:30`) and today's completed
+five-minute buckets every 30 seconds (aligned to `:00:25/:05:25`).
+It publishes four Postgres read models (`financials:*`, exposing `swapCount` for
+Rapid Swaps market history) plus the shared `financials-daily-earnings:v1`
+observation reused by Protocol Fee Comparison; public reads never call providers.
 Its reconstructible completed-history cache lives in systemd-owned
 `/var/lib/boonetools-financials/`, outside immutable releases. Retain this folder
 in server backups; never overwrite its cache while the collector is running.
-No extra secrets or schema migration are required. Deploy backend first and
-verify `/financials?range=30d` before publishing the frontend. Source gaps remain
-explicit, and today's annualized APR is a partial-day estimate. See
+Expand-only migrations `082_pool_analysis_block_swaps.sql` and
+`084_financials_ws_intraday.sql` enable WS-native intraday/hourly rollups
+(`FINANCIALS_WS_INTRADAY_ENABLED`, default `true` in production) and WS-native
+swap volume USD pricing (`FINANCIALS_WS_SWAP_PRICING_ENABLED`, default `true`
+in production, using `swapped_rune_e8` with automatic fallback on legacy `NULL`
+rows). Rollout is zero-touch from Day 0 to Day 1: any missing boundary, block
+gap, or unpopulated pre-082/084 block fails closed to Midgard (via a shared
+delta 5m bucket store and bounded verification) and switches to zero-Midgard WS
+intraday/recent-hourly reads once contiguous coverage is present, while keeping
+closed-day Midgard reconciliation. Reserve-emission tracking uses forward replay
+with hourly height-pinned RPC checksums and automatic backward-replay rollback
+on mismatch. Deploy backend first and verify `/financials?range=30d` before
+publishing the frontend. Source gaps remain explicit, and today's annualized APR
+is a partial-day estimate. See
 [Financials accounting and operation](../knowledge/financials.md).
 
 ### Monthly protocol comparison
@@ -162,17 +176,26 @@ Successful legacy responses gain additive contract metadata. Request the v2
 `application/vnd.boonetools.v2+json`.
 
 The public `/functions/v1/stuck-transactions` endpoint powers the `/status`
-dashboard's high-confidence stuck-payment list. The scheduled scanner fetches
-only the four queue surfaces, reuses current network/Mimir/constants/inbound
-state from `thornode-core:v1`, and persists status/details by transaction and
-queue fingerprint. Unchanged queue entries therefore require no repeated
-per-hash provider calls.
+dashboard's high-confidence stuck-payment list. It serves directly from the
+durable `status-dashboard` read model (`503` when absent, zero request-time
+THORNode calls). The scheduled scanner fetches only the four queue surfaces,
+reuses current network/Mimir/constants/inbound state from `thornode-core:v1`,
+and persists status/details by transaction and queue fingerprint. Unchanged
+queue entries therefore require no repeated per-hash provider calls. Similarly,
+`/functions/v1/nodeop-leaderboard` reads `thornode-core:v1` (`core.nodes`,
+`503` when absent, zero live `/thorchain/nodes` calls), and
+`boonetools-nodeop-scheduler` skips immediately unless
+`NODEOP_SCHEDULER_ENABLED=true` (default `false`).
 
 The public `/functions/v1/network-snapshot` endpoint is provider-free. It reads
 the durable `thornode-core:v1` model published by
 `boonetools-thornode-core-snapshot.timer`. THORNode fields use mixed cadences
-based on volatility and retain their last successful value independently. A
-Midgard-only result can never be published as a fresh network snapshot when
+based on volatility and retain their last successful value independently; its
+Midgard `midgard_network` and `churns` fields use a 60-minute baseline cadence
+with event-driven 2-minute fast refresh whenever THORNode signals churn activity
+(`vaults_migrating` active/flipped, `CHURNINTERVAL` changed,
+`height >= nextChurnHeight`, or active-node `status_since > latestChurnHeight`).
+A Midgard-only result can never be published as a fresh network snapshot when
 all due THORNode work failed. Each refresh first validates its THORNode head
 against the last accepted height and durable chain-header watermark, then pins
 its due THORNode fields to that verified provider. Schema v4 refreshes legacy
@@ -206,27 +229,34 @@ typed constant, with independent completeness and source-update timestamps;
 the frontend never fetches those provider routes directly.
 
 The public `/functions/v1/dynamic-fee-transactions` endpoint powers the
-click-to-inspect ADR26 epoch drawer. Midgard supplies the matching action list,
-then THORNode RPC swap events supply the selected pair leg's actual
+click-to-inspect ADR26 epoch drawer. Requests validate `affiliate` and `pair`
+against the `dynamic-fees` allowlist (`404` unknown / `503` warming) and enforce
+epoch-aligned bounds; `live` `end_height` is snapped server-side to 50-block
+(~5-minute) boundaries. Midgard supplies at most 15 action pages and THORNode
+RPC inspects at most 150 blocks per request (returning `truncated: true`
+gracefully when capped) to compute the selected pair leg's actual
 `liquidity_fee_in_rune` and RUNE volume inside that epoch. Sealed responses are
 cached for 90 days because their underlying block events are immutable; live
-responses use a 15-second cache. This avoids assigning Midgard's whole-route
+responses use a 180-second cache. This avoids assigning Midgard's whole-route
 fee to every pair in double, streaming, or affiliate-conversion swaps.
 
 The public `/functions/v1/dynamic-fee-affiliate-volume` endpoint supplies
-canonical affiliate trend volume. It derives route input notional from Midgard
-actions, counts each pool in `action.pools` as one executed leg, and returns
-both `legVolumeUsd` and the separate `routeVolumeUsd` presentation value.
-Selected day, week, and month chart buckets can opt into the same bounded
-action scan with `include_transactions=true`; those responses add
-volume-sorted route details and whole-route liquidity fees without bloating the
-default 400-day chart response. Transaction detail is capped at 31 days.
-This GET now reads canonical stored actions and queues bounded acquisition in
-`boonetools-visitor-data.timer` (every minute). The worker persists each page
-with its fixed source/range/offset and marks daily aggregates complete only
-after exhaustive acquisition against that source's watermark. Failed/capped
-work resumes the same range; it does not restart the 400-day scan. Transaction
-details are derived from those same stored actions.
+canonical affiliate trend volume. Requests allowlist `affiliate` against the
+`dynamic-fees` snapshot and existing DB rows (`404`/`503`) before enqueueing
+work. It derives route input notional from Midgard actions, counts each pool in
+`action.pools` as one executed leg, and returns both `legVolumeUsd` and the
+separate `routeVolumeUsd` presentation value. Selected day, week, and month
+chart buckets can opt into the same bounded action scan with
+`include_transactions=true`; those responses add volume-sorted route details and
+whole-route liquidity fees without bloating the default 400-day chart response.
+Transaction detail is capped at 31 days. This GET reads canonical stored actions
+and queues bounded acquisition in `boonetools-visitor-data.timer` (every minute,
+capped at 4 pages/run, 60-minute refresh/idle backoff, 2-hour active lease, and
+a 400-page UTC daily cap in `source_observations`). Open days persist
+`scanned_through` for incremental tail scans, and closed non-pending days wait
+until the 48-hour settlement boundary before sealing; failed/capped work resumes
+the same range rather than restarting the 400-day scan. Transaction details are
+derived from those same stored actions.
 
 The public `/functions/v1/dynamic-fee-stable-swaps` endpoint returns a
 zero-filled UTC daily series of stablecoin-to-stablecoin swap volume and
@@ -236,9 +266,10 @@ ledger's `fee_started_at`, prices each fee with the RUNE price implied by that
 swap's own stable input, makes no provider calls, and caches the aggregate in
 memory for 60 seconds.
 
-Days before that ledger start come from a self-terminating Midgard-actions
-backfill run as the last step of the existing `boonetools-visitor-data` job,
-after snapshots and the affiliate queue; its failures never fail that job.
+Days before that ledger start come from an optional self-terminating
+Midgard-actions backfill run as the last step of `boonetools-visitor-data` only
+when `STABLE_SWAP_BACKFILL_ENABLED=true` (default `false` to protect Midgard
+budgets); its failures never fail that job.
 It covers the 90 UTC days before the ledger start, fixed when first computed,
 and scans one UTC day at a time, newest first, so served history always
 extends contiguously back from the ledger. On its first run it reads Midgard
@@ -266,8 +297,9 @@ after a provider error or budget deferral) and `completed_at`. The endpoint's
 (`floor_reason` is always null). The job logs `Stable swap backfill: N pages
 ...` while it runs; once complete, each run is one state query.
 
-`/dynamic-fee-snapshot`, `/dynamic-fee-history`, and
-`/vault-explorer-snapshot` also read shared observations and enqueue refreshes.
+`/dynamic-fee-snapshot`, `/dynamic-fee-history` (affiliate/pair allowlisted,
+`404`/`503`), and `/vault-explorer-snapshot` also read shared observations and
+enqueue refreshes.
 Cold responses return 503 with Retry-After; browsers retry while visible and
 keep previously displayed values during refresh. The visitor worker refreshes
 the two global snapshots on its normal schedule, then on demand. Individual
@@ -335,13 +367,23 @@ The performance and freshness contract for every dashboard read model is in
 
 Generated App Layer liquidity fees use the independent
 `boonetools-rujira-base-fees.timer` (five minutes) and
-`/functions/v1/app-layer-base-fees`. Saved RUNE fees remain usable while USD
-valuation is pending. `unpriced_events`, `unpriced_fee_rune`, and
-`priced_fee_usd` describe each aggregate; `liquidity_fee_usd` is null when
-positive fees lack prices. Corresponding global metadata carries
-`unpricedEventCount`, `unpricedFeeRune`, and `pricedLiquidityFeeUsd`.
-Unpriced fees are distinct from verified zero fees and missing action history.
-Inspect the job's `stats_json.pricing` even when its overall status is success.
+`/functions/v1/app-layer-base-fees`. Expand-only migration
+`083_burn_rujira_ws_tracking.sql` adds `ws_verified_height` to
+`rujira_base_fee_sync_state`. When backfill and head catch-up are complete and
+WebSocket block coverage is contiguous (`rujira-base-fee-ws:v1` for base fees,
+`app_layer_collector_event_state` for Reserve payments), both 5-minute jobs skip
+Midgard `/actions` and `/health` completely, triggering Midgard reconciliation
+only after a WebSocket reconnect/generation bump or once per 24 hours (advancing
+`fromHeight` to `max_height + 1` and sharing one `/health` lookup across all
+three VS contracts). Shared daily and weekly open RUNE price buckets use a
+60-minute TTL and route `/health` through `midgard-health:v1`. Saved RUNE fees
+remain usable while USD valuation is pending. `unpriced_events`,
+`unpriced_fee_rune`, and `priced_fee_usd` describe each aggregate;
+`liquidity_fee_usd` is null when positive fees lack prices. Corresponding global
+metadata carries `unpricedEventCount`, `unpricedFeeRune`, and
+`pricedLiquidityFeeUsd`. Unpriced fees are distinct from verified zero fees and
+missing action history. Inspect the job's `stats_json.pricing` even when its
+overall status is success.
 See [pricing recovery deployment](deployment.md#app-layer-generated-fee-pricing-recovery).
 
 ## Local / Server Runtime Env
@@ -384,6 +426,16 @@ RPC_REST_URL=https://gateway.liquify.com/chain/thorchain_rpc
 RPC_FALLBACK_REST_URL=https://public-thorchain-rpc.nativeswap.io
 RPC_REST_URLS=
 RPC_WS_URL=wss://gateway.liquify.com/chain/thorchain_rpc/websocket
+POOL_ANALYSIS_WS_ROLLUPS_ENABLED=true
+POOL_ANALYSIS_SWAP_REPAIR_MAX_BLOCKS=300
+POOL_ANALYSIS_SWAP_REPAIR_BUDGET_MS=30000
+POOL_ANALYSIS_SWAP_BLOCK_RETENTION_DAYS=45
+POOL_ANALYSIS_SWAP_PRICE_MAX_AGE_MS=300000
+FINANCIALS_WS_INTRADAY_ENABLED=true
+FINANCIALS_WS_SWAP_PRICING_ENABLED=true
+RAPID_SWAPS_WS_INGESTION_ENABLED=true
+STABLE_SWAP_BACKFILL_ENABLED=false
+NODEOP_SCHEDULER_ENABLED=false
 RAPID_SWAPS_CANONICAL_SCAN_INTERVAL_SECONDS=900
 RAPID_SWAPS_NORMAL_HEAD_PAGES=4
 RAPID_SWAPS_LAGGING_HEAD_PAGES=2
@@ -466,6 +518,29 @@ responses still use the unchanged shared gateway cooldown. Endpoint isolation
 does not bypass failures from Pool Analysis's own endpoints, alter admission
 budgets, or increase its historical catch-up allowance.
 
+All Midgard `/health` watermark consumers (Burn Tracker, Rujira RUNE Prices,
+Rujira Base Fees, Pool Analysis, Financials, Protocol Fee Comparison,
+Dynamic-Fee Affiliate, and Bond History) share a 5-minute UTC-boundary Postgres
+watermark in `source_observations` (`namespace: 'midgard-health:v1'`, keyed per
+provider base, always admitted under `midgardBudgetClass: 'live'`, with a
+30-second retry floor and `minWatermarkMs` bypass when a caller needs a newer
+aggregation boundary).
+
+WS-first feature flags in `backend/.env.example`:
+- `POOL_ANALYSIS_WS_ROLLUPS_ENABLED`, `FINANCIALS_WS_INTRADAY_ENABLED`,
+  `FINANCIALS_WS_SWAP_PRICING_ENABLED`, and `RAPID_SWAPS_WS_INGESTION_ENABLED`
+  default to `true` when `NODE_ENV=production` (and `false` in non-production
+  environments). Set any flag to `false` in `/opt/boonetools-backend/config/backend.env`
+  to roll back that lane cleanly to Midgard without a code deploy.
+- `POOL_ANALYSIS_SWAP_REPAIR_MAX_BLOCKS` (default `300`),
+  `POOL_ANALYSIS_SWAP_REPAIR_BUDGET_MS` (default `30000`),
+  `POOL_ANALYSIS_SWAP_BLOCK_RETENTION_DAYS` (default `45`), and
+  `POOL_ANALYSIS_SWAP_PRICE_MAX_AGE_MS` (default `300000`) tune Pool Analysis's
+  bounded RPC gap repair, block-swap retention, and listener price freshness.
+- `STABLE_SWAP_BACKFILL_ENABLED` and `NODEOP_SCHEDULER_ENABLED` default to
+  `false` across all environments; enable explicitly only for deliberate
+  backfill or legacy NodeOp maintenance runs.
+
 `POOL_DISLOCATION_THORNODE_URLS` is an independent ordered list for this
 sampler and its historical repair; an empty list uses Liquify then NativeSwap.
 Verify both providers from the production host before rollout. The
@@ -486,10 +561,20 @@ idempotent without hiding the null reference. A source value that exists but
 falls outside the 30-second alignment contract uses the corresponding
 `*-unaligned` method instead and remains null in the dislocation series.
 
-Rapid Swaps uses the Midgard canonical scan plan: a saved catch-up cursor,
-head pages while lagging, and listener-candidate resolution. Provider `429`
-responses store a cooldown in `rapid_swap_sync_state` so timer runs skip
-without burning more quota.
+Rapid Swaps runs WS-first in production (`RAPID_SWAPS_WS_INGESTION_ENABLED=true`):
+the chain-stream listener ingests finalized `finalize_block_events` swaps
+directly into Postgres (`raw_action.source = 'ws'`) with conditional
+`/thorchain/tx` lookups only for failed/limit/reconnected swaps and bounded RPC
+gap replay. When the WS listener heartbeat reports healthy
+`ws_mode: 'finalize_block_events'`, `boonetools-rapid-swaps-scheduler.timer`
+skips Midgard `/actions` completely, refreshes status from `thornode-core:v1`
+and WS state, repairs small gaps (`<= 150` blocks) via RPC, and prunes old
+candidates; if WS is unhealthy or disabled, it falls back cleanly to the Midgard
+canonical scan plan (preserving unlinked catch-up gaps and `429` cooldowns in
+`rapid_swap_sync_state`). `boonetools-rapid-swaps-market-history.timer` runs
+hourly at `OnCalendar=*:02:00` (`AccuracySec=30s`, `Persistent=true`), reading
+`swapCount` from fresh Financials read models first (zero Midgard calls) with
+boundary-gated Midgard fallback.
 
 The server env also carries the dedicated Postgres container settings:
 
@@ -542,9 +627,16 @@ forward-only during application rollback.
 Cached Bond History requests enqueue one refresh per address and scope in
 `bond_history_refresh_queue`. `boonetools-bond-history-refresh.timer` drains
 that queue every minute. Normal request handlers never perform historical
-provider scans, including on cold misses: they return `202` until the worker
-has materialized a cache row. The frontend polls `refresh=status`, which reads
-the cache without re-enqueueing work or disturbing retry backoff.
+provider scans, including on cold misses: public HTTP `?refresh=sync` is
+rejected with `403` (reserved for the internal worker), non-bonded
+`scope=current` addresses return `404` directly against `thornode-core:v1`
+(`core.nodes`) with zero queue or Midgard work, cold unknown `scope=historical`
+enqueues are globally rate-limited (`<= 30/hr`, returning `429`), and valid
+cold misses return `202` until the worker materializes a cache row. The frontend
+polls `refresh=status`, which reads the cache without re-enqueueing work or
+disturbing retry backoff. The worker reuses `thornode-core:v1` `churns` before
+falling back to Midgard `/churns`, uses a 24-hour event-sync TTL with early
+invalidation on newer churns, and caps each churn backfill pass at 20 churns.
 
 Bond History historical node and network acquisition uses RPC `abci_query`
 with an exact response-height check. REST may return current state despite a
@@ -732,11 +824,20 @@ Migration `062_historical_acquisition.sql` records independently verified
 completed days and bounds gap repair to one historical request per run.
 All-time reconciliation remains live during bootstrap; after the closed-day
 baseline is complete, the independent all-time audit runs daily. Migration
-`050_system_income_burn_blocks.sql` adds
-the exact `rewards.income_burn` amount to live block headers. `/burn-tracker`
-overlays those committed post-snapshot blocks and the browser applies every
-`/chain-events` height once, while the five-minute job remains the durable
-reconciliation and backfill path. It reuses Mimir, constants, and bank supply
+`050_system_income_burn_blocks.sql` adds the exact `rewards.income_burn` amount
+to live block headers, and expand-only migration
+`083_burn_rujira_ws_tracking.sql` adds `chain_block_headers_height_burn_idx`
+plus `system_income_pol_blocks.income_burn_e8` (and its index) so both WS
+ingestion and existing SIPOL RPC `/block_results` repair persist durable `>48h`
+burn coverage with zero extra RPCs while distinguishing observed `'0'` from
+unobserved `null`. In steady state, `boonetools-burn-tracker.timer` computes
+today's partial UTC burn from contiguous observed blocks and `thornode-core:v1`
+`rune_price_in_tor` with zero Midgard calls, failing closed automatically to
+Midgard `/history/earnings` on any block gap, stale tip, or missing price while
+preserving UTC midnight sealing (via shared `midgard-health:v1`) and daily
+`all_time_burn_e8` reconciliation. `/burn-tracker` anchors its live overlay
+strictly by `height > through_height`, and the browser applies every
+`/chain-events` height once. It reuses Mimir, constants, and bank supply
 from the core snapshot. To force a complete rebuild from the first route day:
 
 ```bash
@@ -786,12 +887,26 @@ Analysis stops at liquidity-fee generation; subsequent system-income
 distribution is outside its data contract.
 
 Migration `066_pool_analysis_intraday_snapshots.sql` preserves cumulative pool
-activity at 15-minute UTC boundaries. The collector floors the same-provider
-Midgard aggregation watermark to the latest quarter-hour and requests only the
-current day's prefix using `from`/`to` without `interval` or `count`. This replaces
-the existing current-day swap request. A repeated cutoff reuses its durable
-snapshot. The only automatic historical-prefix exception is one exact 24-hour
-boundary repair when both adjacent 15-minute snapshots and the completed
+activity at 15-minute UTC boundaries, and expand-only migration
+`082_pool_analysis_block_swaps.sql` adds per-block finalized swap tables
+(`pool_analysis_swap_blocks`, `pool_analysis_swap_block_pools`) plus
+`pool_analysis_intraday_snapshots.source`. `boonetools-pool-analysis.service`
+orders `After=boonetools-chain-stream-listener.service`. When
+`POOL_ANALYSIS_WS_ROLLUPS_ENABLED=true` (default in production), each 15-minute
+run computes current-day prefixes and local rolling tails directly from
+contiguous WS block swaps (with bounded RPC batch-of-10 gap repair capped by
+`POOL_ANALYSIS_SWAP_REPAIR_MAX_BLOCKS` and `POOL_ANALYSIS_SWAP_REPAIR_BUDGET_MS`,
+45-day retention via `POOL_ANALYSIS_SWAP_BLOCK_RETENTION_DAYS`, and a lazy
+`midgard-health:v1` gate so steady-state daytime runs make zero Midgard calls).
+Rollout is zero-touch from Day 0 to Day 1: any missing block, stale WS head, or
+unpopulated pre-082 day fails closed automatically to Midgard without manual
+seeding, cross-oracle rolling tails guard USD monotonicity across the source
+transition, and sealed prior days run a WS-vs-Midgard parity audit. On the
+Midgard fallback path, the collector floors the same-provider aggregation
+watermark to the latest quarter-hour and requests the current day's prefix
+using `from`/`to` without `interval` or `count`. A repeated cutoff reuses its
+durable snapshot. The only automatic historical-prefix exception is one exact
+24-hour boundary repair when both adjacent 15-minute snapshots and the completed
 starting day prove an isolated missed poll; a cold ledger does not backfill.
 The shared health request and bounded historical repair remain centralized,
 independent of visitor count.
@@ -915,11 +1030,22 @@ under `wasm-arb:missing-price-pool:*`; expiration safely re-probes for newly
 available pools.
 
 `boonetools-chain-stream-listener.service` is the single persistent THORChain
-websocket process. It stores every block header, parses Rujira Reserve and
-generated-base-fee events directly from the full `NewBlock` payload, retains
-the existing Rapid Swap hint parser, and keeps the narrow Node-Vote transaction
-subscription. Rapid-Swap websocket ingestion remains disabled by default and
-its scheduler/live tail remains the normal canonical fresh-data path.
+websocket process. On every accepted `NewBlock` payload it:
+- stores the block header and explicit observed `'0'` vs unobserved `null`
+  `rewards.income_burn` (persisted to both `chain_block_headers` and
+  `system_income_pol_blocks`, migration `083`),
+- persists finalized per-block pool swaps (`pool_analysis_swap_blocks` and
+  `pool_analysis_swap_block_pools`, migration `082`) priced from cached
+  `thornode-core:v1` `rune_price_in_tor` (`POOL_ANALYSIS_SWAP_PRICE_MAX_AGE_MS`),
+- parses Rujira Reserve settlements and transactionally records Rujira
+  generated-base-fee events alongside `ws_verified_height` (resetting WS
+  coverage generation on reconnect, migration `083`),
+- runs `finalize_block_events` Rapid Swaps ingestion on a dedicated serialized
+  queue when `RAPID_SWAPS_WS_INGESTION_ENABLED=true` (default in production),
+  reporting `ws_mode: 'finalize_block_events'` in its heartbeat so the
+  scheduler skips redundant Midgard polling, and
+- records System Income POL rewards/deployments and retains the narrow Node-Vote
+  transaction subscription.
 
 Migration `043_chain_block_headers.sql` owns the 48-hour raw header store and
 durable stream cursor; migration `050_system_income_burn_blocks.sql` extends

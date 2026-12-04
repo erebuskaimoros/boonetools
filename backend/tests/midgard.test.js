@@ -5,7 +5,9 @@ import {
   MIDGARD_BASES,
   fetchMidgardActions,
   fetchMidgardBond,
-  fetchMidgardChurns
+  fetchMidgardChurns,
+  fetchMidgardHealth,
+  midgardHealthExpiryMs
 } from '../src/shared/midgard.js';
 
 const TEST_MIDGARD_BASES = [
@@ -188,4 +190,114 @@ test('fetchMidgardChurns falls back when the primary returns malformed JSON', as
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('fetchMidgardHealth shares a 5m UTC-boundary watermark, forces live budget, and respects minWatermarkMs', async () => {
+  const store = new Map();
+  const calls = [];
+  const fakeClient = { query: async () => ({ rows: [] }) };
+  const loadCached = async (_db, ns, identity, { nowMs }) => {
+    const entry = store.get(`${ns}:${JSON.stringify(identity)}`);
+    if (!entry || Date.parse(entry.expiresAt) <= nowMs) return null;
+    return entry;
+  };
+  const saveCached = async (_db, record) => {
+    store.set(`${record.namespace}:${JSON.stringify(record.identity)}`, record);
+    return record;
+  };
+  const acquire = async (db, options) => {
+    const key = `${options.namespace}:${JSON.stringify(options.identity)}`;
+    const nowMs = options.nowMs();
+    const existing = !options.force && store.get(key);
+    if (existing && Date.parse(existing.expiresAt) > nowMs) return existing;
+    const payload = await options.load(db);
+    const saved = {
+      payload,
+      observedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + options.ttlMs).toISOString()
+    };
+    store.set(key, saved);
+    return saved;
+  };
+
+  let clock = Date.parse('2026-10-20T12:00:05Z');
+  const fetchMidgard = async (route, opts) => {
+    calls.push({ route, bases: opts.bases, budgetClass: opts.midgardBudgetClass });
+    return {
+      database: true,
+      inSync: true,
+      lastAggregated: { height: 28000001, timestamp: Math.floor((clock - 2_000) / 1000) }
+    };
+  };
+
+  const first = await fetchMidgardHealth(fakeClient, {
+    bases: ['https://midgard-a.example/v2'],
+    midgardBudgetClass: 'bulk',
+    now: () => clock,
+    loadCached,
+    saveCached,
+    acquire,
+    fetchMidgard
+  });
+  assert.equal(first.lastAggregated.height, 28000001);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].budgetClass, 'live');
+  assert.deepEqual(calls[0].bases, ['https://midgard-a.example/v2']);
+
+  // Second caller inside the same 5-minute UTC window hits cache (0 upstream calls).
+  clock = Date.parse('2026-10-20T12:02:00Z');
+  const cached = await fetchMidgardHealth(fakeClient, {
+    bases: ['https://midgard-a.example/v2'],
+    now: () => clock,
+    minWatermarkMs: Date.parse('2026-10-20T12:00:00Z'),
+    loadCached,
+    saveCached,
+    acquire,
+    fetchMidgard
+  });
+  assert.equal(cached.lastAggregated.height, 28000001);
+  assert.equal(calls.length, 1);
+
+  // Caller requiring a newer watermark after >30s bypasses cache; different base isolates provenance.
+  const newer = await fetchMidgardHealth(fakeClient, {
+    bases: ['https://midgard-a.example/v2'],
+    now: () => clock,
+    minWatermarkMs: Date.parse('2026-10-20T12:01:30Z'),
+    loadCached,
+    saveCached,
+    acquire,
+    fetchMidgard
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(newer.lastAggregated.timestamp, Math.floor((clock - 2_000) / 1000));
+
+  // Within the 30s retry floor, a lagging watermark does not hammer upstream.
+  clock = Date.parse('2026-10-20T12:02:10Z');
+  await fetchMidgardHealth(fakeClient, {
+    bases: ['https://midgard-a.example/v2'],
+    now: () => clock,
+    minWatermarkMs: Date.parse('2026-10-20T12:02:05Z'),
+    loadCached,
+    saveCached,
+    acquire,
+    fetchMidgard
+  });
+  assert.equal(calls.length, 2);
+
+  // Unhealthy / lagging health responses shorten expiry to 30s.
+  const lagExpiry = midgardHealthExpiryMs(
+    { database: true, inSync: false, lastAggregated: { height: 1, timestamp: Math.floor(clock / 1000) } },
+    clock
+  );
+  assert.equal(lagExpiry, clock + 30_000);
+
+  // Direct fallback when no DB client is supplied.
+  const direct = await fetchMidgardHealth(null, {
+    bases: ['https://midgard-b.example/v2'],
+    midgardBudgetClass: 'bulk',
+    fetchMidgard
+  });
+  assert.equal(direct.database, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].budgetClass, 'live');
 });

@@ -1,4 +1,5 @@
 import { recordAcquisitionMetric } from '../lib/acquisition-metrics.js';
+import { fetchMidgardHealth } from './midgard.js';
 
 const BUCKET_MS = 300_000;
 const RETRY_MS = 30_000;
@@ -77,8 +78,11 @@ function waitFor(promise, signal, onAbort) {
 }
 
 /** Per-provider-composition cache. Nothing is shared across configured sources,
- * and all misses retain the existing transport, admission and cooldown hooks. */
-export function createFinancialsRequestCache({ now = Date.now } = {}) {
+ * and all misses retain the existing transport, admission and cooldown hooks.
+ * When a Postgres client is provided, `/health` misses also share the durable
+ * cross-process `midgard-health:v1` watermark via `fetchMidgardHealth`. */
+export function createFinancialsRequestCache({ now = Date.now, client = null, midgardBases = null,
+  sharedHealth = fetchMidgardHealth } = {}) {
   let health = null, bytes = 0;
   const healthFailures = new Map(), healthFlights = new Map(), pages = new Map(), pageFlights = new Map();
   function removePage(key) {
@@ -124,7 +128,15 @@ export function createFinancialsRequestCache({ now = Date.now } = {}) {
         recordAcquisitionMetric(HEALTH_METRIC, 'hit');
         return Promise.reject(failure.error);
       }
-      return fetchShared(healthFlights, admission, load, signal, HEALTH_METRIC, (payload, observedAt) => {
+      const healthLoader = client && typeof client.query === 'function' && typeof sharedHealth === 'function'
+        ? () => sharedHealth(client, {
+          ...(Array.isArray(midgardBases) && midgardBases.length ? { bases: midgardBases } : {}),
+          now,
+          signal,
+          fetchMidgard: () => load()
+        })
+        : load;
+      return fetchShared(healthFlights, admission, healthLoader, signal, HEALTH_METRIC, (payload, observedAt) => {
         health = { payload: structuredClone(payload), observedAt, expiresAt: healthExpiry(payload, observedAt) };
         healthFailures.delete(admission);
       }, (error, observedAt) => {

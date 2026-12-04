@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import pg from 'pg';
-import { parseFinancialSwapCandidates, verifyFinancialSwapCandidates } from '../src/shared/financials-swap-candidates.js';
+import {
+  decodedEventText, parseFinancialSwapCandidates, readFinancialSwapLedgerDay, verifyFinancialSwapCandidates
+} from '../src/shared/financials-swap-candidates.js';
 import { parseFinancialRevshareBlock, saveFinancialRewardBlocks } from '../src/shared/financials-reward-source.js';
 import { readFinancialDay, refreshFinancialDayQueue } from '../src/shared/financials-day-detail.js';
 
@@ -59,7 +61,8 @@ async function withDatabase(run) {
     for (const migration of ['051_pool_analysis.sql', '066_pool_analysis_intraday_snapshots.sql',
       '067_financials_reward_accounting.sql', '068_financials_day_details.sql',
       '072_financials_background_rosters.sql', '073_financials_swap_candidates.sql', '074_financials_swap_fees.sql',
-      '075_financials_local_fee_rankings.sql', '076_financials_fee_candidates.sql', '077_financials_pool_swap_fees.sql', '078_financials_verification_pause.sql']) {
+      '075_financials_local_fee_rankings.sql', '076_financials_fee_candidates.sql', '077_financials_pool_swap_fees.sql',
+      '078_financials_verification_pause.sql', '084_financials_ws_intraday.sql']) {
       const sql = await readFile(new URL(`../migrations/${migration}`, import.meta.url), 'utf8');
       await client.query(sql.replace(/^\s*(begin|commit);\s*$/gim, '').replaceAll('public.', ''));
     }
@@ -74,15 +77,19 @@ const byTx = rows => [...rows].sort((a, b) => a.txId.localeCompare(b.txId));
 
 test('a stream records every block fee, with input valuation at its first and last block', () => {
   assert.deepEqual(parseFinancialSwapCandidates(firstBlock.events), [{ txId: TX, inputAsset: 'BTC.BTC',
-    inputE8: '517060032', runeValueE8: '66353823973728', outputAsset: 'ETH.ETH', streaming: true, started: true, complete: false, feeRuneE8: '1382714917' }]);
+    inputE8: '517060032', runeValueE8: '66353823973728', outputAsset: 'ETH.ETH', streaming: true, started: true, complete: false,
+    feeRuneE8: '1382714917', swappedRuneE8: '691185666393' }]);
   assert.deepEqual(parseFinancialSwapCandidates(lastBlock.events), [{ txId: TX, inputAsset: 'BTC.BTC',
-    inputE8: '517060000', runeValueE8: '66328573021070', outputAsset: 'ETH.ETH', streaming: true, started: false, complete: true, feeRuneE8: '1381382102' }]);
+    inputE8: '517060000', runeValueE8: '66328573021070', outputAsset: 'ETH.ETH', streaming: true, started: false, complete: true,
+    feeRuneE8: '1381382102', swappedRuneE8: '690922550116' }]);
   const middle = leg('BTC.BTC', '5386040 BTC.BTC', '690000000000 THOR.RUNE', '690000000', 50);
   assert.equal(parseFinancialSwapCandidates([middle])[0].feeRuneE8, '690000000', 'intermediate sub-swaps contribute fees');
+  assert.equal(parseFinancialSwapCandidates([middle])[0].swappedRuneE8, '690690000000', 'input-side X->RUNE leg tracks executed RUNE notional');
   const runeIn = event('swap', { pool: 'ETH.ETH', coin: '1000000000000 THOR.RUNE', emit_asset: '250000000 ETH.ETH',
     liquidity_fee_in_rune: '1000000000', streaming_swap_quantity: '1', streaming_swap_count: '1', id: 'runein' });
   assert.deepEqual(parseFinancialSwapCandidates([runeIn]), [{ txId: 'RUNEIN', inputAsset: 'THOR.RUNE',
-    inputE8: '1000000000000', runeValueE8: '1000000000000', outputAsset: 'ETH.ETH', streaming: false, started: true, complete: true, feeRuneE8: '1000000000' }]);
+    inputE8: '1000000000000', runeValueE8: '1000000000000', outputAsset: 'ETH.ETH', streaming: false, started: true, complete: true,
+    feeRuneE8: '1000000000', swappedRuneE8: '1000000000000' }]);
   // A completion whose own final sub-swap failed uses another swap's rate for the same asset in that block.
   const other = event('swap', { pool: 'BTC.BTC', coin: '100000000 BTC.BTC', emit_asset: '1000000000000 THOR.RUNE',
     liquidity_fee_in_rune: '0', streaming_swap_quantity: '1', streaming_swap_count: '1', id: 'other' });
@@ -90,9 +97,9 @@ test('a stream records every block fee, with input valuation at its first and la
     deposit: '200000000 BTC.BTC', in: '150000000 BTC.BTC', out: '1000000000 ETH.ETH', failed_swaps: '3', failed_swap_reasons: '' });
   assert.deepEqual(byTx(parseFinancialSwapCandidates([other, partial])), [
     { txId: 'OTHER', inputAsset: 'BTC.BTC', inputE8: '100000000', runeValueE8: '1000000000000', outputAsset: 'THOR.RUNE',
-      streaming: false, started: true, complete: true, feeRuneE8: '0' },
+      streaming: false, started: true, complete: true, feeRuneE8: '0', swappedRuneE8: '1000000000000' },
     { txId: 'PARTIAL', inputAsset: 'BTC.BTC', inputE8: '200000000', runeValueE8: '2000000000000', outputAsset: 'ETH.ETH',
-      streaming: true, started: false, complete: true, feeRuneE8: '0' }]);
+      streaming: true, started: false, complete: true, feeRuneE8: '0', swappedRuneE8: '0' }]);
 });
 
 test('arrival order does not matter: the start dates a stream and its completion sizes it', postgres, async () => {
@@ -135,7 +142,7 @@ test('an in-progress stream is disclosed from its start without a Midgard lookup
     assert.equal(detail.pendingSwaps, 1);
     assert.deepEqual(detail.excludedSwaps, [{ txId: TX, kind: 'pending' }]);
     await saveFinancialRewardBlocks(client, [observe(lastBlock)]);
-    const later = Date.parse('2026-10-27T13:45:00Z');
+    const later = Date.parse('2026-10-27T13:50:00Z');
     await verifyFinancialSwapCandidates(client, { getJson: midgard('success'), now: () => later });
     detail = await readFinancialDay(day, { client, now: () => later });
     assert.deepEqual(detail.swaps.map(row => row.txId), [TX]);
@@ -143,10 +150,82 @@ test('an in-progress stream is disclosed from its start without a Midgard lookup
   });
 });
 
-test('the collector never pages Midgard actions for a day the stream ledger covers', async () => {
-  const at = Date.parse('2026-10-27T12:10:00Z'), from = Date.parse(`${day}T00:00:00Z`) / 1000, through = from + 12 * 3600;
-  const buckets = extra => Array.from({ length: (through - from) / 300 }, (_, i) =>
-    ({ startTime: String(from + i * 300), endTime: String(from + (i + 1) * 300), ...extra }));
+test('decodedEventText preserves short plaintext symbols and plaintext swap events preserve RUNE', () => {
+  for (const plain of ['LTC', 'ZEC', 'dx', 'ej', 'BTC', 'ETH', 'AVAX', 'DOGE', 'GAIA', 'TRON', 'BASE', 'THOR']) {
+    assert.equal(decodedEventText(plain), plain, `${plain} must not be corrupted as base64`);
+  }
+  assert.equal(decodedEventText(Buffer.from('swap').toString('base64')), 'swap');
+  assert.equal(decodedEventText(Buffer.from('BTC.BTC').toString('base64')), 'BTC.BTC');
+  assert.equal(decodedEventText(Buffer.from('0').toString('base64')), '0');
+  const plainSwap = event('swap', {
+    id: 'RUNETX', pool: 'LTC.LTC', chain: 'LTC', affiliate: 'dx', memo: 'RUNE',
+    coin: '100000000 THOR.RUNE', emit_asset: '50000000 LTC.LTC', liquidity_fee_in_rune: '1000000',
+    streaming_swap_quantity: '1', streaming_swap_count: '1'
+  });
+  assert.deepEqual(parseFinancialSwapCandidates([plainSwap]), [{
+    txId: 'RUNETX', inputAsset: 'THOR.RUNE', inputE8: '100000000', runeValueE8: '100000000',
+    outputAsset: 'LTC.LTC', streaming: false, started: true, complete: true, feeRuneE8: '1000000', swappedRuneE8: '100000000'
+  }]);
+});
+
+test('F6B prices WS-captured swaps at the same 15m/daily RUNE price with zero Midgard lookups and falls back on NULL legacy rows', postgres, async () => {
+  await withDatabase(async client => {
+    await saveFinancialRewardBlocks(client, [observe(firstBlock), observe(lastBlock)]);
+    const at = Date.parse('2026-10-27T13:50:00Z');
+    let midgardCalls = 0;
+    const checked = await verifyFinancialSwapCandidates(client, {
+      now: () => at,
+      wsSwapPricing: true,
+      getJson: async () => { midgardCalls++; return { actions: [] }; }
+    });
+    assert.equal(checked, 0);
+    assert.equal(midgardCalls, 0, 'WS-priced candidate skips Midgard /actions?txid= completely');
+
+    const ledger = await readFinancialSwapLedgerDay(client, day, at, { wsSwapPricing: true });
+    assert.equal(ledger.pending.length, 0);
+    assert.equal(ledger.swaps.length, 1);
+    const swap = ledger.swaps[0];
+    assert.equal(swap.txId, TX);
+    assert.equal(swap.inputAsset, 'BTC.BTC');
+    assert.equal(swap.outputAsset, 'ETH.ETH');
+    assert.equal(swap.inputAmount, 5.1706);
+    const expectedSwappedRune = (691185666393 + 690922550116) / 1e8;
+    const expectedFeeRune = (1382714917 + 1381382102) / 1e8;
+    assert.ok(Math.abs(swap.volumeUsd - expectedSwappedRune * 0.5) < 1e-6, 'volumeUsd uses swapped_rune_e8 * runePriceUsd without double-counting double-swap legs');
+    assert.ok(Math.abs(swap.feeUsd - expectedFeeRune * 0.5) < 1e-6);
+    assert.ok(Math.abs(swap.feeRate - expectedFeeRune / expectedSwappedRune) < 1e-9);
+
+    // Legacy row with swapped_rune_e8 IS NULL cleanly falls back to F6A Midgard verification!
+    await client.query('update financials_swap_candidates set swapped_rune_e8 = null where tx_id = $1', [TX]);
+    const legacyLedger = await readFinancialSwapLedgerDay(client, day, at, { wsSwapPricing: true });
+    assert.deepEqual(legacyLedger.pending, [TX]);
+    assert.equal(legacyLedger.swaps.length, 0);
+    const legacyChecked = await verifyFinancialSwapCandidates(client, {
+      now: () => at,
+      wsSwapPricing: true,
+      getJson: midgard('success')
+    });
+    assert.equal(legacyChecked, 1, 'legacy row with NULL swapped_rune_e8 falls back to Midgard verification');
+  });
+});
+
+test('a cold ledger-covered day serves swaps immediately from the block ledger without Midgard scans', postgres, async () => {
+  await withDatabase(async client => {
+    await saveFinancialRewardBlocks(client, [observe(firstBlock), observe(lastBlock)]);
+    const at = Date.parse('2026-10-27T13:50:00Z');
+    await verifyFinancialSwapCandidates(client, { getJson: midgard('success'), now: () => at });
+    // No pre-existing financials_day_rankings payload_json row!
+    const detail = await readFinancialDay(day, { client, now: () => at });
+    assert.equal(detail.loading, false);
+    assert.equal(detail.refreshing, false);
+    assert.equal(detail.swapSource, 'finalized-block-ledger');
+    assert.deepEqual(detail.swaps.map(row => row.txId), [TX]);
+    assert.equal(detail.pendingSwaps, 0);
+  });
+});
+
+test('the collector makes zero Midgard requests for a day the stream ledger covers', async () => {
+  const at = Date.parse('2026-10-27T12:10:00Z');
   const routes = [];
   const client = { query: async sql => {
     if (/financials_swap_ledger/.test(sql)) return { rows: [{ started_at: new Date('2026-10-26T00:00:00Z') }] };
@@ -155,10 +234,7 @@ test('the collector never pages Midgard actions for a day the stream ledger cove
   } };
   await refreshFinancialDayQueue(client, { now: () => at, maxRequests: 10, getJson: async route => {
     routes.push(route.split('?')[0]);
-    if (route === '/health') return { inSync: true, lastAggregated: { timestamp: at / 1000 } };
-    if (route.startsWith('/history/earnings')) return { intervals: buckets({ pools: [{ pool: 'BTC.BTC' }] }) };
-    if (route.startsWith('/history/swaps')) return { intervals: buckets({ totalVolume: '100', totalVolumeUSD: '100' }) };
     return assert.fail(`unexpected provider request ${route}`);
   } });
-  assert.deepEqual(routes, ['/health', '/history/earnings', '/history/swaps']);
+  assert.deepEqual(routes, []);
 });

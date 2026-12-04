@@ -33,3 +33,8 @@ export {
   normalizeRapidSwapHint,
   RAPID_SWAP_CANDIDATE_STATUS
 } from '../../../shared/rapid-swaps/reconciliation.js';
+
+export {
+  getRapidSwapAffiliateFromMemo,
+  getRapidSwapDestinationAddressFromMemo
+} from '../../../shared/rapid-swaps/model.js';

@@ -11,9 +11,9 @@ async function defaultWithAdvisoryLock(lockKey, callback) {
   return withAdvisoryLock(lockKey, callback);
 }
 
-async function defaultHandleBondHistory(request, url) {
+async function defaultHandleBondHistory(request, url, options = {}) {
   const { handleBondHistory } = await import('../handlers/bond-history.js');
-  return handleBondHistory(request, url);
+  return handleBondHistory(request, url, options);
 }
 
 function buildRefreshUrl(job) {
@@ -53,9 +53,13 @@ export async function runBondHistoryRefreshQueue(options = {}) {
     try {
       const lockKey = `boonetools:bond-history:${job.scope}:${job.bond_address}`;
       const outcome = await runWithLock(lockKey, async () => {
-        const response = await handler({ headers: {} }, buildRefreshUrl(job));
-        if (Number(response?.status || 500) >= 400) {
-          throw new Error(response?.body?.error || `Bond history refresh returned ${response?.status || 500}`);
+        const response = await handler({ headers: {} }, buildRefreshUrl(job), { allowSync: true });
+        const status = Number(response?.status || 500);
+        if (status === 404) {
+          return response;
+        }
+        if (status >= 400) {
+          throw new Error(response?.body?.error || `Bond history refresh returned ${status}`);
         }
         if (response?.body?.stale || response?.body?.partial || response?.body?.warning) {
           throw new Error(response.body.warning || 'Bond history refresh returned incomplete data');
@@ -74,7 +78,10 @@ export async function runBondHistoryRefreshQueue(options = {}) {
         status: outcome?.status || 200,
         total: Number(outcome?.body?.total || 0),
         fetched: Number(outcome?.body?.fetched || 0),
-        continuing: outcome?.body?.operator_fee_backfill_pending === true
+        continuing: outcome?.status !== 404 && (
+          outcome?.body?.operator_fee_backfill_pending === true ||
+          outcome?.body?.churn_backfill_pending === true
+        )
       });
       if (completed.status === 'completed') {
         stats.completed += 1;

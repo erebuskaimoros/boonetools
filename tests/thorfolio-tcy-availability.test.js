@@ -12,11 +12,26 @@ const history = { distributions: [{ date: String(Math.floor(Date.now() / 1000) -
 const dataSource = readFileSync(new URL('../src/lib/position-tracker/data.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?;\n/gm, '').replace(/^export /gm, '');
 
-function loader({ fetch, getBalance = async () => ({ balances: [] }), distributions = history }) {
-  return runInNewContext(`${dataSource}\n({ loadTcy })`, {
-    isThorAddress, buildTcyRows, buildTcyClaimRows,
-    thornode: { fetch, getBalance },
-    midgard: { getTCYDistribution: async () => distributions }
+function loader({
+  fetch,
+  getBalance = async () => ({ balances: [] }),
+  distributions = history,
+  onDistributionCall,
+  onMemberCall
+}) {
+  return runInNewContext(`${dataSource}\n({ loadTcy, loadLiquidity, clearTcyDistributionCache, TCY_DISTRIBUTION_TTL_MS })`, {
+    isThorAddress, buildTcyRows, buildTcyClaimRows, buildLpRows: () => [],
+    thornode: { fetch, getBalance, getLiquidityProvider: async () => null },
+    midgard: {
+      getTCYDistribution: async (addr, opts) => {
+        onDistributionCall?.(addr, opts);
+        return typeof distributions === 'function' ? distributions(addr, opts) : distributions;
+      },
+      getMember: async (addrs, opts) => {
+        onMemberCall?.(addrs, opts);
+        return { pools: [] };
+      }
+    }
   });
 }
 
@@ -95,4 +110,48 @@ test('a confirmed zero stake and empty wallet are an empty position rather than 
   assert.equal(result.rows.length, 0);
   assert.equal(result.errors.length, 0);
   assert.equal(summarize({ tcyRows: result.rows }).tcyBalanceMissing, 0);
+});
+
+test('TCY distribution lookups cache for 30 minutes, skip zero-stake empty addresses on auto-refresh, and respect manual fresh refresh', async () => {
+  const distCalls = [];
+  const memberCalls = [];
+  const t0 = 1_780_000_000_000;
+  const client = loader({
+    fetch: async () => ({ amount: '0' }),
+    distributions: { distributions: [] },
+    onDistributionCall: (addr, opts) => distCalls.push({ addr, opts }),
+    onMemberCall: (addrs, opts) => memberCalls.push({ addrs, opts })
+  });
+
+  await client.loadTcy([A], market, { nowMs: t0 });
+  assert.equal(distCalls.length, 1);
+  assert.equal(distCalls[0].opts.cache, true);
+
+  // Auto-refresh within 30m AND after 30m skips Midgard for verified zero-stake empty address.
+  await client.loadTcy([A], market, { nowMs: t0 + 5 * 60_000 });
+  await client.loadTcy([A], market, { nowMs: t0 + 60 * 60_000 });
+  assert.equal(distCalls.length, 1);
+
+  // Manual refresh forces a fresh lookup.
+  await client.loadTcy([A], market, { fresh: true, nowMs: t0 + 61 * 60_000 });
+  assert.equal(distCalls.length, 2);
+  assert.equal(distCalls[1].opts.cache, false);
+
+  // Active stakers reuse 30m cache and refresh after 30m.
+  const stakerCalls = [];
+  const stakerClient = loader({
+    fetch: async () => ({ amount: '500000000' }),
+    distributions: history,
+    onDistributionCall: (addr, opts) => stakerCalls.push({ addr, opts })
+  });
+  await stakerClient.loadTcy([B], market, { nowMs: t0 });
+  await stakerClient.loadTcy([B], market, { nowMs: t0 + 10 * 60_000 });
+  assert.equal(stakerCalls.length, 1);
+  await stakerClient.loadTcy([B], market, { nowMs: t0 + client.TCY_DISTRIBUTION_TTL_MS + 1000 });
+  assert.equal(stakerCalls.length, 2);
+
+  // loadLiquidity respects client cache unless fresh=true.
+  await client.loadLiquidity([A], market);
+  await client.loadLiquidity([A], market, { fresh: true });
+  assert.deepEqual(memberCalls.map((call) => call.opts.cache), [true, false]);
 });

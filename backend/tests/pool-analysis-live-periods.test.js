@@ -243,3 +243,79 @@ test('quarter-hour collection needs only one current-day request per pool', asyn
   });
   assert.equal(requests, 1, 'Persist the existing current-day sample; do not fetch old boundaries');
 });
+
+test('Layer 1 exact tailSlices build rolling windows directly without cross-oracle boundary subtraction', async () => {
+  const head = {
+    asset, day: '2026-09-05', interval_start: '2026-09-05T00:00:00.000Z',
+    interval_end: '2026-09-05T12:15:00.000Z', volume_rune_e8: '200000000',
+    volume_usd_e2: '100', fees_rune_e8: '2000000', rune_price_usd: '0.5',
+    partial: true, source: 'thorchain-block-swaps'
+  };
+  const tailSlice = {
+    asset, day: '2026-09-04', interval_start: '2026-09-04T12:15:00.000Z',
+    interval_end: '2026-09-05T00:00:00.000Z', volume_rune_e8: '300000000',
+    volume_usd_e2: '150', fees_rune_e8: '3000000', fees_usd: 0.015, rune_price_usd: '0.5',
+    partial: true, source: 'thorchain-block-swaps'
+  };
+  // Even without a recorded boundary prefix, exact tailSlice makes 24H rolling ready.
+  const metric = rolling.combinePoolAnalysisSnapshots({ asset, cutoff, head }, [], [], {
+    tailSlices: [tailSlice]
+  })[0];
+  assert.equal(metric.window_mode, 'rolling');
+  assert.equal(metric.snapshot_ready, true);
+  assert.equal(metric.volume_rune_e8, '500000000');
+  assert.equal(metric.volume_usd, 2.5);
+  assert.equal(metric.fees_rune_e8, '5000000');
+  assert.equal(metric.fees_usd, 0.025);
+});
+
+test('Layer 2 cross-oracle USD tail guard prevents false fallbacks while keeping same-oracle USD monotonicity strict', () => {
+  const head = {
+    asset, day: '2026-09-05', interval_start: '2026-09-05T00:00:00.000Z',
+    interval_end: '2026-09-05T12:15:00.000Z', volume_rune_e8: '100000000',
+    volume_usd_e2: '50', fees_rune_e8: '1000000', rune_price_usd: '0.5',
+    partial: true, source: 'thorchain-block-swaps'
+  };
+  const sealedMidgardDay = completed('2026-09-04', {
+    volume_rune_e8: '1000000000',
+    volume_usd_e2: '490', // Midgard USD slightly lower than WS boundary due to oracle drift
+    fees_rune_e8: '10000000',
+    rune_price_usd: '0.49',
+    source: 'liquify-midgard-swaps'
+  });
+
+  // Case A: Quiet pool with 0 RUNE traded in tail [12:15, 24:00), but WS prefix USD > Midgard day USD
+  const quietWsBoundary = {
+    bucket_end: '2026-09-04T12:15:00Z',
+    volume_rune_e8: '1000000000',
+    volume_usd_e2: '500',
+    fees_rune_e8: '10000000',
+    rune_price_usd: '0.50',
+    source: 'thorchain-block-swaps'
+  };
+  const quietMetric = rolling.combinePoolAnalysisSnapshots({ asset, cutoff, head }, [sealedMidgardDay], [quietWsBoundary])[0];
+  assert.equal(quietMetric.window_mode, 'rolling');
+  assert.equal(quietMetric.volume_rune_e8, '100000000');
+  assert.equal(quietMetric.volume_usd, 0.5, 'zero-RUNE cross-oracle tail must contribute $0.00 instead of falling back');
+
+  // Case B: Active pool with positive RUNE tail (1 RUNE) where WS boundary USD > Midgard day USD
+  const activeWsBoundary = {
+    bucket_end: '2026-09-04T12:15:00Z',
+    volume_rune_e8: '900000000',
+    volume_usd_e2: '495',
+    fees_rune_e8: '9000000',
+    rune_price_usd: '0.55',
+    source: 'thorchain-block-swaps'
+  };
+  const activeMetric = rolling.combinePoolAnalysisSnapshots({ asset, cutoff, head }, [sealedMidgardDay], [activeWsBoundary])[0];
+  assert.equal(activeMetric.window_mode, 'rolling');
+  assert.equal(activeMetric.volume_rune_e8, '200000000');
+  // Tail = 1 RUNE valued at sealed day's $0.49 = 49 cents + head 50 cents = 99 cents ($0.99)
+  assert.equal(activeMetric.volume_usd, 0.99);
+
+  // Case C: Same-oracle USD regression MUST still fail closed into completed-days fallback
+  const sameOracleRegressed = { ...quietWsBoundary, source: 'liquify-midgard-swaps' };
+  const fallbackMetric = rolling.combinePoolAnalysisSnapshots({ asset, cutoff, head }, [sealedMidgardDay], [sameOracleRegressed])[0];
+  assert.equal(fallbackMetric.window_mode, 'completed-days');
+  assert.equal(fallbackMetric.snapshot_ready, false);
+});

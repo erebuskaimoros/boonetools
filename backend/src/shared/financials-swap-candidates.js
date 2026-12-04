@@ -1,3 +1,4 @@
+import { config } from '../lib/config.js';
 import { priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-pricing.js';
 export { priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-pricing.js';
 import { midgardActionTimestampSeconds } from '../../../shared/dynamic-fees/affiliate-volume.js';
@@ -5,21 +6,48 @@ import { loadPoolSwapVerificationCandidates } from './financials-pool-swaps.js';
 import { readFinancialSwapVerificationPause, deferFinancialSwapVerification, clearFinancialSwapVerificationPause,
   financialSwapVerificationSchedule } from './financials-swap-verification-pause.js';
 
-export const FINANCIAL_SWAP_CANDIDATE_RANK = 25;
-export const FINANCIAL_SWAP_SELECTION_TTL_MS = 5 * 60_000;
+export const FINANCIAL_SWAP_CANDIDATE_RANK = 12;
+export const FINANCIAL_SWAP_SELECTION_TTL_MS = 15 * 60_000;
+export const FINANCIAL_SWAP_SETTLE_DELAY_MS = 10 * 60_000;
 const VERIFY_BACKOFF_MS = [10 * 60_000, 30 * 60_000, 3600_000, 6 * 3600_000, 24 * 3600_000];
 const RUNE = 'THOR.RUNE';
 const positive = value => value !== null && value !== '' && Number.isFinite(Number(value)) && Number(value) > 0;
 const integer = value => /^\d+$/.test(String(value ?? ''));
+const PLAINTEXT_EVENT_KEYS = new Set([
+  'pool', 'id', 'coin', 'emit_asset', 'liquidity_fee_in_rune', 'tx_id', 'deposit', 'out',
+  'payout', 'thorname', 'owner', 'accrued_fee', 'bps', 'mode',
+  'bond_reward', 'dev_fund_reward', 'income_burn', 'tcy_stake_reward', 'marketing_fund_reward', 'pol_reserve_reward'
+]);
 
 // Finalized events may carry legacy base64 attribute keys and values.
+// Require canonical base64 length (% 4 === 0) and exact round-trip so short
+// plaintext symbols like "LTC", "ZEC", "dx", and "ej" are never corrupted.
 export function decodedEventText(value) {
   const text = String(value ?? '');
-  if (/^[A-Za-z0-9+/]+=*$/.test(text) && text.length > 1) {
+  if (text.length >= 4 && text.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
     const candidate = Buffer.from(text, 'base64').toString('utf8');
-    if (candidate && /^[\x20-\x7e]+$/.test(candidate)) return candidate;
+    if (candidate && /^[\x20-\x7e]+$/.test(candidate)
+      && Buffer.from(candidate, 'utf8').toString('base64') === text) return candidate;
   }
   return text;
+}
+
+export function eventAttributes(event) {
+  const raw = Array.isArray(event?.attributes) ? event.attributes : [];
+  // CometBFT v0.37+ emits plaintext attributes; skipping base64 decoding when
+  // plaintext keys are already present prevents corrupting 4-char plaintext
+  // values (e.g. "RUNE" -> "ECD").
+  const plaintext = raw.some(item => PLAINTEXT_EVENT_KEYS.has(String(item?.key ?? '')));
+  if (plaintext) return new Map(raw.map(item => [String(item?.key ?? ''), String(item?.value ?? '')]));
+  return new Map(raw.map(item => [decodedEventText(item?.key), decodedEventText(item?.value)]));
+}
+
+export function isWsPricedCandidate(row) {
+  return Boolean(row && row.status !== 'excluded' && row.complete === true
+    && row.swapped_rune_e8 != null && integer(row.swapped_rune_e8) && BigInt(row.swapped_rune_e8) > 0n
+    && row.fee_rune_e8 != null && integer(row.fee_rune_e8)
+    && row.input_asset && row.input_e8 != null && integer(row.input_e8));
 }
 
 function coin(value) {
@@ -34,7 +62,7 @@ export function parseFinancialPoolSwapFees(events) {
   let complete = true;
   for (const event of Array.isArray(events) ? events : []) {
     if (decodedEventText(event?.type).toLowerCase() !== 'swap') continue;
-    const values = new Map((event.attributes || []).map(item => [decodedEventText(item.key), decodedEventText(item.value)]));
+    const values = eventAttributes(event);
     const txId = values.get('id')?.trim().toUpperCase();
     const asset = values.get('pool')?.trim().toUpperCase();
     const fee = values.get('liquidity_fee_in_rune');
@@ -58,8 +86,7 @@ export function parseFinancialSwapCandidates(events) {
   for (const event of Array.isArray(events) ? events : []) {
     const type = decodedEventText(event?.type).toLowerCase();
     if (type !== 'swap' && type !== 'streaming_swap') continue;
-    const values = new Map((Array.isArray(event.attributes) ? event.attributes : [])
-      .map(item => [decodedEventText(item?.key), decodedEventText(item?.value)]));
+    const values = eventAttributes(event);
     if (type === 'streaming_swap') {
       const txId = values.get('tx_id')?.trim().toUpperCase(), deposit = coin(values.get('deposit'));
       if (txId && deposit) tx(txId).completion = { deposit, outputAsset: coin(values.get('out'))?.asset || '' };
@@ -95,8 +122,28 @@ export function parseFinancialSwapCandidates(events) {
     } else continue;
     const [num, den] = rates.get(record.inputAsset) || [0n, 0n];
     const feeRuneE8 = legs.some(leg => leg.fee === null) ? null : String(legs.reduce((sum, leg) => sum + leg.fee, 0n));
+    let swappedRuneE8 = '0';
+    if (legs.length) {
+      // Price only input-side legs so double swaps (X -> RUNE -> Y) never double-count volume.
+      const inputLegs = legs.filter(leg => leg.input.asset === record.inputAsset);
+      if (!inputLegs.length) swappedRuneE8 = null;
+      else {
+        let executedRune = 0n;
+        for (const leg of inputLegs) {
+          if (leg.input.asset === RUNE && leg.emit?.asset && leg.emit.asset !== RUNE) {
+            executedRune += leg.input.amount;
+          } else if (leg.input.asset !== RUNE && leg.emit?.asset === RUNE && leg.fee !== null) {
+            executedRune += leg.emit.amount + leg.fee;
+          } else {
+            executedRune = null;
+            break;
+          }
+        }
+        swappedRuneE8 = executedRune === null ? null : String(executedRune);
+      }
+    }
     candidates.push({ txId, ...record, inputE8: String(record.inputE8),
-      runeValueE8: den ? String(record.inputE8 * num / den) : '0', feeRuneE8 });
+      runeValueE8: den ? String(record.inputE8 * num / den) : '0', feeRuneE8, swappedRuneE8 });
   }
   return candidates;
 }
@@ -160,9 +207,10 @@ export async function loadSwapVerificationCandidates(client, now, rankLimit) {
       select remembered.window_from, remembered.window_to from financials_swap_verification_windows remembered
       join financials_swap_candidates waiting on waiting.tx_id = remembered.tx_id
       where waiting.status in ('observed','pending') and waiting.complete
-        and coalesce(waiting.next_check_at, waiting.completed_at + interval '2 minutes') <= $1::timestamptz
+        and coalesce(waiting.next_check_at, waiting.completed_at + interval '10 minutes') <= $1::timestamptz
     ), ranked as (select candidate.tx_id, candidate.status, candidate.checks, candidate.next_check_at, candidate.complete,
-      candidate.completed_at, candidate.first_seen_at, candidate.fee_rune_e8, candidate.verified_row,
+      candidate.completed_at, candidate.first_seen_at, candidate.fee_rune_e8, candidate.swapped_rune_e8,
+      candidate.input_asset, candidate.input_e8, candidate.output_asset, candidate.streaming, candidate.verified_row,
       windows.window_from, windows.window_to,
       row_number() over (partition by windows.window_from, windows.window_to
         order by candidate.fee_rune_e8 desc nulls last, candidate.tx_id) as fee_rank
@@ -171,6 +219,7 @@ export async function loadSwapVerificationCandidates(client, now, rankLimit) {
     where candidate.status <> 'excluded'
       and windows.window_from >= (select fee_started_at from financials_swap_ledger)
     ) select tx_id, status, checks, next_check_at, complete, completed_at, first_seen_at, fee_rune_e8::text,
+      swapped_rune_e8::text, input_asset, input_e8::text, output_asset, streaming,
       verified_row, window_from, window_to
     from ranked
     -- Only a window's fee leaders can rank; never load the day's full swap set.
@@ -179,9 +228,10 @@ export async function loadSwapVerificationCandidates(client, now, rankLimit) {
 }
 
 /** Price all retained candidates before choosing a bounded verification batch.
- * Local windows are independent rankings: filtering the UTC top 25 would lose
+ * Local windows are independent rankings: filtering the UTC top 12 would lose
  * a small high-fee swap when another part of that UTC day is busier. */
-export async function verifyFinancialSwapCandidates(client, { getJson, now = Date.now, maxRequests = 5, signal, poolScopes = false, selection = null } = {}) {
+export async function verifyFinancialSwapCandidates(client, { getJson, now = Date.now, maxRequests = 5, signal,
+  poolScopes = false, selection = null, wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
   if (signal?.aborted) return 0;
   const atStart = now();
   const pause = await readFinancialSwapVerificationPause(client, atStart);
@@ -207,7 +257,7 @@ export async function verifyFinancialSwapCandidates(client, { getJson, now = Dat
   const from = candidates.reduce((earliest, row) => Math.min(earliest, new Date(row.window_from).getTime()), Infinity) / 1000;
   const to = candidates.reduce((latest, row) => Math.max(latest, new Date(row.window_to).getTime()), -Infinity) / 1000;
   const pricingKey = row => `${row.pool_asset || ''}/${row.tx_id}`;
-  const unique = [...new Map(candidates.map(row => [pricingKey(row), { ...candidatePricingRow(row), txId: pricingKey(row) }])).values()];
+  const unique = [...new Map(candidates.map(row => [pricingKey(row), { ...candidatePricingRow(row, { wsSwapPricing }), txId: pricingKey(row) }])).values()];
   const priced = new Map((await priceFinancialSwapRows(client, unique, { from, to })).map(row => [row.txId, row]));
   const windows = new Map();
   for (const row of candidates) {
@@ -215,6 +265,8 @@ export async function verifyFinancialSwapCandidates(client, { getJson, now = Dat
     if (!windows.has(key)) windows.set(key, []);
     windows.get(key).push({ ...row, feeUsd: priced.get(pricingKey(row))?.feeUsd ?? null });
   }
+  const needsVerification = row => ['observed', 'pending'].includes(row.status)
+    && !(wsSwapPricing && isWsPricedCandidate(row));
   const due = new Map(), remembered = [];
   for (const rows of windows.values()) {
     rows.sort(candidateOrder);
@@ -224,10 +276,10 @@ export async function verifyFinancialSwapCandidates(client, { getJson, now = Dat
       ...rows.filter(row => row.feeUsd === null).slice(0, FINANCIAL_SWAP_CANDIDATE_RANK)];
     remembered.push({ from: new Date(rows[0].window_from).toISOString(), to: new Date(rows[0].window_to).toISOString(),
       ids: [...new Set([...eligible, ...rows.filter(row => !row.complete)]
-        .filter(row => ['observed', 'pending'].includes(row.status)).map(row => row.tx_id))] });
+        .filter(needsVerification).map(row => row.tx_id))] });
     for (const [rank, row] of eligible.entries()) {
-      if (!['observed', 'pending'].includes(row.status) || !row.complete
-        || new Date(row.completed_at).getTime() > atStart - 120_000
+      if (!needsVerification(row) || !row.complete
+        || new Date(row.completed_at).getTime() > atStart - FINANCIAL_SWAP_SETTLE_DELAY_MS
         || row.next_check_at && new Date(row.next_check_at).getTime() > atStart) continue;
       if (!due.has(row.tx_id) || rank < due.get(row.tx_id).rank) due.set(row.tx_id, { ...row, rank });
     }
@@ -293,8 +345,16 @@ export async function verifyFinancialSwapCandidates(client, { getJson, now = Dat
   return checked;
 }
 
-function candidatePricingRow(row) {
-  return { ...(row.verified_row || {}), txId: row.tx_id,
+export function candidatePricingRow(row, { wsSwapPricing = false } = {}) {
+  const base = row.verified_row || (wsSwapPricing && isWsPricedCandidate(row) ? {
+    inputAsset: row.input_asset,
+    inputAmount: Number(BigInt(row.input_e8)) / 1e8,
+    outputAsset: row.output_asset || '',
+    swappedRune: Number(BigInt(row.swapped_rune_e8)) / 1e8,
+    runePriceUsd: null,
+    streaming: Boolean(row.streaming)
+  } : {});
+  return { ...base, txId: row.tx_id,
     timestamp: new Date(row.first_seen_at).toISOString(),
     feeRune: !row.pool_asset && typeof row.verified_row?.feeRune === 'number' ? row.verified_row.feeRune
       : row.fee_rune_e8 == null ? null : Number(row.fee_rune_e8) / 1e8 };
@@ -347,34 +407,39 @@ export const financialSwapLedgerCovers = (startedAt, dayOrBounds) =>
   startedAt !== null && (typeof dayOrBounds === 'string' ? Date.parse(`${dayOrBounds}T00:00:00Z`) : dayOrBounds.from * 1000) >= startedAt;
 
 /** Select the whole exact start-time window, then price and rank it. */
-export async function readFinancialSwapLedgerDay(client, dayOrBounds, now = Date.now()) {
+export async function readFinancialSwapLedgerDay(client, dayOrBounds, now = Date.now(),
+  { wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
   const pause = await readFinancialSwapVerificationPause(client, now);
   const from = typeof dayOrBounds === 'string' ? Date.parse(`${dayOrBounds}T00:00:00Z`) / 1000 : dayOrBounds.from;
   const to = typeof dayOrBounds === 'string' ? from + 86400 : dayOrBounds.to;
   // Fee leaders, in-progress streams and disclosed unpriced exclusions only: a
   // day holds ~100k candidates and the ranking below needs a few dozen.
   const { rows } = await client.query(`select tx_id, status, verified_row, last_error, checks, updated_at,
-      first_seen_at, complete, fee_rune_e8::text, due_at
-    from (select *, coalesce(next_check_at, completed_at + interval '2 minutes') as due_at,
+      first_seen_at, complete, fee_rune_e8::text, swapped_rune_e8::text,
+      input_asset, input_e8::text, output_asset, streaming, due_at
+    from (select *, coalesce(next_check_at, completed_at + interval '10 minutes') as due_at,
         row_number() over (partition by status = 'excluded' order by fee_rune_e8 desc nulls last, tx_id) as fee_rank
       from financials_swap_candidates where started and first_seen_at >= $1::timestamptz
         and first_seen_at < $2::timestamptz) ranked
     where (status <> 'excluded' and (fee_rank <= $3::int or not complete))
       or (status = 'excluded' and last_error = 'unpriced' and fee_rank <= $3::int)`,
   [new Date(from * 1000).toISOString(), new Date(to * 1000).toISOString(), 4 * FINANCIAL_SWAP_CANDIDATE_RANK]);
-  const priced = new Map((await priceFinancialSwapRows(client, rows.map(candidatePricingRow), { from, to }))
+  const priced = new Map((await priceFinancialSwapRows(client, rows.map(row => candidatePricingRow(row, { wsSwapPricing })), { from, to }))
     .map(row => [row.txId, row]));
+  const isSettled = row => (row.status === 'verified' && Boolean(row.verified_row))
+    || (wsSwapPricing && isWsPricedCandidate(row));
   const ranked = rows.filter(row => row.status !== 'excluded').map(row => ({ ...row, feeUsd: priced.get(row.tx_id).feeUsd }))
     .sort(candidateOrder);
   const leaders = [...ranked.filter(row => row.feeUsd !== null).slice(0, FINANCIAL_SWAP_CANDIDATE_RANK),
     ...ranked.filter(row => row.feeUsd === null).slice(0, FINANCIAL_SWAP_CANDIDATE_RANK)];
   const pending = [...new Map([...leaders, ...ranked.filter(row => !row.complete)]
-    .filter(row => ['observed', 'pending'].includes(row.status)).map(row => [row.tx_id, row])).values()];
+    .filter(row => ['observed', 'pending'].includes(row.status) && !(wsSwapPricing && isWsPricedCandidate(row)))
+    .map(row => [row.tx_id, row])).values()];
   const checked = rows.filter(row => row.status !== 'observed' || row.checks > 0).map(row => new Date(row.updated_at).getTime());
   const due = pending.filter(row => row.due_at).map(row => new Date(row.due_at).getTime());
   const unpriced = rows.filter(row => row.status === 'excluded' && row.last_error === 'unpriced'
-    || row.status === 'verified' && priced.get(row.tx_id).feeUsd === null).map(row => row.tx_id);
-  return { swaps: ranked.filter(row => row.status === 'verified' && row.verified_row && row.feeUsd !== null)
+    || isSettled(row) && priced.get(row.tx_id).feeUsd === null).map(row => row.tx_id);
+  return { swaps: ranked.filter(row => isSettled(row) && priced.get(row.tx_id).feeUsd !== null)
       .map(row => priced.get(row.tx_id)),
     pending: pending.map(row => row.tx_id), unpriced,
     checkedAt: checked.length ? new Date(checked.reduce((latest, at) => Math.max(latest, at), -Infinity)).toISOString() : null,

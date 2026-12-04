@@ -238,7 +238,7 @@ export const POOL_ANALYSIS_ROLLING_NAMESPACE = 'thorchain-mainnet:pool-analysis-
 export async function loadPoolAnalysisCompletedDays(client, asset, cutoff) {
   const { rows } = await client.query(
     `select day, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text,
-            rune_price_usd::text, partial, completed_at
+            rune_price_usd::text, partial, completed_at, source
      from pool_analysis_daily
      where asset = $1 and day >= ($2::timestamptz at time zone 'UTC')::date - 365
        and day < ($2::timestamptz at time zone 'UTC')::date
@@ -246,16 +246,18 @@ export async function loadPoolAnalysisCompletedDays(client, asset, cutoff) {
   return rows;
 }
 
-export async function savePoolAnalysisRollingSnapshot(client, asset, periods, observedAt) {
+export async function savePoolAnalysisRollingSnapshot(client, asset, periods, observedAt, options = {}) {
+  const source = String(options?.source || 'liquify-midgard:exact-swaps+completed-days').trim()
+    || 'liquify-midgard:exact-swaps+completed-days';
   await client.query(
     `insert into source_observations as current
        (namespace, identity, payload_json, source, observed_at, metadata_json)
-     values ($1, $2, $3::jsonb, 'liquify-midgard:exact-swaps+completed-days', $4, '{}'::jsonb)
+     values ($1, $2, $3::jsonb, $5, $4, '{}'::jsonb)
      on conflict (namespace, identity) do update set
-       payload_json = excluded.payload_json, observed_at = excluded.observed_at,
-       metadata_json = excluded.metadata_json
+       payload_json = excluded.payload_json, source = excluded.source,
+       observed_at = excluded.observed_at, metadata_json = excluded.metadata_json
      where current.observed_at <= excluded.observed_at`,
-    [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, JSON.stringify({ periods }), observedAt]);
+    [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, JSON.stringify({ periods }), observedAt, source]);
 }
 
 export async function markPoolAnalysisRollingFailure(client, asset, message) {
@@ -267,11 +269,12 @@ export async function markPoolAnalysisRollingFailure(client, asset, message) {
 
 export async function loadPoolAnalysisRollingAggregates(client, asOf, periods = []) {
   const { rows } = await client.query(
-    `select payload_json, observed_at, metadata_json from source_observations where namespace = $1`,
+    `select payload_json, observed_at, metadata_json, source from source_observations where namespace = $1`,
     [POOL_ANALYSIS_ROLLING_NAMESPACE]);
   const now = new Date(asOf).getTime();
   const snapshots = rows.flatMap((row) => (Array.isArray(row.payload_json) ? row.payload_json : row.payload_json?.periods || []).map((period) => ({
     ...period,
+    snapshot_source: row.source || null,
     stale: period.window_mode === 'rolling' && (Boolean(row.metadata_json?.last_error)
       || now - new Date(row.observed_at).getTime() > 20 * 60 * 1000 || new Date(row.observed_at).getTime() > now),
     refresh_error: row.metadata_json?.last_error || ''
@@ -300,23 +303,45 @@ export async function loadPoolAnalysisRollingAggregates(client, asOf, periods = 
 
 export async function loadPoolAnalysisRollingEdges(client, asset, cutoff) {
   const { rows } = await client.query(
-    `select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text, rune_price_usd::text
-     from pool_analysis_intraday_snapshots where asset = $1 and bucket_end = $2`,
+    `select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text, rune_price_usd::text,
+            coalesce(to_jsonb(snap)->>'source', 'liquify-midgard-swaps') as source
+     from pool_analysis_intraday_snapshots snap where asset = $1 and bucket_end = $2`,
     [asset, new Date(cutoff * 1000).toISOString()]);
   const row = rows[0];
-  // This ledger contains only Midgard swap prefixes, including the empty midnight prefix.
   return row ? { asset, cutoff, head: { ...row, day: new Date(cutoff * 1000).toISOString().slice(0, 10),
     interval_start: new Date(Math.floor(cutoff / 86400) * 86400000).toISOString(),
     interval_end: new Date(cutoff * 1000).toISOString(), partial: true,
-    source: 'liquify-midgard-swaps' } } : null;
+    source: row.source || 'liquify-midgard-swaps' } } : null;
+}
+
+export async function loadPoolAnalysisIntradaySnapshotsAtCutoff(client, assets, cutoff) {
+  if (!Array.isArray(assets) || !assets.length) return new Map();
+  const endIso = new Date(cutoff * 1000).toISOString();
+  const startIso = new Date(Math.floor(cutoff / 86400) * 86400000).toISOString();
+  const dayLabel = endIso.slice(0, 10);
+  const { rows } = await client.query(
+    `select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text, rune_price_usd::text,
+            coalesce(to_jsonb(snap)->>'source', 'liquify-midgard-swaps') as source
+     from pool_analysis_intraday_snapshots snap
+     where asset = any($1::text[]) and bucket_end = $2::timestamptz`,
+    [assets, endIso]);
+  return new Map(rows.map((row) => [row.asset, {
+    ...row,
+    day: dayLabel,
+    interval_start: startIso,
+    interval_end: endIso,
+    partial: true,
+    source: row.source || 'liquify-midgard-swaps'
+  }]));
 }
 
 export async function savePoolAnalysisIntradaySnapshot(client, head) {
+  const source = String(head?.source || 'liquify-midgard-swaps').trim() || 'liquify-midgard-swaps';
   await client.query(
     `insert into pool_analysis_intraday_snapshots
-       (asset, bucket_end, volume_rune_e8, volume_usd_e2, fees_rune_e8, rune_price_usd)
-     values ($1, $2, $3, $4, $5, $6) on conflict (asset, bucket_end) do nothing`,
-    [head.asset, head.interval_end, head.volume_rune_e8, head.volume_usd_e2, head.fees_rune_e8, head.rune_price_usd]);
+       (asset, bucket_end, volume_rune_e8, volume_usd_e2, fees_rune_e8, rune_price_usd, source)
+     values ($1, $2, $3, $4, $5, $6, $7) on conflict (asset, bucket_end) do nothing`,
+    [head.asset, head.interval_end, head.volume_rune_e8, head.volume_usd_e2, head.fees_rune_e8, head.rune_price_usd, source]);
 }
 
 export async function loadPoolAnalysisBoundarySnapshots(client, asset, cutoff, periods) {
@@ -324,7 +349,8 @@ export async function loadPoolAnalysisBoundarySnapshots(client, asset, cutoff, p
   // boundaries are recovered individually; other periods remain read-only.
   const ends = periods.map((period) => new Date((cutoff - period.days * 86400) * 1000).toISOString());
   const { rows } = await client.query(
-    `select bucket_end, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text, rune_price_usd::text
-     from pool_analysis_intraday_snapshots where asset = $1 and bucket_end = any($2::timestamptz[])`, [asset, ends]);
+    `select bucket_end, volume_rune_e8::text, volume_usd_e2::text, fees_rune_e8::text, rune_price_usd::text,
+            coalesce(to_jsonb(snap)->>'source', 'liquify-midgard-swaps') as source
+     from pool_analysis_intraday_snapshots snap where asset = $1 and bucket_end = any($2::timestamptz[])`, [asset, ends]);
   return rows;
 }

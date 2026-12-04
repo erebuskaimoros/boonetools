@@ -52,3 +52,35 @@ test('Burn Tracker handler returns a warming response when no read model exists'
   assert.equal(result.status, 503);
   assert.equal(result.headers['Retry-After'], '300');
 });
+
+test('Burn Tracker handler passes snapshot through_height to height-anchored live overlay', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { handleBurnTracker } = await import('../src/handlers/burn-tracker.js');
+  const overlayArgs = [];
+  const model = {
+    key: 'system-income-burn:v1',
+    schemaVersion: 1,
+    payload: {
+      as_of: '2026-10-20T12:00:00Z',
+      summary: { total_burned_e8: '100', current_supply_e8: '1000', burn_rate_bps: 500 },
+      daily: [{ day: '2026-10-20', burn_e8: '100', cumulative_burn_e8: '100', partial: true }],
+      live: { per_block: true, through_height: 28_000_500, through_time: '2026-10-20T11:59:54Z', overlay_burn_e8: '0' },
+      warnings: []
+    },
+    etag: 'stored',
+    generatedAt: '2026-10-20T12:00:00Z',
+    publishedAt: '2026-10-20T12:00:00Z',
+    ageSeconds: 1,
+    stale: false
+  };
+  const response = await handleBurnTracker({ headers: {} }, null, {
+    getReadModel: async () => model,
+    getLiveOverlay: async (since, options) => {
+      overlayArgs.push({ since, options });
+      return { days: [{ day: '2026-10-20', burn_e8: '20' }], through_height: 28_000_505, through_time: '2026-10-20T12:00:24Z' };
+    }
+  });
+  assert.deepEqual(overlayArgs, [{ since: '2026-10-20T12:00:00Z', options: { afterHeight: 28_000_500 } }]);
+  assert.equal(response.body.summary.total_burned_e8, '120');
+  assert.equal(response.body.live.through_height, 28_000_505);
+});

@@ -19,9 +19,13 @@ export async function handleBurnTracker(request, _url, options = {}) {
     });
   }
   const stale = Boolean(model.stale);
+  const snapshotHeight = Math.max(0, Math.trunc(Number(model.payload?.live?.through_height)) || 0);
   const getLiveOverlay = options.getLiveOverlay
-    || ((since) => loadBurnTrackerLiveOverlay({ query }, since));
-  const overlay = await getLiveOverlay(model.generatedAt || model.payload?.as_of);
+    || ((since, overlayOptions) => loadBurnTrackerLiveOverlay({ query }, since, overlayOptions));
+  const overlay = await getLiveOverlay(
+    model.generatedAt || model.payload?.as_of,
+    snapshotHeight > 0 ? { afterHeight: snapshotHeight } : {}
+  );
   const payload = applyBurnTrackerLiveOverlay(model.payload || {}, overlay);
   const etag = createReadModelEtag({
     etag: model.etag,

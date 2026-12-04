@@ -17,7 +17,8 @@ import {
 const databaseUrl = process.env.ACQUISITION_TEST_DATABASE_URL;
 const migrations = [
   '051_pool_analysis.sql', '059_pool_analysis_depth.sql', '060_pool_analysis_completion.sql',
-  '061_shared_acquisition.sql', '066_pool_analysis_intraday_snapshots.sql'
+  '061_shared_acquisition.sql', '066_pool_analysis_intraday_snapshots.sql',
+  '082_pool_analysis_block_swaps.sql'
 ];
 const source = 'liquify-midgard-swaps';
 const cutoff = Date.parse('2026-10-20T00:30:00Z') / 1000;
@@ -232,6 +233,29 @@ test('PostgreSQL preserves Pool Analysis provenance through cached and midnight 
           assert.equal(metric.fees_usd, 3);
           assert.equal(metric.volume_usd, 480);
           assert.equal(metric.stale, false);
+        });
+      });
+
+      await t.test('WS block-swap and Midgard intraday snapshot provenance both survive reconnect', async () => {
+        const wsAsset = 'SOL.SOL';
+        const wsCutoff = cutoff + 900;
+        await withClient(async (client) => {
+          await savePoolAnalysisIntradaySnapshot(client, {
+            asset: wsAsset,
+            interval_end: iso(wsCutoff),
+            volume_rune_e8: '500000000',
+            volume_usd_e2: '250',
+            fees_rune_e8: '5000000',
+            rune_price_usd: '0.5',
+            source: 'thorchain-block-swaps'
+          });
+        });
+        await withClient(async (client) => {
+          const wsCached = await loadPoolAnalysisRollingEdges(client, wsAsset, wsCutoff);
+          assert.equal(wsCached.head.source, 'thorchain-block-swaps');
+          assert.equal(wsCached.head.volume_rune_e8, '500000000');
+          const midCached = await loadPoolAnalysisRollingEdges(client, 'BTC.BTC', cutoff);
+          assert.equal(midCached.head.source, source);
         });
       });
 

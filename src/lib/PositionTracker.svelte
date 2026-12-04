@@ -233,7 +233,7 @@
     editingLabel = '';
   }
 
-  async function refresh() {
+  async function refresh({ fresh = false } = {}) {
     const id = ++requestId;
     const list = tracked.map((entry) => entry.address);
     if (!list.length) {
@@ -252,9 +252,9 @@
       if (id !== requestId) return;
       market = nextMarket;
       const [bonds, liquidity, tcy, nextGates] = await Promise.all([
-        loadBonds(list, nextMarket, { fresh: loadedOnce }).catch((error) => { nextErrors.push(`bonds — ${error.message}`); return null; }),
-        loadLiquidity(list, nextMarket).catch((error) => { nextErrors.push(`liquidity — ${error.message}`); return null; }),
-        loadTcy(list, nextMarket).catch((error) => { nextErrors.push(`tcy — ${error.message}`); return null; }),
+        loadBonds(list, nextMarket, { fresh: fresh || loadedOnce }).catch((error) => { nextErrors.push(`bonds — ${error.message}`); return null; }),
+        loadLiquidity(list, nextMarket, { fresh }).catch((error) => { nextErrors.push(`liquidity — ${error.message}`); return null; }),
+        loadTcy(list, nextMarket, { fresh }).catch((error) => { nextErrors.push(`tcy — ${error.message}`); return null; }),
         loadActionGates()
       ]);
       if (id !== requestId) return;
@@ -305,7 +305,7 @@
 
   function handleSubmitted() {
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, 15000);
+    refreshTimer = setTimeout(() => refresh({ fresh: true }), 15000);
   }
 
   function handleKeydown(event) {
@@ -315,7 +315,7 @@
     if (target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
     const key = event.key.toLowerCase();
     if (key === 'escape') focusAddress = '';
-    else if (key === 'r' && !loading) refresh();
+    else if (key === 'r' && !loading) refresh({ fresh: true });
     else if (key === 'w') walletOpen = true;
     else {
       const tab = tabs.find((item) => item.key === key);
@@ -377,7 +377,7 @@
         <span class="dot" class:ok={statusLabel === 'LIVE'} class:warn={statusLabel === 'DEGRADED' || statusLabel === 'SYNCING'}></span>
         {loading ? 'syncing' : updatedAt || statusLabel.toLowerCase()}
       </span>
-      <button class="bracket-btn" on:click={refresh} disabled={loading || !tracked.length} aria-label="Refresh">
+      <button class="bracket-btn" on:click={() => refresh({ fresh: true })} disabled={loading || !tracked.length} aria-label="Refresh">
         <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span><span class="btn-label">refresh</span>
       </button>
       <button class="bracket-btn" class:active={$walletAccounts.length > 0} on:click={() => (walletOpen = true)} aria-label="Wallet">
@@ -412,7 +412,7 @@
             <span class="bracket">[</span><span class="key">W</span><span class="bracket">]</span>
             {$walletAccounts.length ? `wallet · ${$connectedWallets.length}` : 'connect wallet'}
           </button>
-          <button class="bracket-btn" on:click={refresh} disabled={loading || !tracked.length}>
+          <button class="bracket-btn" on:click={() => refresh({ fresh: true })} disabled={loading || !tracked.length}>
             <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
             {loading ? 'refreshing' : 'refresh'}
           </button>
@@ -717,7 +717,7 @@
           fileTag={bondedAddresses.length === 1 ? bondedAddresses[0].slice(-4) : 'portfolio'}
           refreshKey={requestId}
           refreshing={loading}
-          on:refresh={refresh}
+          on:refresh={() => refresh({ fresh: true })}
           bind:history={bondHistory}
           bind:loading={bondHistoryLoading}
           bind:loaded={bondHistoryLoaded}

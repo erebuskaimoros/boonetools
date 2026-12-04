@@ -1,6 +1,7 @@
 import { error, json, parseIntegerParam } from '../lib/http.js';
 import { TtlSingleFlightCache } from '../lib/ttl-cache.js';
 import { readAffiliateVolume } from '../shared/dynamic-fee-affiliate-ingestion.js';
+import { loadDynamicFeeAllowlist } from '../shared/visitor-snapshots.js';
 
 const DAY_SECONDS = 24 * 60 * 60;
 const MAX_DAYS = 400;
@@ -40,25 +41,79 @@ function cacheKey(params) {
   ].join(':');
 }
 
-export async function handleDynamicFeeAffiliateVolume(_request, url) {
+async function hasExistingAffiliateRows(client, affiliate) {
+  if (!client?.query) return false;
+  const { rows = [] } = await client.query(
+    `select 1
+     from dynamic_fee_affiliate_days
+     where affiliate = $1
+     union all
+     select 1
+     from dynamic_fee_affiliate_sync
+     where affiliate = $1
+     limit 1`,
+    [affiliate]
+  );
+  return rows.length > 0;
+}
+
+export async function handleDynamicFeeAffiliateVolume(_request, url, options = {}) {
   let params;
   try {
-    params = buildDynamicFeeAffiliateVolumeParams(url);
+    params = buildDynamicFeeAffiliateVolumeParams(url, options.nowMs);
   } catch (buildError) {
     return error(buildError.message || 'Invalid affiliate volume parameters', 400);
   }
 
+  const cache = options.requestCache || requestCache;
   const key = cacheKey(params);
-  const memoryCached = requestCache.get(key);
-  const resolved = memoryCached || await requestCache.getOrLoad(key, async () => {
-    const { getClient } = await import('../db/pool.js');
-    const client = await getClient();
-    try { return { payload: await readAffiliateVolume(client, params), cacheStatus: 'persistent' }; }
-    finally { client.release(); }
-  });
+  const memoryCached = cache.get(key);
+  if (memoryCached) {
+    return json(memoryCached.payload, 200, {
+      'Cache-Control': memoryCached.payload.partial ? 'public, max-age=5' : 'public, max-age=60',
+      'X-Boone-Cache': 'memory'
+    });
+  }
 
-  return json(resolved.payload, 200, {
-    'Cache-Control': resolved.payload.partial ? 'public, max-age=5' : 'public, max-age=60',
-    'X-Boone-Cache': memoryCached ? 'memory' : resolved.cacheStatus
-  });
+  const getClient = options.getClient || (await import('../db/pool.js')).getClient;
+  const loadAllowlist = options.loadAllowlist || loadDynamicFeeAllowlist;
+  const checkExisting = options.hasExistingAffiliateRows || hasExistingAffiliateRows;
+  const readVolume = options.readAffiliateVolume || readAffiliateVolume;
+
+  const client = await getClient();
+  let allowed = false;
+  let allowlist = null;
+  try {
+    const affiliateLower = params.affiliate.toLowerCase();
+    allowlist = await loadAllowlist(client);
+    if (allowlist?.affiliates?.has(affiliateLower)) {
+      allowed = true;
+    } else {
+      allowed = await checkExisting(client, affiliateLower);
+    }
+
+    if (!allowed) {
+      if (!allowlist) {
+        return error('Shared dynamic fee data is warming up. Retrying shortly.', 503, {
+          'Retry-After': '5',
+          'Cache-Control': 'no-store'
+        });
+      }
+      return error('Unknown dynamic fee affiliate', 404, {
+        'Cache-Control': 'public, max-age=60'
+      });
+    }
+
+    const resolved = await cache.getOrLoad(key, async () => ({
+      payload: await readVolume(client, params),
+      cacheStatus: 'persistent'
+    }));
+
+    return json(resolved.payload, 200, {
+      'Cache-Control': resolved.payload.partial ? 'public, max-age=5' : 'public, max-age=60',
+      'X-Boone-Cache': resolved.cacheStatus
+    });
+  } finally {
+    client.release();
+  }
 }

@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { refreshAffiliateRange, affiliateActionIdentity } from '../src/shared/dynamic-fee-affiliate-ingestion.js';
+import {
+  AFFILIATE_DAILY_MAX_PAGES,
+  AFFILIATE_DEFAULT_MAX_PAGES,
+  AFFILIATE_REFRESH_MS,
+  AFFILIATE_TAIL_OVERLAP_SECONDS,
+  refreshAffiliateQueue,
+  refreshAffiliateRange,
+  affiliateActionIdentity
+} from '../src/shared/dynamic-fee-affiliate-ingestion.js';
 
 const from = Date.parse('2026-08-01T00:00:00Z') / 1000;
 const action = (id, date = from + 60) => ({ date: String(BigInt(date) * 1000000000n), height: '10', status: 'success', in: [{ txID: id, coins: [{ amount: '100000000', asset: 'BTC.BTC' }] }], pools: ['BTC.BTC', 'ETH.ETH'], metadata: { swap: { inPriceUSD: '2' } } });
@@ -79,4 +87,161 @@ test('live-day pagination stays pinned to the captured source horizon across res
   } });
   assert.deepEqual(bounds, [from + 3600, from + 3600]);
   assert.equal(f.ranges[0][0].completed_at, null);
+  assert.equal(f.ranges[0][0].scanned_through, from + 3600);
+});
+
+test('incremental tail scan starts at max(scanned_through - 600, day_start) and clamps at earliest pending swap', async () => {
+  const f = fixture();
+  f.job.scan_watermark = from + 7200;
+  f.job.scanned_through = from + 3600;
+  const calls = [];
+  await refreshAffiliateRange({}, f.job, {
+    ...f.options,
+    fetchActions: async (params) => {
+      calls.push(params);
+      return params.prevPageToken
+        ? { actions: [], meta: {} }
+        : {
+            actions: [
+              action('ok-tail', from + 5000),
+              { ...action('pending-tail', from + 5400), status: 'pending' }
+            ],
+            meta: { prevPageToken: 'last' }
+          };
+    }
+  });
+
+  assert.equal(calls[0].fromTimestamp, String(from + 3600 - AFFILIATE_TAIL_OVERLAP_SECONDS - 1));
+  assert.equal(f.ranges[0][0].pending, true);
+  assert.equal(f.ranges[0][0].scanned_through, from + 5400);
+  assert.equal(f.ranges[0][0].completed_at, null);
+});
+
+test('refreshAffiliateQueue enforces daily page budget, 2h lease, 60m refresh, and default 4-page cap', async () => {
+  assert.equal(AFFILIATE_REFRESH_MS, 60 * 60_000);
+  assert.equal(AFFILIATE_DEFAULT_MAX_PAGES, 4);
+  assert.equal(AFFILIATE_DAILY_MAX_PAGES, 400);
+
+  let queried = false;
+  const exhausted = await refreshAffiliateQueue(
+    { query: async () => { queried = true; return { rows: [] }; } },
+    {
+      nowMs: (from + 3600) * 1000,
+      dailyMaxPages: 400,
+      loadDailyBudget: async () => 400,
+      saveDailyBudget: async () => { throw new Error('must not save when exhausted'); }
+    }
+  );
+  assert.equal(queried, false);
+  assert.equal(exhausted.budget_exhausted, true);
+  assert.equal(exhausted.pages, 0);
+
+  const sqlSeen = [];
+  let savedBudget = null;
+  let fetchCalls = 0;
+  const client = {
+    query: async (sql) => {
+      sqlSeen.push(sql);
+      if (sql.includes('from dynamic_fee_affiliate_sync')) {
+        return fetchCalls === 0
+          ? {
+              rows: [{
+                affiliate: 'ss',
+                scan_from: from,
+                scan_to: from + 86400,
+                scan_watermark: from + 3600,
+                source_base: 'test-provider',
+                page_token: '',
+                seen_tokens_json: []
+              }]
+            }
+          : { rows: [] };
+      }
+      return { rows: [] };
+    }
+  };
+  const run = await refreshAffiliateQueue(client, {
+    nowMs: (from + 7200) * 1000,
+    dailyMaxPages: 400,
+    loadDailyBudget: async () => 398,
+    saveDailyBudget: async (_client, _day, used) => { savedBudget = used; },
+    savePage: async () => {},
+    loadActions: async () => [],
+    finishRange: async () => {},
+    fetchActions: async () => {
+      fetchCalls += 1;
+      return { actions: [action(`p-${fetchCalls}`, from + 60 * fetchCalls)], meta: { prevPageToken: `tok-${fetchCalls}` } };
+    }
+  });
+  assert.equal(run.pages, 2, 'remaining daily budget of 2 clamps the 4-page per-run budget');
+  assert.equal(savedBudget, 400);
+  assert.equal(run.budget_exhausted, true);
+  assert.ok(sqlSeen.some((sql) => /interval '2 hours'/i.test(sql)));
+});
+
+test('refreshAffiliateQueue reuses shared Postgres midgard-health watermark across runs', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const todayStart = Math.floor(nowSec / 86400) * 86400;
+  let healthCalls = 0;
+  let syncCalls = 0;
+  const cachedHealth = {
+    database: true,
+    inSync: true,
+    lastAggregated: { height: 25_000_000, timestamp: nowSec - 10 }
+  };
+  const client = {
+    query: async (sql, params) => {
+      if (sql.includes('from source_observations') && params?.[0] === 'midgard-health:v1') {
+        return {
+          rows: [{
+            namespace: 'midgard-health:v1',
+            identity: params[1],
+            payload_json: cachedHealth,
+            source: 'midgard:health',
+            observed_at: new Date(nowMs - 10_000).toISOString(),
+            expires_at: new Date(nowMs + 120_000).toISOString(),
+            completed_at: null,
+            metadata_json: {}
+          }]
+        };
+      }
+      if (sql.includes('from dynamic_fee_affiliate_sync')) {
+        syncCalls += 1;
+        return syncCalls === 1
+          ? {
+              rows: [{
+                affiliate: 'ss',
+                requested_from: todayStart,
+                requested_to: todayStart + 86400,
+                scan_from: null,
+                scan_to: null,
+                page_token: '',
+                seen_tokens_json: []
+              }]
+            }
+          : { rows: [] };
+      }
+      if (sql.includes('generate_series')) {
+        return { rows: [{ day: todayStart, scanned_through: null, pending: false }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const result = await refreshAffiliateQueue(client, {
+    nowMs,
+    loadDailyBudget: async () => 0,
+    saveDailyBudget: async () => {},
+    savePage: async () => {},
+    loadActions: async () => [],
+    finishRange: async () => {},
+    fetchMidgard: async () => { healthCalls += 1; return cachedHealth; },
+    fetchActions: async () => ({ actions: [], meta: {} })
+  });
+
+  assert.equal(healthCalls, 0, 'cached midgard-health:v1 observation avoids live /health call');
+  assert.equal(result.errors.length, 0);
+  assert.equal(result.pages, 1);
+  assert.equal(result.ranges, 1);
 });

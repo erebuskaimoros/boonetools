@@ -26,6 +26,56 @@ distribution. The dashboard is visible in navigation.
 
 ## Storage and operations
 
+### WS block-swap intraday rollups — December 4, 2026
+
+Steady-state quarter-hour live rollups can now materialize intraday swap
+prefixes directly from finalized Tendermint/CometBFT `swap` events persisted in
+PostgreSQL, replacing ~4,320/day live Midgard `/health` + `/history/swaps`
+sweeps while preserving closed-day Midgard sealing (~88–93/day) and automatic
+fail-closed fallback.
+
+- **Schema (`082_pool_analysis_block_swaps.sql`)**: adds
+  `public.pool_analysis_swap_blocks` (one row per finalized block with both
+  `block_time` and exact nanosecond `block_time_ns`, `complete`,
+  `rune_price_usd_e8`, `rune_price_source`, and `source`),
+  `public.pool_analysis_swap_block_pools` (per-`(height, asset)` executed-leg
+  `volume_rune_e8`, `fees_rune_e8`, `volume_usd_e2`, `swap_count`, cascading on
+  delete), and expand-only `source` provenance on
+  `public.pool_analysis_intraday_snapshots` (default `'liquify-midgard-swaps'`).
+- **Canonical accounting (`backend/src/shared/pool-analysis-block-swaps.js`)**:
+  parses ONLY finalized block events (`finalize_block_events` /
+  `result_finalize_block.events`, legacy fallback `end_block_events`, never
+  `txs_results`), skips nested `schedule_start..schedule_end` blocks, uses
+  event-level/canonical base64 decoding (never corrupting short plaintext tokens
+  such as `"LTC"`, `"ZEC"`, `"dx"`, `"ej"`), excludes `stable_reserve=true` and
+  derived `THOR.*` pools (retaining native `THOR.TCY`, `THOR.RUJI`,
+  `THOR.NAMI`, `THOR.LQDY`, `THOR.XUSK`, `THOR.AUTO` and `X/` contracts), and
+  computes exact `0 e8` parity (`toAsset` volume = `from_e8`; `toRune` volume =
+  `to_e8 + liquidity_fee_in_rune`; `fees_rune_e8 = liquidity_fee_in_rune`;
+  half-open nanosecond bounds `[from * 1e9, to * 1e9)`). Any malformed `swap`
+  event marks the block `complete = false`.
+- **Pricing and fail-closed fallback**: live WS blocks are priced via a 60s
+  in-memory cache of `thornode-core:v1` `network.rune_price_in_tor` (never
+  `oracle_prices`), matching THORNode's unhalted TOR-anchor median. RPC-repaired
+  blocks (bounded to `POOL_ANALYSIS_SWAP_REPAIR_MAX_BLOCKS`, default 300, via
+  batch-of-10 `POST /` `block_results` through the shared provider boundary)
+  derive block-level USD/RUNE from executed stablecoin swaps in the block or
+  nearest stored prices within `POOL_ANALYSIS_SWAP_PRICE_MAX_AGE_MS` (5m). Every
+  tracked Available/Staged pool—including 0-swap pools—receives a valid
+  positive closing `rune_price_usd` at non-midnight cutoffs (preserving
+  `financials-swap-pricing.js`). Gaps above the repair cap, stale heads (>15m),
+  incomplete blocks, or missing prices fail closed and automatically run the
+  existing Midgard live sweep (giving a zero-touch Day 0 rollout).
+- **Lazy `/health` gate, cross-oracle safety, parity audit, and retention**:
+  when Phase 1 succeeds via WS rollups, Phase 3 only calls Midgard `/health` if
+  closed-day history ranges are pending (0 Midgard calls on steady-state daytime
+  runs). Rolling periods avoid cross-oracle USD subtraction via Layer 1 exact
+  PostgreSQL tail slices `[from, midnight(from)+86400)` within retention and a
+  Layer 2 cross-oracle `volume_usd_e2` tail guard beyond retention; missing 24H
+  boundaries check local blocks before Midgard. Sealing `yesterday` emits a
+  zero-upstream `ws_parity_audit` in job stats, and `pool_analysis_swap_blocks`
+  prunes older than `min(now - retentionDays, oldest_unsealed_swap_day - 2d)`.
+
 ### Endpoint isolation and bounded health recovery — November 3, 2026
 
 An unrelated Midgard `/network` HTTP 500 at 23:46:25 UTC set the generic

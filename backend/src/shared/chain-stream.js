@@ -1,9 +1,10 @@
 import { parseChainHeaderFromNewBlock } from './chain-headers.js';
 import { parseRujiraBaseFeeBlock } from './rujira-base-fees.js';
 import { parseRujiraReservePaymentBlock } from './rujira-reserve-payments.js';
-import { parseSystemIncomeBurnEvents } from './burn-tracker-blocks.js';
+import { observeSystemIncomeBurnBlock } from './burn-tracker-blocks.js';
 import { parseSystemIncomePolBlock } from './system-income-pol-blocks.js';
 import { FINANCIAL_REVSHARE_FIRST_HEIGHT, parseFinancialRevshareBlock } from './financials-reward-source.js';
+import { parsePoolAnalysisSwapBlock } from './pool-analysis-block-swaps.js';
 
 export function normalizeNewBlockForRujiraBaseFees(data = {}, blockHeight = 0) {
   const finalize = data?.result_finalize_block || data?.result_end_block || {};
@@ -25,6 +26,7 @@ export function parseConsolidatedChainBlock(input = {}) {
   const header = parseChainHeaderFromNewBlock(data);
   if (!header) return null;
   const baseFeePayload = normalizeNewBlockForRujiraBaseFees(data, header.height);
+  const incomeBurn = observeSystemIncomeBurnBlock(data);
   const systemIncomePol = parseSystemIncomePolBlock(data);
   let financialRewards = null;
   let financialRewardsError = '';
@@ -32,14 +34,21 @@ export function parseConsolidatedChainBlock(input = {}) {
     try { financialRewards = parseFinancialRevshareBlock(data, header.height); }
     catch (error) { financialRewardsError = error.message; }
   }
+  let poolSwaps = null;
+  let poolSwapsError = '';
+  try { poolSwaps = parsePoolAnalysisSwapBlock(data, header.height); }
+  catch (error) { poolSwapsError = error.message; }
   return {
     header,
     data,
     events: baseFeePayload.result.finalize_block_events,
-    incomeBurnE8: parseSystemIncomeBurnEvents(baseFeePayload.result.finalize_block_events),
+    incomeBurnE8: incomeBurn.burnE8,
+    incomeBurnObserved: incomeBurn.observed,
     systemIncomePol,
     financialRewards,
     financialRewardsError,
+    poolSwaps,
+    poolSwapsError,
     reservePayments: parseRujiraReservePaymentBlock(header.height, data, {
       blockTime: header.blockTime,
       source: 'liquify-ws'

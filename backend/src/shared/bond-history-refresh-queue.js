@@ -1,6 +1,7 @@
 const VALID_SCOPES = new Set(['current', 'historical']);
 const MAX_ATTEMPTS = 5;
 const RUNNING_LEASE_MINUTES = 20;
+export const MAX_COLD_HISTORICAL_ENQUEUES_PER_HOUR = 30;
 
 async function defaultQuery(sql, params) {
   const { query } = await import('../db/pool.js');
@@ -14,6 +15,32 @@ async function defaultGetClient() {
 
 function normalizeScope(scope) {
   return scope === 'historical' ? 'historical' : 'current';
+}
+
+export async function isColdHistoricalEnqueueAllowed(bondAddress, dependencies = {}) {
+  const runQuery = dependencies.query || defaultQuery;
+  const maxPerHour = Math.max(
+    1,
+    Math.trunc(Number(dependencies.maxPerHour) || MAX_COLD_HISTORICAL_ENQUEUES_PER_HOUR)
+  );
+  const normalized = String(bondAddress || '').trim().toLowerCase();
+  const { rows = [] } = await runQuery(
+    `select
+       exists(
+         select 1
+         from bond_history_refresh_queue
+         where bond_address = $1 and scope = 'historical'
+       ) as already_queued,
+       (
+         select count(*)::int
+         from bond_history_refresh_queue
+         where scope = 'historical'
+           and requested_at > now() - interval '1 hour'
+       ) as recent_count`,
+    [normalized]
+  );
+  const row = rows[0] || {};
+  return Boolean(row.already_queued) || Number(row.recent_count || 0) < maxPerHour;
 }
 
 export async function enqueueBondHistoryRefresh(payload, dependencies = {}) {

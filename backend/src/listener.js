@@ -1,18 +1,6 @@
 import WebSocket from 'ws';
 import { config } from './lib/config.js';
-import { sleep } from './lib/utils.js';
-import {
-  enrichRapidSwapHint,
-  fetchRapidSwapPriceIndex,
-  resolveRapidSwapHint,
-  normalizeRapidSwapHint,
-  RAPID_SWAP_CANDIDATE_STATUS
-} from './shared/rapid-swaps.js';
-import {
-  upsertRapidSwap,
-  upsertRapidSwapCandidate,
-  writeRapidSwapListenerHeartbeat
-} from './db/rapid-swaps-store.js';
+import { writeRapidSwapListenerHeartbeat } from './db/rapid-swaps-store.js';
 import { getClient } from './db/pool.js';
 import { getThorNodeCoreSnapshot } from './shared/thornode-core-snapshot.js';
 import {
@@ -36,7 +24,8 @@ import {
 import { parseConsolidatedChainBlock } from './shared/chain-stream.js';
 import { recordCollectorEventBlock, resetCollectorEventCoverage } from './shared/app-layer-live-state.js';
 import {
-  saveParsedRujiraBaseFeeBlock,
+  recordRujiraBaseFeeWsBlock,
+  resetRujiraBaseFeeWsCoverage,
   writeRujiraBaseFeeListenerHeartbeat
 } from './shared/rujira-base-fees.js';
 import {
@@ -45,18 +34,18 @@ import {
 } from './shared/rujira-reserve-payments.js';
 import { saveSystemIncomePolBlock } from './shared/system-income-pol-store.js';
 import { saveFinancialRewardBlocks } from './shared/financials-reward-source.js';
+import { createListenerPoolSwapWriter } from './shared/pool-analysis-block-swaps.js';
+import { createRapidSwapWsProcessor } from './shared/rapid-swaps-ws.js';
 import { classifyStreamBlock } from './shared/chain-head-probe.js';
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
 const PING_INTERVAL_MS = 30000;
-const PRICE_INDEX_TTL_MS = 60000;
 const HEARTBEAT_INTERVAL_MS = 60000;
 const STALL_CHECK_INTERVAL_MS = 30000;
 const HEADER_REPAIR_INTERVAL_MS = 5 * 60 * 1000;
+const RAPID_SWAP_RECONNECT_REPAIR_MAX_BLOCKS = 150;
 
-let cachedPriceIndex = null;
-let cachedPriceIndexAt = 0;
 let lastBlockHeight = 0;
 let lastBlockReceivedAt = 0;
 let blocksProcessed = 0;
@@ -71,10 +60,8 @@ let connectionHasFreshBlock = false;
 let messagesReceived = 0;
 let eventsSeen = 0;
 let streamingSwapEventsSeen = 0;
-let rapidCandidatesDetected = 0;
 let lastEventAt = 0;
 let lastStreamingSwapEventAt = 0;
-let lastCandidateAt = 0;
 let nodeVoteEventsSeen = 0;
 let nodeVoteEventsUpserted = 0;
 let lastNodeVoteAt = 0;
@@ -82,6 +69,7 @@ let headerRepairTimer = null;
 let headerRepairStartTimer = null;
 let headerRepairInFlight = null;
 let chainProcessQueue = Promise.resolve();
+let rapidSwapQueue = Promise.resolve();
 let queuedChainBlocks = 0;
 let persistedHeaders = 0;
 let reserveEventsSeen = 0;
@@ -91,16 +79,39 @@ let lastRepairAt = null;
 let lastRepairStats = null;
 const recentBlockTimes = new Map();
 
-async function getCachedPriceIndex() {
-  const now = Date.now();
-  if (cachedPriceIndex && (now - cachedPriceIndexAt) < PRICE_INDEX_TTL_MS) {
-    return cachedPriceIndex;
-  }
+function log(message) {
+  const timestamp = new Date().toISOString().slice(11, 19);
+  console.log(`[${timestamp}] ${message}`);
+}
 
-  const coreModel = await getThorNodeCoreSnapshot({ allowStale: true });
-  cachedPriceIndex = await fetchRapidSwapPriceIndex({ coreSnapshot: coreModel });
-  cachedPriceIndexAt = now;
-  return cachedPriceIndex;
+const poolSwapWriter = createListenerPoolSwapWriter({
+  getThorNodeCoreSnapshot,
+  priceMaxAgeMs: config.poolAnalysisSwapPriceMaxAgeMs,
+  log
+});
+const rapidSwapWs = createRapidSwapWsProcessor({ log });
+
+export function buildRapidSwapHeartbeatStats(baseStats = {}, rapidStats = rapidSwapWs.getStats()) {
+  return {
+    ...rapidStats,
+    ...baseStats,
+    last_block: baseStats.last_block || rapidStats.last_block || 0,
+    last_block_received_at: baseStats.last_block_received_at || rapidStats.last_block_received_at || null,
+    blocks_processed: baseStats.blocks_processed ?? rapidStats.blocks_processed ?? 0,
+    streaming_swap_events_seen: Math.max(
+      Number(baseStats.streaming_swap_events_seen) || 0,
+      Number(rapidStats.streaming_swap_events_seen) || 0
+    ),
+    ws_mode: rapidStats.ws_mode || 'finalize_block_events',
+    latest_swap_action: rapidStats.latest_swap_action || null
+  };
+}
+
+export function buildSharedListenerStats(baseStats = {}, poolSwapStats = poolSwapWriter.getStats()) {
+  return {
+    ...baseStats,
+    ...poolSwapStats
+  };
 }
 
 async function sendHeartbeat() {
@@ -122,7 +133,7 @@ async function sendHeartbeat() {
       started_at: new Date().toISOString(),
       finished_at: new Date().toISOString(),
       status: 'running',
-      stats_json: {
+      stats_json: buildRapidSwapHeartbeatStats({
         last_block: lastBlockHeight,
         last_block_received_at: lastBlockReceivedAt > 0 ? new Date(lastBlockReceivedAt).toISOString() : null,
         block_stall_seconds: blockStallSeconds,
@@ -132,11 +143,9 @@ async function sendHeartbeat() {
         messages_received: messagesReceived,
         events_seen: eventsSeen,
         streaming_swap_events_seen: streamingSwapEventsSeen,
-        rapid_candidates_detected: rapidCandidatesDetected,
         last_event_at: lastEventAt > 0 ? new Date(lastEventAt).toISOString() : null,
-        last_streaming_swap_event_at: lastStreamingSwapEventAt > 0 ? new Date(lastStreamingSwapEventAt).toISOString() : null,
-        last_candidate_at: lastCandidateAt > 0 ? new Date(lastCandidateAt).toISOString() : null
-      }
+        last_streaming_swap_event_at: lastStreamingSwapEventAt > 0 ? new Date(lastStreamingSwapEventAt).toISOString() : null
+      })
     }).catch(() => {});
   }
 
@@ -159,7 +168,7 @@ async function sendHeartbeat() {
     }
   }).catch(() => {});
 
-  const sharedStats = {
+  const sharedStats = buildSharedListenerStats({
     last_block: lastBlockHeight,
     last_block_received_at: lastBlockReceivedAt > 0 ? new Date(lastBlockReceivedAt).toISOString() : null,
     block_stall_seconds: blockStallSeconds,
@@ -173,7 +182,7 @@ async function sendHeartbeat() {
     last_repair: lastRepairStats,
     last_error: lastChainError || null,
     uptime_seconds: Math.floor(process.uptime())
-  };
+  });
   await Promise.all([
     writeRujiraReservePaymentListenerHeartbeat({
       started_at: new Date().toISOString(),
@@ -268,133 +277,6 @@ function stopHeaderRepair() {
   headerRepairTimer = null;
 }
 
-function tryDecode(value) {
-  if (!value) {
-    return '';
-  }
-
-  try {
-    if (/^[A-Za-z0-9+/]+=*$/.test(value) && value.length > 1) {
-      const decoded = Buffer.from(value, 'base64').toString('utf8');
-      if (/^[\x20-\x7E]*$/.test(decoded) && decoded.length > 0) {
-        return decoded;
-      }
-    }
-  } catch {
-    // Fall back to the raw value.
-  }
-
-  return value;
-}
-
-function log(message) {
-  const timestamp = new Date().toISOString().slice(11, 19);
-  console.log(`[${timestamp}] ${message}`);
-}
-
-function parseStreamingSwapEvents(events) {
-  const rapidSwaps = [];
-
-  for (const event of events || []) {
-    if (event.type !== 'streaming_swap') {
-      continue;
-    }
-
-    const attrs = {};
-    for (const attribute of event.attributes || []) {
-      attrs[tryDecode(attribute.key)] = tryDecode(attribute.value);
-    }
-
-    const interval = Number(attrs.interval);
-    const quantity = Number(attrs.quantity);
-    const count = Number(attrs.count);
-
-    if (interval === 0 && quantity > 1 && count > 0 && count === quantity) {
-      rapidSwaps.push({
-        tx_id: attrs.tx_id || attrs.tx_hash || '',
-        interval,
-        quantity,
-        count,
-        last_height: Number(attrs.last_height) || 0,
-        deposit: attrs.deposit || '',
-        in: attrs.in || '',
-        out: attrs.out || ''
-      });
-    }
-  }
-
-  return rapidSwaps;
-}
-
-async function processRapidSwap(detected, blockHeight, blockTime) {
-  const initialHint = normalizeRapidSwapHint({
-    source: 'ws',
-    tx_id: detected.tx_id,
-    observed_height: blockHeight || detected.last_height,
-    last_height: detected.last_height,
-    deposit: detected.deposit,
-    in: detected.in,
-    out: detected.out,
-    raw_hint: detected
-  });
-  const hint = await enrichRapidSwapHint(initialHint).catch(() => initialHint);
-  const reference = hint.tx_id || hint.hint_key;
-
-  log(`Rapid swap detected: ${reference} (${detected.count}/${detected.quantity} subs, block ${blockHeight})`);
-
-  const client = await getClient();
-  try {
-    await upsertRapidSwapCandidate(client, hint, {
-      status: RAPID_SWAP_CANDIDATE_STATUS.PENDING
-    });
-  } finally {
-    client.release();
-  }
-
-  await sleep(config.midgardDelayMs);
-
-  const resolution = await resolveRapidSwapHint(hint, {
-    priceIndex: await getCachedPriceIndex(),
-    observedAt: blockTime || new Date().toISOString()
-  }).catch((error) => ({
-    row: null,
-    hint,
-    resolvedBy: '',
-    error
-  }));
-
-  const updateClient = await getClient();
-  try {
-    if (!resolution.row) {
-      const terminalStatus = resolution.terminal
-        ? RAPID_SWAP_CANDIDATE_STATUS.ERROR
-        : RAPID_SWAP_CANDIDATE_STATUS.PENDING;
-      await upsertRapidSwapCandidate(updateClient, resolution.hint || hint, {
-        status: terminalStatus,
-        last_error: resolution.error?.message || 'Deferred to scheduler reconciliation'
-      });
-      if (resolution.terminal) {
-        log(`  Ignored ${reference}: ${resolution.error?.message || 'not a rapid swap after THORNode reconciliation'}`);
-      } else {
-        log(`  Deferred ${reference} to scheduler reconciliation`);
-      }
-      return;
-    }
-
-    await upsertRapidSwap(updateClient, resolution.row);
-    await upsertRapidSwapCandidate(updateClient, resolution.hint || hint, {
-      status: RAPID_SWAP_CANDIDATE_STATUS.RESOLVED,
-      resolved_tx_id: resolution.row.tx_id,
-      resolved_at: new Date().toISOString(),
-      last_error: ''
-    });
-
-    log(`  Upserted ${resolution.row.tx_id} via ${resolution.resolvedBy || 'listener'}: ${resolution.row.source_asset} -> ${resolution.row.target_asset}, $${resolution.row.input_estimated_usd}, ${resolution.row.streaming_count}/${resolution.row.streaming_quantity} subs, ${resolution.row.blocks_used} blocks`);
-  } finally {
-    updateClient.release();
-  }
-}
-
 async function processNodeVotes(rows) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return;
@@ -428,13 +310,26 @@ async function processProtocolMimirChanges(rows) {
   }
 }
 
-async function processConsolidatedBlock(data) {
-  const parsed = parseConsolidatedChainBlock({ data });
-  if (!parsed) return;
+export async function processConsolidatedBlock(data, deps = {}) {
+  const parsed = (deps.parseConsolidatedChainBlock || parseConsolidatedChainBlock)({ data });
+  if (!parsed) return null;
 
-  const client = await getClient();
+  const acquireClient = deps.getClient || getClient;
+  const upsertHeaderFn = deps.upsertChainHeader || upsertChainHeader;
+  const recordCollectorFn = deps.recordCollectorEventBlock || recordCollectorEventBlock;
+  const saveSipolFn = deps.saveSystemIncomePolBlock || saveSystemIncomePolBlock;
+  const saveRewardsFn = deps.saveFinancialRewardBlocks || saveFinancialRewardBlocks;
+  const activePoolSwapWriter = deps.poolSwapWriter || poolSwapWriter;
+  const saveStreamStateFn = deps.saveChainStreamState || saveChainStreamState;
+  const saveReserveFn = deps.saveParsedRujiraReservePaymentBlock || saveParsedRujiraReservePaymentBlock;
+  const recordBaseFeesFn = deps.recordRujiraBaseFeeWsBlock || recordRujiraBaseFeeWsBlock;
+  const notifyHeadFn = deps.notifyChainHead || notifyChainHead;
+  const logger = deps.log || log;
+  const sipolActivationHeight = deps.systemIncomePolActivationHeight ?? config.systemIncomePolActivationHeight;
+
+  const client = await acquireClient();
   try {
-    const storedHeader = await upsertChainHeader(client, {
+    const storedHeader = await upsertHeaderFn(client, {
       ...parsed.header,
       incomeBurnE8: parsed.incomeBurnE8,
       systemIncomeTotalE8: parsed.systemIncomePol.systemIncomeE8,
@@ -444,38 +339,49 @@ async function processConsolidatedBlock(data) {
       systemIncomePolPoolFees: parsed.systemIncomePol.poolFees
     });
     if (!storedHeader) throw new Error(`Unable to persist block header ${parsed.header.height}`);
-    await recordCollectorEventBlock(client, data);
-    if (storedHeader.height >= config.systemIncomePolActivationHeight) {
-      await saveSystemIncomePolBlock(client, {
+    await recordCollectorFn(client, data);
+    if (storedHeader.height >= sipolActivationHeight) {
+      await saveSipolFn(client, {
         height: storedHeader.height,
         blockTime: storedHeader.blockTime,
         rewardE8: parsed.systemIncomePol.rewardE8,
         systemIncomeE8: parsed.systemIncomePol.systemIncomeE8,
+        incomeBurnE8: parsed.incomeBurnE8,
         deployments: parsed.systemIncomePol.deployments,
         poolFees: parsed.systemIncomePol.poolFees,
         source: 'liquify-ws'
       });
     }
-    // This extra consumer reuses the existing finalized block. Its own source
-    // failures leave a repairable gap without stalling the other consumers.
+    // Isolated per-block consumers reuse the existing finalized block. Their
+    // own failures leave repairable gaps without stalling other consumers.
     if (parsed.financialRewards) {
-      await saveFinancialRewardBlocks(client, [{ ...parsed.financialRewards,
+      await saveRewardsFn(client, [{ ...parsed.financialRewards,
         blockTime: storedHeader.blockTime, source: 'liquify-ws:rev_share.payout'
-      }]).catch(error => log(`Financials rewards block ${storedHeader.height}: ${error.message}`));
+      }]).catch(error => logger(`Financials rewards block ${storedHeader.height}: ${error.message}`));
     } else if (parsed.financialRewardsError) {
-      log(`Financials rewards block ${storedHeader.height}: ${parsed.financialRewardsError}`);
+      logger(`Financials rewards block ${storedHeader.height}: ${parsed.financialRewardsError}`);
+    }
+    if (parsed.poolSwaps) {
+      await activePoolSwapWriter.writeBlock(parsed.poolSwaps, {
+        client,
+        blockTime: storedHeader.blockTime,
+        source: 'liquify-ws'
+      }).catch(error => logger(`Pool Analysis swap block ${storedHeader.height}: ${error.message}`));
+    } else if (parsed.poolSwapsError) {
+      logger(`Pool Analysis swap block ${storedHeader.height}: ${parsed.poolSwapsError}`);
     }
     persistedHeaders += 1;
-    await saveChainStreamState(client, {
+    await saveStreamStateFn(client, {
       lastSeenHeight: storedHeader.height,
       lastSeenBlockTime: storedHeader.blockTime,
       stats: {
         queued_blocks: queuedChainBlocks,
-        persisted_headers: persistedHeaders
+        persisted_headers: persistedHeaders,
+        ...activePoolSwapWriter.getStats()
       }
     });
     if (parsed.reservePayments.events.length > 0) {
-      await saveParsedRujiraReservePaymentBlock(client, storedHeader.height, data, {
+      await saveReserveFn(client, storedHeader.height, data, {
         blockTime: storedHeader.blockTime,
         source: 'liquify-ws'
       });
@@ -484,26 +390,62 @@ async function processConsolidatedBlock(data) {
         (sum, event) => sum + event.amount_rune,
         0
       );
-      log(`Reserve payment detected: ${parsed.reservePayments.events.length} event(s), ${totalRune.toFixed(8)} RUNE at block ${storedHeader.height}`);
+      logger(`Reserve payment detected: ${parsed.reservePayments.events.length} event(s), ${totalRune.toFixed(8)} RUNE at block ${storedHeader.height}`);
     }
 
-    if (parsed.baseFees.events.length > 0) {
-      await saveParsedRujiraBaseFeeBlock(client, storedHeader.height, parsed.baseFeePayload, {
-        parsed: parsed.baseFees,
-        blockTime: storedHeader.blockTime,
-        source: 'liquify-ws',
-        persistEmpty: false
-      });
-      baseFeeEventsSeen += parsed.baseFees.events.length;
-      const includedEvents = parsed.baseFees.events.filter((event) => event.included);
-      const totalRune = includedEvents.reduce((sum, event) => sum + event.liquidity_fee_rune, 0);
-      log(`Generated base-fee event(s): ${parsed.baseFees.events.length} total, ${includedEvents.length} included, ${totalRune.toFixed(8)} RUNE at block ${storedHeader.height}`);
+    const baseFeeResult = await recordBaseFeesFn(client, parsed, {
+      blockTime: storedHeader.blockTime,
+      source: 'liquify-ws'
+    }).catch((error) => {
+      logger(`Rujira base-fee block ${storedHeader.height}: ${error.message}`);
+      return null;
+    });
+    if (baseFeeResult && baseFeeResult.events > 0) {
+      baseFeeEventsSeen += baseFeeResult.events;
+      logger(`Generated base-fee event(s): ${baseFeeResult.events} total, ${baseFeeResult.includedEvents} included, ${Number(baseFeeResult.includedFeeRune || 0).toFixed(8)} RUNE at block ${storedHeader.height}`);
     }
-    await notifyChainHead(client, storedHeader);
+    await notifyHeadFn(client, storedHeader);
     lastChainError = '';
+    return { parsed, storedHeader, baseFeeResult };
   } finally {
-    client.release();
+    client.release?.();
   }
+}
+
+export async function resetWsCoverageOnOpen(deps = {}) {
+  const acquireClient = deps.getClient || getClient;
+  const resetCollectorFn = deps.resetCollectorEventCoverage || resetCollectorEventCoverage;
+  const resetBaseFeesFn = deps.resetRujiraBaseFeeWsCoverage || resetRujiraBaseFeeWsCoverage;
+  const logger = deps.log || log;
+  const client = await acquireClient();
+  try {
+    await resetCollectorFn(client);
+    await resetBaseFeesFn(client).catch((error) => {
+      logger(`Rujira base-fee WS coverage reset failed: ${error.message}`);
+    });
+  } finally {
+    client.release?.();
+  }
+}
+
+function enqueueRapidSwapBlock(data, { blockHeight, blockTime, prevBlockHeight }) {
+  rapidSwapQueue = rapidSwapQueue
+    .catch(() => {})
+    .then(async () => {
+      if (prevBlockHeight > 0 && blockHeight > prevBlockHeight + 1
+        && (blockHeight - prevBlockHeight - 1) <= RAPID_SWAP_RECONNECT_REPAIR_MAX_BLOCKS) {
+        await rapidSwapWs.repairGap({
+          fromHeight: prevBlockHeight + 1,
+          toHeight: blockHeight - 1
+        }).catch((error) => {
+          log(`Rapid swap reconnect gap repair ${prevBlockHeight + 1}..${blockHeight - 1}: ${error.message}`);
+        });
+      }
+      await rapidSwapWs.processBlock(data, { blockHeight, blockTime });
+    })
+    .catch((error) => {
+      log(`Rapid swap WS block ${blockHeight}: ${error.message}`);
+    });
 }
 
 function enqueueConsolidatedBlock(data, blockHeight) {
@@ -594,6 +536,7 @@ function handleMessage(message) {
 
   const blockHeight = Number(data.block?.header?.height) || 0;
   const blockTime = String(data.block?.header?.time || '');
+  let prevBlockHeight = lastBlockHeight;
   if (blockHeight > 0) {
     const freshness = classifyStreamBlock({ height: blockHeight, time: blockTime }, {
       lastHeight: lastBlockHeight
@@ -608,6 +551,7 @@ function handleMessage(message) {
       }
       return;
     }
+    prevBlockHeight = lastBlockHeight;
     lastBlockHeight = blockHeight;
     lastBlockReceivedAt = Date.now();
     connectionHasFreshBlock = true;
@@ -620,6 +564,9 @@ function handleMessage(message) {
       while (recentBlockTimes.size > 128) recentBlockTimes.delete(recentBlockTimes.keys().next().value);
     }
     enqueueConsolidatedBlock(data, blockHeight);
+    if (config.rapidSwapsWsIngestionEnabled) {
+      enqueueRapidSwapBlock(data, { blockHeight, blockTime, prevBlockHeight });
+    }
   }
 
   const events = data.result_finalize_block?.events || data.result_end_block?.events || [];
@@ -639,14 +586,6 @@ function handleMessage(message) {
     lastStreamingSwapEventAt = Date.now();
   }
 
-  const rapidSwaps = config.rapidSwapsWsIngestionEnabled
-    ? parseStreamingSwapEvents(events)
-    : [];
-  if (rapidSwaps.length > 0) {
-    rapidCandidatesDetected += rapidSwaps.length;
-    lastCandidateAt = Date.now();
-  }
-
   if (config.nodeVotesWsIngestionEnabled) {
     const nodeVotes = parseNodeVoteEvents(events, {
       height: blockHeight,
@@ -663,18 +602,6 @@ function handleMessage(message) {
     });
     processProtocolMimirChanges(protocolChanges).catch((error) => {
       log(`Error processing protocol Mimir block ${blockHeight}: ${error.message}`);
-    });
-  }
-
-  const seen = new Set();
-
-  for (const detected of rapidSwaps) {
-    if (seen.has(detected.tx_id)) {
-      continue;
-    }
-    seen.add(detected.tx_id);
-    processRapidSwap(detected, blockHeight, blockTime).catch((error) => {
-      log(`Error processing ${detected.tx_id}: ${error.message}`);
     });
   }
 }
@@ -722,10 +649,7 @@ function connect() {
     log('Connected. Subscribing to NewBlock and enabled tx event streams...');
     opened = true;
     connectedAt = Date.now();
-    chainProcessQueue = chainProcessQueue.catch(() => {}).then(async () => {
-      const client = await getClient();
-      try { await resetCollectorEventCoverage(client); } finally { client.release(); }
-    });
+    chainProcessQueue = chainProcessQueue.catch(() => {}).then(() => resetWsCoverageOnOpen());
 
     ws.send(JSON.stringify({
       jsonrpc: '2.0',
@@ -811,10 +735,9 @@ export function startRapidSwapListener() {
 
   log('Consolidated THORChain WebSocket Listener starting');
   log(`RPC URLs: ${getRpcWsUrls().join(', ')}`);
-  log(`Midgard delay: ${config.midgardDelayMs}ms`);
-  log(`Rapid swap WebSocket ingestion: ${config.rapidSwapsWsIngestionEnabled ? 'enabled' : 'disabled'}`);
+  log(`Rapid swap WebSocket ingestion: ${config.rapidSwapsWsIngestionEnabled ? 'enabled (finalize_block_events)' : 'disabled'}`);
   log(`Node vote WebSocket ingestion: ${config.nodeVotesWsIngestionEnabled ? 'enabled' : 'disabled'}`);
-  log('Durable lanes: block headers, Rujira reserve payments, Rujira generated base fees');
+  log('Durable lanes: block headers, Pool Analysis swaps, Rujira reserve payments, Rujira generated base fees');
   startHeaderRepair();
   connect();
 }

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { TtlSingleFlightCache } from '../lib/ttl-cache.js';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import { isProviderPayloadSizeError } from './provider-cooldown.js';
 import {
@@ -7,13 +6,10 @@ import {
   isThorNodeCoreSnapshotStale
 } from './thornode-core-snapshot.js';
 
-const CACHE_TTL_MS = 30_000;
 const STATUS_CONCURRENCY = 6;
 const MARKET_SWAP_GRACE_BLOCKS = 300;
 const SWAP_QUEUE_PAGE_SIZE = 100;
 const MAX_SWAP_QUEUE_PAGES = 200;
-
-const snapshotCache = new TtlSingleFlightCache({ ttlMs: CACHE_TTL_MS });
 
 function numberValue(value) {
   const numeric = Number(value);
@@ -676,19 +672,4 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
       reused: statusResult.reused + detailsResult.reused
     }
   };
-}
-
-export async function getStuckTransactionSnapshot() {
-  return snapshotCache.getOrLoad('snapshot', buildStuckTransactionSnapshot, {
-    staleIfError: true,
-    onStale: (snapshot, error) => ({
-      ...snapshot,
-      stale: true,
-      warning: `Serving the last successful stuck-transaction scan: ${error.message}`
-    })
-  });
-}
-
-export function resetStuckTransactionCache() {
-  snapshotCache.clear();
 }

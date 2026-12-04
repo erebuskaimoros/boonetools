@@ -327,6 +327,32 @@ export class ThorchainChartDataProvider {
     });
   }
 
+  getCachedAssetCandles(asset, fromMs = 0, toMs = 0) {
+    const normalizedAsset = normalizeAsset(asset);
+    if (!normalizedAsset) return null;
+
+    for (const option of CHART_RANGE_OPTIONS) {
+      const candidates = [
+        `${asset}:${option.key}`,
+        `${normalizedAsset}:${option.key}`
+      ];
+      for (const cacheKey of candidates) {
+        const cached = this.getCachedSeries(cacheKey);
+        const candles = cached?.candles;
+        if (!Array.isArray(candles) || candles.length === 0) continue;
+        if (!(fromMs > 0) || !(toMs > 0)) return candles;
+        const firstTime = Number(candles[0]?.time ?? 0);
+        const lastTime = Number(candles[candles.length - 1]?.bucketEnd ?? candles[candles.length - 1]?.time ?? 0);
+        const pad = option.durationMs * 2;
+        if (firstTime <= fromMs + pad && lastTime + pad >= toMs) {
+          return candles;
+        }
+      }
+    }
+
+    return null;
+  }
+
   async getAssetHistory(asset, rangeKey, options = {}) {
     const { force = false } = options;
     const config = getRangeConfig(rangeKey);
@@ -336,12 +362,13 @@ export class ThorchainChartDataProvider {
     if (cached) return cached;
 
     const normalizedAsset = normalizeAsset(asset);
+    const requestOptions = force ? { cache: false } : {};
     let result;
 
     if (normalizedAsset === 'THOR.RUNE') {
       const data = await midgard.getRuneHistory(
         { interval: config.interval, count: String(config.count) },
-        { cache: false }
+        requestOptions
       );
 
       result = {
@@ -352,7 +379,7 @@ export class ThorchainChartDataProvider {
       const data = await midgard.getPoolHistory(
         asset,
         { interval: config.interval, count: String(config.count) },
-        { cache: false }
+        requestOptions
       );
 
       result = {
@@ -379,7 +406,7 @@ export class ThorchainChartDataProvider {
         interval: config.interval,
         count: String(config.count)
       },
-      { cache: false }
+      force ? { cache: false } : {}
     );
 
     const result = {

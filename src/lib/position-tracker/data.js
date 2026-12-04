@@ -23,6 +23,12 @@ let bondRewardLoader;
 
 const MIDGARD_MEMBER_BATCH = 10;
 const LOOKUP_CONCURRENCY = 6;
+export const TCY_DISTRIBUTION_TTL_MS = 30 * 60 * 1000;
+const tcyDistributionCache = new Map();
+
+export function clearTcyDistributionCache() {
+  tcyDistributionCache.clear();
+}
 
 async function mapLimited(items, limit, task) {
   const results = new Array(items.length);
@@ -134,7 +140,7 @@ export async function loadBonds(addresses, market, { fresh = false } = {}) {
   };
 }
 
-export async function loadLiquidity(addresses, market) {
+export async function loadLiquidity(addresses, market, { fresh = false } = {}) {
   const batches = [];
   for (let i = 0; i < addresses.length; i += MIDGARD_MEMBER_BATCH) {
     batches.push(addresses.slice(i, i + MIDGARD_MEMBER_BATCH));
@@ -143,7 +149,7 @@ export async function loadLiquidity(addresses, market) {
   const errors = [];
   const memberPools = (await Promise.all(batches.map(async (batch) => {
     try {
-      const member = await midgard.getMember(batch.join(','), { cache: false });
+      const member = await midgard.getMember(batch.join(','), { cache: !fresh });
       return member?.pools || [];
     } catch (error) {
       if (!isNotFound(error)) errors.push(error.message);
@@ -211,7 +217,7 @@ async function loadTcyStaker(address) {
 }
 
 /** TCY positions and shared native wallet balances for tracked THOR addresses. */
-export async function loadTcy(addresses, market) {
+export async function loadTcy(addresses, market, { fresh = false, nowMs = Date.now() } = {}) {
   const thorAddresses = addresses.filter(isThorAddress);
   const otherAddresses = addresses.filter((address) => !isThorAddress(address));
   const stakers = {};
@@ -222,7 +228,7 @@ export async function loadTcy(addresses, market) {
   const errors = [];
 
   await mapLimited(thorAddresses, LOOKUP_CONCURRENCY, async (address) => {
-    const [staker, balance, distribution] = await Promise.all([
+    const [staker, balance] = await Promise.all([
       loadTcyStaker(address).catch(() => {
         errors.push(`TCY stake for …${address.slice(-4)} is unavailable`);
         return null;
@@ -230,9 +236,29 @@ export async function loadTcy(addresses, market) {
       loadWalletBalance(address).catch(() => {
         errors.push(`wallet balance for …${address.slice(-4)} is unavailable`);
         return null;
-      }),
-      midgard.getTCYDistribution(address, { cache: false }).catch(() => null)
+      })
     ]);
+
+    const cached = tcyDistributionCache.get(address);
+    const hasStake = staker !== null && Number(staker.amount || 0) > 0;
+    const cacheFresh = Boolean(cached && nowMs - cached.at < TCY_DISTRIBUTION_TTL_MS);
+    const skipEmptyZeroStake = !fresh && staker !== null && !hasStake && cached?.empty === true;
+    let distribution;
+
+    if (!fresh && (cacheFresh || skipEmptyZeroStake)) {
+      distribution = cached.value;
+    } else {
+      distribution = await midgard.getTCYDistribution(address, { cache: !fresh }).catch(() => null);
+      if (distribution) {
+        const list = Array.isArray(distribution?.distributions) ? distribution.distributions : [];
+        tcyDistributionCache.set(address, {
+          at: nowMs,
+          value: distribution,
+          empty: list.length === 0
+        });
+      }
+    }
+
     stakers[address] = staker;
     walletBalances[address] = balance;
     const tcy = (balance?.balances || []).find((coin) => coin.denom === 'tcy');

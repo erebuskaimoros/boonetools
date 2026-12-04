@@ -85,21 +85,36 @@ export async function findFinancialClosingBlock(to, anchor, { getJson, head }) {
   throw new Error('Closing-day block-time search did not converge');
 }
 
-export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayStart + DAY_SECONDS }) {
+export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayStart + DAY_SECONDS, readClosingBlock } = {}) {
   if (!(to > dayStart && to <= dayStart + DAY_SECONDS)) throw new Error('Invalid bond snapshot cutoff');
-  const params = new URLSearchParams({ limit: '1', timestamp: String(to) });
-  const actions = await getJson(`/actions?${params}`);
-  const action = actions?.actions?.[0];
-  let height = Number(action?.height);
-  let timestamp = /^\d+$/.test(String(action?.date ?? '')) ? Number(BigInt(action.date) / 1_000_000_000n) : NaN;
-  if (!Number.isSafeInteger(height) || height <= 0 || !Number.isFinite(timestamp)
-    || timestamp >= to) {
-    throw new Error('No verified closing-day block is available');
-  }
+  let height = NaN;
+  let timestamp = NaN;
   let blockTimeVerified = false;
-  if (timestamp < dayStart) {
-    ({ height, timestamp } = await findFinancialClosingBlock(to, { height, timestamp }, { getJson, head }));
-    blockTimeVerified = true;
+  if (typeof readClosingBlock === 'function') {
+    const local = await readClosingBlock({ from: dayStart, to });
+    const localHeight = Number(local?.height);
+    const localTimestamp = Number(local?.timestamp);
+    if (Number.isSafeInteger(localHeight) && localHeight > 0
+      && Number.isFinite(localTimestamp) && localTimestamp >= dayStart && localTimestamp < to) {
+      height = localHeight;
+      timestamp = localTimestamp;
+      blockTimeVerified = local?.blockTimeVerified !== false;
+    }
+  }
+  if (!Number.isSafeInteger(height) || height <= 0) {
+    const params = new URLSearchParams({ limit: '1', timestamp: String(to) });
+    const actions = await getJson(`/actions?${params}`);
+    const action = actions?.actions?.[0];
+    height = Number(action?.height);
+    timestamp = /^\d+$/.test(String(action?.date ?? '')) ? Number(BigInt(action.date) / 1_000_000_000n) : NaN;
+    if (!Number.isSafeInteger(height) || height <= 0 || !Number.isFinite(timestamp)
+      || timestamp >= to) {
+      throw new Error('No verified closing-day block is available');
+    }
+    if (timestamp < dayStart) {
+      ({ height, timestamp } = await findFinancialClosingBlock(to, { height, timestamp }, { getJson, head }));
+      blockTimeVerified = true;
+    }
   }
   const query = new URLSearchParams({ path: '"/types.Query/Nodes"', data: '0x', height: String(height) });
   const payload = await getJson(`/abci_query?${query}`, { service: 'rpc' });
@@ -116,35 +131,143 @@ export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayS
   };
 }
 
+const LIVE_INTERVAL_FIELDS = Object.freeze({
+  swaps: ['totalVolume', 'totalVolumeUSD'],
+  earnings: ['earnings', 'liquidityFees', 'blockRewards', 'bondingEarnings']
+});
+
 // Unfinished Midgard day/hour/5min buckets can be zero-filled placeholders.
 // Only sum complete five-minute intervals behind the indexed watermark.
-export async function fetchFinancialLiveTotals(from, through, { getJson }) {
+export async function fetchFinancialLiveBuckets(from, through, { getJson }) {
   const count = (through - from) / 300;
   if (!Number.isInteger(count) || count < 1 || count > 288) throw new Error('Invalid live interval window');
-  const result = {};
-  for (const [kind, fields] of Object.entries({
-    swaps: ['totalVolume', 'totalVolumeUSD'],
-    earnings: ['earnings', 'liquidityFees', 'blockRewards', 'bondingEarnings']
-  })) {
+  const buckets = { swaps: new Map(), earnings: new Map() };
+  for (const [kind, fields] of Object.entries(LIVE_INTERVAL_FIELDS)) {
     const params = new URLSearchParams({ interval: '5min', from: String(from), count: String(count) });
     const payload = await getJson(`/history/${kind}?${params}`);
     if (!Array.isArray(payload?.intervals)) throw new Error(`Invalid live ${kind} response`);
     const rows = new Map(payload.intervals.map((row) => [Number(row.startTime), row]));
-    const totals = Object.fromEntries(fields.map((field) => [field, 0n]));
-    let last;
     for (let start = from; start < through; start += 300) {
       const row = rows.get(start);
       if (!row || Number(row.endTime) !== start + 300) throw new Error(`Incomplete live ${kind} coverage`);
+      const compact = { startTime: String(start), endTime: String(start + 300), runePriceUSD: row.runePriceUSD };
       for (const field of fields) {
         const value = kind === 'earnings' && field === 'blockRewards'
           ? signedIntegerAmount(row[field]) : integerAmount(row[field]);
         if (value === null) throw new Error(`Invalid live ${kind} ${field}`);
+        compact[field] = value;
+      }
+      if (kind === 'swaps' && row.totalCount !== undefined) {
+        const totalCount = integerAmount(row.totalCount);
+        if (totalCount === null) throw new Error('Invalid live swaps totalCount');
+        compact.totalCount = totalCount;
+      }
+      buckets[kind].set(start, compact);
+    }
+  }
+  return buckets;
+}
+
+export function summarizeFinancialLiveBuckets(buckets, from, through) {
+  const count = (through - from) / 300;
+  if (!Number.isInteger(count) || count < 1 || count > 288) throw new Error('Invalid live interval window');
+  const result = {};
+  for (const [kind, fields] of Object.entries(LIVE_INTERVAL_FIELDS)) {
+    const map = buckets?.[kind];
+    if (!(map instanceof Map)) return null;
+    const totals = Object.fromEntries(fields.map((field) => [field, 0n]));
+    let totalCount = 0n;
+    let hasTotalCount = kind === 'swaps';
+    let last;
+    for (let start = from; start < through; start += 300) {
+      const row = map.get(start);
+      if (!row || Number(row.endTime) !== start + 300) return null;
+      for (const field of fields) {
+        const value = kind === 'earnings' && field === 'blockRewards'
+          ? signedIntegerAmount(row[field]) : integerAmount(row[field]);
+        if (value === null) return null;
         totals[field] += BigInt(value);
+      }
+      if (hasTotalCount) {
+        const countValue = row.totalCount === undefined ? null : integerAmount(row.totalCount);
+        if (countValue === null) hasTotalCount = false;
+        else totalCount += BigInt(countValue);
       }
       last = row;
     }
-    result[kind] = { ...Object.fromEntries(fields.map((field) => [field, totals[field].toString()])),
-      runePriceUSD: last.runePriceUSD };
+    result[kind] = {
+      ...Object.fromEntries(fields.map((field) => [field, totals[field].toString()])),
+      ...(hasTotalCount ? { totalCount: totalCount.toString() } : {}),
+      runePriceUSD: last.runePriceUSD
+    };
   }
   return result;
+}
+
+/** Shared in-memory 5-minute bucket cache for daily and hourly live loops.
+ * Fetches only contiguous missing 5-minute deltas and coalesces concurrent
+ * requests so daily and hourly never double-fetch the current hour. */
+export function createFinancialLiveBucketStore() {
+  const buckets = { swaps: new Map(), earnings: new Map() };
+  const inflight = new Map();
+  function pruneBefore(cutoffSeconds) {
+    for (const kind of ['swaps', 'earnings']) {
+      for (const start of buckets[kind].keys()) {
+        if (start < cutoffSeconds) buckets[kind].delete(start);
+      }
+    }
+  }
+  function missingSpans(from, through) {
+    const spans = [];
+    let spanStart = null;
+    for (let start = from; start < through; start += 300) {
+      const present = buckets.swaps.has(start) && buckets.earnings.has(start);
+      if (!present && spanStart === null) spanStart = start;
+      else if (present && spanStart !== null) { spans.push([spanStart, start]); spanStart = null; }
+    }
+    if (spanStart !== null) spans.push([spanStart, through]);
+    return spans;
+  }
+  async function fetchSpan(spanFrom, spanThrough, getJson) {
+    const key = `${spanFrom}:${spanThrough}`;
+    let pending = inflight.get(key);
+    if (!pending) {
+      pending = fetchFinancialLiveBuckets(spanFrom, spanThrough, { getJson }).then((fetched) => {
+        for (const kind of ['swaps', 'earnings']) {
+          for (const [start, row] of fetched[kind]) buckets[kind].set(start, row);
+        }
+      }).finally(() => { if (inflight.get(key) === pending) inflight.delete(key); });
+      inflight.set(key, pending);
+    }
+    await pending;
+  }
+  return {
+    pruneBefore,
+    read(from, through) { return summarizeFinancialLiveBuckets(buckets, from, through); },
+    async acquire(from, through, { getJson, retainFrom = Math.floor(from / DAY_SECONDS) * DAY_SECONDS } = {}) {
+      const count = (through - from) / 300;
+      if (!Number.isInteger(count) || count < 1 || count > 288) throw new Error('Invalid live interval window');
+      pruneBefore(retainFrom);
+      const cached = summarizeFinancialLiveBuckets(buckets, from, through);
+      if (cached) return cached;
+      // Wait for any overlapping in-flight delta first before requesting gaps.
+      const overlapping = [];
+      for (const [key, promise] of inflight) {
+        const [activeFrom, activeThrough] = key.split(':').map(Number);
+        if (activeFrom < through && activeThrough > from) overlapping.push(promise);
+      }
+      if (overlapping.length) await Promise.allSettled(overlapping);
+      for (const [spanFrom, spanThrough] of missingSpans(from, through)) {
+        await fetchSpan(spanFrom, spanThrough, getJson);
+      }
+      const totals = summarizeFinancialLiveBuckets(buckets, from, through);
+      if (!totals) throw new Error('Incomplete live coverage');
+      return totals;
+    }
+  };
+}
+
+export async function fetchFinancialLiveTotals(from, through, { getJson }) {
+  const buckets = await fetchFinancialLiveBuckets(from, through, { getJson });
+  return summarizeFinancialLiveBuckets(buckets, from, through);
 }

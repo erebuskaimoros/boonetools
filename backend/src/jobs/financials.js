@@ -1,13 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { FINANCIALS_RANGES } from '../../../shared/financials/model.js';
+import { FINANCIALS_RANGES, integerAmount } from '../../../shared/financials/model.js';
 import { withAdvisoryLock } from '../db/lock.js';
 import { requestFromProviders } from '../lib/provider-client.js';
 import { createBackendProviderServices } from '../lib/provider-services.js';
 import { config } from '../lib/config.js';
 import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
 import { createFinancialsService } from '../shared/financials-service.js';
+import { createFinancialLiveBucketStore } from '../shared/financials-history.js';
 import { FINANCIALS_MODEL_TTL_MS, financialsModelKey } from '../shared/financials-read-model.js';
-import { createReadModelEtag, publishReadModel } from '../shared/read-models.js';
+import { createReadModelEtag, getReadModel, publishReadModel } from '../shared/read-models.js';
+import { saveAcquisition } from '../shared/acquisition-cache.js';
 import { readFinancialRewardAccountingDays, repairFinancialRewardBlocks } from '../shared/financials-reward-source.js';
 import { repairFinancialReserveEmissions } from '../shared/financials-reserve-service.js';
 import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-pool.js';
@@ -17,16 +19,96 @@ import { acquisitionMetrics } from '../lib/acquisition-metrics.js';
 import { createFinancialsHourlyService } from '../shared/financials-hourly.js';
 import { FINANCIALS_HOURLY_MODEL_KEY } from '../../../shared/financials/hourly.js';
 import { createFinancialsRequestCache } from '../shared/financials-request-cache.js';
+import { readFinancialsWsHourly, readFinancialsWsLiveDay } from '../shared/financials-ws-intraday.js';
 
 // Liquify's block-results archive currently starts on October 6. Begin at the
 // next complete UTC day, including the full first REVSHARE day (October 7).
 // Older days stay unavailable; a signed Midgard residual is not a fallback.
 const REWARD_HISTORY_FROM = Date.parse('2026-10-07T00:00:00Z') / 1000;
+const HEALTH_PHASE_OFFSET_MS = 25_000;
+const HISTORY_PHASE_OFFSET_MS = 30_000;
+const LIVE_BOND_CORE_MAX_AGE_MS = 15 * 60_000;
+export const FINANCIALS_DAILY_EARNINGS_NAMESPACE = 'financials-daily-earnings:v1';
+
+/** Next wait until a wall-clock-aligned tick at `(k * intervalMs + phaseMs)`.
+ * Aligning live/hourly polls to :00:25 / :05:25 avoids Midgard's 6-18s bucket
+ * indexing lag right after 5-minute boundaries, preventing 30s retry doubles. */
+export function nextPhaseAlignedDelayMs(intervalMs, phaseMs = 0, nowMs = Date.now()) {
+  const step = Math.max(1, Math.trunc(Number(intervalMs) || 1));
+  const phase = ((Math.trunc(Number(phaseMs) || 0) % step) + step) % step;
+  const offset = (((nowMs - phase) % step) + step) % step;
+  return offset === 0 ? step : step - offset;
+}
+
+/** Exact adjacent block-time boundary lookup from the durable block ledger,
+ * replacing Midgard /actions?limit=1 height anchors for covered dates. */
+export async function readFinancialClosingBlockFromLedger(client, { from, to } = {}) {
+  if (typeof client?.query !== 'function' || !Number.isFinite(from) || !Number.isFinite(to) || to <= from) return null;
+  try {
+    const { rows } = await client.query(
+      `with before_row as (
+         select height, extract(epoch from block_time)::double precision as ts
+         from system_income_pol_blocks
+         where block_time >= to_timestamp($1) and block_time < to_timestamp($2)
+         order by height desc limit 1
+       ), after_row as (
+         select height
+         from system_income_pol_blocks
+         where block_time >= to_timestamp($2)
+         order by height asc limit 1
+       )
+       select before_row.height::text as height, before_row.ts as ts
+       from before_row, after_row
+       where after_row.height = before_row.height + 1`,
+      [from, to]
+    );
+    const row = rows[0];
+    const height = Number(row?.height);
+    const timestamp = Number(row?.ts);
+    if (!Number.isSafeInteger(height) || height <= 0 || !Number.isFinite(timestamp)
+      || timestamp < from || timestamp >= to) return null;
+    return { height, timestamp, blockTimeVerified: true };
+  } catch { return null; }
+}
+
+/** Provisional live active bond from the shared thornode-core:v1 read model
+ * (refreshed every 5m), avoiding 287/day Midgard /actions?limit=1 + heavy RPC
+ * Query/Nodes calls while closed days keep exact height-verified ABCI queries. */
+export async function readFinancialLiveBondFromCore(client, { now = Date.now, maxAgeMs = LIVE_BOND_CORE_MAX_AGE_MS,
+  readModel = getReadModel } = {}) {
+  if (typeof client?.query !== 'function' && readModel === getReadModel) return null;
+  try {
+    const model = await readModel('thornode-core:v1', { client });
+    const payload = model?.payload;
+    if (!Array.isArray(payload?.nodes) || !payload.nodes.length) return null;
+    const fetchedAtMs = Date.parse(payload?.field_meta?.nodes?.fetched_at || model?.generatedAt || '');
+    const currentNow = typeof now === 'function' ? now() : Number(now);
+    if (!Number.isFinite(fetchedAtMs) || currentNow - fetchedAtMs > maxAgeMs || fetchedAtMs > currentNow + 60_000) return null;
+    let activeBond = 0n;
+    let activeNodes = 0;
+    for (const node of payload.nodes) {
+      if (String(node?.status || '') !== 'Active') continue;
+      const bond = integerAmount(node?.total_bond ?? node?.bond);
+      if (bond === null) return null;
+      activeBond += BigInt(bond);
+      activeNodes++;
+    }
+    if (!activeNodes || activeBond <= 0n) return null;
+    const height = Array.isArray(payload.lastblock)
+      ? Number(payload.lastblock.find((item) => Number(item?.thorchain) > 0)?.thorchain) : NaN;
+    return {
+      activeBondE8: activeBond.toString(), activeNodes,
+      height: Number.isSafeInteger(height) && height > 0 ? height : null,
+      timestamp: Math.floor(fetchedAtMs / 1000), blockTimeVerified: false,
+      source: 'thornode-core:nodes', fetchedAt: new Date(fetchedAtMs).toISOString()
+    };
+  } catch { return null; }
+}
 
 export function createFinancialsProviderRequest(client, { transport = requestFromProviders, midgardBases = config.midgardUrls,
   now = Date.now } = {}) {
   const request = createBackendProviderServices({ transport, services: { midgard: midgardBases } });
-  const cachedRequest = createFinancialsRequestCache({ now });
+  const cachedRequest = createFinancialsRequestCache({ now, client, midgardBases });
   return (path, { service = 'midgard', lane = 'history', midgardBudgetClass, signal } = {}) => {
     if (!['midgard', 'rpc'].includes(service)) throw new Error('Financials provider is not allowlisted');
     return cachedRequest(path, { service, midgardBudgetClass, signal }, () => request(service, path, { timeoutMs: 60_000, request: { signal },
@@ -59,6 +141,22 @@ export async function publishFinancialsSnapshots(service, client, options = {}) 
     published.set(key, { etag, at: now });
     results.push(key);
   }
+  if (typeof service.getCompletedEarnings === 'function' && (typeof options.saveEarnings === 'function' || typeof client?.query === 'function')) {
+    const earningsPayload = await service.getCompletedEarnings();
+    if (earningsPayload?.days && Object.keys(earningsPayload.days).length) {
+      const etag = createReadModelEtag(earningsPayload);
+      const previous = published.get(FINANCIALS_DAILY_EARNINGS_NAMESPACE);
+      if (previous?.etag !== etag) {
+        const persist = options.saveEarnings || ((payload) => saveAcquisition(client, {
+          namespace: FINANCIALS_DAILY_EARNINGS_NAMESPACE, identity: 'completed', payload,
+          source: 'liquify-midgard:history/earnings', observedAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 24 * 60 * 60_000).toISOString()
+        }));
+        await persist(earningsPayload).catch(() => {});
+        published.set(FINANCIALS_DAILY_EARNINGS_NAMESPACE, { etag, at: now });
+      }
+    }
+  }
   return results;
 }
 
@@ -82,20 +180,29 @@ export async function runFinancialsCollector(options = {}) {
     const controller = new AbortController();
     const signal = controller.signal;
     const providerRequest = createFinancialsProviderRequest(client, { transport: options.providerTransport });
+    const liveBuckets = createFinancialLiveBucketStore();
+    const wsIntradayEnabled = options.wsIntraday ?? config.financialsWsIntradayEnabled;
+    const wsSwapPricingEnabled = options.wsSwapPricing ?? config.financialsWsSwapPricingEnabled;
     const service = options.service || createFinancialsService({
       cacheDir: options.cacheDir || process.env.FINANCIALS_CACHE_DIR || '/var/lib/boonetools-financials',
       requestJson: providerRequest,
+      liveBuckets,
       rpcConcurrency: config.thorchainProviderBalancingEnabled && hasThorchainProviderPair(config.rpcRestUrls) ? 6 : 3,
-      readRewardAccounting: window => readFinancialRewardAccountingDays(client, window)
+      readRewardAccounting: window => readFinancialRewardAccountingDays(client, window),
+      readClosingBlock: window => readFinancialClosingBlockFromLedger(client, window),
+      readLiveBond: () => readFinancialLiveBondFromCore(client),
+      ...(wsIntradayEnabled ? { readWsLive: args => readFinancialsWsLiveDay(client, args) } : {})
     });
     const published = new Map();
     const hourly = options.hourlyService || (!options.service ? createFinancialsHourlyService({
       cacheDir: options.cacheDir || process.env.FINANCIALS_CACHE_DIR || '/var/lib/boonetools-financials',
-      requestJson: providerRequest
+      requestJson: providerRequest,
+      liveBuckets,
+      ...(wsIntradayEnabled ? { readWsHourly: args => readFinancialsWsHourly(client, args) } : {})
     }) : null);
     const log = options.log || ((message) => console.error(JSON.stringify({ type: 'financials', message })));
     const dayRequest = route => providerRequest(route,
-      { lane: 'day-details', midgardBudgetClass: 'bulk', signal });
+      { lane: 'day-details', midgardBudgetClass: route === '/health' ? 'live' : 'bulk', signal });
     const verificationRequest = route => providerRequest(route,
       { lane: 'swap-verification', midgardBudgetClass: 'verification', signal });
     const verifySwaps = options.verifySwapCandidates || (!options.service && verifyFinancialSwapCandidates);
@@ -107,20 +214,21 @@ export async function runFinancialsCollector(options = {}) {
     };
     options.signal?.addEventListener('abort', stop, { once: true });
     if (options.signal?.aborted) stop();
-    async function loop(interval, operation) {
+    async function loop(interval, operation, { phaseMs = null } = {}) {
       while (!signal.aborted) {
         try { await operation(); } catch (error) { if (!signal.aborted) log(error.message); }
-        await delay(interval, undefined, { signal }).catch((error) => { if (error.name !== 'AbortError') throw error; });
+        const waitMs = phaseMs === null ? interval : nextPhaseAlignedDelayMs(interval, phaseMs);
+        await delay(waitMs, undefined, { signal }).catch((error) => { if (error.name !== 'AbortError') throw error; });
       }
     }
     try {
       await Promise.all([
         (async () => {
           if (!signal.aborted) await service.refreshHistory('30d');
-          await loop(5 * 60_000, () => service.refreshHistory('all'));
+          await loop(5 * 60_000, () => service.refreshHistory('all'), { phaseMs: HISTORY_PHASE_OFFSET_MS });
         })(),
-        loop(30_000, async () => { await service.refreshLive(); await service.refreshRewardAccounting?.(); }),
-        ...(hourly ? [loop(60_000, () => hourly.refresh())] : []),
+        loop(30_000, async () => { await service.refreshLive(); await service.refreshRewardAccounting?.(); }, { phaseMs: HEALTH_PHASE_OFFSET_MS }),
+        ...(hourly ? [loop(60_000, () => hourly.refresh(), { phaseMs: HEALTH_PHASE_OFFSET_MS })] : []),
         ...(options.service && !options.refreshDayDetails ? [] : [loop(5000, () =>
           (options.refreshDayDetails || refreshFinancialDayQueue)(client, { signal,
             getJson: dayRequest }))]),
@@ -128,7 +236,7 @@ export async function runFinancialsCollector(options = {}) {
         // allowance, while retaining shared total caps and provider pacing.
         ...(!verifySwaps ? [] : [loop(30_000, () =>
           verifySwaps(client, { signal, getJson: verificationRequest, maxRequests: 5, poolScopes: true,
-            selection: swapSelection }))]),
+            selection: swapSelection, wsSwapPricing: wsSwapPricingEnabled }))]),
         loop(60_000, () => {
           const acquisition = acquisitionMetrics({ reset: true });
           if (acquisition) log({ type: 'acquisition_metrics', window_seconds: 60, acquisition });

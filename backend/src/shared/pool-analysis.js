@@ -337,8 +337,17 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
   )).length;
   if (incomplete) warnings.push(`${incomplete} pool(s) have incomplete 30-day history coverage`);
   const currentAssets = new Set(rows.map((row) => row.asset));
-  const ends = aggregates.filter((row) => currentAssets.has(row.asset)).map((row) => Date.parse(row.snapshot_cutoff)).filter(Number.isFinite);
+  const currentAggregates = aggregates.filter((row) => currentAssets.has(row.asset));
+  const ends = currentAggregates.map((row) => Date.parse(row.snapshot_cutoff)).filter(Number.isFinite);
   const throughTime = ends.length ? new Date(Math.min(...ends)).toISOString() : null;
+  const rollingAggregates = currentAggregates.filter((row) => row.window_mode === 'rolling');
+  const hasWsRolling = rollingAggregates.some((row) => String(row.snapshot_source || '').startsWith('thorchain-block-swaps'));
+  const hasMidgardRolling = rollingAggregates.some((row) => String(row.snapshot_source || '').startsWith('liquify-midgard'));
+  const historySource = hasWsRolling && !hasMidgardRolling
+    ? 'thorchain-block-swaps:quarter-hour-prefixes+liquify-midgard:completed-days'
+    : hasWsRolling && hasMidgardRolling
+      ? 'thorchain-block-swaps+liquify-midgard:quarter-hour-prefixes+completed-days'
+      : 'liquify-midgard:quarter-hour-prefixes+completed-days';
   const stalePeriods = rows.filter((row) => Object.values(row.period_metrics).some((period) => period.stale)).length;
   if (stalePeriods) warnings.push(`${stalePeriods} pool(s) have stale or unavailable rolling periods`);
   const generatedAt = now.toISOString();
@@ -367,7 +376,7 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
         current: runePriceSource
           ? `thornode-core:pools+${runePriceSource}`
           : 'thornode-core:pools',
-        history: 'liquify-midgard:quarter-hour-prefixes+completed-days'
+        history: historySource
       },
       warnings
     },

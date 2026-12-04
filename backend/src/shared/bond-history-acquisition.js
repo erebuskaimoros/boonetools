@@ -99,7 +99,7 @@ export async function processChurn(bondAddress, nodeAddresses, churnHeight, chur
 
 // A page budget is a work limit, not a statement that older actions do not exist.
 export async function scanBondActionWindow(bondAddress, options = {}) {
-  const { MIDGARD_BASES, fetchMidgard, fetchMidgardActions } = await import('./midgard.js');
+  const { MIDGARD_BASES, fetchMidgardHealth, fetchMidgardActions } = await import('./midgard.js');
   const base = options.base || MIDGARD_BASES[0];
   const sourceKey = options.sourceKey || acquisitionSourceKey(base);
   const providerOptions = { bases: [base], cooldownClient: options.client, sharedCooldown: true };
@@ -107,7 +107,16 @@ export async function scanBondActionWindow(bondAddress, options = {}) {
   if (!(progress?.sourceKey === sourceKey && Number.isSafeInteger(progress.from)
     && Number.isSafeInteger(progress.until) && progress.until > progress.from
     && Number.isSafeInteger(progress.offset) && progress.offset >= 0)) {
-    const health = await (options.fetchMidgard || fetchMidgard)('/health', providerOptions);
+    const from = options.coveredSourceKey === sourceKey && Number(options.coveredThrough) > 0
+      ? Math.max(0, Math.floor(Number(options.coveredThrough)) - 1) : 0;
+    const minWatermarkMs = from > 0 ? (from + 1) * 1000 : 0;
+    const health = await (options.fetchMidgardHealth || fetchMidgardHealth)(options.client, {
+      ...providerOptions,
+      base,
+      now: options.healthNow,
+      ...(minWatermarkMs > 0 ? { minWatermarkMs } : {}),
+      ...(options.fetchMidgard ? { fetchMidgard: options.fetchMidgard } : {})
+    });
     const now = typeof options.healthNow === 'function' ? options.healthNow() : options.healthNow ?? Date.now();
     const nowMs = typeof now === 'number' ? now : Date.parse(now);
     const until = Math.floor(Number(health?.lastAggregated?.timestamp));
@@ -115,8 +124,6 @@ export async function scanBondActionWindow(bondAddress, options = {}) {
       || !Number.isSafeInteger(until) || until <= 0 || until * 1000 > nowMs) {
       throw new Error('Bond action aggregation watermark unavailable');
     }
-    const from = options.coveredSourceKey === sourceKey && Number(options.coveredThrough) > 0
-      ? Math.max(0, Math.floor(Number(options.coveredThrough)) - 1) : 0;
     if (until <= from) throw new Error('Bond action aggregation watermark has not advanced');
     progress = { sourceKey, from, until, offset: 0 };
   } else progress = { ...progress };

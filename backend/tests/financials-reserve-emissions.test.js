@@ -5,7 +5,8 @@ import { BinaryWriter } from 'cosmjs-types/binary.js';
 import { QueryBalanceResponse } from 'cosmjs-types/cosmos/bank/v1beta1/query.js';
 import {
   FINANCIAL_RESERVE_ADDRESS, calculateFinancialReserveEmissionE8,
-  fetchFinancialReserveAnchor, parseFinancialReserveObservation, replayFinancialReserveEmissions
+  fetchFinancialReserveAnchor, parseFinancialReserveObservation,
+  replayFinancialReserveEmissions, replayFinancialReserveEmissionsForward
 } from '../src/shared/financials-reserve-emissions.js';
 
 const height = 28204118;
@@ -305,4 +306,28 @@ test('anchor uses pinned constant defaults only for absent or disabled Mimir ove
   await assert.rejects(fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
     '/types.Query/Version': abciResponse(BinaryWriter.create().uint32(10).string('3.20.4').finish())
   }) }), /Unsupported/);
+});
+
+test('F9-M forward replay reproduces exact backward replay balances and rejects config transitions or height gaps', () => {
+  const obs = parseFinancialReserveObservation(blockPayload(), height);
+  const backward = replayFinancialReserveEmissions([obs], anchor);
+  const forward = replayFinancialReserveEmissionsForward([obs], {
+    ...anchor,
+    height: backward.previousHeight,
+    reserveBalanceE8: backward.previousReserveBalanceE8
+  });
+  assert.equal(forward.finalHeight, height);
+  assert.equal(forward.finalReserveBalanceE8, anchor.reserveBalanceE8);
+  assert.equal(forward.blocks[0].reserveEmissionsE8, backward.blocks[0].reserveEmissionsE8);
+  assert.equal(forward.blocks[0].reserveBeforeRewardsE8, backward.blocks[0].reserveBeforeRewardsE8);
+  assert.equal(forward.blocks[0].postBlockReserveBalanceE8, anchor.reserveBalanceE8);
+
+  assert.throws(() => replayFinancialReserveEmissionsForward(
+    [{ ...obs, configChanges: [{ type: 'version', version: '3.21.0' }] }],
+    { ...anchor, height: backward.previousHeight, reserveBalanceE8: backward.previousReserveBalanceE8 }
+  ), /configuration changed/);
+  assert.throws(() => replayFinancialReserveEmissionsForward(
+    [{ ...obs, height: height + 1 }],
+    { ...anchor, height: backward.previousHeight, reserveBalanceE8: backward.previousReserveBalanceE8 }
+  ), /contiguous ascending/);
 });

@@ -6,7 +6,7 @@ import { fetchFinancialLiveTotals } from './financials-history.js';
 
 // Separate bounded cache: hourly acquisition never starts validator queries or
 // touches the daily roster. Production supplies the shared provider dispatcher.
-export function createFinancialsHourlyService({ cacheDir, requestJson, now = Date.now } = {}) {
+export function createFinancialsHourlyService({ cacheDir, requestJson, liveBuckets, readWsHourly, now = Date.now } = {}) {
   let cache = { version: 1, swaps: {}, earnings: {} }, live = null, health = null;
   let active, stopped = false, nextRefresh = 0, error = '';
   const controller = new AbortController();
@@ -47,26 +47,72 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, now = Dat
     await ready;
     const window = financialHourlyWindow('30d', now());
     const current = window.to - 3600;
+    if (live?.from !== current) live = null;
+    let wsCoveredLive = false;
+    if (typeof readWsHourly === 'function') {
+      const recentMissing = [];
+      for (let start = current - 23 * 3600; start < current; start += 3600) {
+        if (!cache.swaps[start] || !cache.earnings[start]) recentMissing.push(start);
+      }
+      const ws = await readWsHourly({ current, missingHours: recentMissing, now: now() }).catch(() => null);
+      if (ws && Number(ws.headSec) > 0) {
+        let updated = false;
+        for (const [startKey, pair] of Object.entries(ws.hours || {})) {
+          const start = Number(startKey);
+          if (!Number.isSafeInteger(start) || !pair?.swaps || !pair?.earnings) continue;
+          cache.swaps[start] = { row: pair.swaps, fetchedAt: now(), source: 'ws-block-ledger' };
+          cache.earnings[start] = { row: pair.earnings, fetchedAt: now(), source: 'ws-block-ledger' };
+          updated = true;
+        }
+        if (ws.live) live = ws.live;
+        wsCoveredLive = true;
+        for (const kind of ['swaps', 'earnings']) {
+          for (const start of Object.keys(cache[kind])) if (Number(start) < window.from) delete cache[kind][start];
+        }
+        if (updated) await save();
+        let anyMissing = false;
+        for (const kind of ['swaps', 'earnings']) {
+          for (let start = window.from; start < current; start += 3600) {
+            if (!cache[kind][start]) { anyMissing = true; break; }
+          }
+          if (anyMissing) break;
+        }
+        if (!anyMissing) {
+          health = { inSync: true, lastAggregated: { timestamp: Number(ws.headSec) } };
+          return;
+        }
+      }
+    }
     health = await getJson('/health');
     const indexed = Number(health?.lastAggregated?.timestamp);
     if (!(indexed > 0)) throw new Error('Hourly source watermark is unavailable');
     const closedTo = Math.min(current, Math.floor(indexed / 3600) * 3600);
-    // First deliver the latest 24 buckets. Thereafter refresh two recent hours
-    // for indexer corrections, then backfill at most five days per pass.
+    // First deliver the latest 24 buckets. At each hour rollover when H-1 is
+    // newly closed, fold H-2 into the same count=2 fetch for a settled re-check
+    // at zero extra Midgard calls instead of re-fetching completed hours every 5m.
     for (const kind of ['swaps', 'earnings']) {
       const recentFrom = current - 23 * 3600;
       const missing = [];
       for (let start = recentFrom; start < closedTo; start += 3600) {
-        const entry = cache[kind][start];
-        if (!entry || start >= current - 7200 && now() - entry.fetchedAt >= 300_000) missing.push(start);
+        if (!cache[kind][start]) missing.push(start);
       }
-      if (missing.length) await fill(kind, missing[0], closedTo, indexed);
+      if (missing.length && missing[0] === current - 3600 && current - 7200 >= recentFrom) {
+        const prior = cache[kind][current - 7200];
+        if (!prior || prior.fetchedAt < current * 1000) missing.unshift(current - 7200);
+      }
+      if (missing.length) await fill(kind, missing[0], missing.at(-1) + 3600, indexed);
     }
-    const through = Math.min(window.to, Math.floor(Math.min(indexed, now() / 1000) / 300) * 300);
-    if (live?.from !== current) live = null;
-    if (through > current && through > (live?.through || 0)) {
-      const totals = await fetchFinancialLiveTotals(current, through, { getJson });
-      live = { from: current, through, ...totals };
+    if (!wsCoveredLive) {
+      const through = Math.min(window.to, Math.floor(Math.min(indexed, now() / 1000) / 300) * 300);
+      if (live?.from !== current) live = null;
+      if (through > current && through > (live?.through || 0)) {
+        const totals = liveBuckets
+          ? await liveBuckets.acquire(current, through, {
+            getJson, retainFrom: Math.floor(current / 86400) * 86400
+          })
+          : await fetchFinancialLiveTotals(current, through, { getJson });
+        live = { from: current, through, ...totals };
+      }
     }
     for (const kind of ['swaps', 'earnings']) {
       let lastMissing;

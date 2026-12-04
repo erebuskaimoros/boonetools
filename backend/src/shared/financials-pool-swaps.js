@@ -1,38 +1,44 @@
+import { config } from '../lib/config.js';
 import { financialCalendarWindow } from '../../../shared/financials/day-window.js';
 import { priceFinancialSwapRows } from './financials-swap-pricing.js';
 import { readFinancialSwapVerificationPause, financialSwapVerificationSchedule } from './financials-swap-verification-pause.js';
+import {
+  candidatePricingRow, FINANCIAL_SWAP_CANDIDATE_RANK, FINANCIAL_SWAP_SETTLE_DELAY_MS, isWsPricedCandidate
+} from './financials-swap-candidates.js';
 
-/** Reuse the Financials verifier's request limit, cooldowns and saved IDs. Each
- * pool gets its own candidate selection before the bounded batch is chosen. */
+/** Reuse the Financials verifier's request limit, cooldowns and saved IDs.
+ * Pool-specific scopes are verified on demand when opened in Pool Analysis
+ * (never proactively across all ~44 pools). */
 export async function loadPoolSwapVerificationCandidates(client, now, rankLimit) {
   const { rows } = await client.query(`with windows as (
-      select start_at as window_from, start_at + interval '24 hours' as window_to, null::text as asset
-      from generate_series(date_trunc('day', $1::timestamptz at time zone 'UTC') at time zone 'UTC' - interval '3 days',
-        date_trunc('day', $1::timestamptz at time zone 'UTC') at time zone 'UTC', interval '24 hours') start_at
-      union select window_start, window_end, asset from financials_pool_swap_windows
-        where window_end >= $1::timestamptz - interval '3 days' or requested_at > $1::timestamptz - interval '2 minutes'
-      union select window_from, window_to, null::text from financials_swap_verification_windows remembered
+      select window_start as window_from, window_end as window_to, asset
+      from financials_pool_swap_windows
+      where window_end >= $1::timestamptz - interval '3 days'
+        or requested_at > $1::timestamptz - interval '2 minutes'
+      union
+      select pw.window_start as window_from, pw.window_end as window_to, pw.asset
+      from financials_pool_swap_windows pw
+      where exists (
+        select 1 from financials_swap_verification_windows remembered
         join financials_swap_candidates waiting on waiting.tx_id = remembered.tx_id
-        where waiting.status in ('observed','pending') and waiting.complete
-          and coalesce(waiting.next_check_at, waiting.completed_at + interval '2 minutes') <= $1::timestamptz
-    ), scopes as (
-      -- An all-pools window already covers a pool-specific one with the same
-      -- bounds; dropping the overlap here avoids de-duplicating millions of rows.
-      select window_from, window_to, asset from windows scope where asset is null or not exists (
-        select 1 from windows whole where whole.asset is null
-          and whole.window_from = scope.window_from and whole.window_to = scope.window_to)
+        join financials_swap_pool_fees pf on pf.tx_id = waiting.tx_id and pf.asset = pw.asset
+        where remembered.window_from = pw.window_start and remembered.window_to = pw.window_end
+          and waiting.status in ('observed','pending') and waiting.complete
+          and coalesce(waiting.next_check_at, waiting.completed_at + interval '10 minutes') <= $1::timestamptz
+      )
     ), scoped as (select windows.window_from, windows.window_to, fees.asset as pool_asset, fees.tx_id,
         fees.fee_rune_e8, candidate.complete
-      from scopes windows join financials_swap_candidates candidate on candidate.started
+      from windows join financials_swap_candidates candidate on candidate.started
         and candidate.first_seen_at >= greatest(windows.window_from, (select pool_started_at from financials_swap_ledger))
         and candidate.first_seen_at < windows.window_to
       join financials_swap_pool_fees fees on fees.tx_id = candidate.tx_id
-        and (windows.asset is null or windows.asset = fees.asset)
+        and windows.asset = fees.asset
       where candidate.status <> 'excluded'
     ), ranked as (select scoped.*, row_number() over (partition by window_from, window_to, pool_asset
         order by fee_rune_e8 desc, tx_id) as fee_rank from scoped
     ) select candidate.tx_id, candidate.status, candidate.checks, candidate.next_check_at, candidate.complete,
-      candidate.completed_at, candidate.first_seen_at, ranked.fee_rune_e8::text, candidate.verified_row,
+      candidate.completed_at, candidate.first_seen_at, ranked.fee_rune_e8::text, candidate.swapped_rune_e8::text,
+      candidate.input_asset, candidate.input_e8::text, candidate.output_asset, candidate.streaming, candidate.verified_row,
       ranked.pool_asset, ranked.window_from, ranked.window_to
     from ranked join financials_swap_candidates candidate on candidate.tx_id = ranked.tx_id
     -- Rank narrow rows first, then load details only for each pool window's fee
@@ -46,7 +52,8 @@ const order = (a, b) => (b.feeUsd ?? -1) - (a.feeUsd ?? -1) || b.feeRune - a.fee
 
 /** Database-only day detail. It is deliberately incapable of backfilling a
  * missing day: pool fees exist only from the new finalized-event capture. */
-export async function readFinancialPoolSwapDay(client, asset, day, { timeZone = 'UTC', now = Date.now() } = {}) {
+export async function readFinancialPoolSwapDay(client, asset, day, { timeZone = 'UTC', now = Date.now(),
+  wsSwapPricing = config.financialsWsSwapPricingEnabled } = {}) {
   const bounds = financialCalendarWindow(day, now, timeZone);
   const zone = bounds.timeZone || 'UTC';
   const windowFrom = new Date(bounds.from * 1000).toISOString(), windowTo = new Date(bounds.to * 1000).toISOString();
@@ -97,25 +104,29 @@ export async function readFinancialPoolSwapDay(client, asset, day, { timeZone = 
     where (status <> 'excluded' and (fee_rank <= $4::int or not complete))
       or (status = 'excluded' and last_error = 'unpriced' and fee_rank <= $4::int)
     order by first_seen_at, tx_id`,
-  [asset, coverageFrom, windowTo, 100]);
-  const priced = await priceFinancialSwapRows(client, rows.map(row => ({ ...row.verified_row,
-    txId: row.tx_id, timestamp: iso(row.first_seen_at), feeRune: Number(row.pool_fee_rune_e8) / 1e8 })),
-  { from: captureFrom / 1000, to: bounds.to });
+  [asset, coverageFrom, windowTo, 4 * FINANCIAL_SWAP_CANDIDATE_RANK]);
+  const priced = await priceFinancialSwapRows(client, rows.map(row => ({
+    ...candidatePricingRow({ ...row, pool_asset: asset, fee_rune_e8: row.pool_fee_rune_e8 }, { wsSwapPricing }),
+    txId: row.tx_id, timestamp: iso(row.first_seen_at), feeRune: Number(row.pool_fee_rune_e8) / 1e8
+  })), { from: captureFrom / 1000, to: bounds.to });
   const byId = new Map(rows.map(row => [row.tx_id, row]));
+  const isSettled = row => row.status === 'verified' || (wsSwapPricing && isWsPricedCandidate(row));
   const ranked = priced.filter(row => byId.get(row.txId).status !== 'excluded').sort(order);
-  const leaders = [...ranked.filter(row => row.feeUsd !== null).slice(0, 25), ...ranked.filter(row => row.feeUsd === null).slice(0, 25)];
+  const leaders = [...ranked.filter(row => row.feeUsd !== null).slice(0, FINANCIAL_SWAP_CANDIDATE_RANK),
+    ...ranked.filter(row => row.feeUsd === null).slice(0, FINANCIAL_SWAP_CANDIDATE_RANK)];
   const pending = new Set([...leaders, ...ranked.filter(row => !byId.get(row.txId).complete)]
-    .filter(row => ['observed', 'pending'].includes(byId.get(row.txId).status)).map(row => row.txId));
+    .filter(row => ['observed', 'pending'].includes(byId.get(row.txId).status)
+      && !(wsSwapPricing && isWsPricedCandidate(byId.get(row.txId)))).map(row => row.txId));
   const checks = rows.filter(row => row.checks > 0).map(row => new Date(row.updated_at).getTime());
   const due = rows.filter(row => pending.has(row.tx_id) && row.complete)
-    .map(row => new Date(row.next_check_at || new Date(row.completed_at).getTime() + 120_000).getTime()).filter(Number.isFinite);
+    .map(row => new Date(row.next_check_at || new Date(row.completed_at).getTime() + FINANCIAL_SWAP_SETTLE_DELAY_MS).getTime()).filter(Number.isFinite);
   const pause = due.length ? await readFinancialSwapVerificationPause(client, now) : null;
   return { ...payload, availability: 'tracked', coverageFrom, partialCoverage: captureFrom > bounds.from * 1000,
     coverageComplete: complete, missingBlocks, unattributedBlocks: coverage.unattributed,
     stale: !coverage.end_bounded && stale, through: iso(coverage.through),
-    swaps: ranked.filter(row => byId.get(row.txId).status === 'verified' && row.feeUsd !== null).slice(0, 10),
+    swaps: ranked.filter(row => isSettled(byId.get(row.txId)) && row.feeUsd !== null).slice(0, 10),
     pendingSwaps: pending.size,
-    unpricedSwaps: priced.filter(row => byId.get(row.txId).status === 'verified' && row.feeUsd === null
+    unpricedSwaps: priced.filter(row => isSettled(byId.get(row.txId)) && row.feeUsd === null
       || byId.get(row.txId).status === 'excluded' && byId.get(row.txId).last_error === 'unpriced').length,
     refreshing: !complete,
     settlement: { status: pending.size ? 'pending' : 'complete',

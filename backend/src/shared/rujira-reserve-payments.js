@@ -23,6 +23,8 @@ const ACTION_SYNC_KEY = 'rujira-reserve-payment-actions:v1';
 const SCHEDULE_SYNC_KEY = 'rujira-reserve-payment-schedule:v1';
 const ACTION_PAGE_LIMIT = 50;
 const RPC_REQUEST_TIMEOUT_MS = 10000;
+const MIDGARD_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const WS_COVERAGE_FRESH_MS = 45_000;
 const CANONICAL_RESERVE_PAYMENT_EVENTS_CTE = `
 with canonical_events as (
   -- Migration 026 makes canonical_key unique and source-precedence upserts
@@ -654,7 +656,33 @@ async function upsertCandidateBlocks(client, rows) {
   return candidates.length;
 }
 
+async function loadCollectorEventState(client) {
+  if (!client || typeof client.query !== 'function') return null;
+  try {
+    const { rows } = await client.query(
+      `select last_height, last_block_time, generation, contiguous_blocks
+       from app_layer_collector_event_state
+       where stream_key = 'thorchain-mainnet'
+       limit 1`
+    );
+    return rows[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+function isCollectorCoverageHealthy(state, nowMs) {
+  const blockTimeMs = Date.parse(String(state?.last_block_time || ''));
+  return Number(state?.contiguous_blocks) >= 2
+    && Number(state?.last_height) > 0
+    && Number.isFinite(blockTimeMs)
+    && blockTimeMs > 0
+    && blockTimeMs <= nowMs
+    && nowMs - blockTimeMs <= WS_COVERAGE_FRESH_MS;
+}
+
 export async function ingestRujiraReservePaymentMidgardCandidates(client, options = {}) {
+  const nowMs = Number(typeof options.now === 'function' ? options.now() : options.now ?? Date.now());
   const syncState = await loadSyncState(client, ACTION_SYNC_KEY);
   if (isCooldownActive(syncState)) {
     return {
@@ -665,11 +693,48 @@ export async function ingestRujiraReservePaymentMidgardCandidates(client, option
   }
 
   const alreadyComplete = Boolean(syncState?.complete);
+  const collectorState = options.collectorState !== undefined
+    ? options.collectorState
+    : await loadCollectorEventState(client);
+  const currentGeneration = Math.max(0, Number(collectorState?.generation) || 0);
+  const previousGeneration = Math.max(0, Number(syncState?.stats_json?.ws_generation) || 0);
+  const lastMidgardScanMs = Date.parse(
+    String(syncState?.stats_json?.last_midgard_scan_at || syncState?.updated_at || '')
+  );
+  const reconcileIntervalMs = Math.max(
+    60_000,
+    Number(options.reconcileIntervalMs) || MIDGARD_RECONCILE_INTERVAL_MS
+  );
+  const wsHealthy = isCollectorCoverageHealthy(collectorState, nowMs);
+  const sameGeneration = previousGeneration > 0 && currentGeneration === previousGeneration;
+  const withinReconcileWindow = Number.isFinite(lastMidgardScanMs)
+    && nowMs >= lastMidgardScanMs
+    && nowMs - lastMidgardScanMs < reconcileIntervalMs;
+
+  // Live WS captures every finalized settlement block and /schedules + RPC
+  // repairs any scheduled 101-block cadence miss every 5m. Only call Midgard
+  // /actions after a WS gap/reconnect or once per 24h reconciliation window.
+  if (alreadyComplete && !options.force && wsHealthy && sameGeneration && withinReconcileWindow) {
+    return {
+      skipped: true,
+      reason: 'ws_contiguous',
+      pages: 0,
+      actions: 0,
+      heights: 0,
+      next_page_token: '',
+      complete: true,
+      mode: 'ws_gated',
+      ws_generation: currentGeneration,
+      ws_height: Number(collectorState?.last_height) || 0
+    };
+  }
+
   let nextPageToken = alreadyComplete ? '' : String(syncState?.next_page_token || '');
   let complete = alreadyComplete;
   const maxPages = alreadyComplete
     ? 1
     : Math.max(0, Number(options.maxPages ?? config.rujiraReservePaymentsMidgardMaxPages) || 0);
+  const fetchActions = options.fetchActions || fetchMidgardActions;
   const stats = {
     pages: 0,
     actions: 0,
@@ -679,7 +744,7 @@ export async function ingestRujiraReservePaymentMidgardCandidates(client, option
   };
 
   for (let page = 0; page < maxPages; page += 1) {
-    const payload = await fetchMidgardActions({
+    const payload = await fetchActions({
       address: BASE_LAYER_REVENUE_COLLECTOR,
       type: 'contract',
       limit: ACTION_PAGE_LIMIT,
@@ -708,11 +773,12 @@ export async function ingestRujiraReservePaymentMidgardCandidates(client, option
       break;
     }
 
-    if (config.rujiraReservePaymentsRequestDelayMs > 0) {
+    if (config.rujiraReservePaymentsRequestDelayMs > 0 && options.skipDelay !== true) {
       await sleep(config.rujiraReservePaymentsRequestDelayMs);
     }
   }
 
+  const scannedAt = new Date(nowMs).toISOString();
   await saveSyncState(client, ACTION_SYNC_KEY, {
     next_page_token: alreadyComplete ? '' : nextPageToken,
     next_scheduled_height: 0,
@@ -722,7 +788,9 @@ export async function ingestRujiraReservePaymentMidgardCandidates(client, option
       ...stats,
       next_page_token: alreadyComplete ? '' : nextPageToken,
       complete,
-      mode: alreadyComplete ? 'head_refresh' : 'backfill'
+      mode: alreadyComplete ? 'head_refresh' : 'backfill',
+      last_midgard_scan_at: scannedAt,
+      ws_generation: currentGeneration
     }
   });
 
@@ -730,7 +798,9 @@ export async function ingestRujiraReservePaymentMidgardCandidates(client, option
     ...stats,
     next_page_token: alreadyComplete ? '' : nextPageToken,
     complete,
-    mode: alreadyComplete ? 'head_refresh' : 'backfill'
+    mode: alreadyComplete ? 'head_refresh' : 'backfill',
+    last_midgard_scan_at: scannedAt,
+    ws_generation: currentGeneration
   };
 }
 

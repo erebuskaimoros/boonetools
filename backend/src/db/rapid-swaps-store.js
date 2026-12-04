@@ -124,6 +124,73 @@ export async function upsertRapidSwapCandidate(client, hintInput, patch = {}) {
   });
 }
 
+export async function pruneResolvedRapidSwapCandidates(client, options = {}) {
+  const olderThanDays = Math.max(1, Math.trunc(Number(options.olderThanDays) || 7));
+  const nowMs = Number(options.nowMs ?? Date.now());
+  const cutoffIso = new Date(nowMs - olderThanDays * 24 * 60 * 60 * 1000).toISOString();
+  const result = await client.query(
+    `delete from rapid_swap_candidates
+     where status in ('resolved', 'error')
+       and coalesce(resolved_at, last_seen_at, first_seen_at) < $1`,
+    [cutoffIso]
+  );
+  return Number(result?.rowCount || 0);
+}
+
+export async function advanceRapidSwapSyncWatermark(client, options = {}) {
+  const syncKey = String(options.syncKey || 'rapid-swaps-canonical');
+  const height = Math.max(0, Math.trunc(Number(options.height) || 0));
+  if (height <= 0) return null;
+  const observedAt = options.observedAt || new Date().toISOString();
+  const clearLagging = options.clearLagging !== false;
+  const { rows } = await client.query(
+    `select sync_key, last_scanned_height, last_scanned_at, stats_json
+     from rapid_swap_sync_state
+     where sync_key = $1
+     limit 1`,
+    [syncKey]
+  );
+  const existing = rows[0] || null;
+  const prevHeight = Math.max(0, Math.trunc(Number(existing?.last_scanned_height) || 0));
+  const prevStats = existing?.stats_json && typeof existing.stats_json === 'object'
+    ? existing.stats_json
+    : {};
+  const nextHeight = Math.max(prevHeight, height);
+  const nextStats = {
+    ...prevStats,
+    highest_height_seen: Math.max(Number(prevStats.highest_height_seen) || 0, nextHeight),
+    ws_last_height: nextHeight,
+    ws_updated_at: observedAt,
+    ...(options.sourceStatus ? { source_status: options.sourceStatus } : {}),
+    ...(clearLagging ? {
+      lagging: false,
+      next_page_token: '',
+      catchup_next_page_token: '',
+      catchup_stop_below_height: 0,
+      catchup_origin_height: 0,
+      lagging_started_at: null,
+      rate_limited_until: null
+    } : {})
+  };
+  await upsertRows(client, 'rapid_swap_sync_state', [
+    {
+      sync_key: syncKey,
+      last_scanned_height: nextHeight,
+      last_scanned_at: observedAt,
+      stats_json: nextStats
+    }
+  ], {
+    conflictColumns: ['sync_key'],
+    jsonColumns: ['stats_json']
+  });
+  return {
+    sync_key: syncKey,
+    last_scanned_height: nextHeight,
+    last_scanned_at: observedAt,
+    stats_json: nextStats
+  };
+}
+
 export async function writeRapidSwapListenerHeartbeat(stats) {
   await query('delete from rapid_swap_job_runs where job_name = $1', ['rapid-swaps-ws-listener']);
   await query(

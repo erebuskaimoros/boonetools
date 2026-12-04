@@ -1,5 +1,6 @@
 import { insertRows, upsertRows } from '../db/sql.js';
 import { withAdvisoryLock } from '../db/lock.js';
+import { config } from '../lib/config.js';
 import { safeNumber, toIsoString } from '../lib/utils.js';
 import {
   buildChainSyncRows,
@@ -131,7 +132,12 @@ async function getStoredBoundarySnapshot(client, height) {
   return normalizeBoundarySnapshot(rows || []);
 }
 
-export async function runNodeopScheduler() {
+export async function runNodeopScheduler(options = {}) {
+  const enabled = options.enabled ?? (config.nodeopSchedulerEnabled === true);
+  if (!enabled) {
+    return { ok: true, skipped: true, reason: 'disabled' };
+  }
+
   return withAdvisoryLock('boonetools:nodeop-scheduler', async (client) => {
     let jobId = '';
 

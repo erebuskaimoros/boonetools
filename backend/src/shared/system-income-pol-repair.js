@@ -2,6 +2,7 @@ import { config } from '../lib/config.js';
 import { fetchThorchainRpc } from './rpc.js';
 import { resolveThorchainHead } from './chain-data.js';
 import { parseChainHeaderRange, upsertChainHeaders } from './chain-headers.js';
+import { observeSystemIncomeBurnBlock } from './burn-tracker-blocks.js';
 import { parseSystemIncomePolRpcBlock } from './system-income-pol-blocks.js';
 import {
   saveSystemIncomePolBlocks,
@@ -86,6 +87,7 @@ function completeHeaderEvents(header) {
   return {
     rewardE8: header.system_income_pol_reward_e8,
     systemIncomeE8: header.system_income_total_e8,
+    incomeBurnE8: header.system_income_burn_e8 ?? null,
     deployments: header.system_income_pol_deployments,
     poolFees: header.system_income_pol_pool_fees
   };
@@ -100,7 +102,7 @@ async function persistRepairedBlocks(client, blocks) {
     blockTime: block.blockTime,
     hasSwapEvents: block.header.has_swap_events,
     source: block.header.source,
-    incomeBurnE8: block.header.system_income_burn_e8,
+    incomeBurnE8: block.incomeBurnE8 ?? block.header.system_income_burn_e8 ?? null,
     systemIncomeTotalE8: block.parsed.systemIncomeE8,
     systemIncomePolObserved: true,
     systemIncomePolRewardE8: block.parsed.rewardE8,
@@ -165,12 +167,17 @@ export async function repairSystemIncomePolBlocks(client, options = {}) {
       const header = headers.get(height);
       if (!header?.block_time) throw new Error(`SIPOL repair is missing block time for ${height}`);
       const storedEvents = completeHeaderEvents(header);
-      const parsed = storedEvents || parseSystemIncomePolRpcBlock(await fetchRpc('/block_results', { height }));
+      const rpcPayload = storedEvents ? null : await fetchRpc('/block_results', { height });
+      const parsed = storedEvents || parseSystemIncomePolRpcBlock(rpcPayload);
+      const observedBurn = storedEvents
+        ? { observed: storedEvents.incomeBurnE8 !== null, burnE8: storedEvents.incomeBurnE8 }
+        : observeSystemIncomeBurnBlock(rpcPayload);
       return {
         height,
         blockTime: header.block_time,
         rewardE8: parsed.rewardE8,
         systemIncomeE8: parsed.systemIncomeE8,
+        incomeBurnE8: observedBurn.observed ? observedBurn.burnE8 : null,
         deployments: parsed.deployments,
         poolFees: parsed.poolFees,
         source: storedEvents ? header.source : 'thorchain-rpc-repair',

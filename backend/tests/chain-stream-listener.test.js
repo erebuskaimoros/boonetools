@@ -1,0 +1,319 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { parseConsolidatedChainBlock } from '../src/shared/chain-stream.js';
+import {
+  buildRapidSwapHeartbeatStats,
+  buildSharedListenerStats,
+  processConsolidatedBlock,
+  resetWsCoverageOnOpen
+} from '../src/listener.js';
+import { ingestPoolAnalysisHistory } from '../src/shared/pool-analysis-ingestion.js';
+import { POOL_ANALYSIS_WS_SOURCE } from '../src/shared/pool-analysis-block-swaps.js';
+
+function swapEvent(attrs) {
+  return {
+    type: 'swap',
+    attributes: Object.entries(attrs).map(([key, value]) => ({ key, value: String(value) }))
+  };
+}
+
+function makeNewBlock(height, time, { events = [], txResults = [], omitFinalize = false } = {}) {
+  const payload = {
+    block_id: { hash: `HASH${height}` },
+    block: { header: { height: String(height), time } }
+  };
+  if (!omitFinalize) {
+    payload.result_finalize_block = { events, tx_results: txResults };
+  }
+  return payload;
+}
+
+test('parseConsolidatedChainBlock extracts poolSwaps with exact nanosecond timestamps and distinguishes observed zero vs unobserved income_burn', () => {
+  // 1. Observed zero burn + valid swap events
+  const zeroBurnBlock = makeNewBlock(28953500, '2026-12-04T19:15:00.987654321Z', {
+    events: [
+      swapEvent({
+        pool: 'BTC.BTC',
+        coin: '500000000 THOR.RUNE',
+        emit_asset: '250000 BTC.BTC',
+        liquidity_fee_in_rune: '2500000'
+      }),
+      swapEvent({
+        pool: 'ETH.ETH',
+        coin: '10000000 ETH.ETH',
+        emit_asset: '300000000 THOR.RUNE',
+        liquidity_fee_in_rune: '3000000'
+      })
+    ]
+  });
+  const parsed = parseConsolidatedChainBlock({ data: zeroBurnBlock });
+  assert.equal(parsed.incomeBurnObserved, true);
+  assert.equal(parsed.incomeBurnE8, '0', 'inspected block without income_burn must record explicit 0');
+  assert.equal(parsed.poolSwapsError, '');
+  assert.equal(parsed.poolSwaps.height, 28953500);
+  assert.equal(parsed.poolSwaps.complete, true);
+  assert.equal(parsed.poolSwaps.blockTimeNs, 1796411700987654321n);
+  assert.deepEqual(parsed.poolSwaps.pools, [
+    { asset: 'BTC.BTC', volumeRuneE8: '500000000', feesRuneE8: '2500000', swapCount: 1 },
+    { asset: 'ETH.ETH', volumeRuneE8: '303000000', feesRuneE8: '3000000', swapCount: 1 }
+  ]);
+
+  // 2. Positive burn
+  const positiveBurnBlock = makeNewBlock(28953501, '2026-12-04T19:15:06.000000000Z', {
+    events: [{ type: 'rewards', attributes: [{ key: 'income_burn', value: '987654321' }] }]
+  });
+  const parsedPositive = parseConsolidatedChainBlock({ data: positiveBurnBlock });
+  assert.equal(parsedPositive.incomeBurnObserved, true);
+  assert.equal(parsedPositive.incomeBurnE8, '987654321');
+  assert.equal(parsedPositive.poolSwaps.swapEventCount, 0);
+  assert.equal(parsedPositive.poolSwaps.complete, true);
+
+  // 3. Unobserved payload (missing result_finalize_block) isolates poolSwapsError and keeps burn null
+  const headerOnlyBlock = makeNewBlock(28953502, '2026-12-04T19:15:12.000000000Z', { omitFinalize: true });
+  const parsedHeaderOnly = parseConsolidatedChainBlock({ data: headerOnlyBlock });
+  assert.equal(parsedHeaderOnly.incomeBurnObserved, false);
+  assert.equal(parsedHeaderOnly.incomeBurnE8, null);
+  assert.equal(parsedHeaderOnly.poolSwaps, null);
+  assert.match(parsedHeaderOnly.poolSwapsError, /unavailable/);
+});
+
+test('processConsolidatedBlock wires burn, SIPOL, Pool Analysis swaps, and Rujira base-fee WS coverage with consumer failure isolation', async () => {
+  const data = makeNewBlock(28953510, '2026-12-04T19:16:00.123456789Z', {
+    events: [
+      swapEvent({
+        pool: 'SOL.SOL',
+        coin: '200000000 THOR.RUNE',
+        emit_asset: '100000000 SOL.SOL',
+        liquidity_fee_in_rune: '1000000'
+      })
+    ]
+  });
+
+  const calls = {
+    headers: [],
+    sipol: [],
+    poolSwaps: [],
+    streamStates: [],
+    baseFees: [],
+    notified: [],
+    logs: []
+  };
+  let released = false;
+  const fakeClient = {
+    query: async () => ({ rows: [] }),
+    release: () => { released = true; }
+  };
+
+  const result = await processConsolidatedBlock(data, {
+    getClient: async () => fakeClient,
+    systemIncomePolActivationHeight: 27636623,
+    upsertChainHeader: async (_client, input) => {
+      calls.headers.push(input);
+      return { height: input.height, blockTime: input.blockTime };
+    },
+    recordCollectorEventBlock: async () => {},
+    saveSystemIncomePolBlock: async (_client, input) => { calls.sipol.push(input); },
+    saveFinancialRewardBlocks: async () => { throw new Error('rewards transient error'); },
+    poolSwapWriter: {
+      writeBlock: async (block, opts) => {
+        calls.poolSwaps.push({ block, opts });
+        return { persisted: true };
+      },
+      getStats: () => ({
+        pool_swap_blocks_persisted: 7,
+        pool_swap_events_seen: 12,
+        last_pool_swap_error: ''
+      })
+    },
+    saveChainStreamState: async (_client, state) => { calls.streamStates.push(state); },
+    saveParsedRujiraReservePaymentBlock: async () => {},
+    recordRujiraBaseFeeWsBlock: async (_client, parsed, opts) => {
+      calls.baseFees.push({ height: parsed.header.height, opts });
+      return { height: parsed.header.height, events: 0, includedEvents: 0, includedFeeRune: 0 };
+    },
+    notifyChainHead: async (_client, head) => { calls.notified.push(head); },
+    log: (msg) => calls.logs.push(msg)
+  });
+
+  assert.equal(released, true);
+  assert.equal(result.storedHeader.height, 28953510);
+  // Explicit observed '0' burn propagated to BOTH chain_block_headers and system_income_pol_blocks
+  assert.equal(calls.headers[0].incomeBurnE8, '0');
+  assert.equal(calls.sipol[0].incomeBurnE8, '0');
+  // Pool Analysis swap writer received exact nanosecond parsed block
+  assert.equal(calls.poolSwaps.length, 1);
+  assert.equal(calls.poolSwaps[0].block.blockTimeNs, 1796411760123456789n);
+  assert.equal(calls.poolSwaps[0].opts.client, fakeClient);
+  assert.equal(calls.poolSwaps[0].opts.source, 'liquify-ws');
+  // Stream state includes pool swap writer counters
+  assert.equal(calls.streamStates[0].stats.pool_swap_blocks_persisted, 7);
+  assert.equal(calls.streamStates[0].stats.pool_swap_events_seen, 12);
+  // Rujira base-fee WS coverage recorded even on 0-event blocks
+  assert.equal(calls.baseFees.length, 1);
+  assert.equal(calls.baseFees[0].height, 28953510);
+  // Rewards error was isolated and did not prevent notifyChainHead
+  assert.equal(calls.notified.length, 1);
+  assert.ok(calls.logs.some((line) => /rewards transient error/.test(line)));
+
+  // Verify base-fee & pool-swap failures are also isolated
+  const isolatedLogs = [];
+  let notifiedAfterFailures = 0;
+  await processConsolidatedBlock(data, {
+    getClient: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
+    systemIncomePolActivationHeight: 27636623,
+    upsertChainHeader: async (_client, input) => ({ height: input.height, blockTime: input.blockTime }),
+    recordCollectorEventBlock: async () => {},
+    saveSystemIncomePolBlock: async () => {},
+    saveFinancialRewardBlocks: async () => {},
+    poolSwapWriter: {
+      writeBlock: async () => { throw new Error('pool swap db busy'); },
+      getStats: () => ({ pool_swap_blocks_persisted: 0, pool_swap_events_seen: 0, last_pool_swap_error: 'pool swap db busy' })
+    },
+    saveChainStreamState: async () => {},
+    saveParsedRujiraReservePaymentBlock: async () => {},
+    recordRujiraBaseFeeWsBlock: async () => { throw new Error('base fee lock timeout'); },
+    notifyChainHead: async () => { notifiedAfterFailures += 1; },
+    log: (msg) => isolatedLogs.push(msg)
+  });
+  assert.equal(notifiedAfterFailures, 1);
+  assert.ok(isolatedLogs.some((line) => /pool swap db busy/.test(line)));
+  assert.ok(isolatedLogs.some((line) => /base fee lock timeout/.test(line)));
+});
+
+test('resetWsCoverageOnOpen resets both collector and Rujira base-fee WS coverage on reconnect', async () => {
+  const order = [];
+  let released = false;
+  await resetWsCoverageOnOpen({
+    getClient: async () => ({ release: () => { released = true; } }),
+    resetCollectorEventCoverage: async () => { order.push('collector'); },
+    resetRujiraBaseFeeWsCoverage: async () => { order.push('base-fees'); },
+    log: () => {}
+  });
+  assert.deepEqual(order, ['collector', 'base-fees']);
+  assert.equal(released, true);
+});
+
+test('heartbeat stat builders expose ws_mode, latest_swap_action, and pool swap counters', () => {
+  const rapidHeartbeat = buildRapidSwapHeartbeatStats({
+    last_block: 28953510,
+    last_block_received_at: '2026-12-04T19:16:00.000Z',
+    stream_status: 'running',
+    blocks_processed: 42,
+    streaming_swap_events_seen: 3
+  }, {
+    ws_mode: 'finalize_block_events',
+    last_block: 28953510,
+    rapid_swaps_ingested: 5,
+    thornode_tx_lookups: 1,
+    latest_swap_action: { height: 28953510, time: '2026-12-04T19:16:00.000Z' }
+  });
+  assert.equal(rapidHeartbeat.ws_mode, 'finalize_block_events');
+  assert.deepEqual(rapidHeartbeat.latest_swap_action, { height: 28953510, time: '2026-12-04T19:16:00.000Z' });
+  assert.equal(rapidHeartbeat.rapid_swaps_ingested, 5);
+  assert.equal(rapidHeartbeat.stream_status, 'running');
+
+  const shared = buildSharedListenerStats({
+    last_block: 28953510,
+    persisted_headers: 100
+  }, {
+    pool_swap_blocks_persisted: 99,
+    pool_swap_events_seen: 1234,
+    last_pool_swap_error: ''
+  });
+  assert.equal(shared.pool_swap_blocks_persisted, 99);
+  assert.equal(shared.pool_swap_events_seen, 1234);
+  assert.equal(shared.persisted_headers, 100);
+});
+
+test('Pool Analysis Phase 3 routes /health through shared fetchMidgardHealth with minWatermarkMs while keeping daytime WS runs at 0 calls', async () => {
+  const cutoff = Date.parse('2026-12-04T00:15:00Z') / 1000;
+  const now = '2026-12-04T00:17:00.000Z';
+  const assets = ['BTC.BTC'];
+  const coreSnapshot = {
+    payload: {
+      field_meta: { pools: { status: 'fresh', fetched_at: now } },
+      pools: [{ asset: 'BTC.BTC', status: 'available', balance_rune: '100000000', balance_asset: '100000000', asset_tor_price: '200000000' }]
+    }
+  };
+  const wsResult = {
+    ok: true,
+    cutoff,
+    source: POOL_ANALYSIS_WS_SOURCE,
+    heads: new Map([['BTC.BTC', {
+      asset: 'BTC.BTC', day: '2026-12-04', interval_start: '2026-12-04T00:00:00.000Z',
+      interval_end: '2026-12-04T00:15:00.000Z', volume_rune_e8: '100000000',
+      volume_usd_e2: '50', fees_rune_e8: '1000000', rune_price_usd: '0.5',
+      partial: true, source: POOL_ANALYSIS_WS_SOURCE
+    }]]),
+    stats: { repairedBlocks: 0, missingBlocks: 0 }
+  };
+
+  // 1. Daytime WS run with no pending closed days: fetchMidgardHealth is NOT called at all
+  let healthCalls = 0;
+  await ingestPoolAnalysisHistory({}, {
+    rolling: true,
+    wsRollups: true,
+    assets,
+    now,
+    coreSnapshot,
+    resolveWsRollup: async () => wsResult,
+    loadLocalWindow: async () => ({ ok: false }),
+    pruneSwapBlocks: async () => ({ prunedBlocks: 0 }),
+    loadPendingDays: async () => [],
+    loadCompletedDays: async () => [],
+    loadBoundarySnapshots: async () => [],
+    saveIntradaySnapshot: async () => {},
+    saveRollingSnapshot: async () => {},
+    upsert: async (_client, rows) => rows.length,
+    upsertDepths: async (_client, rows) => rows.length,
+    updateSyncState: async () => {},
+    fetchMidgardHealth: async () => {
+      healthCalls += 1;
+      throw new Error('Must not call fetchMidgardHealth when no closed days are pending');
+    }
+  });
+  assert.equal(healthCalls, 0);
+
+  // 2. Rollover run with pending yesterday: calls shared fetchMidgardHealth with minWatermarkMs = today 00:00 UTC
+  const healthOptionsSeen = [];
+  const sealedRows = [];
+  const res = await ingestPoolAnalysisHistory({}, {
+    rolling: true,
+    wsRollups: true,
+    assets,
+    now,
+    healthNow: now,
+    coreSnapshot,
+    historyRequestLimit: 20,
+    resolveWsRollup: async () => wsResult,
+    loadLocalWindow: async () => ({ ok: false }),
+    auditDayParity: async () => ({ day: '2026-12-03', covered: false, compared_pools: 0 }),
+    pruneSwapBlocks: async () => ({ prunedBlocks: 0 }),
+    loadPendingDays: async () => [{ asset: 'BTC.BTC', lane: 'swaps', day: '2026-12-03' }],
+    loadCompletedDays: async () => [],
+    loadBoundarySnapshots: async () => [],
+    saveIntradaySnapshot: async () => {},
+    saveRollingSnapshot: async () => {},
+    upsert: async (_client, rows) => { sealedRows.push(...rows); return rows.length; },
+    upsertDepths: async (_client, rows) => rows.length,
+    updateSyncState: async () => {},
+    fetchMidgardHealth: async (_client, opts) => {
+      healthOptionsSeen.push(opts);
+      return { database: true, inSync: true, lastAggregated: { height: 28953500, timestamp: cutoff } };
+    },
+    fetchSwapHistory: async () => ({
+      pages: 1,
+      rows: [{
+        asset: 'BTC.BTC', day: '2026-12-03', volume_rune_e8: '100000000', volume_usd_e2: '50',
+        fees_rune_e8: '1000000', rune_price_usd: '0.5',
+        interval_start: '2026-12-03T00:00:00.000Z', interval_end: '2026-12-04T00:00:00.000Z',
+        partial: false, source: 'liquify-midgard-swaps'
+      }]
+    })
+  });
+  assert.equal(healthOptionsSeen.length, 1);
+  assert.equal(healthOptionsSeen[0].minWatermarkMs, Date.parse('2026-12-04T00:00:00Z'));
+  assert.equal(res.historical_requests, 1);
+  assert.equal(sealedRows.find((r) => r.day === '2026-12-03')?.completed_at, now);
+});

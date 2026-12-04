@@ -1,6 +1,7 @@
 import { config } from '../lib/config.js';
 import { sleep } from '../lib/utils.js';
-import { fetchMidgard, MIDGARD_BASES } from './midgard.js';
+import { fetchMidgard, fetchMidgardHealth, MIDGARD_BASES } from './midgard.js';
+import { coreSnapshotValue, getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 import {
   BURN_TRACKER_START_DATE,
   incomeBurnBase,
@@ -8,6 +9,7 @@ import {
   parseBurnTrackerInterval
 } from '../../../shared/burn-tracker/model.js';
 import {
+  loadBurnTrackerCurrentDayBlocks,
   loadBurnTrackerPendingDays,
   loadBurnTrackerTotals,
   getBurnTrackerSyncState,
@@ -114,6 +116,14 @@ export async function fetchBurnTrackerAllTime(options = {}) {
   };
 }
 
+function provisionalCoreRunePriceUsd(core) {
+  const network = coreSnapshotValue(core, 'network', {});
+  const raw = String(network?.rune_price_in_tor ?? '').trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const numeric = Number(raw) / 1e8;
+  return Number.isFinite(numeric) && numeric > 0 ? numeric.toFixed(8) : null;
+}
+
 export async function ingestBurnTrackerHistory(client, options = {}) {
   const now = nowDate(options.now);
   const today = dateKey(now);
@@ -127,22 +137,85 @@ export async function ingestBurnTrackerHistory(client, options = {}) {
   let pages = 0;
   let written = 0;
   let completed = [];
+  let current = null;
+  let currentThroughHeight = 0;
+  let currentThroughTime = null;
+  let currentFallbackReason = '';
+  // Prefer contiguous per-block rewards.income_burn totals + thornode-core price
+  // for today's partial UTC day (0 Midgard calls). Fall back fail-closed to
+  // Midgard on any block gap, stale tip, or missing provisional RUNE price.
+  const canTryBlockCurrent = !options.forceMidgardCurrent
+    && (Boolean(options.loadCurrentDayBlocks) || typeof client?.query === 'function');
+  if (canTryBlockCurrent) {
+    try {
+      const blockSummary = await (options.loadCurrentDayBlocks || loadBurnTrackerCurrentDayBlocks)(client, today, { now });
+      if (blockSummary?.complete === true && /^\d+$/.test(String(blockSummary.burn_e8 ?? ''))) {
+        let provisionalPriceUsd = null;
+        try {
+          const core = await (options.getCoreSnapshot || getThorNodeCoreSnapshot)({ client, allowStale: true });
+          provisionalPriceUsd = provisionalCoreRunePriceUsd(core);
+        } catch {
+          provisionalPriceUsd = null;
+        }
+        if (BigInt(blockSummary.burn_e8) === 0n || provisionalPriceUsd !== null) {
+          currentThroughHeight = Math.max(0, Math.trunc(Number(blockSummary.through_height)) || 0);
+          currentThroughTime = blockSummary.through_time || now.toISOString();
+          current = {
+            day: today,
+            burn_e8: BigInt(blockSummary.burn_e8).toString(),
+            rune_price_usd: provisionalPriceUsd,
+            interval_start: `${today}T00:00:00.000Z`,
+            interval_end: currentThroughTime,
+            partial: true,
+            source: 'thorchain-ws-rewards-live',
+            source_json: {
+              method: 'block-rewards-income-burn',
+              first_height: blockSummary.first_height,
+              through_height: currentThroughHeight,
+              through_time: currentThroughTime,
+              observed_blocks: blockSummary.observed_blocks,
+              expected_blocks: blockSummary.expected_blocks,
+              rune_price_source: provisionalPriceUsd ? 'thornode-core:network.rune_price_in_tor' : null
+            },
+            completed_at: null
+          };
+        } else {
+          currentFallbackReason = 'missing_core_rune_price';
+        }
+      } else {
+        currentFallbackReason = blockSummary?.reason || 'incomplete_block_coverage';
+      }
+    } catch (error) {
+      currentFallbackReason = error?.message || 'block_query_failed';
+    }
+  }
   // Persist live work independently: an archive or audit failure must not discard it.
-  const current = await (options.fetchCurrent || fetchBurnTrackerCurrentDay)({ ...options, client, now });
-  current.partial = true;
-  current.completed_at = null;
+  if (!current) {
+    current = await (options.fetchCurrent || fetchBurnTrackerCurrentDay)({ ...options, client, now });
+    current.partial = true;
+    current.completed_at = null;
+  }
   written += await upsert(client, [current]);
   if (pending.length || options.full) {
     try {
-      const health = await (options.fetchMidgard || fetchMidgard)('/health', { cooldownClient: client, bases });
+      const requested = options.full
+        ? Array.from({ length: Math.max(0, Math.round((unixStart(today) - unixStart(configuredStart)) / 86400)) },
+          (_, index) => shiftBurnTrackerDay(configuredStart, index)) : pending;
+      const maxPendingEndMs = requested.length
+        ? unixStart(shiftBurnTrackerDay(requested.at(-1), 1)) * 1000
+        : 0;
+      const health = await (options.fetchMidgardHealth || fetchMidgardHealth)(client, {
+        cooldownClient: client,
+        bases,
+        now,
+        minWatermarkMs: maxPendingEndMs,
+        ...(options.fetchMidgard ? { fetchMidgard: options.fetchMidgard } : {})
+      });
       const watermark = Number(health?.lastAggregated?.timestamp) * 1000;
       if (health.database !== true || health.inSync !== true || !(Number(health.lastAggregated?.height) > 0)
         || !Number.isFinite(watermark) || watermark <= 0 || watermark > nowDate(options.healthNow).getTime()) {
         throw new Error('Burn history aggregation watermark unavailable');
       }
-      const requested = options.full
-        ? Array.from({ length: Math.max(0, Math.round((unixStart(today) - unixStart(configuredStart)) / 86400)) },
-          (_, index) => shiftBurnTrackerDay(configuredStart, index)) : pending;
       const ready = requested.filter((day) => unixStart(shiftBurnTrackerDay(day, 1)) * 1000 <= watermark);
       const ranges = [];
       for (const day of ready) {
@@ -188,6 +261,10 @@ export async function ingestBurnTrackerHistory(client, options = {}) {
   }
   const stats = { ...previousStats, ...audit, pages, rows: completed.length + 1, upserted: written,
     current_day: today, current_day_partial: true, source: 'liquify-midgard-earnings',
+    current_day_source: current.source || 'liquify-midgard-earnings-live',
+    current_day_through_height: currentThroughHeight,
+    current_day_through_time: currentThroughTime,
+    ...(currentFallbackReason ? { current_day_fallback_reason: currentFallbackReason } : { current_day_fallback_reason: '' }),
     derived_total_burn_e8: derivedTotal, baseline_complete: totals.complete,
     pending_days: Math.max(0, pending.length - completed.length) };
   await (options.updateSyncState || updateBurnTrackerSyncState)(client, { startDate: configuredStart,

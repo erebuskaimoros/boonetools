@@ -9,10 +9,10 @@ import {
   getAffiliateActionLegVolumeUsd,
   getAffiliateActionRouteVolumeUsd
 } from '../../shared/dynamic-fees/affiliate-volume.js';
-import {
-  fetchDynamicFeeAffiliateActions,
-  getDynamicFeeAffiliateVolume
-} from '../src/shared/dynamic-fee-affiliate-volume.js';
+import { TtlSingleFlightCache } from '../src/lib/ttl-cache.js';
+
+process.env.DATABASE_URL ||= 'postgresql://test:test@127.0.0.1:1/test';
+const { handleDynamicFeeAffiliateVolume } = await import('../src/handlers/dynamic-fee-affiliate-volume.js');
 
 const DAY_SECONDS = 24 * 60 * 60;
 const DAY_START = Date.parse('2026-06-28T00:00:00Z') / 1000;
@@ -85,35 +85,6 @@ test('affiliate volume distinguishes route notional from canonical executed-leg 
   assert.equal(points[1].routeVolumeUsd, 0);
 });
 
-test('affiliate volume pagination follows opaque Midgard page tokens', async () => {
-  const calls = [];
-  const actions = await fetchDynamicFeeAffiliateActions({
-    affiliate: 'SS',
-    fromTimestamp: DAY_START,
-    toTimestamp: DAY_START + DAY_SECONDS,
-    fetchActions: async (params) => {
-      calls.push(params);
-      return params.prevPageToken
-        ? {
-            actions: [swapAction({ timestamp: DAY_START + 120 })],
-            meta: {}
-          }
-        : {
-            actions: [swapAction({ timestamp: DAY_START + 60 })],
-            meta: { prevPageToken: 'opaque-page' }
-          };
-    }
-  });
-
-  assert.equal(actions.length, 2);
-  assert.equal(calls[0].affiliate, 'ss');
-  assert.equal(calls[0].type, 'swap');
-  assert.equal(calls[0].timestamp, String(DAY_START + DAY_SECONDS));
-  assert.equal(calls[1].prevPageToken, 'opaque-page');
-  assert.equal(calls[1].timestamp, undefined);
-  assert.equal(calls[1].fromTimestamp, undefined);
-});
-
 test('affiliate transaction rows expose chart-compatible volume and sort largest first', () => {
   const rows = buildAffiliateTransactionRows([
     swapAction({
@@ -147,38 +118,50 @@ test('affiliate transaction rows expose chart-compatible volume and sort largest
   assert.equal(rows[0].volumeBasis, EXECUTED_LEG_VOLUME_BASIS);
 });
 
-test('affiliate volume response exposes leg and route totals separately', async () => {
-  const result = await getDynamicFeeAffiliateVolume({
-    affiliate: 'ss',
-    fromTimestamp: DAY_START,
-    toTimestamp: DAY_START + DAY_SECONDS,
-    fetchActions: async () => ({
-      actions: [swapAction()],
-      meta: {}
-    })
+test('handleDynamicFeeAffiliateVolume enforces snapshot allowlist and existing-DB fallback before enqueueing', async () => {
+  let reads = 0;
+  const fakeClient = { query: async () => ({ rows: [] }), release() {} };
+  const baseOpts = () => ({
+    getClient: async () => fakeClient,
+    requestCache: new TtlSingleFlightCache({ ttlMs: 3000 }),
+    nowMs: (DAY_START + DAY_SECONDS) * 1000,
+    readAffiliateVolume: async (_client, params) => {
+      reads += 1;
+      return { affiliate: params.affiliate.toLowerCase(), partial: false, points: [] };
+    }
   });
 
-  assert.equal(result.volumeBasis, EXECUTED_LEG_VOLUME_BASIS);
-  assert.equal(result.legVolumeUsd, 400);
-  assert.equal(result.routeVolumeUsd, 200);
-  assert.equal(result.routeCount, 1);
-  assert.equal(result.executedLegCount, 2);
-  assert.equal(result.transactions, undefined);
-});
-
-test('affiliate volume includes transaction details only when requested', async () => {
-  const result = await getDynamicFeeAffiliateVolume({
-    affiliate: 'ss',
-    fromTimestamp: DAY_START,
-    toTimestamp: DAY_START + DAY_SECONDS,
-    includeTransactions: true,
-    fetchActions: async () => ({
-      actions: [swapAction()],
-      meta: {}
-    })
+  const unknownUrl = new URL('http://127.0.0.1/dynamic-fee-affiliate-volume?affiliate=attacker&days=7');
+  const notFound = await handleDynamicFeeAffiliateVolume({}, unknownUrl, {
+    ...baseOpts(),
+    loadAllowlist: async () => ({ affiliates: new Set(['ss']) }),
+    hasExistingAffiliateRows: async () => false
   });
+  assert.equal(notFound.status, 404);
+  assert.equal(reads, 0);
 
-  assert.equal(result.transactions.length, 1);
-  assert.equal(result.transactions[0].txId, 'TX-1');
-  assert.equal(result.transactions[0].volumeUsd, result.legVolumeUsd);
+  const warming = await handleDynamicFeeAffiliateVolume({}, unknownUrl, {
+    ...baseOpts(),
+    loadAllowlist: async () => null,
+    hasExistingAffiliateRows: async () => false
+  });
+  assert.equal(warming.status, 503);
+  assert.equal(reads, 0);
+
+  const legacyAllowed = await handleDynamicFeeAffiliateVolume({}, unknownUrl, {
+    ...baseOpts(),
+    loadAllowlist: async () => ({ affiliates: new Set(['ss']) }),
+    hasExistingAffiliateRows: async () => true
+  });
+  assert.equal(legacyAllowed.status, 200);
+  assert.equal(reads, 1);
+
+  const knownUrl = new URL('http://127.0.0.1/dynamic-fee-affiliate-volume?affiliate=SS&days=7');
+  const known = await handleDynamicFeeAffiliateVolume({}, knownUrl, {
+    ...baseOpts(),
+    loadAllowlist: async () => ({ affiliates: new Set(['ss']) }),
+    hasExistingAffiliateRows: async () => false
+  });
+  assert.equal(known.status, 200);
+  assert.equal(reads, 2);
 });

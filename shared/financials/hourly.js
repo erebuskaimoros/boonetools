@@ -21,12 +21,14 @@ const price = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Num
 
 export function financialHourlyPoint(start, swap, income, through = start + HOUR_SECONDS) {
   const incomeRune = amount(income?.earnings), runePriceUsd = price(income?.runePriceUSD);
+  const swapCountRaw = integerAmount(swap?.totalCount);
   return {
     // Explicit category adapter: preserve the full ISO timestamp as the chart
     // key. No daily calendar reduction or daily rolling math is used for hours.
     day: new Date(start * 1000).toISOString(), start, through,
     partial: through < start + HOUR_SECONDS,
     volumeRune: amount(swap?.totalVolume), volumeUsd: amount(swap?.totalVolumeUSD, 100),
+    swapCount: swapCountRaw === null ? null : Number(swapCountRaw),
     incomeRune, incomeUsd: incomeRune === null || runePriceUsd === null ? null : incomeRune * runePriceUsd,
     feesRune: amount(income?.liquidityFees), runePriceUsd
   };

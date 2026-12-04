@@ -290,7 +290,7 @@
 
     try {
       const history = await fetchRapidSwapsSwapHistory({
-        interval: 'hour',
+        interval: chartBuckets.length ? 'day' : 'hour',
         from: range.from,
         to: range.to
       });

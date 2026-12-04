@@ -411,3 +411,126 @@ test('schema upgrade refreshes all previously unverified THORNode state immediat
   assert.equal(current.field_meta.constants.status, 'fresh');
   assert.equal(calls.length, THORNODE_CORE_FIELDS.filter(field => field.provider === 'thornode').length);
 });
+
+test('midgard_network and churns use a 60m baseline and fast-refresh on churn signals', async () => {
+  let networkCalls = 0;
+  let churnCalls = 0;
+  let thorHeight = 100_000;
+  let migrating = false;
+  let churnInterval = 43_200;
+  let activeStatusSince = 90_000;
+  let haltChurning = 0;
+  const fetchThorchain = async (path) => {
+    if (path === '/thorchain/lastblock') return [{ chain: 'BTC', thorchain: thorHeight }];
+    if (path === '/thorchain/network') return { rune_price_in_tor: '100000000', vaults_migrating: migrating };
+    if (path === '/thorchain/mimir') return { HALTTRADING: 0, CHURNINTERVAL: churnInterval, HALTCHURNING: haltChurning };
+    if (path === '/thorchain/nodes') return [{ status: 'Active', status_since: activeStatusSince }];
+    return payloadFor(path);
+  };
+  const providers = {
+    fetchThorchain,
+    fetchMidgardNetwork: async () => {
+      networkCalls += 1;
+      return { nextChurnHeight: '133200' };
+    },
+    fetchMidgardChurns: async () => {
+      churnCalls += 1;
+      return [{ height: '90000', date: '1700000000000000000' }];
+    },
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  };
+
+  const initial = await buildThorNodeCoreSnapshot({ now: () => START, ...providers });
+  assert.equal(networkCalls, 1);
+  assert.equal(churnCalls, 1);
+
+  // At +30 minutes in quiet steady state, neither Midgard field refreshes.
+  const quiet = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 30 * 60_000),
+    previousSnapshot: initial,
+    ...providers
+  });
+  assert.equal(networkCalls, 1);
+  assert.equal(churnCalls, 1);
+  assert.equal(quiet.field_meta.midgard_network.status, 'cached');
+  assert.equal(quiet.field_meta.churns.status, 'cached');
+
+  // At +60 minutes, baseline cadence triggers both.
+  const hourly = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 60 * 60_000),
+    previousSnapshot: quiet,
+    ...providers
+  });
+  assert.equal(networkCalls, 2);
+  assert.equal(churnCalls, 2);
+
+  // Event trigger 1: vaults_migrating=true triggers fast refresh after 2 minutes.
+  migrating = true;
+  const withMigration = { ...hourly, network: { ...hourly.network, vaults_migrating: true } };
+  const duringChurn = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 62 * 60_000),
+    previousSnapshot: withMigration,
+    ...providers
+  });
+  assert.equal(networkCalls, 3);
+  assert.equal(churnCalls, 3);
+
+  // Event trigger 2: migration flips true -> false refreshes once more after 2 minutes, then returns to 60m.
+  migrating = false;
+  const afterFlip = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 64 * 60_000),
+    previousSnapshot: { ...duringChurn, network: { ...duringChurn.network, vaults_migrating: false } },
+    ...providers
+  });
+  assert.equal(networkCalls, 4);
+  assert.equal(churnCalls, 4);
+
+  const settled = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 66 * 60_000),
+    previousSnapshot: afterFlip,
+    ...providers
+  });
+  assert.equal(networkCalls, 4);
+  assert.equal(churnCalls, 4);
+
+  // Event trigger 3: CHURNINTERVAL Mimir change triggers fast refresh.
+  churnInterval = 50_000;
+  const afterMimir = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 68 * 60_000),
+    previousSnapshot: { ...settled, mimir: { ...settled.mimir, CHURNINTERVAL: 50_000 } },
+    ...providers
+  });
+  assert.equal(networkCalls, 5);
+  assert.equal(churnCalls, 5);
+
+  // Event trigger 4: height >= nextChurnHeight triggers fast refresh unless HALTCHURNING pauses churns.
+  thorHeight = 133_205;
+  haltChurning = 1;
+  const pausedOverdue = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 70 * 60_000),
+    previousSnapshot: { ...afterMimir, mimir: { ...afterMimir.mimir, HALTCHURNING: 1 } },
+    ...providers
+  });
+  assert.equal(networkCalls, 5);
+  assert.equal(churnCalls, 5);
+
+  haltChurning = 0;
+  const unpausedOverdue = await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 72 * 60_000),
+    previousSnapshot: { ...pausedOverdue, mimir: { ...pausedOverdue.mimir, HALTCHURNING: 0 } },
+    ...providers
+  });
+  assert.equal(networkCalls, 6);
+  assert.equal(churnCalls, 6);
+
+  // Event trigger 5: active node status_since advancing beyond latest churn height triggers fast refresh.
+  thorHeight = 100_000;
+  activeStatusSince = 95_000;
+  await buildThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 74 * 60_000),
+    previousSnapshot: { ...unpausedOverdue, nodes: [{ status: 'Active', status_since: 95_000 }] },
+    ...providers
+  });
+  assert.equal(networkCalls, 7);
+  assert.equal(churnCalls, 7);
+});

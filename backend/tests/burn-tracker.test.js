@@ -9,11 +9,16 @@ import {
   resolveSystemIncomeBurnRate,
   runningBurnTotals
 } from '../../shared/burn-tracker/model.js';
-import { parseSystemIncomeBurnEvents } from '../src/shared/burn-tracker-blocks.js';
+import {
+  observeSystemIncomeBurnBlock,
+  parseSystemIncomeBurnEvents
+} from '../src/shared/burn-tracker-blocks.js';
 import {
   fetchBurnTrackerDailyHistory,
   ingestBurnTrackerHistory
 } from '../src/shared/burn-tracker-ingestion.js';
+import { loadBurnTrackerLiveOverlay } from '../src/shared/burn-tracker-store.js';
+import { repairSystemIncomePolBlocks } from '../src/shared/system-income-pol-repair.js';
 import { buildBurnTrackerReadModel } from '../src/shared/burn-tracker.js';
 import { runBurnTrackerBackfill, runBurnTrackerScheduler } from '../src/jobs/burn-tracker.js';
 
@@ -237,4 +242,175 @@ test('scheduled and manual Burn Tracker jobs share the isolated lock and publish
     ['ingest', true],
     ['publish', 'system-income-burn:v1']
   ]);
+});
+
+test('observeSystemIncomeBurnBlock distinguishes observed zero burn from unobserved payloads', () => {
+  assert.deepEqual(observeSystemIncomeBurnBlock({ result: { finalize_block_events: [] } }), {
+    observed: true,
+    burnE8: '0'
+  });
+  assert.deepEqual(observeSystemIncomeBurnBlock({
+    result: {
+      finalize_block_events: [{
+        type: 'rewards',
+        attributes: [
+          { key: 'LTC', value: 'ZEC' },
+          { key: 'income_burn', value: '42' }
+        ]
+      }]
+    }
+  }), { observed: true, burnE8: '42' });
+  assert.deepEqual(observeSystemIncomeBurnBlock({ result: {} }), {
+    observed: false,
+    burnE8: null
+  });
+});
+
+test('Burn Tracker ingestion uses contiguous block burns with 0 Midgard calls and falls back on gaps', async () => {
+  let midgardCurrentCalls = 0;
+  let persisted = [];
+  let syncState;
+  const blockResult = await ingestBurnTrackerHistory({ id: 'db' }, {
+    now: new Date('2026-10-20T12:00:00Z'),
+    getSyncState: async () => ({
+      last_completed_day: '2026-10-19',
+      stats_json: {
+        all_time_burn_e8: '100',
+        reconciled_at: '2026-10-20T01:00:00Z'
+      }
+    }),
+    loadPendingDays: async () => [],
+    loadCurrentDayBlocks: async () => ({
+      complete: true,
+      day: '2026-10-20',
+      burn_e8: '250000000',
+      first_height: 28_000_001,
+      last_height: 28_000_500,
+      through_height: 28_000_500,
+      through_time: '2026-10-20T11:59:54.000Z',
+      observed_blocks: 500,
+      expected_blocks: 500
+    }),
+    getCoreSnapshot: async () => ({
+      payload: { network: { rune_price_in_tor: '125000000' } }
+    }),
+    fetchCurrent: async () => {
+      midgardCurrentCalls += 1;
+      return { day: '2026-10-20', burn_e8: '999', partial: true };
+    },
+    loadTotals: async () => ({ complete: true, completed_burn_e8: '100', current_burn_e8: '250000000' }),
+    upsert: async (_client, rows) => { persisted.push(...rows); return rows.length; },
+    updateSyncState: async (_client, state) => { syncState = state; }
+  });
+  assert.equal(midgardCurrentCalls, 0);
+  assert.equal(persisted[0].burn_e8, '250000000');
+  assert.equal(persisted[0].rune_price_usd, '1.25000000');
+  assert.equal(persisted[0].source, 'thorchain-ws-rewards-live');
+  assert.equal(blockResult.current_day_through_height, 28_000_500);
+  assert.equal(syncState.stats.current_day_through_height, 28_000_500);
+
+  // Block gap falls back fail-closed to Midgard live current day.
+  persisted = [];
+  const gapResult = await ingestBurnTrackerHistory({ id: 'db' }, {
+    now: new Date('2026-10-20T12:05:00Z'),
+    getSyncState: async () => ({
+      last_completed_day: '2026-10-19',
+      stats_json: {
+        all_time_burn_e8: '100',
+        reconciled_at: '2026-10-20T01:00:00Z'
+      }
+    }),
+    loadPendingDays: async () => [],
+    loadCurrentDayBlocks: async () => ({ complete: false, reason: 'block_gap' }),
+    fetchCurrent: async () => {
+      midgardCurrentCalls += 1;
+      return { day: '2026-10-20', burn_e8: '260000000', rune_price_usd: '1.26', partial: true, source: 'liquify-midgard-earnings-live' };
+    },
+    loadTotals: async () => ({ complete: true, completed_burn_e8: '100', current_burn_e8: '260000000' }),
+    upsert: async (_client, rows) => { persisted.push(...rows); return rows.length; },
+    updateSyncState: async () => {}
+  });
+  assert.equal(midgardCurrentCalls, 1);
+  assert.equal(persisted[0].burn_e8, '260000000');
+  assert.equal(gapResult.current_day_through_height, 0);
+  assert.equal(gapResult.current_day_fallback_reason, 'block_gap');
+});
+
+test('loadBurnTrackerLiveOverlay anchors by height when afterHeight is supplied', async () => {
+  const queries = [];
+  const client = {
+    query: async (sql, params = []) => {
+      queries.push({ sql, params });
+      if (params[0] === 28_000_500) {
+        return { rows: [{ day: '2026-10-20', burn_e8: '15' }] };
+      }
+      return { rows: [{ height: '28000505', block_time: '2026-10-20T12:00:30Z' }] };
+    }
+  };
+  const overlay = await loadBurnTrackerLiveOverlay(client, '2026-10-20T12:00:00Z', { afterHeight: 28_000_500 });
+  assert.deepEqual(overlay, {
+    days: [{ day: '2026-10-20', burn_e8: '15' }],
+    through_height: 28_000_505,
+    through_time: '2026-10-20T12:00:30Z'
+  });
+  assert.deepEqual(queries[0].params, [28_000_500]);
+});
+
+test('SIPOL repair extracts rewards.income_burn from /block_results with zero extra RPC calls', async () => {
+  const rpcCalls = [];
+  const savedBlocks = [];
+  const savedHeaders = [];
+  const client = {
+    query: async (sql, params = []) => {
+      if (sql.includes('from generate_series') && sql.includes('limit')) {
+        return { rows: [{ height: '27636623' }, { height: '27636624' }] };
+      }
+      if (sql.includes('select exists')) {
+        return { rows: [{ missing: false }] };
+      }
+      if (sql.includes('from chain_block_headers where height between')) {
+        return {
+          rows: [
+            { height: '27636623', block_hash: 'H1', block_time: '2026-08-31T00:00:00Z', has_swap_events: false, source: 'thorchain-rpc-repair', system_income_burn_e8: null, system_income_pol_observed: false },
+            { height: '27636624', block_hash: 'H2', block_time: '2026-08-31T00:00:06Z', has_swap_events: false, source: 'thorchain-rpc-repair', system_income_burn_e8: null, system_income_pol_observed: false }
+          ]
+        };
+      }
+      if (sql.includes('insert into chain_block_headers')) {
+        savedHeaders.push(params);
+        return { rows: [], rowCount: 2 };
+      }
+      if (sql.includes('insert into system_income_pol_blocks')) {
+        savedBlocks.push(...JSON.parse(params[0]));
+        return { rows: [], rowCount: 2 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  const result = await repairSystemIncomePolBlocks(client, {
+    activationHeight: 27_636_623,
+    headHeight: 27_636_624,
+    fetchRpc: async (path, params) => {
+      rpcCalls.push({ path, params });
+      if (Number(params.height) === 27_636_623) {
+        return {
+          result: {
+            height: '27636623',
+            finalize_block_events: [{
+              type: 'rewards',
+              attributes: [{ key: 'pol_reserve_reward', value: '10' }, { key: 'income_burn', value: '55' }]
+            }]
+          }
+        };
+      }
+      return { result: { height: '27636624', finalize_block_events: [] } };
+    }
+  });
+
+  assert.equal(result.repaired, 2);
+  assert.equal(rpcCalls.length, 2);
+  assert.equal(savedBlocks.find((row) => row.height === 27_636_623).income_burn_e8, '55');
+  assert.equal(savedBlocks.find((row) => row.height === 27_636_624).income_burn_e8, '0');
+  assert.equal(savedHeaders.length, 1);
 });
