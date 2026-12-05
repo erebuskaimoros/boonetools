@@ -3,7 +3,7 @@
   import RangeSummary from '../charts/RangeSummary.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { createVisiblePoll } from '../utils/visible-poll.js';
-  import { subscribeChainHeads } from '../api/chain-stream.js';
+  import { subscribeLiveStream } from '../api/chain-stream.js';
   import { fetchBlockIntervals } from './api.js';
   import {
     buildBlockProductionChartScale,
@@ -53,8 +53,11 @@
   let chainStreamConnected = false;
   let chainSubscription = null;
   let reconcileTimer = null;
+  let reconnectResyncTimer = null;
   let requestController = null;
   let lastReconciledAt = 0;
+  let initialLoadStarted = false;
+  let needsReconnectResync = false;
 
   $: displayHistory = rawPoints.length > 1
     ? {
@@ -120,12 +123,38 @@
     ? 0
     : Math.abs(selectionEndX - selectionStartX);
 
+  function scheduleReconnectResync(maxJitterMs = 500) {
+    clearTimeout(reconnectResyncTimer);
+    const delayMs = 150 + Math.floor(Math.random() * Math.max(1, Math.min(maxJitterMs, 1_500) - 150));
+    reconnectResyncTimer = setTimeout(() => {
+      reconnectResyncTimer = null;
+      loadRawIntervals({ full: rawHasGaps });
+    }, delayMs);
+  }
+
   onMount(() => {
     requestController = new AbortController();
+    initialLoadStarted = true;
     loadRawIntervals({ full: true });
-    chainSubscription = subscribeChainHeads({
-      onOpen: () => { chainStreamConnected = true; loadRawIntervals({ full: rawHasGaps }); },
-      onError: () => { chainStreamConnected = false; },
+    chainSubscription = subscribeLiveStream({
+      onOpen: () => {
+        chainStreamConnected = true;
+        // Avoid firing an unjittered duplicate fetch on initial mount when the
+        // initial full load is already in flight or freshly completed.
+        if (needsReconnectResync || (rawHasGaps && !rawRequestActive && lastReconciledAt > 0)) {
+          needsReconnectResync = false;
+          scheduleReconnectResync();
+        }
+      },
+      onError: () => {
+        chainStreamConnected = false;
+        if (initialLoadStarted) needsReconnectResync = true;
+      },
+      onReset: (reset) => {
+        chainStreamConnected = true;
+        needsReconnectResync = false;
+        scheduleReconnectResync(Number(reset?.resync_jitter_ms) || 500);
+      },
       onHead: (head) => {
         chainStreamConnected = true;
         const point = chainHeadToBlockIntervalPoint(head);
@@ -147,6 +176,7 @@
 
   onDestroy(() => {
     requestController?.abort();
+    clearTimeout(reconnectResyncTimer);
     chainSubscription?.close();
     reconcileTimer?.stop();
   });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { query } from '../db/pool.js';
 import { safeNumber, toIsoString } from '../lib/utils.js';
 import {
@@ -101,6 +102,41 @@ export function selectRapidSwapChartBuckets(buckets, range = {}) {
       before?.cumulative_leg_volume_usd ?? before?.cumulative_volume_usd
     )
   };
+}
+
+export function computeRapidSwapsModelRevision(payload = {}) {
+  const latestRows = Array.isArray(payload.latest_20) ? payload.latest_20 : [];
+  const topRows = Array.isArray(payload.top_20) ? payload.top_20 : [];
+  const chartBuckets = Array.isArray(payload.chart_buckets) ? payload.chart_buckets : [];
+  const maxHeight = Math.max(
+    0,
+    Number(payload.backend?.canonical_sync?.last_scanned_height) || 0,
+    ...latestRows.map((row) => Number(row?.action_height) || 0)
+  );
+  const signature = {
+    total_tracked: Number(payload.total_tracked) || 0,
+    cumulative_leg_volume_usd: Number(payload.cumulative_leg_volume_usd) || 0,
+    time_saved_seconds: Number(payload.time_saved_seconds) || 0,
+    recent_24h_count: Number(payload.recent_24h_count) || 0,
+    recent_24h_leg_volume_usd: Number(payload.recent_24h_leg_volume_usd) || 0,
+    latest: latestRows.map((row) => [
+      row.tx_id,
+      row.action_height,
+      row.observed_at,
+      row.leg_volume_usd,
+      row.streaming_count,
+      row.blocks_used
+    ]),
+    top: topRows.map((row) => [row.tx_id, row.leg_volume_usd]),
+    buckets_count: chartBuckets.length,
+    latest_bucket: chartBuckets.at(-1) || null,
+    last_scanned_height: Number(payload.backend?.canonical_sync?.last_scanned_height) || 0
+  };
+  const digest = createHash('sha256')
+    .update(JSON.stringify(signature))
+    .digest('hex')
+    .slice(0, 12);
+  return `${maxHeight}#${digest}`;
 }
 
 export async function buildRapidSwapsSummaryPayload(client = { query }, options = {}) {
@@ -306,7 +342,7 @@ export async function buildRapidSwapsSummaryPayload(client = { query }, options 
     avg_pct_faster: Number(row.avg_pct_faster) || 0
   }));
 
-  return {
+  const payload = {
     schema_version: 4,
     volume_basis: RAPID_SWAP_VOLUME_BASIS,
     as_of: now.toISOString(),
@@ -378,5 +414,10 @@ export async function buildRapidSwapsSummaryPayload(client = { query }, options 
             : -1
         }
       : null
+  };
+
+  return {
+    ...payload,
+    model_revision: computeRapidSwapsModelRevision(payload)
   };
 }

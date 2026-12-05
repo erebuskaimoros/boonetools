@@ -533,3 +533,67 @@ test('live status scheduler publishes with a short TTL and logs a compact result
   assert.equal(result.model.key, 'status-live:v1');
   assert.equal(result.model.payload, undefined);
 });
+
+test('live status scheduler emits post-commit model_ready hint after lock release and skips when locked out', async () => {
+  const sequence = [];
+  const notifyQueries = [];
+  const notifyClient = {
+    query: async (sql, params) => {
+      sequence.push('notify');
+      notifyQueries.push({ sql, params });
+      return { rows: [] };
+    }
+  };
+
+  const result = await runStatusLiveScheduler({
+    pool: notifyClient,
+    lockRunner: async (_key, callback) => {
+      sequence.push('lock_enter');
+      const outcome = await callback({ name: 'locked-client' });
+      sequence.push('lock_exit');
+      return outcome;
+    },
+    loadNetworkSnapshot: async () => sources().networkSnapshot,
+    loadLatestChainHead: async () => ({
+      height: 1000,
+      time: '2026-07-18T12:00:00Z',
+      source: 'liquify-ws'
+    }),
+    publish: async (options) => {
+      const built = await options.build();
+      sequence.push('publish_committed');
+      return {
+        ok: true,
+        runId: '88',
+        model: {
+          key: options.modelKey,
+          schemaVersion: options.schemaVersion,
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          sourceUpdatedAt: built.sourceUpdatedAt,
+          freshUntil: '2026-07-18T12:00:48.000Z',
+          publishedAt: '2026-07-18T12:00:04.000Z',
+          stale: false,
+          ageSeconds: 0
+        }
+      };
+    }
+  });
+
+  assert.deepEqual(sequence, ['lock_enter', 'publish_committed', 'lock_exit', 'notify']);
+  assert.equal(notifyQueries.length, 1);
+  assert.equal(notifyQueries[0].params[0], 'boonetools_model_revisions');
+  const envelope = JSON.parse(notifyQueries[0].params[1]);
+  assert.equal(envelope.event, 'model_ready');
+  assert.equal(envelope.model, 'status-live:v1');
+  assert.equal(envelope.height, 1000);
+  assert.equal(envelope.revision, result.model.revision);
+
+  // Skipped lock acquisition must NOT notify
+  const skippedQueries = [];
+  await runStatusLiveScheduler({
+    pool: { query: async (...args) => { skippedQueries.push(args); return { rows: [] }; } },
+    lockRunner: async () => ({ ok: true, skipped: true, reason: 'lock_not_acquired' })
+  });
+  assert.equal(skippedQueries.length, 0);
+});

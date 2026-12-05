@@ -1,4 +1,6 @@
 import { withAdvisoryLock } from '../db/lock.js';
+import { config } from '../lib/config.js';
+import { notifyModelReady } from '../shared/live-events.js';
 import { buildAndPublishReadModel } from '../shared/read-models.js';
 import {
   STATUS_LIVE_MODEL_KEY,
@@ -26,15 +28,37 @@ export function freshStreamHead(storedBlock, networkSnapshot, nowMs) {
     && Number(storedBlock?.height) >= coreHeight ? storedBlock : null;
 }
 
+function buildStatusLiveRevision(model, height) {
+  const stamp = model?.publishedAt || model?.generatedAt || new Date().toISOString();
+  const normalizedHeight = Number.isFinite(Number(height)) && Number(height) > 0
+    ? Math.trunc(Number(height))
+    : 0;
+  return `${stamp}#${normalizedHeight}`;
+}
+
+async function resolveNotifyClient(options = {}) {
+  if (options.notifyClient) return options.notifyClient;
+  if (options.pool) return options.pool;
+  if (!config.databaseUrl) return null;
+  try {
+    const { pool } = await import('../db/pool.js');
+    return pool;
+  } catch {
+    return null;
+  }
+}
+
 function compactRunResult(result) {
   if (!result?.model) return result;
   const { model } = result;
+  const height = Number(model.payload?.network?.height) || null;
   return {
     ok: result.ok,
     runId: result.runId,
     model: {
       key: model.key,
       schemaVersion: model.schemaVersion,
+      revision: buildStatusLiveRevision(model, height),
       generatedAt: model.generatedAt,
       sourceUpdatedAt: model.sourceUpdatedAt,
       freshUntil: model.freshUntil,
@@ -128,5 +152,34 @@ export async function runStatusLiveScheduler(options = {}) {
     now: options.now,
     build: () => buildStatusLiveSnapshot({ ...options, client })
   }));
+
+  if (
+    result?.ok === true
+    && !result?.skipped
+    && result?.model
+    && !result.model.stale
+    && !result.model.payload?.stale
+  ) {
+    const height = Number(result.model.payload?.network?.height) || null;
+    const committedAt = result.model.publishedAt || result.model.generatedAt || new Date().toISOString();
+    const revision = buildStatusLiveRevision(result.model, height);
+    const notifyReady = options.notifyModelReady || notifyModelReady;
+    const notifyClient = await resolveNotifyClient(options);
+    if (
+      typeof options.notifyModelReady === 'function'
+      || (notifyClient && typeof notifyClient.query === 'function')
+    ) {
+      await Promise.resolve(notifyReady(notifyClient, {
+        model: STATUS_LIVE_MODEL_KEY,
+        revision,
+        height,
+        committedAt,
+        meta: {
+          consensusState: result.model.payload?.network?.consensus?.state || 'unknown'
+        }
+      })).catch(() => {});
+    }
+  }
+
   return compactRunResult(result);
 }

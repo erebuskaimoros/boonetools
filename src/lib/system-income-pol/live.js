@@ -37,6 +37,18 @@ function throughHeight(snapshot) {
   return Number.isFinite(height) ? Math.max(0, Math.trunc(height)) : 0;
 }
 
+export function shouldResyncSystemIncomePolForHead(snapshot, recentHeads = [], head = null) {
+  const height = Math.trunc(Number(head?.height) || 0);
+  if (!snapshot || height <= 0) return false;
+  const baselineHeight = throughHeight(snapshot);
+  const highestBuffered = (Array.isArray(recentHeads) ? recentHeads : []).reduce(
+    (max, candidate) => Math.max(max, Math.trunc(Number(candidate?.height) || 0)),
+    0
+  );
+  const liveHeight = Math.max(baselineHeight, highestBuffered);
+  return liveHeight > 0 && height > liveHeight + 1;
+}
+
 export function acceptSystemIncomePolSnapshot(current, incoming) {
   // A delayed/lagging response must not rewind past a compacted prefix whose
   // individual observations are no longer buffered. Equal-height snapshots

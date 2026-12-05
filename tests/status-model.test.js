@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  applyStatusHeadOverlay,
   buildChainStatuses,
   buildChurnStatus,
   buildStatusNetworkReadModel,
   getGovernanceVotes,
   getRecentStatusUpdates,
   isHeightMimirActive,
+  isLiveHeadRecentForSigning,
+  mergeStatusVotesOverlay,
   summarizeNetwork
 } from '../shared/status/model.js';
 
@@ -672,4 +675,133 @@ test('aged headers require a fresh synced RPC observation before claiming a stal
     assert.equal(payload.network.consensus.state, 'unknown');
     assert.equal(payload.partial, true);
   }
+});
+
+test('applyStatusHeadOverlay live-updates height, block age, and churn countdown with recency signing guard (M2)', () => {
+  const nowMs = Date.parse('2026-12-05T12:00:10.000Z');
+  const base = {
+    network: {
+      height: 1_000,
+      summary: { total: 2, tradingEnabled: 2, tone: 'err', label: 'Stalled' },
+      consensus: {
+        state: 'stalled',
+        signing_blocks: false,
+        last_block_at: '2026-12-05T11:55:00.000Z',
+        block_age_seconds: 310
+      }
+    },
+    chains: [
+      { chain: 'BTC', trading: 'enabled', deposits: 'enabled', withdrawals: 'enabled', lpActions: 'enabled', signing: 'enabled', degraded: false },
+      { chain: 'ETH', trading: 'enabled', deposits: 'enabled', withdrawals: 'enabled', lpActions: 'enabled', signing: 'enabled', degraded: false }
+    ],
+    churn: {
+      lastChurnHeight: 900,
+      nextChurnHeight: 1_100,
+      blocksSince: 100,
+      blocksRemaining: 100,
+      nextChurnTimestampMs: nowMs + 600_000
+    }
+  };
+
+  // Old replayed head (45s old, outside 30s recency window) MUST NOT turn Status green
+  const oldHeadMs = nowMs - 45_000;
+  assert.equal(isLiveHeadRecentForSigning({ height: 1_001, time_ms: oldHeadMs }, nowMs), false);
+  const afterOldReplay = applyStatusHeadOverlay(base, {
+    height: 1_001,
+    time: new Date(oldHeadMs).toISOString(),
+    time_ms: oldHeadMs
+  }, nowMs);
+  assert.equal(afterOldReplay.network.height, 1_001);
+  assert.equal(afterOldReplay.network.consensus.state, 'stalled');
+  assert.equal(afterOldReplay.network.consensus.signing_blocks, false);
+  assert.equal(afterOldReplay.network.summary.label, 'Stalled');
+  assert.equal(afterOldReplay.churn.blocksSince, 101);
+  assert.equal(afterOldReplay.churn.blocksRemaining, 99);
+  assert.equal(afterOldReplay.churn.nextChurnTimestampMs, oldHeadMs + (99 * 6_000));
+
+  // Far-future head (>5s ahead) MUST NOT turn Status green
+  const futureHeadMs = nowMs + 30_000;
+  assert.equal(isLiveHeadRecentForSigning({ height: 1_002, time_ms: futureHeadMs }, nowMs), false);
+  const afterFuture = applyStatusHeadOverlay(base, {
+    height: 1_002,
+    time_ms: futureHeadMs
+  }, nowMs);
+  assert.equal(afterFuture.network.consensus.state, 'stalled');
+
+  // Fresh recent head (4s old) confirms state: 'signing' and restores operational summary
+  const freshHeadMs = nowMs - 4_000;
+  assert.equal(isLiveHeadRecentForSigning({ height: 1_001, time_ms: freshHeadMs }, nowMs), true);
+  const afterFresh = applyStatusHeadOverlay(base, {
+    height: 1_001,
+    time: new Date(freshHeadMs).toISOString(),
+    time_ms: freshHeadMs
+  }, nowMs);
+  assert.equal(afterFresh.network.height, 1_001);
+  assert.equal(afterFresh.network.consensus.state, 'signing');
+  assert.equal(afterFresh.network.consensus.signing_blocks, true);
+  assert.equal(afterFresh.network.consensus.last_block_at, new Date(freshHeadMs).toISOString());
+  assert.equal(afterFresh.network.consensus.block_age_seconds, 4);
+  assert.equal(afterFresh.network.summary.label, 'Operational');
+  assert.equal(afterFresh.network.summary.tone, 'ok');
+  assert.equal(afterFresh.churn.blocksSince, 101);
+  assert.equal(afterFresh.churn.blocksRemaining, 99);
+  assert.equal(afterFresh.churn.nextChurnTimestampMs, freshHeadMs + (99 * 6_000));
+
+  // Client-side overlay MUST NEVER trigger 'stalled' on an aged head
+  const unknownBase = {
+    ...base,
+    network: {
+      ...base.network,
+      summary: { total: 2, tradingEnabled: 2, tone: 'ok', label: 'Operational' },
+      consensus: { state: 'unknown', signing_blocks: null, last_block_at: null, block_age_seconds: null }
+    }
+  };
+  const agedHeadMs = nowMs - 180_000;
+  const afterAged = applyStatusHeadOverlay(unknownBase, {
+    height: 1_001,
+    time_ms: agedHeadMs
+  }, nowMs);
+  assert.equal(afterAged.network.consensus.state, 'unknown');
+  assert.notEqual(afterAged.network.consensus.state, 'stalled');
+
+  // Rewind protection: lower height head is ignored
+  assert.equal(applyStatusHeadOverlay(afterFresh, { height: 999, time_ms: nowMs - 1_000 }, nowMs), afterFresh);
+});
+
+test('mergeStatusVotesOverlay updates governance and status updates cleanly without touching stuck transactions', () => {
+  const dashboard = {
+    stuck_transactions: { count: 2, transactions: [{ tx_id: 'KEEP_ME' }] },
+    votes: { governance: [], status_updates: [] },
+    sources: { votes: { provider: 'boonetools-node-votes', as_of: '2026-12-05T12:00:00.000Z' } }
+  };
+  const fresherVotes = {
+    as_of: '2026-12-05T12:00:20.000Z',
+    stats: { latest_vote_at: '2026-12-05T12:00:18.000Z' },
+    by_vote: [{
+      mimir_key: 'SYSTEMINCOMEBURNRATEBPS',
+      mimir_category: 'economic',
+      leader_value: '500',
+      leader_count: 70,
+      consensus_threshold: 67,
+      consensus_ready: true,
+      latest_vote_at: '2026-12-05T12:00:18.000Z',
+      latest_height: 28_000_001,
+      effective_history: [{
+        effective_value: '500',
+        block_time: '2026-12-05T12:00:18.000Z',
+        height: 28_000_001,
+        tx_id: 'TXVOTE1'
+      }]
+    }]
+  };
+
+  const merged = mergeStatusVotesOverlay(dashboard, fresherVotes);
+  assert.equal(merged.votes.governance.length, 1);
+  assert.equal(merged.votes.governance[0].key, 'SYSTEMINCOMEBURNRATEBPS');
+  assert.equal(merged.votes.status_updates.length, 1);
+  assert.equal(merged.stuck_transactions, dashboard.stuck_transactions);
+
+  // Older votes payload must not overwrite newer dashboard votes
+  const olderVotes = { ...fresherVotes, as_of: '2026-12-05T11:59:00.000Z', by_vote: [] };
+  assert.equal(mergeStatusVotesOverlay(merged, olderVotes), merged);
 });

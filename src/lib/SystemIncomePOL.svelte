@@ -1,6 +1,7 @@
 <script>
   import { formatLocalDateTime } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
+  import { createVisiblePoll } from './utils/visible-poll.js';
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
   import CurrencySwitch from './components/terminal/CurrencySwitch.svelte';
   import RangeSummary from './charts/RangeSummary.svelte';
@@ -9,14 +10,15 @@
   import DepositInspector from './system-income-pol/DepositInspector.svelte';
   import DailyFeeChart from './system-income-pol/DailyFeeChart.svelte';
   import AssetAllocation from './system-income-pol/AssetAllocation.svelte';
-  import { subscribeChainHeads } from './api/chain-stream.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { getAssetLogo } from './constants/assets.js';
   import { fetchSystemIncomePol } from './system-income-pol/api.js';
   import {
     acceptSystemIncomePolSnapshot,
     bufferSystemIncomePolHead,
     buildSystemIncomePolDeploymentPulse,
-    replaySystemIncomePolHeads
+    replaySystemIncomePolHeads,
+    shouldResyncSystemIncomePolForHead
   } from './system-income-pol/live.js';
   import {
     SYSTEM_INCOME_POL_RANGES,
@@ -31,6 +33,8 @@
   } from './system-income-pol/model.js';
 
   const REFRESH_MS = 2 * 60 * 1000;
+  const DEPLOYMENT_PULSE_MS = 3_000;
+  const GAP_RESYNC_COOLDOWN_MS = 5_000;
   const REDUNDANT_FEE_WARNING = 'Estimated fees exclude hours without an ownership seed';
   let payload = null;
   let snapshotPayload = null;
@@ -44,10 +48,16 @@
   let depositChart;
   let zoomWindow = null;
   let refreshTimer;
+  let resyncTimer;
   let chainSubscription;
   let deploymentPulseTimer;
   let recentHeads = [];
   let deploymentPulse = null;
+  let streamStatus = 'connecting';
+  let loadInFlight = false;
+  let loadQueued = false;
+  let loadGeneration = 0;
+  let lastGapResyncAttemptAt = 0;
 
   $: deploymentPulseDetails = deploymentPulse
     ? `${formatE8Rune(deploymentPulse.runeE8)} RUNE to ${deploymentPulse.asset}` : '';
@@ -69,24 +79,55 @@
   $: visibleWarnings = dashboard.warnings.filter((warning) => warning !== REDUNDANT_FEE_WARNING);
   $: latestDay = dashboard.daily.at(-1) || null;
 
-  async function load(forceRefresh = false) {
-    if (refreshing) return;
-    if (payload) refreshing = true;
-    else loading = true;
-    loadError = '';
+  function scheduleSilentResync(maxJitterMs = 500) {
+    clearTimeout(resyncTimer);
+    const upper = Math.max(150, Math.min(maxJitterMs, 1_500));
+    const delayMs = 150 + Math.floor(Math.random() * Math.max(1, upper - 150));
+    resyncTimer = setTimeout(() => {
+      resyncTimer = null;
+      if (document.visibilityState !== 'hidden') {
+        load(true, { silent: true });
+      }
+    }, delayMs);
+  }
+
+  async function load(forceRefresh = false, options = {}) {
+    if (loadInFlight) {
+      if (forceRefresh) loadQueued = true;
+      return;
+    }
+    loadInFlight = true;
+    const generation = ++loadGeneration;
+    const silent = Boolean(options.silent);
+    if (!payload) loading = true;
+    else if (!silent) refreshing = true;
+    if (!silent) loadError = '';
     try {
       const nextSnapshot = await fetchSystemIncomePol({ forceRefresh });
+      if (generation !== loadGeneration) return;
       snapshotPayload = acceptSystemIncomePolSnapshot(snapshotPayload, nextSnapshot);
+      const baselineHeight = Math.max(0, Math.trunc(Number(snapshotPayload?.live?.through_height) || 0));
+      recentHeads = recentHeads.filter((candidate) => Number(candidate.height) > baselineHeight);
       payload = replaySystemIncomePolHeads(snapshotPayload, recentHeads, payload);
+      loadError = '';
     } catch (error) {
-      loadError = error?.message || 'System Income POL data could not be loaded.';
+      if (generation !== loadGeneration) return;
+      if (!silent || !payload) {
+        loadError = error?.message || 'System Income POL data could not be loaded.';
+      }
     } finally {
+      loadInFlight = false;
       loading = false;
       refreshing = false;
+      if (loadQueued) {
+        loadQueued = false;
+        load(true, { silent: true });
+      }
     }
   }
 
   function handleChainHead(head) {
+    const needsResync = shouldResyncSystemIncomePolForHead(snapshotPayload, recentHeads, head);
     const isNewHead = head.height > (snapshotPayload?.live?.through_height || 0)
       && !recentHeads.some((candidate) => candidate.height === head.height);
     const buffered = bufferSystemIncomePolHead(snapshotPayload, recentHeads, head);
@@ -98,23 +139,40 @@
       window.clearTimeout(deploymentPulseTimer);
       deploymentPulseTimer = window.setTimeout(() => {
         if (deploymentPulse?.height === head.height) deploymentPulse = null;
-      }, 1000);
+      }, DEPLOYMENT_PULSE_MS);
     }
     if (snapshotPayload) payload = replaySystemIncomePolHeads(snapshotPayload, recentHeads, payload);
+    if (needsResync) {
+      const now = Date.now();
+      if (now - lastGapResyncAttemptAt >= GAP_RESYNC_COOLDOWN_MS) {
+        lastGapResyncAttemptAt = now;
+        load(true, { silent: true });
+      }
+    }
+  }
+
+  function handleStreamReset(reset) {
+    scheduleSilentResync(Number(reset?.resync_jitter_ms) || 500);
   }
 
   onMount(() => {
-    load(true);
-    chainSubscription = subscribeChainHeads({
-      onHead: handleChainHead
+    chainSubscription = subscribeLiveStream({
+      onStateChange: (state) => {
+        streamStatus = state?.status || 'closed';
+      },
+      onHead: handleChainHead,
+      onReset: handleStreamReset
     });
-    refreshTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') load(true);
-    }, REFRESH_MS);
+    load(true);
+    refreshTimer = createVisiblePoll(() => load(true, { silent: true }), {
+      intervalMs: REFRESH_MS,
+      immediate: false
+    });
   });
 
   onDestroy(() => {
-    window.clearInterval(refreshTimer);
+    refreshTimer?.stop();
+    clearTimeout(resyncTimer);
     window.clearTimeout(deploymentPulseTimer);
     chainSubscription?.close();
   });
@@ -202,9 +260,34 @@
       <h1>SYSTEM INCOME POL<span>_</span></h1>
       <p>System income routed into protocol-owned pool positions, observed from block events and reconciled against current pool state.</p>
     </div>
-    <button class="refresh" on:click={() => load(true)} disabled={refreshing}>
-      <span>[{refreshing ? '…' : 'R'}]</span> {refreshing ? 'RECONCILING' : 'REFRESH'}
-    </button>
+    <div class="header-actions">
+      <div class="header-status">
+        <span
+          class="status-pill"
+          class:live={streamStatus === 'live'}
+          class:warn={streamStatus === 'reconnecting' || streamStatus === 'connecting'}
+        >
+          <span class="status-dot"></span>
+          {#if streamStatus === 'live' && dashboard.liveHeight > 0}
+            LIVE · BLOCK #{dashboard.liveHeight.toLocaleString('en-US')}
+          {:else if streamStatus === 'live'}
+            LIVE
+          {:else if streamStatus === 'reconnecting'}
+            RECONNECTING
+          {:else if streamStatus === 'connecting'}
+            CONNECTING
+          {:else}
+            POLLING 2M
+          {/if}
+        </span>
+        <small class="snapshot-meta" class:stale={dashboard.stale}>
+          {#if dashboard.stale}STALE · {/if}SNAPSHOT {displayTimestamp(dashboard.freshness.positions_as_of || dashboard.asOf)}
+        </small>
+      </div>
+      <button class="refresh" on:click={() => load(true)} disabled={refreshing}>
+        <span>[{refreshing ? '…' : 'R'}]</span> {refreshing ? 'RECONCILING' : 'REFRESH'}
+      </button>
+    </div>
   </header>
 
   {#if loadError}
@@ -515,6 +598,63 @@
     color: var(--term-text-2);
     font: 14px/1.55 'DM Sans', sans-serif;
   }
+  .header-actions {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .header-status {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border: 1px solid var(--term-border);
+    border-radius: 9999px;
+    color: var(--term-text-3);
+    font: 700 10px/1.2 'JetBrains Mono', monospace;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .status-pill.live {
+    border-color: var(--term-accent-edge);
+    color: var(--term-accent);
+  }
+  .status-pill.warn {
+    color: var(--term-amber);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--term-text-4);
+  }
+  .status-pill.live .status-dot {
+    background: var(--term-accent);
+    box-shadow: 0 0 6px rgba(0, 204, 102, 0.4);
+    animation: pulse-dot 2s infinite;
+  }
+  .status-pill.warn .status-dot {
+    background: var(--term-amber);
+  }
+  @keyframes pulse-dot { 50% { opacity: .45; } }
+  .snapshot-meta {
+    color: var(--term-text-3);
+    font: 600 10px/1.2 'JetBrains Mono', monospace;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .snapshot-meta.stale {
+    color: var(--term-amber);
+  }
   .refresh, .range-group button, .inline-action {
     border: 1px solid var(--term-border);
     border-radius: 0;
@@ -581,12 +721,16 @@
     font-weight: 700;
     letter-spacing: .04em;
     overflow-wrap: anywhere;
-    animation: deployment-flash 1s ease-out both;
+    animation: deployment-flash 3s ease-out both;
   }
   @keyframes deployment-flash {
     0% { opacity: 0; }
-    12%, 72% { opacity: 1; }
+    6%, 82% { opacity: 1; }
     100% { opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .status-pill.live .status-dot,
+    .deployment-pulse { animation: none; opacity: 1; }
   }
   .panel {
     max-width: 1440px;
@@ -670,6 +814,8 @@
   }
   @media (max-width: 560px) {
     h1 { font-size: 24px; }
+    .header-actions { width: 100%; flex-direction: column; align-items: stretch; }
+    .header-status { align-items: flex-start; }
     .terminal-header .refresh { width: 100%; }
     .chart-controls { padding: 0 8px 8px; }
     .range-group { width: 100%; justify-content: flex-end; }

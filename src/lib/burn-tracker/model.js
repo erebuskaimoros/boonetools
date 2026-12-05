@@ -37,6 +37,7 @@ export function normalizeBurnTrackerPayload(payload = {}) {
       cumulativeBurnedBase: baseString(row.cumulative_burn_e8),
       cumulativeBurnedRune: baseToRuneNumber(row.cumulative_burn_e8),
       runePriceUsd: finite(row.rune_price_usd),
+      priceEstimated: Boolean(row.price_estimated),
       partial: Boolean(row.partial),
       source: String(row.source || '')
     }))

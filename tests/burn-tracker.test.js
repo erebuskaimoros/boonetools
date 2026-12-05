@@ -97,3 +97,56 @@ test('Burn Tracker applies each streamed block once and advances its live height
     income_burn_e8: '7'
   }), next);
 });
+
+test('Burn Tracker midnight UTC rollover carries forward last known decimal RUNE price as estimated (M2)', () => {
+  const initial = {
+    as_of: '2026-08-23T23:59:54Z',
+    summary: { total_burned_e8: '200000000', current_supply_e8: '1000000000' },
+    daily: [
+      { day: '2026-08-22', burn_e8: '100000000', cumulative_burn_e8: '100000000', rune_price_usd: '3.5' },
+      { day: '2026-08-23', burn_e8: '100000000', cumulative_burn_e8: '200000000', rune_price_usd: '4.25', partial: true }
+    ],
+    live: { per_block: true, through_height: 99, through_time: '2026-08-23T23:59:54Z' }
+  };
+
+  const rolled = applyBurnTrackerHeadPayload(initial, {
+    height: 100,
+    time: '2026-08-24T00:00:02Z',
+    income_burn_e8: '200000000'
+  });
+  const syntheticRow = rolled.daily.find((row) => row.day === '2026-08-24');
+  assert.equal(syntheticRow.rune_price_usd, '4.25');
+  assert.equal(syntheticRow.price_estimated, true);
+  assert.equal(syntheticRow.partial, true);
+
+  // Subsequent block on the same synthetic day preserves the estimated flag & decimal price
+  const secondBlock = applyBurnTrackerHeadPayload(rolled, {
+    height: 101,
+    time: '2026-08-24T00:00:08Z',
+    income_burn_e8: '100000000'
+  });
+  const normalized = normalizeBurnTrackerPayload(secondBlock);
+  const today = normalized.daily.find((row) => row.day === '2026-08-24');
+  assert.equal(today.runePriceUsd, 4.25);
+  assert.equal(today.priceEstimated, true);
+  assert.equal(today.burnedUsd, 12.75);
+  assert.equal(today.cumulativeBurnedUsd, 3.5 + 4.25 + 12.75);
+
+  // Prior day remains authoritative (not marked estimated)
+  const yesterday = normalized.daily.find((row) => row.day === '2026-08-23');
+  assert.equal(yesterday.priceEstimated, false);
+
+  // If no prior day has a known price, rollover stays null rather than inventing a price
+  const unpriced = applyBurnTrackerHeadPayload({
+    ...initial,
+    daily: [{ day: '2026-08-23', burn_e8: '100000000', rune_price_usd: null }]
+  }, {
+    height: 100,
+    time: '2026-08-24T00:00:02Z',
+    income_burn_e8: '100000000'
+  });
+  const unpricedRow = normalizeBurnTrackerPayload(unpriced).daily.find((row) => row.day === '2026-08-24');
+  assert.equal(unpricedRow.runePriceUsd, null);
+  assert.equal(unpricedRow.priceEstimated, false);
+  assert.equal(unpricedRow.burnedUsd, null);
+});

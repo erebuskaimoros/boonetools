@@ -191,7 +191,10 @@ function normalizeDaily(row = {}) {
   const cumulativeSystemIncomeE8 = optionalBase(row.cumulative_system_income_e8);
   const cumulativeDeployedE8 = optionalBase(row.cumulative_deployed_e8);
   const cumulativeEstimatedFeesE8 = optionalBase(row.cumulative_estimated_fees_e8);
-  const price = finite(row.rune_price_usd);
+  const runePriceUsdE8 = optionalBase(row.rune_price_usd_e8);
+  const priceFromDecimal = finite(row.rune_price_usd);
+  const priceFromE8 = e8ToNumber(runePriceUsdE8);
+  const price = priceFromDecimal > 0 ? priceFromDecimal : priceFromE8;
   const runePriceUsd = price > 0 ? price : null;
   const deployedRune = e8ToNumber(deployedE8);
   const estimatedFeesRune = e8ToNumber(estimatedFeesE8);
@@ -212,8 +215,10 @@ function normalizeDaily(row = {}) {
     fundedRune: e8ToNumber(fundedE8),
     deployedRune,
     runePriceUsd,
+    runePriceUsdE8,
     priceSource: String(row.price_source || ''),
-    priceProvisional: Boolean(row.price_provisional),
+    priceProvisional: Boolean(row.price_provisional || row.price_estimated),
+    priceEstimated: Boolean(row.price_estimated),
     deployedUsd: deployedRune === 0 ? 0
       : deployedRune !== null && runePriceUsd !== null ? deployedRune * runePriceUsd : null,
     estimatedFeesRune,
@@ -338,7 +343,23 @@ export function applySystemIncomePolHead(payload = {}, head = {}) {
   if (day) {
     let row = daily.find((candidate) => utcDay(candidate.day) === day);
     if (!row) {
-      row = { day, funded_e8: '0', system_income_e8: '0', deployed_e8: '0', estimated_fees_e8: null, partial: true };
+      const carriedPriceE8 = optionalBase(summary.rune_price_usd_e8);
+      const hasValidCarriedPrice = carriedPriceE8 !== null && BigInt(carriedPriceE8) > 0n;
+      row = {
+        day,
+        funded_e8: '0',
+        system_income_e8: '0',
+        deployed_e8: '0',
+        estimated_fees_e8: null,
+        ...(hasValidCarriedPrice ? {
+          rune_price_usd_e8: carriedPriceE8,
+          rune_price_usd: e8ToNumber(carriedPriceE8),
+          price_source: 'live-summary-estimate',
+          price_provisional: true,
+          price_estimated: true
+        } : {}),
+        partial: true
+      };
       daily.push(row);
     }
     row.funded_e8 = addBase(row.funded_e8 ?? row.funded_rune_e8, rewardE8);

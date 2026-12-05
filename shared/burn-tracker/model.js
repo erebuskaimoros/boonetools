@@ -121,6 +121,20 @@ function latestIso(...values) {
   return timestamps.length ? new Date(Math.max(...timestamps)).toISOString() : null;
 }
 
+function latestKnownRunePriceUsd(rowsByDay, targetDay) {
+  let bestDay = '';
+  let bestPrice = null;
+  for (const [candidateDay, row] of rowsByDay.entries()) {
+    if (targetDay && candidateDay > targetDay) continue;
+    const price = decimalString(row?.rune_price_usd);
+    if (price !== null && Number(price) > 0 && (!bestDay || candidateDay > bestDay)) {
+      bestDay = candidateDay;
+      bestPrice = price;
+    }
+  }
+  return bestPrice;
+}
+
 /**
  * Overlay exact post-snapshot THORChain reward-event burns on the durable
  * Midgard daily read model. The caller is responsible for supplying only
@@ -140,13 +154,16 @@ export function applyBurnTrackerLiveOverlay(payload = {}, overlay = {}) {
       .filter((row) => liveDay(row?.day))
       .map((row) => [liveDay(row.day), { ...row, day: liveDay(row.day) }])
   );
-  for (const [day, burn] of increments) {
+  for (const [day, burn] of [...increments.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     incrementTotal += BigInt(burn);
-    const existing = rowsByDay.get(day) || {
+    const existingRow = rowsByDay.get(day);
+    const carriedPrice = existingRow ? null : latestKnownRunePriceUsd(rowsByDay, day);
+    const existing = existingRow || {
       day,
       burn_e8: '0',
       cumulative_burn_e8: null,
-      rune_price_usd: null
+      rune_price_usd: carriedPrice,
+      ...(carriedPrice !== null ? { price_estimated: true } : {})
     };
     rowsByDay.set(day, {
       ...existing,

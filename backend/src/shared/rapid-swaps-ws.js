@@ -1,10 +1,13 @@
 import { getClient as getPoolClient } from '../db/pool.js';
+import { config } from '../lib/config.js';
 import {
   advanceRapidSwapSyncWatermark,
   pruneResolvedRapidSwapCandidates,
   upsertRapidSwap,
   upsertRapidSwapCandidate
 } from '../db/rapid-swaps-store.js';
+import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
+import { notifyModelReady, notifyRapidSwapPreview } from './live-events.js';
 import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 import { fetchThorchainRpc } from './rpc.js';
 import {
@@ -19,6 +22,10 @@ import {
   getRapidSwapDestinationAddressFromMemo,
   parseRapidSwapCoinString
 } from '../../../shared/rapid-swaps/model.js';
+import {
+  getRapidSwapLegVolumeUsd,
+  getRapidSwapRouteVolumeUsd
+} from '../../../shared/rapid-swaps/volume.js';
 
 const PRICE_INDEX_TTL_MS = 60_000;
 const DEFAULT_MAX_IN_FLIGHT = 2_000;
@@ -422,6 +429,35 @@ async function lookupStoredBlockTime(client, height) {
   }
 }
 
+const MAX_PREVIEW_ROW_BYTES = 800;
+
+export function buildCompactRapidSwapPreviewRow(row = {}) {
+  const legVolumeUsd = getRapidSwapLegVolumeUsd(row);
+  const routeVolumeUsd = getRapidSwapRouteVolumeUsd(row);
+  const compact = {
+    tx_id: safeString(row.tx_id).toUpperCase(),
+    action_height: Math.max(0, safeInt(row.action_height, 0)),
+    action_date: normalizeIsoTime(row.action_date),
+    observed_at: normalizeIsoTime(row.observed_at),
+    source_asset: safeString(row.source_asset).slice(0, 128),
+    target_asset: safeString(row.target_asset).slice(0, 128),
+    leg_volume_usd: legVolumeUsd,
+    route_volume_usd: routeVolumeUsd,
+    comparable_volume_usd: legVolumeUsd,
+    streaming_quantity: Math.max(0, safeInt(row.streaming_quantity, 0)),
+    streaming_count: Math.max(0, safeInt(row.streaming_count, 0)),
+    blocks_used: Math.max(0, safeInt(row.blocks_used, 0)),
+    affiliate: safeString(row.affiliate).slice(0, 64),
+    is_limit_order: Boolean(row.is_limit_order)
+  };
+  if (Buffer.byteLength(JSON.stringify(compact), 'utf8') >= MAX_PREVIEW_ROW_BYTES) {
+    compact.source_asset = compact.source_asset.slice(0, 64);
+    compact.target_asset = compact.target_asset.slice(0, 64);
+    compact.affiliate = compact.affiliate.slice(0, 24);
+  }
+  return compact;
+}
+
 /**
  * Stateful WebSocket + RPC block-stream rapid-swap processor for
  * `boonetools-chain-stream-listener.service`.
@@ -444,6 +480,11 @@ export function createRapidSwapWsProcessor(options = {}) {
   const advanceWatermark = options.advanceWatermark || advanceRapidSwapSyncWatermark;
   const pruneCandidates = options.pruneCandidates || pruneResolvedRapidSwapCandidates;
   const rpcRequest = options.rpcRequest || fetchThorchainRpc;
+  const livePreviewEnabled = options.livePreviewEnabled ?? config.rapidSwapsLivePreviewEnabled;
+  const liveModelHintsEnabled = options.liveModelHintsEnabled ?? config.liveModelHintsEnabled;
+  const notifyPreview = options.notifyRapidSwapPreview || notifyRapidSwapPreview;
+  const notifyReady = options.notifyModelReady || notifyModelReady;
+  const notifyClientOverride = options.notifyClient || options.pool || null;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const maxInFlight = Math.max(100, safeInt(options.maxInFlight, DEFAULT_MAX_IN_FLIGHT));
   const inFlightTtlBlocks = Math.max(50, safeInt(options.inFlightTtlBlocks, DEFAULT_IN_FLIGHT_TTL_BLOCKS));
@@ -558,7 +599,7 @@ export function createRapidSwapWsProcessor(options = {}) {
     }
   }
 
-  async function processCandidate(candidate, parsed, dbClient) {
+  async function processCandidate(candidate, parsed, dbClient, { emitPreview = true } = {}) {
     const txId = candidate.tx_id;
     const tracked = inFlight.get(txId) || null;
     inFlight.delete(txId);
@@ -739,6 +780,19 @@ export function createRapidSwapWsProcessor(options = {}) {
     await persistSwap(dbClient, resolution.row);
     rapidSwapsIngested += 1;
     lastRapidSwapAt = Date.now();
+    // Strictly post-commit (after persistSwap's transaction has committed) and
+    // ONLY during live processBlock (never inside repairGap).
+    if (emitPreview && livePreviewEnabled) {
+      const previewRow = buildCompactRapidSwapPreviewRow(resolution.row);
+      if (previewRow.tx_id) {
+        await Promise.resolve(
+          notifyPreview(dbClient, {
+            height: parsed.height,
+            swap: previewRow
+          }, { maxBytes: MAX_PREVIEW_ROW_BYTES })
+        ).catch(() => {});
+      }
+    }
     log(
       `Rapid swap ingested (ws): ${resolution.row.tx_id} ` +
       `${resolution.row.source_asset} -> ${resolution.row.target_asset}, ` +
@@ -786,13 +840,14 @@ export function createRapidSwapWsProcessor(options = {}) {
     let deferred = 0;
 
     if (parsed.rapidCandidates.length > 0) {
+      const emitPreview = callOptions.emitPreview !== false;
       const seen = new Set();
       await withDbClient(callOptions.client, async (dbClient) => {
         for (const candidate of parsed.rapidCandidates) {
           if (seen.has(candidate.tx_id)) continue;
           seen.add(candidate.tx_id);
           try {
-            const outcome = await processCandidate(candidate, parsed, dbClient);
+            const outcome = await processCandidate(candidate, parsed, dbClient, { emitPreview });
             if (outcome.status === 'ingested' && outcome.row) {
               ingested += 1;
               rows.push(outcome.row);
@@ -898,7 +953,8 @@ export function createRapidSwapWsProcessor(options = {}) {
         const outcome = await processBlock(blockResults, {
           blockHeight: height,
           blockTime: storedTimes.get(height) || recentBlockTimes.get(height) || '',
-          client: dbClient
+          client: dbClient,
+          emitPreview: false
         });
         repairedBlocks += 1;
         ingested += outcome.ingested;
@@ -915,6 +971,35 @@ export function createRapidSwapWsProcessor(options = {}) {
         await pruneCandidates(dbClient, { olderThanDays: 7 }).catch(() => {});
       }
     });
+
+    if (ingested > 0 && liveModelHintsEnabled) {
+      let notifyTarget = notifyClientOverride || client || staticClient;
+      if (!notifyTarget && config.databaseUrl) {
+        try {
+          const { pool } = await import('../db/pool.js');
+          notifyTarget = pool;
+        } catch {
+          notifyTarget = null;
+        }
+      }
+      if (
+        typeof options.notifyModelReady === 'function'
+        || (notifyTarget && typeof notifyTarget.query === 'function')
+      ) {
+        const committedAt = new Date().toISOString();
+        await Promise.resolve(notifyReady(notifyTarget, {
+          model: ANALYTICS_READ_MODEL_KEYS.rapidSwaps,
+          revision: `repair:${committedAt}#${boundedEnd}`,
+          height: boundedEnd,
+          committedAt,
+          meta: {
+            origin: 'repair_gap',
+            ingested,
+            repairedBlocks
+          }
+        })).catch(() => {});
+      }
+    }
 
     return {
       repairedBlocks,
@@ -964,6 +1049,12 @@ export async function repairRapidSwapBlockGap(client, options = {}) {
     advanceWatermark: options.advanceWatermark,
     pruneCandidates: options.pruneCandidates,
     rpcRequest: options.rpcRequest,
+    livePreviewEnabled: options.livePreviewEnabled,
+    liveModelHintsEnabled: options.liveModelHintsEnabled,
+    notifyRapidSwapPreview: options.notifyRapidSwapPreview,
+    notifyModelReady: options.notifyModelReady,
+    notifyClient: options.notifyClient,
+    pool: options.pool,
     log: options.log,
     repairMaxBlocks: options.maxBlocks
   });

@@ -1,7 +1,8 @@
 <script>
   import { formatLocalDateTime } from './utils/datetime.js';
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { createVisiblePoll } from './utils/visible-poll.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { formatNumber, formatUSD, formatUSDCompact } from '$lib/utils/formatting';
   import { fromBaseUnit } from '$lib/utils/blockchain';
   import {
@@ -9,6 +10,16 @@
     fetchRapidSwapsSwapHistory,
     getRapidSwapsApiConfigError
   } from './rapid-swaps/api.js';
+  import {
+    RAPID_SWAPS_FLASH_MS,
+    RAPID_SWAPS_LIVE_MODEL,
+    addRapidSwapPreview,
+    createRapidSwapsLiveState,
+    isRapidSwapFlashing,
+    pruneRapidSwapFlashes,
+    reconcileRapidSwapsSnapshot,
+    selectRapidSwapsTableRows
+  } from './rapid-swaps/live.js';
   import {
     computeDailyBucketData,
     computeDailyData,
@@ -31,8 +42,10 @@
   import OverviewChart from './rapid-swaps/OverviewChart.svelte';
   import { rapidSwapOverviewPoints } from './rapid-swaps/overview-charts.js';
 
-  const REFRESH_INTERVAL_MS = 120000;
+  const REFRESH_INTERVAL_MS = 60_000;
   const TABLE_RELOAD_DEBOUNCE_MS = 350;
+  const SSE_HINT_JITTER_MIN_MS = 150;
+  const SSE_HINT_JITTER_MAX_MS = 500;
   const PAGE_SIZE = 20;
 
   // --- State ---
@@ -42,9 +55,16 @@
   let dashboardError = '';
   let refreshInterval;
   let historyRefreshInterval;
+  let liveSubscription = null;
   let tableReloadTimer = null;
+  let modelReadyTimer = null;
+  let flashCleanupTimer = null;
   let dashboardRequestId = 0;
   let midgardHistoryRequestId = 0;
+  let streamStatus = 'connecting';
+  let lastModelRevision = null;
+  let liveState = createRapidSwapsLiveState();
+  let flashNowMs = Date.now();
 
   // Tabs
   let activeTab = 'overview';
@@ -88,7 +108,7 @@
   $: sourceBanner = getSourceBanner(sourceStatus, backendMeta);
   $: backendConfigError = getRapidSwapsApiConfigError();
 
-  // Filtered + sorted + paginated table data
+  // Filtered + sorted + paginated table data (server owns totals, 24h KPIs, charts, and pagination)
   $: filteredSwaps = tableSwaps;
   $: sortedSwaps = tableSwaps;
   $: tableTotal = Number(paginationMeta.total) || tableSwaps.length;
@@ -96,7 +116,17 @@
   $: {
     if (currentPage > totalPages) currentPage = 1;
   }
-  $: pagedSwaps = tableSwaps;
+  $: tableView = selectRapidSwapsTableRows(tableSwaps, liveState, {
+    currentPage,
+    sortColumn,
+    sortAsc,
+    filterPath,
+    filterMinUsd,
+    filterMinSubs,
+    pageSize: PAGE_SIZE
+  });
+  $: pagedSwaps = tableView.rows;
+  $: pendingPreviewCount = tableView.pendingPreviewCount;
 
   // Filter swaps by overview date range
   $: overviewSwaps = allSwaps.filter(s => {
@@ -225,6 +255,38 @@
     filterMinSubs = '';
     currentPage = 1;
     loadData(false, { reloadHistory: false });
+  }
+
+  function showLatestLiveSwaps() {
+    filterPath = '';
+    filterMinUsd = '';
+    filterMinSubs = '';
+    sortColumn = 'date';
+    sortAsc = false;
+    currentPage = 1;
+    loadData(false, { forceRefresh: true, reloadHistory: false });
+  }
+
+  function scheduleFlashCleanup() {
+    clearTimeout(flashCleanupTimer);
+    flashCleanupTimer = setTimeout(() => {
+      flashCleanupTimer = null;
+      flashNowMs = Date.now();
+      liveState = pruneRapidSwapFlashes(liveState, flashNowMs);
+    }, RAPID_SWAPS_FLASH_MS + 100);
+  }
+
+  function scheduleSilentSummaryRefresh(maxJitterMs = SSE_HINT_JITTER_MAX_MS) {
+    clearTimeout(modelReadyTimer);
+    const upper = Math.max(SSE_HINT_JITTER_MIN_MS, Math.min(maxJitterMs, 1_500));
+    const delayMs = SSE_HINT_JITTER_MIN_MS + Math.floor(
+      Math.random() * Math.max(1, upper - SSE_HINT_JITTER_MIN_MS + 1)
+    );
+    modelReadyTimer = setTimeout(() => {
+      modelReadyTimer = null;
+      if (document.visibilityState === 'hidden') return;
+      loadData(false, { silent: true, forceRefresh: true, reloadHistory: false });
+    }, delayMs);
   }
 
   function toggleSort(col) {
@@ -376,8 +438,9 @@
 
   // --- Data loading ---
   async function loadData(showLoading = true, options = {}) {
+    const silent = Boolean(options.silent);
     if (showLoading) loading = true;
-    else refreshing = true;
+    else if (!silent) refreshing = true;
     const requestId = ++dashboardRequestId;
     try {
       // Keep the default range pinned to today, but preserve a user-selected historical end date.
@@ -390,6 +453,7 @@
       }
 
       const nextDashboard = await fetchRapidSwapsDashboard({
+        forceRefresh: Boolean(options.forceRefresh),
         params: buildDashboardParams()
       });
       if (requestId !== dashboardRequestId) {
@@ -397,6 +461,11 @@
       }
       dashboard = nextDashboard;
       dashboardError = '';
+      flashNowMs = Date.now();
+      liveState = reconcileRapidSwapsSnapshot(liveState, nextDashboard, { nowMs: flashNowMs });
+      if (nextDashboard?.model_revision) {
+        lastModelRevision = nextDashboard.model_revision;
+      }
       await tick();
 
       if (options.reloadHistory !== false) {
@@ -406,9 +475,11 @@
       if (requestId !== dashboardRequestId) {
         return;
       }
-      dashboard = null;
-      dashboardError = err?.message || 'Failed to load recorded rapid swaps';
-      midgardSwapHistory = null;
+      if (!silent || !dashboard) {
+        dashboard = null;
+        dashboardError = err?.message || 'Failed to load recorded rapid swaps';
+        midgardSwapHistory = null;
+      }
     } finally {
       if (requestId === dashboardRequestId) {
         loading = false;
@@ -418,13 +489,39 @@
   }
 
   onMount(() => {
+    liveSubscription = subscribeLiveStream({
+      models: [RAPID_SWAPS_LIVE_MODEL],
+      onStateChange: (state) => {
+        streamStatus = state?.status || 'closed';
+      },
+      onRapidSwapPreview: (preview) => {
+        flashNowMs = Date.now();
+        liveState = addRapidSwapPreview(liveState, preview, { nowMs: flashNowMs });
+        scheduleFlashCleanup();
+      },
+      onModelReady: (event) => {
+        if (!event || event.model !== RAPID_SWAPS_LIVE_MODEL) return;
+        if (event.revision && event.revision === lastModelRevision) return;
+        lastModelRevision = event.revision;
+        scheduleSilentSummaryRefresh();
+      },
+      onReset: (reset) => {
+        scheduleSilentSummaryRefresh(Number(reset?.resync_jitter_ms) || SSE_HINT_JITTER_MAX_MS);
+      }
+    });
     loadData(true);
-    refreshInterval = createVisiblePoll(() => loadData(false, { reloadHistory: false }), { intervalMs: REFRESH_INTERVAL_MS, immediate: false });
+    refreshInterval = createVisiblePoll(
+      () => loadData(false, { silent: true, forceRefresh: true, reloadHistory: false }),
+      { intervalMs: REFRESH_INTERVAL_MS, immediate: false }
+    );
     historyRefreshInterval = createVisiblePoll(loadMidgardSwapHistory, { intervalMs: 30 * 60_000, immediate: false });
     return () => {
       refreshInterval?.stop();
       historyRefreshInterval?.stop();
+      liveSubscription?.close();
       clearTimeout(tableReloadTimer);
+      clearTimeout(modelReadyTimer);
+      clearTimeout(flashCleanupTimer);
       chartRenderer.destroyAll();
     };
   });
@@ -471,10 +568,28 @@
       {/if}
     </span>
     <span class="status-right">
-      <span class="ws-badge ws-ok">
+      <span
+        class="ws-badge"
+        class:ws-ok={streamStatus === 'live'}
+        class:ws-warn={streamStatus === 'reconnecting' || streamStatus === 'connecting'}
+      >
         <span class="ws-dot"></span>
-        CACHED READ MODEL
+        {#if streamStatus === 'live'}
+          LIVE STREAM
+        {:else if streamStatus === 'reconnecting'}
+          RECONNECTING
+        {:else if streamStatus === 'connecting'}
+          CONNECTING
+        {:else}
+          POLLING 60S
+        {/if}
       </span>
+      {#if dashboard?.as_of}
+        <span class="sep">|</span>
+        <span class="model-asof" class:warn-text={dashboard?.stale}>
+          {dashboard?.stale ? 'STALE MODEL' : 'MODEL'} {formatDateTime(dashboard.as_of)}
+        </span>
+      {/if}
       {#if refreshing}
         <span class="sep">|</span> REFRESHING...
       {/if}
@@ -631,6 +746,11 @@
       <div class="section-head">
         <h3>RAPID SWAPS</h3>
         <span class="section-sub">Showing {pagedSwaps.length} of {tableTotal} matching swaps · {formatNumber(dashboard?.total_tracked || 0, { maximumFractionDigits: 0 })} total · timestamps shown in your local time</span>
+        {#if pendingPreviewCount > 0}
+          <button type="button" class="new-swaps-pill" on:click={showLatestLiveSwaps}>
+            +{pendingPreviewCount} new swap{pendingPreviewCount === 1 ? '' : 's'}
+          </button>
+        {/if}
       </div>
 
       <div class="table-filters">
@@ -664,10 +784,10 @@
               </tr>
             </thead>
             <tbody>
-              {#each pagedSwaps as row}
+              {#each pagedSwaps as row (row.tx_id)}
                 {@const pct = swapPctFaster(row)}
                 {@const saved = swapTimeSaved(row)}
-                <tr>
+                <tr class:row-flash={isRapidSwapFlashing(liveState, row.tx_id, flashNowMs)} class:row-preview={row._preview}>
                   <td class="col-when mono">{formatDateTime(row.action_date)}</td>
                   <td class="col-pair">{shortPair(row)}</td>
                   <td class="col-tx"><a href={getTxUrl(row.tx_id)} target="_blank" rel="noreferrer">{row.tx_id.slice(0, 10)}...{row.tx_id.slice(-8)}</a></td>
@@ -881,9 +1001,28 @@
     color: #00cc66;
   }
 
+  .ws-warn {
+    color: var(--term-amber, #d4a017);
+  }
+
+  .ws-warn .ws-dot {
+    background: var(--term-amber, #d4a017);
+  }
+
+  .model-asof {
+    color: var(--term-text-3, #c8c8c8);
+    font-variant-numeric: tabular-nums;
+  }
+
   @keyframes pulse-dot {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.4; }
+  }
+
+  @keyframes row-live-flash {
+    0% { background: var(--term-accent-soft, rgba(0, 204, 102, 0.07)); }
+    70% { background: var(--term-accent-soft, rgba(0, 204, 102, 0.07)); }
+    100% { background: #0d0d0d; }
   }
 
   .source-banner {
@@ -1186,6 +1325,25 @@
     color: var(--term-text-4, #949494);
   }
 
+  .new-swaps-pill {
+    margin-left: auto;
+    padding: 3px 9px;
+    border: 1px solid var(--term-accent-edge, rgba(0, 204, 102, 0.4));
+    border-radius: 9999px;
+    background: var(--term-accent-soft, rgba(0, 204, 102, 0.07));
+    color: var(--term-accent, #00cc66);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .new-swaps-pill:hover {
+    border-color: var(--term-accent, #00cc66);
+  }
+
   /* ---- TABLES ---- */
   .table-wrap {
     overflow-x: auto;
@@ -1241,6 +1399,7 @@
   .mono {
     font-family: 'JetBrains Mono', monospace;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
 
   .dim {
@@ -1261,11 +1420,23 @@
 
   tbody tr {
     background: #0d0d0d;
-    transition: background 0.1s;
+    transition: background 0.15s ease;
+  }
+
+  tbody tr.row-flash {
+    background: var(--term-accent-soft, rgba(0, 204, 102, 0.07));
+    animation: row-live-flash 2.5s ease-out forwards;
   }
 
   tbody tr:hover {
     background: #141414;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ws-ok .ws-dot,
+    tbody tr.row-flash {
+      animation: none;
+    }
   }
 
   a {

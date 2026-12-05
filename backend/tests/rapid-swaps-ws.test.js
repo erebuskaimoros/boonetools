@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
 const {
+  buildCompactRapidSwapPreviewRow,
   createRapidSwapWsProcessor,
   decodeRapidSwapEventText,
   parseRapidSwapBlockEvents,
@@ -596,4 +597,135 @@ test('createRapidSwapWsProcessor tracks contiguous_since_height and contiguous_t
   await processor.processBlock(emptyBlock(700));
   assert.equal(processor.getStats().contiguous_since_height, 700);
   assert.equal(processor.getStats().contiguous_through_height, 700);
+});
+
+test('live processBlock emits post-commit compact rapid_swap_preview (<800B, no memo) while repairGap emits a single model_ready hint (H6)', async () => {
+  const sequence = [];
+  const notifyQueries = [];
+  const longMemo = `=:BTC.BTC:bc1dest:0/0/4:dx:50:${'x'.repeat(900)}`;
+  const client = {
+    query: async (sql, params = []) => {
+      if (sql.includes('pg_notify')) {
+        sequence.push(`notify:${JSON.parse(params[1]).event}`);
+        notifyQueries.push({ channel: params[0], payload: JSON.parse(params[1]), raw: params[1] });
+      }
+      return { rows: [] };
+    }
+  };
+
+  const singleBlockRapid = (height, txId) => ({
+    block: { header: { height: String(height), time: '2026-12-05T12:00:00.000Z' } },
+    result_finalize_block: {
+      events: [
+        {
+          type: 'swap',
+          attributes: [
+            { key: 'id', value: txId },
+            { key: 'pool', value: 'ZEC.ZEC' },
+            { key: 'from', value: 'thor1live' },
+            { key: 'coin', value: '100000000 ZEC~ZEC' },
+            { key: 'emit_asset', value: '20000000000 THOR.RUNE' },
+            { key: 'liquidity_fee_in_rune', value: '1000' },
+            { key: 'swap_slip', value: '10' },
+            { key: 'streaming_swap_quantity', value: '3' },
+            { key: 'streaming_swap_count', value: '1' },
+            { key: 'memo', value: longMemo },
+            { key: 'stable_reserve', value: 'false' }
+          ]
+        },
+        {
+          type: 'streaming_swap',
+          attributes: [
+            { key: 'tx_id', value: txId },
+            { key: 'interval', value: '0' },
+            { key: 'quantity', value: '3' },
+            { key: 'count', value: '3' },
+            { key: 'last_height', value: String(height) },
+            { key: 'deposit', value: '300000000 ZEC~ZEC' },
+            { key: 'in', value: '300000000 ZEC~ZEC' },
+            { key: 'out', value: '60000000000 THOR.RUNE' },
+            { key: 'failed_swaps', value: '' }
+          ]
+        }
+      ]
+    }
+  });
+
+  const processor = createRapidSwapWsProcessor({
+    client,
+    livePreviewEnabled: true,
+    liveModelHintsEnabled: true,
+    getPriceIndex: async () => SAMPLE_PRICE_INDEX,
+    resolveTx: async () => null,
+    upsertSwap: async () => { sequence.push('persistSwap'); },
+    advanceWatermark: async () => {},
+    pruneCandidates: async () => 0,
+    rpcRequest: async (_path, params) => ({
+      result: {
+        height: String(params.height),
+        finalize_block_events: singleBlockRapid(params.height, `TX_REPAIR_${params.height}`).result_finalize_block.events
+      }
+    })
+  });
+
+  // 1. Live processBlock emits rapid_swap_preview strictly AFTER persistSwap, without memo, < 800 B
+  await processor.processBlock(singleBlockRapid(800, 'TX_LIVE_PREVIEW_1'));
+  assert.deepEqual(sequence, ['persistSwap', 'notify:rapid_swap_preview']);
+  assert.equal(notifyQueries.length, 1);
+  assert.equal(notifyQueries[0].channel, 'boonetools_model_revisions');
+  assert.equal(notifyQueries[0].payload.event, 'rapid_swap_preview');
+  assert.equal(notifyQueries[0].payload.height, 800);
+  assert.equal(notifyQueries[0].payload.swap.tx_id, 'TX_LIVE_PREVIEW_1');
+  assert.equal(notifyQueries[0].payload.swap.memo, undefined);
+  assert.ok(Buffer.byteLength(notifyQueries[0].raw, 'utf8') < 800);
+
+  // Also verify compact builder directly strips memo & stays < 800 B
+  const compact = buildCompactRapidSwapPreviewRow({
+    tx_id: 'A'.repeat(64),
+    action_height: 28_900_000,
+    action_date: '2026-12-05T12:00:00Z',
+    observed_at: '2026-12-05T12:00:06Z',
+    memo: longMemo,
+    source_asset: 'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7',
+    target_asset: 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48',
+    leg_volume_usd: 12345.67,
+    route_volume_usd: 12345.67,
+    streaming_quantity: 10,
+    streaming_count: 10,
+    blocks_used: 2,
+    affiliate: 'dx'
+  });
+  assert.equal(compact.memo, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(compact), 'utf8') < 800);
+
+  // 2. repairGap across 2 blocks with 2 new swaps emits ZERO rapid_swap_preview hints
+  // and ONE single model_ready hint for rapid-swaps-summary:v1 after commits
+  notifyQueries.length = 0;
+  sequence.length = 0;
+  const repaired = await processor.repairGap({ fromHeight: 801, toHeight: 802, updateWatermark: false });
+  assert.equal(repaired.ingested, 2);
+  assert.deepEqual(sequence, ['persistSwap', 'persistSwap', 'notify:model_ready']);
+  assert.equal(notifyQueries.length, 1);
+  assert.equal(notifyQueries[0].payload.event, 'model_ready');
+  assert.equal(notifyQueries[0].payload.model, 'rapid-swaps-summary:v1');
+  assert.equal(notifyQueries[0].payload.height, 802);
+  assert.equal(notifyQueries[0].payload.meta.origin, 'repair_gap');
+  assert.equal(notifyQueries[0].payload.meta.ingested, 2);
+
+  // 3. Disabling livePreviewEnabled suppresses rapid_swap_preview on live processBlock
+  const disabledNotifies = [];
+  const disabledProcessor = createRapidSwapWsProcessor({
+    client: {
+      query: async (sql, params = []) => {
+        if (sql.includes('pg_notify')) disabledNotifies.push(params);
+        return { rows: [] };
+      }
+    },
+    livePreviewEnabled: false,
+    getPriceIndex: async () => SAMPLE_PRICE_INDEX,
+    resolveTx: async () => null,
+    upsertSwap: async () => {}
+  });
+  await disabledProcessor.processBlock(singleBlockRapid(803, 'TX_LIVE_DISABLED'));
+  assert.equal(disabledNotifies.length, 0);
 });

@@ -5,7 +5,8 @@
   import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { createVisiblePoll } from './utils/visible-poll.js';
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
-  import { subscribeChainHeads } from './api/chain-stream.js';
+  import { SYSTEM_INCOME_BURN_MIMIR } from '../../shared/burn-tracker/model.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchBurnTracker } from './burn-tracker/api.js';
   import {
     applyBurnTrackerHeadPayload,
@@ -23,6 +24,7 @@
   } from './burn-tracker/charts.js';
 
   const REFRESH_MS = 5 * 60 * 1000;
+  const GAP_RESYNC_COOLDOWN_MS = 5_000;
   let payload = null;
   let loading = true;
   let refreshing = false;
@@ -33,9 +35,16 @@
   let zoomWindow = null;
   let hidden = ['price'];
   let refreshTimer;
+  let resyncTimer;
   let chainSubscription;
   let chainStreamConnected = false;
+  let streamStatus = 'connecting';
   let recentHeads = [];
+  let loadInFlight = false;
+  let loadQueued = false;
+  let loadGeneration = 0;
+  let lastGapResyncAttemptAt = 0;
+  let lastVoteRevision = null;
 
   $: dashboard = normalizeBurnTrackerPayload(payload || {});
   $: rows = selectBurnTrackerRange(dashboard.daily, rangeId);
@@ -44,32 +53,87 @@
   $: currentDay = dashboard.daily.at(-1) || null;
   $: showPrice = !hidden.includes('price');
 
-  async function load(forceRefresh = false) {
-    if (payload) refreshing = true;
-    else loading = true;
-    loadError = '';
+  function scheduleSilentResync(maxJitterMs = 400) {
+    clearTimeout(resyncTimer);
+    const upper = Math.max(150, Math.min(maxJitterMs, 1_500));
+    const delayMs = 150 + Math.floor(Math.random() * Math.max(1, upper - 150));
+    resyncTimer = setTimeout(() => {
+      resyncTimer = null;
+      if (document.visibilityState !== 'hidden') {
+        load(true, { silent: true });
+      }
+    }, delayMs);
+  }
+
+  async function load(forceRefresh = false, options = {}) {
+    if (loadInFlight) {
+      if (forceRefresh) loadQueued = true;
+      return;
+    }
+    loadInFlight = true;
+    const generation = ++loadGeneration;
+    const silent = Boolean(options.silent);
+    if (!payload) loading = true;
+    else if (!silent) refreshing = true;
+    if (!silent) loadError = '';
     try {
       let nextPayload = await fetchBurnTracker({ forceRefresh });
+      if (generation !== loadGeneration) return;
+      const snapshotHeight = Math.max(0, Math.trunc(Number(nextPayload?.live?.through_height)) || 0);
+      recentHeads = recentHeads.filter((candidate) => Number(candidate.height) > snapshotHeight);
       for (const head of recentHeads) nextPayload = applyBurnTrackerHeadPayload(nextPayload, head);
       payload = nextPayload;
+      loadError = '';
     } catch (error) {
-      loadError = error?.message || 'Burn Tracker data could not be loaded';
+      if (generation !== loadGeneration) return;
+      if (!silent || !payload) {
+        loadError = error?.message || 'Burn Tracker data could not be loaded';
+      }
     } finally {
+      loadInFlight = false;
       loading = false;
       refreshing = false;
+      if (loadQueued) {
+        loadQueued = false;
+        load(true, { silent: true });
+      }
     }
   }
 
-  async function handleChainHead(head) {
+  function handleChainHead(head) {
     chainStreamConnected = true;
     recentHeads = [...recentHeads.filter((candidate) => candidate.height !== head.height), head]
       .sort((left, right) => left.height - right.height)
       .slice(-256);
     if (!payload) return;
     const previousHeight = dashboard.liveHeight;
+    if (previousHeight > 0 && Number(head.height) > previousHeight + 1) {
+      const now = Date.now();
+      if (now - lastGapResyncAttemptAt >= GAP_RESYNC_COOLDOWN_MS) {
+        lastGapResyncAttemptAt = now;
+        load(true, { silent: true });
+      }
+      return;
+    }
     const nextPayload = applyBurnTrackerHeadPayload(payload, head);
     if (nextPayload === payload || Number(head.height) <= previousHeight) return;
     payload = nextPayload;
+  }
+
+  function handleModelReady(event) {
+    if (!event || event.model !== 'node-votes-summary:v1') return;
+    if (event.revision && event.revision === lastVoteRevision) return;
+    const meta = event.meta && typeof event.meta === 'object' ? event.meta : {};
+    const keys = Array.isArray(meta.keys) ? meta.keys : [];
+    const affectsBurnRate = meta.truncated === true
+      || keys.some((key) => String(key || '').trim().toUpperCase() === SYSTEM_INCOME_BURN_MIMIR);
+    if (!affectsBurnRate) return;
+    lastVoteRevision = event.revision;
+    scheduleSilentResync(400);
+  }
+
+  function handleStreamReset(reset) {
+    scheduleSilentResync(Number(reset?.resync_jitter_ms) || 500);
   }
 
   function selectRange(range) {
@@ -108,17 +172,25 @@
   }
 
   onMount(() => {
-    load();
-    chainSubscription = subscribeChainHeads({
+    chainSubscription = subscribeLiveStream({
+      models: ['node-votes-summary:v1'],
+      onStateChange: (state) => {
+        streamStatus = state?.status || 'closed';
+        chainStreamConnected = streamStatus === 'live';
+      },
       onOpen: () => { chainStreamConnected = true; },
       onError: () => { chainStreamConnected = false; },
       onUnavailable: () => { chainStreamConnected = false; },
-      onHead: handleChainHead
+      onHead: handleChainHead,
+      onModelReady: handleModelReady,
+      onReset: handleStreamReset
     });
-    refreshTimer = createVisiblePoll(() => load(true), { intervalMs: REFRESH_MS, immediate: false });
+    load();
+    refreshTimer = createVisiblePoll(() => load(true, { silent: true }), { intervalMs: REFRESH_MS, immediate: false });
   });
 
   onDestroy(() => {
+    clearTimeout(resyncTimer);
     refreshTimer?.stop();
     chainSubscription?.close();
   });
@@ -141,7 +213,7 @@
     </div>
     <div class="header-status" class:refreshing>
       <span class="status-dot"></span>
-      <span>{refreshing ? 'RECONCILING' : chainStreamConnected ? `LIVE · BLOCK ${dashboard.liveHeight.toLocaleString('en-US')}` : dashboard.stale ? 'STALE MODEL' : '5M FALLBACK'}</span>
+      <span>{refreshing ? 'RECONCILING' : chainStreamConnected ? `LIVE · BLOCK ${dashboard.liveHeight.toLocaleString('en-US')}${dashboard.stale ? ' · STALE MODEL' : ''}` : dashboard.stale ? 'STALE MODEL' : streamStatus === 'reconnecting' ? 'RECONNECTING' : '5M FALLBACK'}</span>
       <small>{displayTimestamp(dashboard.asOf)}</small>
     </div>
   </header>
@@ -267,8 +339,8 @@
               <td>{row.day}</td>
               <td>{formatBurnTrackerRuneBase(row.burnedBase)}</td>
               <td>{formatBurnTrackerRuneBase(row.cumulativeBurnedBase)}</td>
-              <td>{formatBurnTrackerPrice(row.runePriceUsd)}</td>
-              <td class:partial={row.partial}>{row.partial ? 'LIVE PARTIAL' : row.burnedBase === null ? 'MISSING' : 'COMPLETE'}</td>
+              <td>{formatBurnTrackerPrice(row.runePriceUsd)}{row.priceEstimated ? ' (est.)' : ''}</td>
+              <td class:partial={row.partial}>{row.partial ? (row.priceEstimated ? 'LIVE PARTIAL · EST. PRICE' : 'LIVE PARTIAL') : row.burnedBase === null ? 'MISSING' : 'COMPLETE'}</td>
             </tr>
           {/each}
         </tbody>

@@ -5,8 +5,14 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
 const {
   buildRapidSwapsSummaryPayload,
+  computeRapidSwapsModelRevision,
   selectRapidSwapChartBuckets
 } = await import('../src/shared/rapid-swaps-dashboard.js');
+const {
+  RAPID_SWAPS_MIN_INTERVAL_MS,
+  RAPID_SWAPS_NEW_SWAP_MIN_INTERVAL_MS,
+  refreshRapidSwapsReadModel
+} = await import('../src/shared/analytics-read-models.js');
 const { getRapidSwapsPagination } = await import('../src/handlers/rapid-swaps.js');
 const {
   decodeReservePaymentCursor,
@@ -96,6 +102,8 @@ test('rapid swap read model includes compact aggregates for every non-table view
   assert.equal(payload.chart_buckets.length, 1);
   assert.equal(payload.top_20[0].tx_id, 'TOP');
   assert.equal(payload.latest_20[0].tx_id, 'LATEST');
+  assert.match(payload.model_revision, /^1#[0-9a-f]{12}$/);
+  assert.equal(payload.model_revision, computeRapidSwapsModelRevision(payload));
   assert.equal(payload.preaggregates.distributions.sub_swaps[0].bucket, '6-10');
   assert.equal(payload.preaggregates.affiliates[0].affiliate, 'be');
   assert.equal(payload.preaggregates.paths[0].avg_time_saved_seconds, 48);
@@ -585,4 +593,107 @@ test('buildRapidSwapMarketHistoryPayload gates Midgard refreshes on hour/day bou
     totalVolumeUSD: '25025',
     totalCount: '9'
   }]);
+});
+
+test('refreshRapidSwapsReadModel honors 15s min interval when new swaps arrived and notifies only on revision advance', async () => {
+  assert.equal(RAPID_SWAPS_NEW_SWAP_MIN_INTERVAL_MS, 15_000);
+  assert.equal(RAPID_SWAPS_MIN_INTERVAL_MS, 45_000);
+
+  const baseMs = Date.parse('2026-12-05T12:00:00.000Z');
+  const previousModel = {
+    key: 'rapid-swaps-summary:v1',
+    generatedAt: new Date(baseMs).toISOString(),
+    payload: {
+      total_tracked: 10,
+      model_revision: '100#aaaaaaaaaaaa'
+    }
+  };
+  const makePayload = (revision, height = 101) => ({
+    schema_version: 4,
+    as_of: new Date(baseMs + 20_000).toISOString(),
+    model_revision: revision,
+    total_tracked: 11,
+    recent_24h_count: 3,
+    latest_20: [{ tx_id: 'TX_NEW', action_height: height }],
+    chart_buckets: [],
+    backend: { canonical_sync: { last_scanned_height: height, last_scanned_at: new Date(baseMs + 20_000).toISOString() } }
+  });
+
+  // 1. At 10s (<15s), skip even when new swaps arrived
+  let publishCount = 0;
+  const tooSoon = await refreshRapidSwapsReadModel({
+    now: () => new Date(baseMs + 10_000),
+    getReadModel: async () => previousModel,
+    hasNewRapidSwaps: async () => true,
+    buildAndPublish: async () => { publishCount += 1; return { ok: true }; }
+  });
+  assert.equal(tooSoon.skipped, true);
+  assert.equal(publishCount, 0);
+
+  // 2. At 20s (between 15s and 45s) with NO new swaps, skip
+  const quiet = await refreshRapidSwapsReadModel({
+    now: () => new Date(baseMs + 20_000),
+    getReadModel: async () => previousModel,
+    hasNewRapidSwaps: async () => false,
+    buildAndPublish: async () => { publishCount += 1; return { ok: true }; }
+  });
+  assert.equal(quiet.skipped, true);
+  assert.equal(publishCount, 0);
+
+  // 3. At 20s WITH new swaps and advancing model_revision -> rebuild & emit post-commit notifyModelReady
+  const notifications = [];
+  const published = await refreshRapidSwapsReadModel({
+    now: () => new Date(baseMs + 20_000),
+    getReadModel: async () => previousModel,
+    hasNewRapidSwaps: async () => true,
+    buildRapidSwapsPayload: async () => makePayload('101#bbbbbbbbbbbb', 101),
+    buildAndPublish: async ({ build, modelKey }) => {
+      publishCount += 1;
+      const built = await build({});
+      return {
+        ok: true,
+        model: {
+          key: modelKey,
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          publishedAt: new Date(baseMs + 20_050).toISOString()
+        }
+      };
+    },
+    notifyModelReady: async (_client, event) => {
+      notifications.push(event);
+      return { ok: true, notified: true };
+    }
+  });
+  assert.equal(published.ok, true);
+  assert.equal(publishCount, 1);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].model, 'rapid-swaps-summary:v1');
+  assert.equal(notifications[0].revision, '101#bbbbbbbbbbbb');
+  assert.equal(notifications[0].height, 101);
+
+  // 4. At 50s (>=45s) with UNCHANGED model_revision -> rebuild runs, but notifyModelReady is NOT emitted
+  notifications.length = 0;
+  await refreshRapidSwapsReadModel({
+    now: () => new Date(baseMs + 50_000),
+    getReadModel: async () => previousModel,
+    buildRapidSwapsPayload: async () => makePayload('100#aaaaaaaaaaaa', 100),
+    buildAndPublish: async ({ build, modelKey }) => {
+      const built = await build({});
+      return {
+        ok: true,
+        model: {
+          key: modelKey,
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          publishedAt: new Date(baseMs + 50_050).toISOString()
+        }
+      };
+    },
+    notifyModelReady: async (_client, event) => {
+      notifications.push(event);
+      return { ok: true, notified: true };
+    }
+  });
+  assert.equal(notifications.length, 0);
 });

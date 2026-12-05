@@ -2,6 +2,9 @@
   import { formatLocalDateTime } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
 
+  import { applyStatusHeadOverlay, mergeStatusVotesOverlay } from '../../shared/status/model.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
+  import { fetchNodeVotesDashboard } from './node-votes/api.js';
   import { fetchStatusDashboard, fetchStatusLive } from './status/api.js';
   import { mergeLiveStatus, statusPresentation, summarizeStatusWarnings } from './status/freshness.js';
   import BlockProductionChart from './status/BlockProductionChart.svelte';
@@ -10,11 +13,16 @@
 
   const DASHBOARD_REFRESH_INTERVAL_MS = 60_000;
   const LIVE_REFRESH_INTERVAL_MS = 15_000;
+  const SSE_HINT_JITTER_MIN_MS = 100;
+  const SSE_HINT_JITTER_MAX_MS = 350;
   const number = new Intl.NumberFormat('en-US');
   const blockLagNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 
   let dashboard = null;
   let liveStatus = null;
+  let liveVotesDashboard = null;
+  let latestHead = null;
+  let streamStatus = 'connecting';
   let lastUpdated = null;
   let loading = true;
   let refreshing = false;
@@ -26,12 +34,25 @@
   let refreshTimer;
   let liveRefreshTimer;
   let countdownTimer;
+  let liveHintTimer;
+  let votesHintTimer;
+  let resetResyncTimer;
+  let liveSubscription;
   let countdownNowMs = Date.now();
   let statusRequestInFlight = false;
   let liveRequestInFlight = false;
+  let liveRefreshQueued = false;
+  let liveRequestGeneration = 0;
+  let votesRequestInFlight = false;
+  let votesRefreshQueued = false;
+  let votesRequestGeneration = 0;
+  let lastStatusLiveRevision = null;
+  let lastVotesRevision = null;
   let visibilityHandler;
 
-  $: currentDashboard = mergeLiveStatus(dashboard, liveStatus);
+  $: baseDashboard = mergeLiveStatus(dashboard, liveStatus);
+  $: votesMergedDashboard = mergeStatusVotesOverlay(baseDashboard, liveVotesDashboard);
+  $: currentDashboard = applyStatusHeadOverlay(votesMergedDashboard, latestHead, countdownNowMs);
   $: chainStatuses = currentDashboard?.chains || [];
   $: networkSummary = currentDashboard?.network?.summary || {
     total: 0,
@@ -89,7 +110,64 @@
     currentDashboard?.as_of
   );
 
+  function randomJitterMs(minMs = SSE_HINT_JITTER_MIN_MS, maxMs = SSE_HINT_JITTER_MAX_MS) {
+    return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1));
+  }
+
+  function scheduleLiveStatusHintRefresh(delayMs = randomJitterMs()) {
+    clearTimeout(liveHintTimer);
+    liveHintTimer = setTimeout(() => {
+      liveHintTimer = null;
+      if (document.visibilityState !== 'hidden') {
+        loadLiveStatus({ revalidate: true });
+      }
+    }, delayMs);
+  }
+
+  function scheduleVotesHintRefresh(delayMs = randomJitterMs()) {
+    clearTimeout(votesHintTimer);
+    votesHintTimer = setTimeout(() => {
+      votesHintTimer = null;
+      if (document.visibilityState !== 'hidden') {
+        loadVotesOverlay({ forceRefresh: true });
+      }
+    }, delayMs);
+  }
+
   onMount(() => {
+    liveSubscription = subscribeLiveStream({
+      models: ['status-live:v1', 'node-votes-summary:v1'],
+      onStateChange: (state) => {
+        streamStatus = state?.status || 'closed';
+      },
+      onHead: (head) => {
+        if (!head || Number(head.height) < Number(latestHead?.height || 0)) return;
+        latestHead = head;
+        countdownNowMs = Date.now();
+      },
+      onModelReady: (event) => {
+        if (event.model === 'status-live:v1') {
+          if (event.revision && event.revision === lastStatusLiveRevision) return;
+          lastStatusLiveRevision = event.revision;
+          scheduleLiveStatusHintRefresh();
+        } else if (event.model === 'node-votes-summary:v1') {
+          if (event.revision && event.revision === lastVotesRevision) return;
+          lastVotesRevision = event.revision;
+          scheduleVotesHintRefresh();
+        }
+      },
+      onReset: (reset) => {
+        clearTimeout(resetResyncTimer);
+        const maxDelay = Math.max(SSE_HINT_JITTER_MAX_MS, Number(reset?.resync_jitter_ms) || 500);
+        const delay = randomJitterMs(SSE_HINT_JITTER_MIN_MS, Math.min(maxDelay, 1_500));
+        resetResyncTimer = setTimeout(() => {
+          resetResyncTimer = null;
+          if (document.visibilityState === 'hidden') return;
+          loadLiveStatus({ revalidate: true });
+          loadVotesOverlay({ forceRefresh: true });
+        }, delay);
+      }
+    });
     loadStatus();
     loadLiveStatus({ revalidate: true });
     refreshTimer = setInterval(() => {
@@ -117,6 +195,10 @@
     clearInterval(refreshTimer);
     clearInterval(liveRefreshTimer);
     clearInterval(countdownTimer);
+    clearTimeout(liveHintTimer);
+    clearTimeout(votesHintTimer);
+    clearTimeout(resetResyncTimer);
+    liveSubscription?.close();
     document.removeEventListener('visibilitychange', visibilityHandler);
     window.removeEventListener('focus', visibilityHandler);
   });
@@ -161,17 +243,52 @@
   }
 
   async function loadLiveStatus(options = {}) {
-    if (liveRequestInFlight) return;
+    if (liveRequestInFlight) {
+      liveRefreshQueued = true;
+      return;
+    }
     liveRequestInFlight = true;
+    const generation = ++liveRequestGeneration;
     try {
       const nextLiveStatus = await fetchStatusLive({ revalidate: Boolean(options.revalidate) });
+      if (generation !== liveRequestGeneration) return;
       liveStatus = nextLiveStatus;
       const warnings = Array.isArray(nextLiveStatus?.warnings) ? nextLiveStatus.warnings : [];
       liveError = nextLiveStatus?.partial || nextLiveStatus?.stale ? warnings.join('; ') : '';
     } catch (loadError) {
+      if (generation !== liveRequestGeneration) return;
       liveError = loadError?.message || 'Live network status is unavailable.';
     } finally {
       liveRequestInFlight = false;
+      if (liveRefreshQueued) {
+        liveRefreshQueued = false;
+        loadLiveStatus({ revalidate: true });
+      }
+    }
+  }
+
+  async function loadVotesOverlay(options = {}) {
+    if (votesRequestInFlight) {
+      votesRefreshQueued = true;
+      return;
+    }
+    votesRequestInFlight = true;
+    const generation = ++votesRequestGeneration;
+    try {
+      const nextVotes = await fetchNodeVotesDashboard({ forceRefresh: Boolean(options.forceRefresh) });
+      if (generation !== votesRequestGeneration) return;
+      if (Array.isArray(nextVotes?.by_vote)) {
+        liveVotesDashboard = nextVotes;
+        votesError = '';
+      }
+    } catch {
+      // Keep the last authoritative dashboard votes section intact on transient refresh errors.
+    } finally {
+      votesRequestInFlight = false;
+      if (votesRefreshQueued) {
+        votesRefreshQueued = false;
+        loadVotesOverlay({ forceRefresh: true });
+      }
     }
   }
 
@@ -414,6 +531,8 @@
         <strong>{number.format(thorchainHeight)}</strong>
         {#if consensusStalled}
           <small>no new block for {formatDurationSeconds(networkConsensus.block_age_seconds)}</small>
+        {:else if networkConsensus.block_age_seconds !== null && networkConsensus.block_age_seconds !== undefined}
+          <small>last block {formatDurationSeconds(networkConsensus.block_age_seconds)} ago</small>
         {:else if networkConsensus.last_block_at}
           <small>last block {formatAge(networkConsensus.last_block_at)}</small>
         {:else}
@@ -726,8 +845,8 @@
 
     <div class="source-line" class:stalled={consensusStalled} class:delayed={dataDelayed}>
       <span><i></i> {freshness.sourceLabel}</span>
-      THORNode live state 15s · block headers, stuck-tx scan, and node-vote history 60s
-      {#if lastUpdated}<em>updated {formatDateTime(lastUpdated)}</em>{/if}
+      SSE {streamStatus === 'live' ? 'stream' : streamStatus} · THORNode live state 15s · stuck-tx scan 60s
+      {#if lastUpdated}<em>snapshot {formatDateTime(lastUpdated)}</em>{/if}
     </div>
   {/if}
 </div>

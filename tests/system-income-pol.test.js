@@ -386,7 +386,7 @@ test('System Income POL USD history leaves missing daily prices unknown', () => 
   assert.equal(chart.points.filter(point => Number.isFinite(point.depositedPlotValue)).length, 2);
 });
 
-test('live POL deposits retain their day price and midnight never borrows yesterday’s price', () => {
+test('live POL deposits retain their day price and midnight carries forward summary rune_price_usd_e8 as estimated (M2)', () => {
   const payload = {
     summary: { rune_price_usd_e8: '900000000' },
     live: { through_height: 10 },
@@ -399,12 +399,33 @@ test('live POL deposits retain their day price and midnight never borrows yester
   const sameDay = normalizeSystemIncomePolPayload(applySystemIncomePolHead(payload, head));
   assert.equal(sameDay.daily[0].deployedUsd, 4);
   assert.equal(sameDay.daily[0].priceProvisional, true);
-  const nextDay = normalizeSystemIncomePolPayload(applySystemIncomePolHead(payload, {
+  assert.equal(sameDay.daily[0].priceEstimated, false);
+
+  const rawNextDay = applySystemIncomePolHead(payload, {
+    ...head, time: '2026-09-02T00:00:01Z'
+  });
+  // Synthetic midnight row carries exact summary.rune_price_usd_e8 integer units, NOT yesterday's $2
+  assert.equal(rawNextDay.daily[1].rune_price_usd_e8, '900000000');
+  assert.equal(rawNextDay.daily[1].price_estimated, true);
+  const nextDay = normalizeSystemIncomePolPayload(rawNextDay);
+  assert.equal(nextDay.daily[0].deployedUsd, 2);
+  assert.equal(nextDay.daily[1].runePriceUsdE8, '900000000');
+  assert.equal(nextDay.daily[1].runePriceUsd, 9);
+  assert.equal(nextDay.daily[1].priceEstimated, true);
+  assert.equal(nextDay.daily[1].priceProvisional, true);
+  assert.equal(nextDay.daily[1].deployedUsd, 9);
+  assert.equal(nextDay.daily[1].cumulativeDeployedUsd, 11);
+
+  // Without summary.rune_price_usd_e8, midnight rollover still never borrows yesterday's $2 price
+  const unpricedNextDay = normalizeSystemIncomePolPayload(applySystemIncomePolHead({
+    ...payload,
+    summary: {}
+  }, {
     ...head, time: '2026-09-02T00:00:01Z'
   }));
-  assert.equal(nextDay.daily[0].deployedUsd, 2);
-  assert.equal(nextDay.daily[1].deployedUsd, null);
-  assert.equal(nextDay.daily[1].cumulativeDeployedUsd, null);
+  assert.equal(unpricedNextDay.daily[1].deployedUsd, null);
+  assert.equal(unpricedNextDay.daily[1].cumulativeDeployedUsd, null);
+  assert.equal(unpricedNextDay.daily[1].priceEstimated, false);
 });
 
 test('zero POL deposits do not require a price or invalidate the cumulative dollars', () => {

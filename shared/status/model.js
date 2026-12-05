@@ -5,6 +5,7 @@ export const MAX_BLOCK_PRODUCTION_POINTS = 150;
 // but require 90 seconds without a committed block before declaring a stall.
 export const STATUS_CONSENSUS_DELAY_THRESHOLD_MS = 30_000;
 export const STATUS_CONSENSUS_STALL_THRESHOLD_MS = 90_000;
+const STATUS_HEAD_FUTURE_SKEW_MS = 5_000;
 const CONSENSUS_OBSERVATION_TTL_MS = 45_000;
 const MAX_HEAD_SKEW_BLOCKS = 15;
 
@@ -532,6 +533,156 @@ function compactBlockProduction(input = {}) {
   };
 }
 
+export function buildStatusVotesSection(voteDashboard = {}) {
+  return {
+    governance: getGovernanceVotes(voteDashboard?.by_vote || []),
+    status_updates: getRecentStatusUpdates(voteDashboard?.by_vote || []),
+    latest_vote_at: timestamp(voteDashboard?.stats?.latest_vote_at),
+    source_status: {
+      backfill: voteDashboard?.backend?.backfill?.status || 'unknown',
+      listener: voteDashboard?.backend?.ws_listener?.status || 'unknown',
+      stale: Boolean(voteDashboard?.read_model?.stale)
+    }
+  };
+}
+
+export function mergeStatusVotesOverlay(snapshot, voteDashboard) {
+  if (!snapshot || typeof snapshot !== 'object' || !voteDashboard || !Array.isArray(voteDashboard.by_vote)) {
+    return snapshot;
+  }
+  const incomingAsOf = timestamp(voteDashboard.as_of);
+  const existingAsOf = timestamp(snapshot.sources?.votes?.as_of);
+  const incomingMs = Date.parse(incomingAsOf || '');
+  const existingMs = Date.parse(existingAsOf || '');
+  if (Number.isFinite(incomingMs) && Number.isFinite(existingMs) && incomingMs < existingMs) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    votes: buildStatusVotesSection(voteDashboard),
+    sources: {
+      ...(snapshot.sources || {}),
+      votes: {
+        provider: 'boonetools-node-votes',
+        as_of: incomingAsOf || existingAsOf || null,
+        stale: Boolean(voteDashboard?.read_model?.stale),
+        fresh_until: timestamp(voteDashboard?.read_model?.fresh_until)
+          || snapshot.sources?.votes?.fresh_until
+          || null
+      }
+    }
+  };
+}
+
+function resolveHeadTimeMs(head) {
+  const rawTimeMs = Number(head?.time_ms);
+  if (Number.isFinite(rawTimeMs) && rawTimeMs > 0) return rawTimeMs;
+  const parsed = Date.parse(String(head?.time ?? head?.blockTime ?? ''));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
+}
+
+export function isLiveHeadRecentForSigning(head, nowMs = Date.now()) {
+  const headTimeMs = resolveHeadTimeMs(head);
+  if (!Number.isFinite(headTimeMs) || !Number.isFinite(nowMs)) return false;
+  const ageMs = nowMs - headTimeMs;
+  return ageMs >= -STATUS_HEAD_FUTURE_SKEW_MS && ageMs < STATUS_CONSENSUS_DELAY_THRESHOLD_MS;
+}
+
+export function applyStatusHeadOverlay(snapshot, head, options = {}) {
+  if (!snapshot || typeof snapshot !== 'object' || !head || typeof head !== 'object') {
+    return snapshot;
+  }
+  const headHeight = Math.trunc(numberValue(head.height));
+  const currentHeight = Math.trunc(numberValue(snapshot.network?.height));
+  if (headHeight <= 0 || headHeight < currentHeight) {
+    return snapshot;
+  }
+
+  const headTimeMs = resolveHeadTimeMs(head);
+  if (!Number.isFinite(headTimeMs)) {
+    return snapshot;
+  }
+
+  const nowMs = typeof options === 'number'
+    ? options
+    : Number(options?.nowMs ?? Date.now());
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const headIso = new Date(headTimeMs).toISOString();
+  const blockAgeSeconds = Math.max(0, Math.floor((effectiveNowMs - headTimeMs) / 1_000));
+  const prevConsensus = snapshot.network?.consensus || {
+    state: 'unknown',
+    signing_blocks: null,
+    last_block_at: null,
+    block_age_seconds: null
+  };
+  const prevLastBlockMs = Date.parse(prevConsensus.last_block_at || '');
+  const isNewerTimestamp = !Number.isFinite(prevLastBlockMs) || headTimeMs >= prevLastBlockMs;
+  const recentForSigning = isLiveHeadRecentForSigning(head, effectiveNowMs);
+
+  // Astra M2 guard: a live head may confirm state: 'signing' ONLY if head.time_ms
+  // satisfies the consensus recency window. Never let an old replayed head turn
+  // Status green, and never declare state: 'stalled' client-side.
+  let nextConsensus;
+  if (recentForSigning && isNewerTimestamp) {
+    nextConsensus = {
+      ...prevConsensus,
+      state: 'signing',
+      signing_blocks: true,
+      last_block_at: headIso,
+      block_age_seconds: blockAgeSeconds
+    };
+  } else if (headHeight > currentHeight && isNewerTimestamp) {
+    nextConsensus = {
+      ...prevConsensus,
+      last_block_at: headIso,
+      block_age_seconds: blockAgeSeconds
+    };
+  } else {
+    nextConsensus = prevConsensus;
+  }
+
+  let nextSummary = snapshot.network?.summary;
+  if (
+    nextConsensus.state === 'signing'
+    && prevConsensus.state !== 'signing'
+    && Array.isArray(snapshot.chains)
+    && snapshot.chains.length > 0
+  ) {
+    nextSummary = summarizeNetwork(snapshot.chains);
+  }
+
+  let nextChurn = snapshot.churn;
+  if (snapshot.churn && typeof snapshot.churn === 'object') {
+    const lastChurnHeight = numberValue(snapshot.churn.lastChurnHeight);
+    const nextChurnHeight = numberValue(snapshot.churn.nextChurnHeight);
+    const blocksRemaining = nextChurnHeight > 0
+      ? Math.max(0, nextChurnHeight - headHeight)
+      : 0;
+    const nextChurnTimestampMs = nextChurnHeight > 0
+      ? headTimeMs + (blocksRemaining * 6_000)
+      : 0;
+    nextChurn = {
+      ...snapshot.churn,
+      blocksSince: lastChurnHeight > 0
+        ? Math.max(0, headHeight - lastChurnHeight)
+        : numberValue(snapshot.churn.blocksSince),
+      blocksRemaining,
+      nextChurnTimestampMs
+    };
+  }
+
+  return {
+    ...snapshot,
+    network: {
+      ...(snapshot.network || {}),
+      height: headHeight,
+      ...(nextSummary ? { summary: nextSummary } : {}),
+      consensus: nextConsensus
+    },
+    ...(nextChurn ? { churn: nextChurn } : {})
+  };
+}
+
 export function buildStatusDashboardReadModel(input = {}) {
   const networkSnapshot = input.networkSnapshot;
   const voteDashboard = input.voteDashboard || {};
@@ -572,16 +723,7 @@ export function buildStatusDashboardReadModel(input = {}) {
     chains: liveNetwork.chains,
     block_production: blockProduction,
     churn: liveNetwork.churn,
-    votes: {
-      governance: getGovernanceVotes(voteDashboard.by_vote || []),
-      status_updates: getRecentStatusUpdates(voteDashboard.by_vote || []),
-      latest_vote_at: timestamp(voteDashboard?.stats?.latest_vote_at),
-      source_status: {
-        backfill: voteDashboard?.backend?.backfill?.status || 'unknown',
-        listener: voteDashboard?.backend?.ws_listener?.status || 'unknown',
-        stale: Boolean(voteDashboard?.read_model?.stale)
-      }
-    },
+    votes: buildStatusVotesSection(voteDashboard),
     stuck_transactions: {
       count: numberValue(stuckDashboard.count),
       transactions,

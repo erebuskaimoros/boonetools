@@ -4,7 +4,8 @@ import {
   acceptSystemIncomePolSnapshot,
   bufferSystemIncomePolHead,
   mergeSystemIncomePolHeads,
-  replaySystemIncomePolHeads
+  replaySystemIncomePolHeads,
+  shouldResyncSystemIncomePolForHead
 } from '../src/lib/system-income-pol/live.js';
 import { normalizeSystemIncomePolPayload } from '../src/lib/system-income-pol/model.js';
 
@@ -174,4 +175,13 @@ test('preload buffering remains bounded and a later first snapshot does not inve
   const initial = replaySystemIncomePolHeads(accepted, buffered.recentHeads);
   assert.equal(initial.summary.system_income_share_pending, true);
   assert.equal(initial.summary.total_system_income_e8, null);
+});
+
+test('skipped block heights trigger immediate SIPOL resync while contiguous heads do not', () => {
+  assert.equal(shouldResyncSystemIncomePolForHead(baseline, [], completeHead(100)), false);
+  assert.equal(shouldResyncSystemIncomePolForHead(baseline, [], completeHead(101)), false);
+  assert.equal(shouldResyncSystemIncomePolForHead(baseline, [completeHead(101)], completeHead(102)), false);
+  assert.equal(shouldResyncSystemIncomePolForHead(baseline, [], completeHead(102)), true);
+  assert.equal(shouldResyncSystemIncomePolForHead(baseline, [completeHead(101)], completeHead(105)), true);
+  assert.equal(shouldResyncSystemIncomePolForHead(null, [], completeHead(105)), false);
 });
