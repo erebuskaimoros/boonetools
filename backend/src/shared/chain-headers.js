@@ -1,4 +1,5 @@
 import { fetchThorchainRpc } from './rpc.js';
+import { safePgNotify } from './live-events.js';
 
 export const CHAIN_HEAD_NOTIFY_CHANNEL = 'boonetools_chain_head';
 export const CHAIN_HEADER_RETENTION_MS = 48 * 60 * 60 * 1000;
@@ -293,9 +294,10 @@ export async function saveChainStreamState(client, input = {}) {
   );
 }
 
-export function serializeChainHead(header = {}) {
+export function serializeChainHead(header = {}, options = {}) {
   const normalized = normalizeStoredHeader(header);
   if (!normalized) return null;
+  const includePolReservePoolFees = options?.includePolReservePoolFees === true;
   return {
     height: normalized.height,
     time: normalized.blockTime,
@@ -312,22 +314,24 @@ export function serializeChainHead(header = {}) {
       units_e8: row.unitsE8,
       rune_address: row.runeAddress
     })),
-    pol_reserve_pool_fees: (normalized.systemIncomePolPoolFees || []).map((row) => ({
-      asset: row.asset,
-      fee_e8: row.feeE8
-    })),
+    ...(includePolReservePoolFees ? {
+      pol_reserve_pool_fees: (normalized.systemIncomePolPoolFees || []).map((row) => ({
+        asset: row.asset,
+        fee_e8: row.feeE8
+      }))
+    } : {}),
     source: normalized.source
   };
 }
 
-export async function notifyChainHead(client, header) {
+export async function notifyChainHead(client, header, options = {}) {
   const payload = serializeChainHead(header);
   if (!payload) return null;
-  await client.query('select pg_notify($1, $2)', [CHAIN_HEAD_NOTIFY_CHANNEL, JSON.stringify(payload)]);
-  return payload;
+  const result = await safePgNotify(client, CHAIN_HEAD_NOTIFY_CHANNEL, payload, options);
+  return result.notified ? result.payload : null;
 }
 
-export async function loadLatestChainHead(client) {
+export async function loadLatestChainHead(client, options = {}) {
   const result = await client.query(
     `select height, block_hash, block_time, interval_ms, has_swap_events, source,
             system_income_burn_e8, system_income_total_e8, system_income_pol_observed,
@@ -337,7 +341,7 @@ export async function loadLatestChainHead(client) {
      order by height desc
      limit 1`
   );
-  return result.rows[0] ? serializeChainHead(result.rows[0]) : null;
+  return result.rows[0] ? serializeChainHead(result.rows[0], options) : null;
 }
 
 export async function loadBlockIntervalSeries(client, options = {}) {

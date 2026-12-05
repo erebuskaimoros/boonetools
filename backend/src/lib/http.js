@@ -2,7 +2,7 @@ import { config } from './config.js';
 
 export const CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'accept, authorization, x-client-info, apikey, content-type, prefer, x-nodeop-secret',
+  'Access-Control-Allow-Headers': 'accept, authorization, x-client-info, apikey, content-type, last-event-id, prefer, x-nodeop-secret',
   'Access-Control-Expose-Headers': 'etag, preference-applied, retry-after, server-timing, x-boone-age, x-boone-cache, x-boone-schema-version, x-ratelimit-limit, x-ratelimit-remaining',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
 });

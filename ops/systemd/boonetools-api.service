@@ -11,6 +11,7 @@ Environment=NODE_ENV=production
 Environment=NODE_OPTIONS=--dns-result-order=ipv4first
 EnvironmentFile=/opt/boonetools-backend/config/backend.env
 ExecStart=/usr/bin/node src/server.js
+LimitNOFILE=16384
 Restart=always
 RestartSec=5
 StandardOutput=journal

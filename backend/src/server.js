@@ -1,5 +1,8 @@
+import { realpathSync } from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 import { config } from './lib/config.js';
 import { acquisitionMetrics } from './lib/acquisition-metrics.js';
 import { applyApiContract } from './lib/api-contract.js';
@@ -12,7 +15,8 @@ import {
 } from './lib/http.js';
 import { createConcurrencyLimiter, createFixedWindowRateLimiter } from './lib/rate-limit.js';
 import { createChainEventBroker } from './lib/chain-event-broker.js';
-import { closePool, getClient, query } from './db/pool.js';
+import { getEnabledLiveModels } from './shared/live-events.js';
+import { closePool, createDedicatedPgClient, query } from './db/pool.js';
 import { handleAppLayerBaseLayerEarnings } from './handlers/app-layer-base-layer-earnings.js';
 import { handleAppLayerBaseFees } from './handlers/app-layer-base-fees.js';
 import { handleAppLayerLiveState } from './handlers/app-layer-live-state.js';
@@ -90,7 +94,7 @@ const routes = new Map([
   ['/rapid-swaps-swap-history', route(handleRapidSwapsSwapHistory, 1, 64)],
   ['/bond-history', route(handleBondHistory, 4, 3)],
   ['/block-production', route(handleBlockProduction, 1, 64)],
-  ['/chain-events', streamRoute(1, 100)],
+  ['/chain-events', streamRoute(1, config.sseMaxClients)],
   ['/dynamic-fee-affiliate-volume', route(handleDynamicFeeAffiliateVolume, 2, 16)],
   ['/dynamic-fee-stable-swaps', route(handleDynamicFeeStableSwaps, 2, 16)],
   ['/dynamic-fee-snapshot', route(handleDynamicFeeSnapshot, 1, 64)],
@@ -107,143 +111,236 @@ const routes = new Map([
   ['/wasm-arb-economics', route(handleWasmArbEconomics, 1, 64)]
 ]);
 
-const checkRateLimit = createFixedWindowRateLimiter();
-const acquireConcurrency = createConcurrencyLimiter();
-const chainEventBroker = createChainEventBroker({
-  getClient,
-  log: (message) => console.error(JSON.stringify({ type: 'chain_event_broker', message }))
-});
+export const SHUTDOWN_DEADLINE_MS = 4_000;
 
-const server = http.createServer(async (request, response) => {
-  const startedAt = performance.now();
-  let pathname = '/';
-  let rateLimitCost = 0;
+export function getServerRoutes() {
+  return routes;
+}
 
-  function respond(result) {
-    const handlerDurationMs = performance.now() - startedAt;
-    const timingValue = `app;dur=${handlerDurationMs.toFixed(1)}`;
-    const timedResult = {
-      ...result,
-      headers: {
-        ...result?.headers,
-        'Server-Timing': result?.headers?.['Server-Timing']
-          ? `${result.headers['Server-Timing']}, ${timingValue}`
-          : timingValue
-      }
+export function createShutdownController({
+  server,
+  chainEventBroker,
+  closePool: closePoolFn = closePool,
+  onClearTimers = () => {},
+  deadlineMs = SHUTDOWN_DEADLINE_MS,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  exit = (code) => process.exit(code),
+  log = (message) => console.log(message),
+  logError = (message) => console.error(message)
+} = {}) {
+  let shuttingDown = false;
+  let exited = false;
+
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    onClearTimers();
+    log(`Received ${signal}, shutting down backend...`);
+
+    let hardDeadline = null;
+    const finish = (code) => {
+      if (exited) return;
+      exited = true;
+      if (hardDeadline != null) clearTimeoutFn(hardDeadline);
+      exit(code);
     };
-    const written = sendResponse(response, timedResult);
-    console.log(JSON.stringify({
-      type: 'http_request',
-      method: request.method || '',
-      path: pathname,
-      status: written.status,
-      duration_ms: Number((performance.now() - startedAt).toFixed(1)),
-      response_bytes: written.bytes,
-      rate_limit_cost: rateLimitCost,
-      cache: timedResult.headers?.['X-Boone-Cache'] || null
-    }));
-    return written;
+
+    hardDeadline = setTimeoutFn(() => {
+      logError(`Forced exit after ${deadlineMs}ms shutdown deadline`);
+      server?.closeAllConnections?.();
+      finish(1);
+    }, deadlineMs);
+    hardDeadline?.unref?.();
+
+    // M1: Stop accepting new connections and drain/end all SSE sockets before
+    // awaiting best-effort DB UNLISTEN or pool closure.
+    const serverClosed = new Promise((resolve) => {
+      if (typeof server?.close === 'function') {
+        server.close(() => resolve());
+      } else {
+        resolve();
+      }
+    });
+    chainEventBroker?.drainClients?.();
+    server?.closeIdleConnections?.();
+
+    await Promise.allSettled([
+      chainEventBroker?.stop?.(),
+      serverClosed
+    ]);
+    await Promise.resolve().then(() => closePoolFn()).catch(() => {});
+    finish(0);
   }
 
-  if (request.method === 'OPTIONS') {
-    respond({ status: 204, headers: CORS_HEADERS });
-    return;
+  return {
+    isShuttingDown: () => shuttingDown,
+    shutdown
+  };
+}
+
+function isDirectMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(path.resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
   }
+}
 
-  const url = parseUrl(request);
-  pathname = normalizeRoutePath(url.pathname);
-  const route = routes.get(pathname);
+if (isDirectMain()) {
+  const checkRateLimit = createFixedWindowRateLimiter();
+  const acquireConcurrency = createConcurrencyLimiter();
+  const chainEventBroker = createChainEventBroker({
+    createClient: () => createDedicatedPgClient({ applicationName: 'boonetools-api-sse' }),
+    query,
+    liveHintsEnabled: config.liveModelHintsEnabled,
+    enabledModels: getEnabledLiveModels(config),
+    rapidSwapsLivePreviewEnabled: config.rapidSwapsLivePreviewEnabled,
+    appLayerLiveWakeEnabled: config.appLayerLiveWakeEnabled,
+    log: (message) => console.error(JSON.stringify({ type: 'chain_event_broker', message }))
+  });
 
-  if (!route) {
-    respond(error('Not found', 404));
-    return;
-  }
+  let shutdownController = null;
 
-  if (request.method !== 'GET') {
-    respond(error(`Method ${request.method} not allowed`, 405));
-    return;
-  }
+  const server = http.createServer(async (request, response) => {
+    const startedAt = performance.now();
+    let pathname = '/';
+    let rateLimitCost = 0;
 
-  if (pathname !== '/' && pathname !== '/health') {
-    rateLimitCost = route.cost;
-    const rateLimit = checkRateLimit(request, route.cost);
-    if (!rateLimit.allowed) {
-      respond(error('Rate limit exceeded', 429, {
-        'Retry-After': String(rateLimit.retryAfterSeconds),
-        'X-RateLimit-Limit': String(rateLimit.limit),
-        'X-RateLimit-Remaining': String(rateLimit.remaining)
+    function respond(result) {
+      const handlerDurationMs = performance.now() - startedAt;
+      const timingValue = `app;dur=${handlerDurationMs.toFixed(1)}`;
+      const timedResult = {
+        ...result,
+        headers: {
+          ...result?.headers,
+          'Server-Timing': result?.headers?.['Server-Timing']
+            ? `${result.headers['Server-Timing']}, ${timingValue}`
+            : timingValue
+        }
+      };
+      const written = sendResponse(response, timedResult);
+      console.log(JSON.stringify({
+        type: 'http_request',
+        method: request.method || '',
+        path: pathname,
+        status: written.status,
+        duration_ms: Number((performance.now() - startedAt).toFixed(1)),
+        response_bytes: written.bytes,
+        rate_limit_cost: rateLimitCost,
+        cache: timedResult.headers?.['X-Boone-Cache'] || null
+      }));
+      return written;
+    }
+
+    if (request.method === 'OPTIONS') {
+      respond({ status: 204, headers: CORS_HEADERS });
+      return;
+    }
+
+    const url = parseUrl(request);
+    pathname = normalizeRoutePath(url.pathname);
+    const route = routes.get(pathname);
+
+    if (!route) {
+      respond(error('Not found', 404));
+      return;
+    }
+
+    if (request.method !== 'GET') {
+      respond(error(`Method ${request.method} not allowed`, 405));
+      return;
+    }
+
+    if (shutdownController?.isShuttingDown() || chainEventBroker.isDraining()) {
+      respond(error('Server is shutting down; retry shortly', 503, {
+        'Retry-After': '2',
+        Connection: 'close'
       }));
       return;
     }
-  }
 
-  const concurrency = acquireConcurrency(pathname, route.maxConcurrent);
-  if (!concurrency.allowed) {
-    respond(error('Endpoint is busy; retry shortly', 503, {
-      'Retry-After': '1'
-    }));
-    return;
-  }
+    if (pathname !== '/' && pathname !== '/health') {
+      rateLimitCost = route.cost;
+      const rateLimit = checkRateLimit(request, route.cost);
+      if (!rateLimit.allowed) {
+        respond(error('Rate limit exceeded', 429, {
+          'Retry-After': String(rateLimit.retryAfterSeconds),
+          'X-RateLimit-Limit': String(rateLimit.limit),
+          'X-RateLimit-Remaining': String(rateLimit.remaining)
+        }));
+        return;
+      }
+    }
 
-  if (route.stream) {
-    const streamStartedAt = performance.now();
-    chainEventBroker.subscribe(request, response, () => {
-      concurrency.release();
-      console.log(JSON.stringify({
-        type: 'sse_disconnect',
-        path: pathname,
-        duration_ms: Number((performance.now() - streamStartedAt).toFixed(1))
+    const concurrency = acquireConcurrency(pathname, route.maxConcurrent);
+    if (!concurrency.allowed) {
+      respond(error('Endpoint is busy; retry shortly', 503, {
+        'Retry-After': '1'
       }));
-    });
-    console.log(JSON.stringify({
-      type: 'sse_connect',
-      path: pathname,
-      clients: chainEventBroker.getClientCount(),
-      rate_limit_cost: rateLimitCost
-    }));
-    return;
-  }
+      return;
+    }
 
-  try {
-    const result = await route.handler(request, url);
-    respond(applyApiContract(result, {
-      request,
-      url,
-      route: pathname
-    }));
-  } catch (routeError) {
-    console.error(JSON.stringify({
-      type: 'http_error',
-      path: pathname,
-      message: routeError.message || 'Internal error'
-    }));
-    respond(error(routeError.message || 'Internal error', 500));
-  } finally {
-    concurrency.release();
-  }
-});
+    if (route.stream) {
+      const streamStartedAt = performance.now();
+      chainEventBroker.subscribe(request, response, {
+        onClose: () => {
+          concurrency.release();
+          console.log(JSON.stringify({
+            type: 'sse_disconnect',
+            path: pathname,
+            duration_ms: Number((performance.now() - streamStartedAt).toFixed(1))
+          }));
+        }
+      });
+      console.log(JSON.stringify({
+        type: 'sse_connect',
+        path: pathname,
+        clients: chainEventBroker.getClientCount(),
+        rate_limit_cost: rateLimitCost
+      }));
+      return;
+    }
 
-await query('select 1');
-await chainEventBroker.start();
-const acquisitionLogTimer = setInterval(() => {
-  const acquisition = acquisitionMetrics({ reset: true });
-  if (acquisition) console.log(JSON.stringify({ type: 'acquisition_metrics', window_seconds: 300, acquisition }));
-}, 300_000);
-acquisitionLogTimer.unref();
-
-server.listen(config.port, '127.0.0.1', () => {
-  console.log(`BooneTools backend listening on 127.0.0.1:${config.port}`);
-});
-
-async function shutdown(signal) {
-  clearInterval(acquisitionLogTimer);
-  console.log(`Received ${signal}, shutting down backend...`);
-  await chainEventBroker.stop().catch(() => {});
-  server.close(async () => {
-    await closePool().catch(() => {});
-    process.exit(0);
+    try {
+      const result = await route.handler(request, url);
+      respond(applyApiContract(result, {
+        request,
+        url,
+        route: pathname
+      }));
+    } catch (routeError) {
+      console.error(JSON.stringify({
+        type: 'http_error',
+        path: pathname,
+        message: routeError.message || 'Internal error'
+      }));
+      respond(error(routeError.message || 'Internal error', 500));
+    } finally {
+      concurrency.release();
+    }
   });
-}
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+  await query('select 1');
+  await chainEventBroker.start();
+  const acquisitionLogTimer = setInterval(() => {
+    const acquisition = acquisitionMetrics({ reset: true });
+    if (acquisition) console.log(JSON.stringify({ type: 'acquisition_metrics', window_seconds: 300, acquisition }));
+  }, 300_000);
+  acquisitionLogTimer.unref();
+
+  shutdownController = createShutdownController({
+    server,
+    chainEventBroker,
+    closePool,
+    onClearTimers: () => clearInterval(acquisitionLogTimer)
+  });
+
+  server.listen(config.port, '127.0.0.1', () => {
+    console.log(`BooneTools backend listening on 127.0.0.1:${config.port}`);
+  });
+
+  process.on('SIGINT', () => shutdownController.shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdownController.shutdown('SIGTERM'));
+}

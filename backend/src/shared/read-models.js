@@ -144,6 +144,20 @@ export async function publishReadModel(modelKey, payload, options = {}) {
   return normalizeReadModelRow(rows[0], options);
 }
 
+export function invalidateReadModelRequestCache(keys) {
+  const list = Array.isArray(keys) ? keys : (keys == null ? [] : [keys]);
+  const invalidated = [];
+  const seen = new Set();
+  for (const rawKey of list) {
+    const key = String(rawKey || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    requestRowCache.delete(key);
+    invalidated.push(key);
+  }
+  return invalidated;
+}
+
 export function clearReadModelRequestCache() {
   requestRowCache.clear();
 }

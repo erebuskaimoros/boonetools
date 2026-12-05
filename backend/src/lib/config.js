@@ -40,6 +40,12 @@ function readBool(name, fallback) {
   return fallback;
 }
 
+function readProviderMode(name, fallback) {
+  const value = optional(process.env[name]).toLowerCase();
+  if (value === 'fallback' || value === 'round_robin') return value;
+  return fallback;
+}
+
 function readList(name, fallback = []) {
   const raw = optional(process.env[name]);
   const values = raw
@@ -72,6 +78,16 @@ const providerCooldownEnabled = readBool(
 export const config = Object.freeze({
   port: readInt('PORT', 8787),
   databaseUrl: optional(process.env.DATABASE_URL),
+  // HTTP query pool ceiling. Standalone LISTEN clients (createDedicatedPgClient)
+  // live outside pg.Pool and add +1 PostgreSQL connection per listening process.
+  pgPoolMax: readPositiveInt('PG_POOL_MAX', 10),
+  liveModelHintsEnabled: readBool('LIVE_MODEL_HINTS_ENABLED', true),
+  sseMaxClients: readPositiveInt('SSE_MAX_CLIENTS', 100),
+  thornodeCoreProviderMode: readProviderMode('THORNODE_CORE_PROVIDER_MODE', 'fallback'),
+  voteLiveWakeEnabled: readBool('VOTE_LIVE_WAKE_ENABLED', true),
+  nodeVotesLiveMaxFlushesPerHour: readNonNegativeInt('NODE_VOTES_LIVE_MAX_FLUSHES_PER_HOUR', 120),
+  rapidSwapsLivePreviewEnabled: readBool('RAPID_SWAPS_LIVE_PREVIEW_ENABLED', true),
+  appLayerLiveWakeEnabled: readBool('APP_LAYER_LIVE_WAKE_ENABLED', true),
   publicApiKey: optional(
     process.env.PUBLIC_API_KEY
       || process.env.VITE_NODEOP_API_KEY

@@ -19,9 +19,12 @@ boonewheeler.com, www.boonewheeler.com {
 }
 
 boone.tools {
-    # A custom match list replaces Caddy's defaults: keep them and add the
-    # BooneTools v2 envelope type, which the default +json list does not cover.
-    encode {
+    # Exclude SSE from compression middleware; keep Caddy's defaults plus the
+    # BooneTools v2 envelope type for all other compressible responses.
+    @compressible {
+        not path /functions/v1/chain-events
+    }
+    encode @compressible {
         zstd
         gzip
         match {
@@ -76,6 +79,17 @@ boone.tools {
 
         @page_view_other path /_analytics/page-view/*
         respond @page_view_other 405
+
+        # Preserve full URI for SSE (never handle_path, which strips to / -> /health).
+        handle /functions/v1/chain-events {
+            reverse_proxy 127.0.0.1:8787 {
+                transport http {
+                    read_timeout 0
+                    write_timeout 0
+                    response_header_timeout 10s
+                }
+            }
+        }
 
         handle_path /functions/v1/* {
             reverse_proxy 127.0.0.1:8787

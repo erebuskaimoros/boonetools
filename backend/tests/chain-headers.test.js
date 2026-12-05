@@ -14,6 +14,17 @@ const {
   serializeChainHead,
   upsertChainHeaders
 } = await import('../src/shared/chain-headers.js');
+const {
+  MAX_PG_NOTIFY_BYTES,
+  MODEL_REVISIONS_NOTIFY_CHANNEL,
+  WORK_WAKE_NOTIFY_CHANNEL,
+  notifyAppLayerPreview,
+  notifyModelReady,
+  notifyRapidSwapPreview,
+  notifyWorkWake,
+  parseLiveNotificationPayload,
+  safePgNotify
+} = await import('../src/shared/live-events.js');
 const { createChainEventBroker, formatChainHeadSse } = await import('../src/lib/chain-event-broker.js');
 
 function newBlockData(height, time, options = {}) {
@@ -42,7 +53,12 @@ test('chain header parser extracts the live timing and compact event hints', () 
     source: 'liquify-ws'
   });
   assert.equal(normalizeChainHeader({ height: 0, blockTime: 'invalid' }), null);
-  assert.deepEqual(serializeChainHead({ ...header, interval_ms: 6250 }), {
+  const serializedDefault = serializeChainHead({
+    ...header,
+    interval_ms: 6250,
+    systemIncomePolPoolFees: [{ asset: 'BTC.BTC', feeE8: '3' }]
+  });
+  assert.deepEqual(serializedDefault, {
     height: 123,
     time: '2026-08-05T12:00:06.250Z',
     time_ms: Date.parse('2026-08-05T12:00:06.250Z'),
@@ -53,9 +69,14 @@ test('chain header parser extracts the live timing and compact event hints', () 
     system_income_e8: null,
     pol_reserve_reward_e8: null,
     pol_reserve_deployments: [],
-    pol_reserve_pool_fees: [],
     source: 'liquify-ws'
   });
+  assert.equal('pol_reserve_pool_fees' in serializedDefault, false);
+  const serializedWithFees = serializeChainHead(
+    { ...header, interval_ms: 6250, systemIncomePolPoolFees: [{ asset: 'BTC.BTC', feeE8: '3' }] },
+    { includePolReservePoolFees: true }
+  );
+  assert.deepEqual(serializedWithFees.pol_reserve_pool_fees, [{ asset: 'BTC.BTC', fee_e8: '3' }]);
   assert.equal(serializeChainHead({ ...header, intervalMs: 6250 }).interval_ms, 6250);
 });
 
@@ -342,7 +363,9 @@ test('chain event broker replays the latest durable head and fans out notificati
     }
 
     write(frame) {
-      this.frames.push(frame);
+      assert.equal(Buffer.isBuffer(frame), true);
+      this.frames.push(frame.toString('utf8'));
+      return true;
     }
 
     end() {
@@ -406,4 +429,156 @@ test('chain event broker replays the latest durable head and fans out notificati
   await broker.stop();
   assert.equal(client.released, true);
   assert.equal(formatChainHeadSse({ height: 0, time: 'bad' }), '');
+});
+
+test('notifyChainHead byte-guards oversized head notifications and never throws on DB failure', async () => {
+  const notifications = [];
+  const logs = [];
+  const oversizedHead = {
+    height: 28965500,
+    block_time: '2026-12-05T16:20:03.000Z',
+    block_hash: 'ABCDEF',
+    interval_ms: 6000,
+    source: 'liquify-ws',
+    pol_reserve_deployments: Array.from({ length: 250 }, (_, index) => ({
+      asset: `ETH.TOKEN-${index}-0x1234567890abcdef`,
+      rune_e8: '1000000000',
+      units_e8: '500000000',
+      rune_address: `thor1${String(index).padStart(38, '0')}`
+    }))
+  };
+
+  const okClient = {
+    async query(sql, params) {
+      assert.match(sql, /pg_notify/);
+      assert.ok(Buffer.byteLength(params[1], 'utf8') <= MAX_PG_NOTIFY_BYTES);
+      notifications.push({ channel: params[0], payload: JSON.parse(params[1]) });
+      return { rows: [] };
+    }
+  };
+
+  const sent = await notifyChainHead(okClient, oversizedHead, { log: (m) => logs.push(m) });
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].payload.height, 28965500);
+  assert.equal(notifications[0].payload.truncated, true);
+  assert.equal('pol_reserve_pool_fees' in notifications[0].payload, false);
+  assert.equal(sent.height, 28965500);
+
+  const failingClient = {
+    async query() {
+      throw new Error('notify queue full');
+    }
+  };
+  const failed = await notifyChainHead(failingClient, oversizedHead, { log: (m) => logs.push(m) });
+  assert.equal(failed, null);
+  assert.ok(logs.some((message) => message.includes('notify queue full')));
+});
+
+test('live-events typed emitters, byte-guard fallbacks, and payload parser enforce the wire contract', async () => {
+  const emitted = [];
+  const logs = [];
+  const dbClient = {
+    async query(_sql, [channel, raw]) {
+      assert.ok(Buffer.byteLength(raw, 'utf8') <= MAX_PG_NOTIFY_BYTES);
+      emitted.push({ channel, raw, parsed: JSON.parse(raw) });
+      return { rows: [] };
+    }
+  };
+
+  await notifyModelReady(dbClient, {
+    model: 'node-votes-summary:v1',
+    revision: '2026-12-05T16:20:03.412Z#28965500',
+    height: 28965500,
+    committedAt: '2026-12-05T16:20:03.412Z',
+    meta: {
+      keys: Array.from({ length: 400 }, (_, index) => `MIMIR_KEY_${String(index).padStart(4, '0')}`),
+      nodes: Array.from({ length: 400 }, (_, index) => `thor1${String(index).padStart(38, 'a')}`),
+      versionChanged: true,
+      churnChanged: false
+    }
+  }, { log: (m) => logs.push(m) });
+
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].channel, MODEL_REVISIONS_NOTIFY_CHANNEL);
+  assert.equal(emitted[0].parsed.event, 'model_ready');
+  assert.equal(emitted[0].parsed.meta.truncated, true);
+  assert.equal(emitted[0].parsed.meta.versionChanged, true);
+  assert.ok(emitted[0].parsed.meta.keys.length <= 20);
+  const parsedModel = parseLiveNotificationPayload(emitted[0].raw);
+  assert.equal(parsedModel.model, 'node-votes-summary:v1');
+  assert.equal(parsedModel.revision, '2026-12-05T16:20:03.412Z#28965500');
+  assert.equal(parsedModel.height, 28965500);
+  assert.equal(parsedModel.meta.truncated, true);
+
+  // Oversized compact fallback itself exceeds MAX_PG_NOTIFY_BYTES -> dropped safely, no pg_notify call.
+  const countBeforeOversized = emitted.length;
+  const dropped = await safePgNotify(dbClient, MODEL_REVISIONS_NOTIFY_CHANNEL, {
+    event: 'model_ready',
+    model: 'm',
+    revision: 'r'.repeat(MAX_PG_NOTIFY_BYTES + 100),
+    height: 1
+  }, { log: (m) => logs.push(m) });
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.notified, false);
+  assert.equal(dropped.reason, 'payload_exceeds_limit');
+  assert.equal(emitted.length, countBeforeOversized);
+
+  await notifyRapidSwapPreview(dbClient, {
+    height: 28965501,
+    swap: { tx_id: 'ABC123', from_asset: 'BTC.BTC', to_asset: 'ETH.ETH' }
+  });
+  assert.equal(emitted.at(-1).channel, MODEL_REVISIONS_NOTIFY_CHANNEL);
+  assert.deepEqual(parseLiveNotificationPayload(emitted.at(-1).raw), {
+    event: 'rapid_swap_preview',
+    height: 28965501,
+    swap: { tx_id: 'ABC123', from_asset: 'BTC.BTC', to_asset: 'ETH.ETH' }
+  });
+
+  await notifyAppLayerPreview(dbClient, {
+    height: 28965502,
+    kind: 'reserve_payment',
+    blockTime: '2026-12-05T16:20:15Z',
+    spotRunePriceUsd: 4.25,
+    spotPriceAsOf: '2026-12-05T16:20:00Z',
+    summary: { rune_e8: '500000000' }
+  });
+  assert.equal(emitted.at(-1).channel, MODEL_REVISIONS_NOTIFY_CHANNEL);
+  assert.deepEqual(parseLiveNotificationPayload(emitted.at(-1).raw), {
+    event: 'app_layer_preview',
+    height: 28965502,
+    kind: 'reserve_payment',
+    block_time: '2026-12-05T16:20:15.000Z',
+    spot_rune_price_usd: 4.25,
+    spot_price_as_of: '2026-12-05T16:20:00.000Z',
+    summary: { rune_e8: '500000000' }
+  });
+
+  // Compact fallback ref normalizes cleanly via parseLiveNotificationPayload.
+  assert.deepEqual(
+    parseLiveNotificationPayload(JSON.stringify({
+      event: 'model_ready',
+      model: 'status-live:v1',
+      revision: 'rev-9',
+      height: 28965503,
+      truncated: true
+    })),
+    {
+      event: 'model_ready',
+      model: 'status-live:v1',
+      revision: 'rev-9',
+      height: 28965503,
+      committed_at: null,
+      meta: { truncated: true }
+    }
+  );
+
+  await notifyWorkWake(dbClient, { height: 28965504, kinds: ['set_node_mimir'], keys: ['ADR030'] });
+  assert.equal(emitted.at(-1).channel, WORK_WAKE_NOTIFY_CHANNEL);
+  assert.equal(emitted.at(-1).parsed.height, 28965504);
+
+  assert.equal(parseLiveNotificationPayload('not-json'), null);
+  assert.equal(parseLiveNotificationPayload({ event: 'unknown' }), null);
+  assert.equal(parseLiveNotificationPayload({ event: 'model_ready', model: 'x' }), null);
+  assert.equal(parseLiveNotificationPayload({ event: 'rapid_swap_preview', height: 1 }), null);
+  assert.equal(parseLiveNotificationPayload({ event: 'app_layer_preview', height: 1 }), null);
 });
