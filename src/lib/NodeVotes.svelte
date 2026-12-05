@@ -1,13 +1,21 @@
 <script>
   import { formatLocalDateTime } from './utils/datetime.js';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { createVisiblePoll } from './utils/visible-poll.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import {
     fetchNodeVoteDetails,
     fetchNodeVoteNodeDetails,
     fetchNodeVotesDashboard
   } from './node-votes/api.js';
-  import { mergeNodeVotesDashboard, voteTrackerKeyFilter, voteTrackerSearchWithKey } from './node-votes/dashboard-state.js';
+  import {
+    createDrawerController,
+    findChangedDashboardIdentities,
+    mergeNodeVotesDashboard,
+    voteHistoryEventId,
+    voteTrackerKeyFilter,
+    voteTrackerSearchWithKey
+  } from './node-votes/dashboard-state.js';
   import { groupActiveVotersByValue } from './node-votes/missing-voters.js';
   import {
     buildNetworkValueRows,
@@ -19,10 +27,20 @@
   import VoteKeyInfoPanel from './node-votes/VoteKeyInfoPanel.svelte';
   import { buildAdrPreferences } from './node-votes/adr-preference.js';
   import { buildVersionRolloutRows } from './node-votes/version-rollout.js';
-  import { loadCoreSnapshotField } from './api/core-snapshot.js';
+  import {
+    invalidateCoreSnapshotFields,
+    loadCoreSnapshotField
+  } from './api/core-snapshot.js';
   import { formatNumber } from '$lib/utils/formatting';
 
   const REFRESH_INTERVAL_MS = 60000;
+  const SSE_HINT_JITTER_MAX_MS = 300;
+  const LIVE_FLASH_DURATION_MS = 2500;
+  const NODE_VOTES_MODEL_KEY = 'node-votes-summary:v1';
+  const THORNODE_CORE_MODEL_KEY = 'thornode-core:v1';
+
+  const voteDrawerController = createDrawerController();
+  const nodeDrawerController = createDrawerController();
 
   let dashboard = null;
   let loading = true;
@@ -37,14 +55,33 @@
   let nodeSortMode = 'last-vote';
   let searchTerm = '';
   let refreshTimer = null;
+  let liveStream = null;
+  let streamState = {
+    status: 'closed',
+    liveHintsEnabled: false,
+    enabledModels: []
+  };
   let voteDetailLoading = {};
   let voteDetailErrors = {};
   let nodeDetailLoading = {};
   let nodeDetailErrors = {};
   let dashboardRequestId = 0;
+  let versionRolloutRequestId = 0;
+  let lastSummaryRevision = null;
+  let lastCoreNodesRevision = null;
+  let pendingSummaryHint = null;
+  let summaryHintTimer = null;
+  let pendingCoreNodesRevision = null;
+  let coreNodesHintTimer = null;
+  let streamResetTimer = null;
+  let flashedVoteKeys = new Set();
+  let flashedNodeAddresses = new Set();
+  let flashedEventIds = new Set();
+  const flashTimers = new Map();
   let infoTarget = null;
   let rolloutNodes = [];
   let networkVersion = '';
+  let destroyed = false;
 
   $: stats = dashboard?.stats || {};
   $: categoryStats = stats.categories || {};
@@ -85,6 +122,24 @@
   $: wsStatus = backend?.ws_listener?.stats?.stream_status || backend?.ws_listener?.status || 'unknown';
   $: backfillStatus = backend?.backfill?.status || 'unknown';
   $: ingestionSource = dashboardIngestionSource(backend);
+  $: liveStreamReady = streamState.status === 'live'
+    && streamState.liveHintsEnabled
+    && streamState.enabledModels.includes(NODE_VOTES_MODEL_KEY);
+  $: ssePillLabel = liveStreamReady
+    ? 'LIVE'
+    : (streamState.status === 'reconnecting' || streamState.status === 'connecting')
+      ? 'RECONNECTING'
+      : 'POLLING 60S';
+  $: ssePillTone = liveStreamReady
+    ? 'ok'
+    : (streamState.status === 'reconnecting' || streamState.status === 'connecting')
+      ? 'warn'
+      : 'dim';
+  $: ssePillTitle = liveStreamReady
+    ? 'Connected to live update stream (committed model revision hints active)'
+    : (streamState.status === 'reconnecting' || streamState.status === 'connecting')
+      ? 'Reconnecting to live update stream; 60s polling backstop remains active'
+      : 'Live stream unavailable; polling every 60 seconds';
 
   // `?key=` links open pre-filtered; the address bar then follows the filter
   // so the current view can be copied as a link.
@@ -96,9 +151,190 @@
   }
   $: if (urlFilterReady) syncUrlFilter(searchTerm);
 
+  function triggerLiveFlash(kind, ids) {
+    if (destroyed) return;
+    const list = Array.isArray(ids) ? ids : Array.from(ids || []);
+    if (list.length === 0) return;
+
+    const mutateSet = (updater) => {
+      if (kind === 'vote') flashedVoteKeys = updater(flashedVoteKeys);
+      else if (kind === 'node') flashedNodeAddresses = updater(flashedNodeAddresses);
+      else if (kind === 'event') flashedEventIds = updater(flashedEventIds);
+    };
+
+    mutateSet((prev) => {
+      const next = new Set(prev);
+      for (const id of list) {
+        if (id) next.add(id);
+      }
+      return next;
+    });
+
+    for (const id of list) {
+      if (!id) continue;
+      const timerKey = `${kind}:${id}`;
+      const existing = flashTimers.get(timerKey);
+      if (existing != null) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        flashTimers.delete(timerKey);
+        if (destroyed) return;
+        mutateSet((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }, LIVE_FLASH_DURATION_MS);
+      flashTimers.set(timerKey, timer);
+    }
+  }
+
+  function clearLiveTimers() {
+    if (summaryHintTimer != null) {
+      clearTimeout(summaryHintTimer);
+      summaryHintTimer = null;
+    }
+    if (coreNodesHintTimer != null) {
+      clearTimeout(coreNodesHintTimer);
+      coreNodesHintTimer = null;
+    }
+    if (streamResetTimer != null) {
+      clearTimeout(streamResetTimer);
+      streamResetTimer = null;
+    }
+    for (const timer of flashTimers.values()) {
+      clearTimeout(timer);
+    }
+    flashTimers.clear();
+  }
+
+  function handleStreamStateChange(nextState) {
+    if (destroyed || !nextState) return;
+    streamState = {
+      status: nextState.status || 'closed',
+      liveHintsEnabled: Boolean(nextState.liveHintsEnabled),
+      enabledModels: Array.isArray(nextState.enabledModels) ? nextState.enabledModels : []
+    };
+  }
+
+  function scheduleCoreNodesRefresh(revision) {
+    if (destroyed) return;
+    if (revision && revision === lastCoreNodesRevision) return;
+    if (revision) pendingCoreNodesRevision = revision;
+    if (coreNodesHintTimer != null) return;
+    const jitterMs = Math.round(Math.random() * SSE_HINT_JITTER_MAX_MS);
+    coreNodesHintTimer = setTimeout(() => {
+      coreNodesHintTimer = null;
+      const targetRevision = pendingCoreNodesRevision;
+      pendingCoreNodesRevision = null;
+      if (destroyed) return;
+      invalidateCoreSnapshotFields(['nodes', 'version']);
+      loadVersionRollout({ forceRefresh: true, revision: targetRevision });
+    }, jitterMs);
+  }
+
+  function handleModelReady(event) {
+    if (destroyed || !event) return;
+    if (event.model === THORNODE_CORE_MODEL_KEY) {
+      const refreshedFields = Array.isArray(event.meta?.refreshedFields) ? event.meta.refreshedFields : [];
+      if (!refreshedFields.includes('nodes') && !refreshedFields.includes('version')) {
+        return;
+      }
+      scheduleCoreNodesRefresh(event.revision);
+      return;
+    }
+
+    if (event.model !== NODE_VOTES_MODEL_KEY) return;
+    if (event.revision && event.revision === lastSummaryRevision) return;
+
+    const meta = event.meta || {};
+    if (!pendingSummaryHint) {
+      pendingSummaryHint = {
+        revision: event.revision || null,
+        keys: new Set(),
+        nodes: new Set(),
+        truncated: false,
+        versionChanged: false,
+        churnChanged: false,
+        coreNodesRevision: null
+      };
+    }
+    if (event.revision) pendingSummaryHint.revision = event.revision;
+    for (const key of Array.isArray(meta.keys) ? meta.keys : []) pendingSummaryHint.keys.add(key);
+    for (const node of Array.isArray(meta.nodes) ? meta.nodes : []) pendingSummaryHint.nodes.add(node);
+    pendingSummaryHint.truncated = pendingSummaryHint.truncated || Boolean(meta.truncated);
+    pendingSummaryHint.versionChanged = pendingSummaryHint.versionChanged || Boolean(meta.versionChanged);
+    pendingSummaryHint.churnChanged = pendingSummaryHint.churnChanged || Boolean(meta.churnChanged);
+    if (meta.coreNodesRevision) pendingSummaryHint.coreNodesRevision = meta.coreNodesRevision;
+
+    if (summaryHintTimer != null) return;
+    const jitterMs = Math.round(Math.random() * SSE_HINT_JITTER_MAX_MS);
+    summaryHintTimer = setTimeout(() => {
+      summaryHintTimer = null;
+      const hint = pendingSummaryHint;
+      pendingSummaryHint = null;
+      if (destroyed || !hint) return;
+      if (hint.revision && hint.revision === lastSummaryRevision) return;
+
+      loadDashboard({
+        silent: true,
+        forceRefresh: true,
+        revision: hint.revision,
+        hintMeta: hint
+      });
+      if (hint.versionChanged || hint.churnChanged) {
+        invalidateCoreSnapshotFields(['nodes', 'version']);
+        loadVersionRollout({
+          forceRefresh: true,
+          revision: hint.coreNodesRevision || hint.revision
+        });
+      }
+    }, jitterMs);
+  }
+
+  function handleStreamReset(reset) {
+    if (destroyed) return;
+    if (streamResetTimer != null) clearTimeout(streamResetTimer);
+    const maxJitter = Math.min(3500, Math.max(SSE_HINT_JITTER_MAX_MS, Number(reset?.resync_jitter_ms) || SSE_HINT_JITTER_MAX_MS));
+    const jitterMs = Math.round(Math.random() * maxJitter);
+    streamResetTimer = setTimeout(() => {
+      streamResetTimer = null;
+      if (destroyed) return;
+      invalidateCoreSnapshotFields(['nodes', 'version']);
+      loadDashboard({
+        silent: true,
+        forceRefresh: true,
+        hintMeta: { truncated: true }
+      });
+      loadVersionRollout({ forceRefresh: true });
+    }, jitterMs);
+  }
+
+  function handleManualRefresh() {
+    invalidateCoreSnapshotFields(['nodes', 'version']);
+    loadDashboard({ silent: false, forceRefresh: true });
+    loadVersionRollout({ forceRefresh: true });
+    if (expandedVoteKey) {
+      loadVoteDetails(expandedVoteKey, false, { silent: true, forceRefresh: true });
+    }
+    if (expandedNodeAddress) {
+      loadNodeDetails(expandedNodeAddress, false, { silent: true, forceRefresh: true });
+    }
+  }
+
   onMount(() => {
     searchTerm = voteTrackerKeyFilter(window.location.search);
     urlFilterReady = true;
+
+    // Subscribe BEFORE initial HTTP fetch so hints arriving during bootstrap are never missed.
+    liveStream = subscribeLiveStream({
+      models: [NODE_VOTES_MODEL_KEY, THORNODE_CORE_MODEL_KEY],
+      onModelReady: handleModelReady,
+      onReset: handleStreamReset,
+      onStateChange: handleStreamStateChange
+    });
+    handleStreamStateChange(liveStream.getState());
+
     loadDashboard();
     loadVersionRollout();
     refreshTimer = createVisiblePoll(() => {
@@ -108,21 +344,44 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     dashboardRequestId += 1;
+    versionRolloutRequestId += 1;
+    voteDrawerController.invalidateAll();
+    nodeDrawerController.invalidateAll();
+    clearLiveTimers();
+    liveStream?.close();
+    liveStream = null;
     refreshTimer?.stop();
   });
 
   // Node versions come from the cached core snapshot; a failed refresh keeps
   // the last known rollout rather than hiding the row.
-  async function loadVersionRollout() {
+  async function loadVersionRollout(options = {}) {
+    const requestId = ++versionRolloutRequestId;
+    const requestOptions = {
+      forceRefresh: Boolean(options.forceRefresh),
+      revision: options.revision
+    };
     try {
       const [nodes, version] = await Promise.all([
-        loadCoreSnapshotField('nodes', { fields: 'node_address,node_operator_address,status,version' }),
-        loadCoreSnapshotField('version')
+        loadCoreSnapshotField('nodes', { fields: 'node_address,node_operator_address,status,version' }, requestOptions),
+        loadCoreSnapshotField('version', {}, requestOptions)
       ]);
+      if (destroyed || requestId !== versionRolloutRequestId) return;
       if (Array.isArray(nodes) && version?.current) {
+        const previousRows = buildVersionRolloutRows({ nodes: rolloutNodes, networkVersion });
+        const nextRows = buildVersionRolloutRows({ nodes, networkVersion: version.current });
         rolloutNodes = nodes;
         networkVersion = version.current;
+        if (options.revision) lastCoreNodesRevision = options.revision;
+        if (previousRows.length > 0 || (dashboard && nextRows.length > 0)) {
+          const prevByKey = new Map(previousRows.map((row) => [row.mimir_key, row.rollout?.updated]));
+          const changedVersionKeys = nextRows
+            .filter((row) => prevByKey.get(row.mimir_key) !== row.rollout?.updated)
+            .map((row) => row.mimir_key);
+          if (changedVersionKeys.length > 0) triggerLiveFlash('vote', changedVersionKeys);
+        }
       }
     } catch {
       // The vote dashboard reports its own errors; the rollout row is supplementary.
@@ -131,6 +390,7 @@
 
   async function loadDashboard(options = {}) {
     const requestId = ++dashboardRequestId;
+    const forceRefresh = options.forceRefresh ?? !options.silent;
     if (!options.silent) {
       loading = !dashboard;
       refreshing = Boolean(dashboard);
@@ -138,14 +398,89 @@
     error = '';
 
     try {
-      const refreshedDashboard = await fetchNodeVotesDashboard({ forceRefresh: !options.silent });
-      if (requestId !== dashboardRequestId) return;
-      dashboard = mergeNodeVotesDashboard(dashboard, refreshedDashboard);
+      const refreshedDashboard = await fetchNodeVotesDashboard({
+        forceRefresh,
+        revision: options.revision
+      });
+      if (destroyed || requestId !== dashboardRequestId) return;
+
+      const previousDashboard = dashboard;
+      const hintMeta = options.hintMeta || null;
+      const diff = findChangedDashboardIdentities(previousDashboard, refreshedDashboard);
+      const invalidatedKeys = new Set([
+        ...diff.changedVoteDetails,
+        ...(hintMeta?.keys ? [...hintMeta.keys] : [])
+      ]);
+      const invalidatedNodes = new Set([
+        ...diff.changedNodeDetails,
+        ...(hintMeta?.nodes ? [...hintMeta.nodes] : [])
+      ]);
+      const invalidateAllClosed = Boolean(hintMeta?.truncated);
+
+      if (invalidateAllClosed) {
+        for (const row of previousDashboard?.by_vote || []) {
+          if (row.mimir_key && row.mimir_key !== expandedVoteKey) {
+            voteDrawerController.invalidate(row.mimir_key);
+          }
+        }
+        for (const row of previousDashboard?.by_node || []) {
+          if (row.node_address && row.node_address !== expandedNodeAddress) {
+            nodeDrawerController.invalidate(row.node_address);
+          }
+        }
+      } else {
+        for (const key of invalidatedKeys) {
+          if (key !== expandedVoteKey) voteDrawerController.invalidate(key);
+        }
+        for (const address of invalidatedNodes) {
+          if (address !== expandedNodeAddress) nodeDrawerController.invalidate(address);
+        }
+      }
+
+      dashboard = mergeNodeVotesDashboard(previousDashboard, refreshedDashboard, {
+        openVoteKey: expandedVoteKey,
+        openNodeAddress: expandedNodeAddress,
+        invalidatedKeys,
+        invalidatedNodes,
+        invalidateAllClosed
+      });
+      lastSummaryRevision = refreshedDashboard?.model_revision || options.revision || lastSummaryRevision;
+
+      if (previousDashboard) {
+        if (diff.changedVoteRows.size > 0) triggerLiveFlash('vote', diff.changedVoteRows);
+        if (diff.changedNodeRows.size > 0) triggerLiveFlash('node', diff.changedNodeRows);
+        const prevEventIds = new Set((previousDashboard.latest_events || []).map(voteHistoryEventId).filter(Boolean));
+        const freshEventIds = (refreshedDashboard.latest_events || [])
+          .map(voteHistoryEventId)
+          .filter((id) => id && !prevEventIds.has(id));
+        if (freshEventIds.length > 0) triggerLiveFlash('event', freshEventIds);
+      }
+
+      if (
+        expandedVoteKey
+        && (invalidateAllClosed || invalidatedKeys.has(expandedVoteKey))
+      ) {
+        loadVoteDetails(expandedVoteKey, false, {
+          silent: true,
+          forceRefresh: true,
+          revision: lastSummaryRevision
+        });
+      }
+      if (
+        expandedNodeAddress
+        && (invalidateAllClosed || invalidatedNodes.has(expandedNodeAddress))
+      ) {
+        loadNodeDetails(expandedNodeAddress, false, {
+          silent: true,
+          forceRefresh: true,
+          revision: lastSummaryRevision
+        });
+      }
     } catch (loadError) {
-      if (requestId !== dashboardRequestId) return;
+      if (destroyed || requestId !== dashboardRequestId) return;
       error = loadError.message || String(loadError);
     } finally {
-      if (requestId === dashboardRequestId) {
+      if (!destroyed && requestId === dashboardRequestId) {
         loading = false;
         refreshing = false;
       }
@@ -413,34 +748,68 @@
     };
   }
 
-  async function loadVoteDetails(key, append = false) {
-    const row = dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key);
-    if (!row || voteDetailLoading[key]) return;
-    voteDetailLoading = { ...voteDetailLoading, [key]: true };
-    voteDetailErrors = { ...voteDetailErrors, [key]: '' };
-    try {
-      const payload = await fetchNodeVoteDetails(key, {
-        cursor: append ? row.detail_pagination?.next_cursor : '',
-        limit: 200
-      });
-      updateVoteRow(key, {
-        node_votes: payload.node_votes || [],
-        vote_history: append
-          ? [...(row.vote_history || []), ...(payload.vote_history || [])]
-          : payload.vote_history || [],
-        effective_history: payload.effective_history?.length
-          ? payload.effective_history
-          : row.effective_history || [],
-        detail_pagination: payload.pagination || null
-      });
-    } catch (detailError) {
-      voteDetailErrors = {
-        ...voteDetailErrors,
-        [key]: detailError?.message || 'Unable to load vote details.'
-      };
-    } finally {
-      voteDetailLoading = { ...voteDetailLoading, [key]: false };
-    }
+  async function loadVoteDetails(key, append = false, options = {}) {
+    const silent = Boolean(options.silent);
+    const forceRefresh = options.forceRefresh ?? false;
+    const revision = options.revision ?? null;
+    await voteDrawerController.run(key, {
+      append,
+      silent,
+      forceRefresh,
+      revision,
+      getCurrentRow: () => dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key) || null,
+      fetcher: ({ cursor, forceRefresh: force, revision: rev }) => fetchNodeVoteDetails(key, {
+        cursor,
+        limit: 200,
+        forceRefresh: force,
+        revision: rev
+      }),
+      onStart: ({ silent: isSilent }) => {
+        if (!isSilent) {
+          voteDetailLoading = { ...voteDetailLoading, [key]: true };
+          voteDetailErrors = { ...voteDetailErrors, [key]: '' };
+        }
+      },
+      onApply: async ({ payload, merged }) => {
+        if (destroyed) return;
+        const currentRow = dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key);
+        if (!currentRow) return;
+        const anchorScrollY = merged.restartedPagination && typeof window !== 'undefined' ? window.scrollY : null;
+        updateVoteRow(key, {
+          // Always replace authoritative current stances (including vote removals).
+          node_votes: Array.isArray(payload.node_votes) ? payload.node_votes : [],
+          vote_history: merged.vote_history,
+          effective_history: payload.effective_history?.length
+            ? payload.effective_history
+            : currentRow.effective_history || [],
+          detail_pagination: merged.detail_pagination
+        });
+        if (merged.newEventIds?.length) {
+          triggerLiveFlash('event', merged.newEventIds);
+        }
+        if (anchorScrollY !== null && typeof window !== 'undefined') {
+          await tick();
+          if (Math.abs(window.scrollY - anchorScrollY) > 4) {
+            window.scrollTo({ top: anchorScrollY, behavior: 'auto' });
+          }
+        }
+      },
+      onError: (detailError, { silent: isSilent }) => {
+        if (destroyed) return;
+        const currentRow = dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key);
+        if (!isSilent || !currentRow?.vote_history?.length) {
+          voteDetailErrors = {
+            ...voteDetailErrors,
+            [key]: detailError?.message || 'Unable to load vote details.'
+          };
+        }
+      },
+      onFinally: ({ silent: isSilent }) => {
+        if (!destroyed && !isSilent) {
+          voteDetailLoading = { ...voteDetailLoading, [key]: false };
+        }
+      }
+    });
   }
 
   async function toggleVoteKey(key) {
@@ -450,7 +819,9 @@
     }
     expandedVoteKey = key;
     const row = dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key);
-    if (!Array.isArray(row?.vote_history)) await loadVoteDetails(key);
+    if (!Array.isArray(row?.vote_history)) {
+      await loadVoteDetails(key, false, { revision: lastSummaryRevision });
+    }
   }
 
   function canInspectActiveVotes(row) {
@@ -475,30 +846,61 @@
     return isUpgradeVote(row) ? String(value).toUpperCase() : value;
   }
 
-  async function loadNodeDetails(address, append = false) {
-    const row = dashboard?.by_node?.find((candidate) => candidate.node_address === address);
-    if (!row || nodeDetailLoading[address]) return;
-    nodeDetailLoading = { ...nodeDetailLoading, [address]: true };
-    nodeDetailErrors = { ...nodeDetailErrors, [address]: '' };
-    try {
-      const payload = await fetchNodeVoteNodeDetails(address, {
-        cursor: append ? row.detail_pagination?.next_cursor : '',
-        limit: 200
-      });
-      updateNodeRow(address, {
-        vote_history: append
-          ? [...(row.vote_history || []), ...(payload.vote_history || [])]
-          : payload.vote_history || [],
-        detail_pagination: payload.pagination || null
-      });
-    } catch (detailError) {
-      nodeDetailErrors = {
-        ...nodeDetailErrors,
-        [address]: detailError?.message || 'Unable to load node details.'
-      };
-    } finally {
-      nodeDetailLoading = { ...nodeDetailLoading, [address]: false };
-    }
+  async function loadNodeDetails(address, append = false, options = {}) {
+    const silent = Boolean(options.silent);
+    const forceRefresh = options.forceRefresh ?? false;
+    const revision = options.revision ?? null;
+    await nodeDrawerController.run(address, {
+      append,
+      silent,
+      forceRefresh,
+      revision,
+      getCurrentRow: () => dashboard?.by_node?.find((candidate) => candidate.node_address === address) || null,
+      fetcher: ({ cursor, forceRefresh: force, revision: rev }) => fetchNodeVoteNodeDetails(address, {
+        cursor,
+        limit: 200,
+        forceRefresh: force,
+        revision: rev
+      }),
+      onStart: ({ silent: isSilent }) => {
+        if (!isSilent) {
+          nodeDetailLoading = { ...nodeDetailLoading, [address]: true };
+          nodeDetailErrors = { ...nodeDetailErrors, [address]: '' };
+        }
+      },
+      onApply: async ({ merged }) => {
+        if (destroyed) return;
+        const anchorScrollY = merged.restartedPagination && typeof window !== 'undefined' ? window.scrollY : null;
+        updateNodeRow(address, {
+          vote_history: merged.vote_history,
+          detail_pagination: merged.detail_pagination
+        });
+        if (merged.newEventIds?.length) {
+          triggerLiveFlash('event', merged.newEventIds);
+        }
+        if (anchorScrollY !== null && typeof window !== 'undefined') {
+          await tick();
+          if (Math.abs(window.scrollY - anchorScrollY) > 4) {
+            window.scrollTo({ top: anchorScrollY, behavior: 'auto' });
+          }
+        }
+      },
+      onError: (detailError, { silent: isSilent }) => {
+        if (destroyed) return;
+        const currentRow = dashboard?.by_node?.find((candidate) => candidate.node_address === address);
+        if (!isSilent || !currentRow?.vote_history?.length) {
+          nodeDetailErrors = {
+            ...nodeDetailErrors,
+            [address]: detailError?.message || 'Unable to load node details.'
+          };
+        }
+      },
+      onFinally: ({ silent: isSilent }) => {
+        if (!destroyed && !isSilent) {
+          nodeDetailLoading = { ...nodeDetailLoading, [address]: false };
+        }
+      }
+    });
   }
 
   async function toggleNode(address) {
@@ -508,7 +910,9 @@
     }
     expandedNodeAddress = address;
     const row = dashboard?.by_node?.find((candidate) => candidate.node_address === address);
-    if (!Array.isArray(row?.vote_history)) await loadNodeDetails(address);
+    if (!Array.isArray(row?.vote_history)) {
+      await loadNodeDetails(address, false, { revision: lastSummaryRevision });
+    }
   }
 
   function toggleConsensusSort() {
@@ -634,6 +1038,10 @@
       <span class="prompt">$</span>
       <span>validator-votes --window 6m --source {ingestionSource}</span>
       <div class="header-status">
+        <span class="status-pill {ssePillTone}" title={ssePillTitle}><span class="dot" class:pulsing={liveStreamReady}></span> {ssePillLabel}</span>
+        {#if dashboard?.as_of}
+          <span class="status-pill as-of-pill" title="Authoritative vote summary snapshot timestamp">AS OF {formatDateTime(dashboard.as_of)}</span>
+        {/if}
         <span class="status-pill {statusTone(wsStatus)}"><span class="dot"></span> WS {wsStatus}</span>
         <span class="status-pill {statusTone(backfillStatus)}"><span class="dot"></span> BACKFILL {backfillStatus}</span>
       </div>
@@ -643,7 +1051,7 @@
         <h1>VALIDATOR VOTE TRACKER<span class="cursor">_</span></h1>
         <p>Live upgrade approvals and six months of THORChain validator Mimir and upgrade vote history, grouped by vote key and node.</p>
       </div>
-      <button class="bracket-button" on:click={() => loadDashboard()} disabled={refreshing}>
+      <button class="bracket-button" on:click={handleManualRefresh} disabled={refreshing}>
         <span>[</span>R<span>]</span> {refreshing ? 'refreshing' : 'refresh'}
       </button>
     </div>
@@ -687,7 +1095,7 @@
       <section class="table-block upgrade-block" aria-label="Live upgrade proposals">
         <div class="block-title"><span></span> Live Upgrade Proposals <em>{upgradeProposals.length} active</em></div>
         <div class="upgrade-grid">
-          {#each upgradeProposals as proposal}
+          {#each upgradeProposals as proposal (proposal.vote_key || proposal.mimir_key || proposal.name)}
             <article class="upgrade-proposal">
               <div class="upgrade-heading">
                 <div>
@@ -782,10 +1190,10 @@
               </tr>
             </thead>
             <tbody>
-              {#each tableVoteRows as row}
+              {#each tableVoteRows as row (row.mimir_key)}
                 {@const versionRow = isVersionRow(row)}
                 {@const rowOpen = versionRow ? activeVotesKey === row.mimir_key : expandedVoteKey === row.mimir_key}
-                <tr class:expanded={rowOpen}>
+                <tr class:expanded={rowOpen} class:live-flash={flashedVoteKeys.has(row.mimir_key)}>
                   <td class="key-cell">
                     <div class="vote-key-line">
                       <button
@@ -977,8 +1385,8 @@
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {#each row.vote_history as vote}
-                                    <tr class:removed={vote.vote_removed}>
+                                  {#each row.vote_history as vote (voteHistoryEventId(vote))}
+                                    <tr class:removed={vote.vote_removed} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
                                       <td title={vote.node_address}>
                                         {#if vote.node_address}
                                           <a
@@ -1155,8 +1563,8 @@
               </tr>
             </thead>
             <tbody>
-              {#each filteredNodeRows as row}
-                <tr class:expanded={expandedNodeAddress === row.node_address}>
+              {#each filteredNodeRows as row (row.node_address)}
+                <tr class:expanded={expandedNodeAddress === row.node_address} class:live-flash={flashedNodeAddresses.has(row.node_address)}>
                   <td class="address-cell" title={row.node_address}>
                     <button
                       class="key-button node-button"
@@ -1205,8 +1613,8 @@
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {#each row.vote_history as vote}
-                                    <tr class:removed={vote.vote_removed}>
+                                  {#each row.vote_history as vote (voteHistoryEventId(vote))}
+                                    <tr class:removed={vote.vote_removed} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
                                       <td>
                                         <span class="vote-key-line compact">
                                           <strong>{vote.mimir_key}</strong>
@@ -1341,8 +1749,8 @@
     <section class="table-block recent">
       <div class="block-title"><span></span> Latest Vote Events <em>{latestEvents.length} shown</em></div>
       <div class="event-grid">
-        {#each latestEvents.slice(0, 12) as event}
-          <div class="event-row">
+        {#each latestEvents.slice(0, 12) as event (voteHistoryEventId(event))}
+          <div class="event-row" class:live-flash={flashedEventIds.has(voteHistoryEventId(event))}>
             <span>{formatDateTime(event.block_time)}</span>
             <div class="event-vote">
               <strong>
@@ -1431,6 +1839,7 @@
 
   .header-status {
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .status-pill {
@@ -1439,19 +1848,32 @@
     font: 700 11px/1.2 'JetBrains Mono', monospace;
     color: var(--muted);
     text-transform: uppercase;
+    font-variant-numeric: tabular-nums;
   }
 
   .status-pill.ok { color: var(--accent); }
   .status-pill.warn { color: var(--amber); }
   .status-pill.err { color: var(--err); }
+  .status-pill.dim { color: var(--dim); }
+  .status-pill.as-of-pill { color: var(--muted); }
 
   .dot {
     display: inline-block;
     width: 6px;
     height: 6px;
     margin-right: 5px;
+    border-radius: 9999px;
     background: currentColor;
     box-shadow: 0 0 6px currentColor;
+  }
+
+  .dot.pulsing {
+    animation: vote-live-pulse 2s infinite;
+  }
+
+  @keyframes vote-live-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
   }
 
   .title-row {
@@ -1540,6 +1962,7 @@
   .metric strong {
     color: var(--text);
     font: 800 25px/1.05 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
   }
 
   .metric small,
@@ -1936,6 +2359,7 @@
   td {
     color: var(--body);
     font-size: 11px;
+    font-variant-numeric: tabular-nums;
   }
 
   tbody tr:hover {
@@ -1944,6 +2368,23 @@
 
   tbody tr.expanded {
     background: #090f0c;
+  }
+
+  tbody tr.live-flash,
+  .event-row.live-flash {
+    background: var(--term-accent-soft, rgba(0, 204, 102, 0.07));
+    transition: background-color 0.2s ease;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dot.pulsing {
+      animation: none;
+    }
+
+    tbody tr.live-flash,
+    .event-row.live-flash {
+      transition: none;
+    }
   }
 
   .key-cell strong,

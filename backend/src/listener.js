@@ -1,12 +1,19 @@
 import WebSocket from 'ws';
 import { config } from './lib/config.js';
+import { canonicalNodeVoteKey } from './lib/provenance.js';
 import { writeRapidSwapListenerHeartbeat } from './db/rapid-swaps-store.js';
-import { getClient } from './db/pool.js';
+import { getClient, pool } from './db/pool.js';
 import { getThorNodeCoreSnapshot } from './shared/thornode-core-snapshot.js';
+import { notifyWorkWake } from './shared/live-events.js';
 import {
   enrichRowsWithNodeMetadata,
+  isStatusHaltMimirKey,
+  NODE_VERSION_EVENT_QUERY,
   NODE_VOTE_EVENT_QUERIES,
+  parseNodeStatusChangeEvents,
+  parseNodeVersionEvents,
   parseNodeVoteEvents,
+  parseUpgradeProposalEvents,
   upsertNodeVotes,
   writeNodeVoteListenerHeartbeat
 } from './shared/node-votes.js';
@@ -78,6 +85,129 @@ let lastChainError = '';
 let lastRepairAt = null;
 let lastRepairStats = null;
 const recentBlockTimes = new Map();
+const RECENT_GOVERNANCE_DEDUP_MAX = 2000;
+const GOVERNANCE_WAKE_LIST_CAP = 20;
+
+export const WRITER_STATUS = Object.freeze({
+  COMPLETE_EMPTY: 'complete_empty',
+  COMPLETE_NONEMPTY: 'complete_nonempty',
+  INCOMPLETE: 'incomplete',
+  FAILED: 'failed'
+});
+
+export function createGovernanceEventDeduper({ maxSize = RECENT_GOVERNANCE_DEDUP_MAX } = {}) {
+  const seen = new Set();
+  const limit = Math.max(16, Math.trunc(Number(maxSize) || RECENT_GOVERNANCE_DEDUP_MAX));
+
+  return {
+    claim(key) {
+      const normalized = String(key || '').trim();
+      if (!normalized) return false;
+      if (seen.has(normalized)) return false;
+      seen.add(normalized);
+      while (seen.size > limit) {
+        const oldest = seen.values().next().value;
+        if (oldest === undefined) break;
+        seen.delete(oldest);
+      }
+      return true;
+    },
+    release(key) {
+      const normalized = String(key || '').trim();
+      if (normalized) seen.delete(normalized);
+    },
+    has(key) {
+      return seen.has(String(key || '').trim());
+    },
+    clear() {
+      seen.clear();
+    },
+    size() {
+      return seen.size;
+    }
+  };
+}
+
+const governanceEventDeduper = createGovernanceEventDeduper();
+
+function protocolMimirDedupKey(row) {
+  const txId = String(row?.tx_id || '').trim().toUpperCase();
+  if (txId) {
+    return `set-mimir:${txId}:${Number(row?.event_index) || 0}`;
+  }
+  return [
+    'set-mimir',
+    String(Number(row?.height) || 0),
+    String(row?.mimir_key || '').trim().toUpperCase(),
+    String(row?.mimir_value ?? '').trim()
+  ].join(':');
+}
+
+function claimUniqueEvents(rows, keyFn, deduper) {
+  const claimed = [];
+  const keys = [];
+  for (const row of rows || []) {
+    const key = keyFn(row);
+    if (deduper.claim(key)) {
+      claimed.push(row);
+      keys.push(key);
+    }
+  }
+  return { claimed, keys };
+}
+
+function capUniqueStrings(values, limit = GOVERNANCE_WAKE_LIST_CAP) {
+  const unique = [];
+  const seen = new Set();
+  for (const value of values || []) {
+    const normalized = String(value || '').trim();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    unique.push(normalized);
+  }
+  return {
+    items: unique.slice(0, limit),
+    truncated: unique.length > limit
+  };
+}
+
+export function buildWsSubscriptionRequests(cfg = config) {
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      method: 'subscribe',
+      id: 1,
+      params: { query: "tm.event='NewBlock'" }
+    }
+  ];
+
+  if (cfg.nodeVotesWsIngestionEnabled) {
+    const voteQueries = Object.values(NODE_VOTE_EVENT_QUERIES);
+    voteQueries.forEach((eventQuery, index) => {
+      requests.push({
+        jsonrpc: '2.0',
+        method: 'subscribe',
+        id: index + 2,
+        params: { query: `tm.event='Tx' AND ${eventQuery}` }
+      });
+    });
+    const protocolId = voteQueries.length + 2;
+    requests.push({
+      jsonrpc: '2.0',
+      method: 'subscribe',
+      id: protocolId,
+      params: { query: `tm.event='Tx' AND ${PROTOCOL_MIMIR_EVENT_QUERY}` }
+    });
+    requests.push({
+      jsonrpc: '2.0',
+      method: 'subscribe',
+      id: protocolId + 1,
+      params: { query: `tm.event='Tx' AND ${NODE_VERSION_EVENT_QUERY}` }
+    });
+  }
+
+  return requests;
+}
 
 function log(message) {
   const timestamp = new Date().toISOString().slice(11, 19);
@@ -279,37 +409,215 @@ function stopHeaderRepair() {
   headerRepairTimer = null;
 }
 
-async function processNodeVotes(rows) {
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return;
+export async function processGovernanceEvents(events, envelope = {}, deps = {}) {
+  const deduper = deps.deduper || governanceEventDeduper;
+  const acquireClient = deps.getClient || getClient;
+  const enrichFn = deps.enrichRowsWithNodeMetadata || enrichRowsWithNodeMetadata;
+  const upsertVotesFn = deps.upsertNodeVotes || upsertNodeVotes;
+  const upsertProtocolFn = deps.upsertProtocolMimirChanges || upsertProtocolMimirChanges;
+  const notifyWakeFn = deps.notifyWorkWake || notifyWorkWake;
+  const wakeClient = deps.notifyClient !== undefined ? deps.notifyClient : pool;
+  const wakeEnabled = deps.voteLiveWakeEnabled ?? config.voteLiveWakeEnabled;
+  const logger = deps.log || log;
+  const recordMetrics = deps.recordMetrics !== false;
+
+  const parsedVotes = parseNodeVoteEvents(events, envelope);
+  const parsedProtocol = parseProtocolMimirChanges(events, envelope);
+  const parsedProposals = parseUpgradeProposalEvents(events, envelope);
+  const parsedVersions = parseNodeVersionEvents(events, envelope);
+  const parsedStatusChanges = parseNodeStatusChangeEvents(events, envelope);
+
+  const voteClaim = claimUniqueEvents(parsedVotes, canonicalNodeVoteKey, deduper);
+  const protocolClaim = claimUniqueEvents(parsedProtocol, protocolMimirDedupKey, deduper);
+  const proposalClaim = claimUniqueEvents(parsedProposals, (row) => row.canonical_key, deduper);
+  const versionClaim = claimUniqueEvents(parsedVersions, (row) => row.canonical_key, deduper);
+  const statusClaim = claimUniqueEvents(parsedStatusChanges, (row) => row.canonical_key, deduper);
+
+  const nodeVotes = voteClaim.claimed;
+  const protocolChanges = protocolClaim.claimed;
+  const upgradeProposals = proposalClaim.claimed;
+  const versionEvents = versionClaim.claimed;
+  const statusEvents = statusClaim.claimed;
+
+  if (
+    nodeVotes.length === 0
+    && protocolChanges.length === 0
+    && upgradeProposals.length === 0
+    && versionEvents.length === 0
+    && statusEvents.length === 0
+  ) {
+    return {
+      votesCommitted: 0,
+      protocolCommitted: 0,
+      proposalsObserved: 0,
+      versionsObserved: 0,
+      statusChangesObserved: 0,
+      woke: false,
+      wakePayload: null
+    };
   }
 
-  const enrichedRows = await enrichRowsWithNodeMetadata(rows);
-  const client = await getClient();
-  try {
-    const upserted = await upsertNodeVotes(client, enrichedRows);
-    nodeVoteEventsSeen += enrichedRows.length;
-    nodeVoteEventsUpserted += upserted;
-    lastNodeVoteAt = Date.now();
-    for (const row of enrichedRows) {
-      log(`Node vote detected: ${row.node_address.slice(-6)} ${row.mimir_key}=${row.vote_value} at block ${row.height}`);
+  let committedVotes = [];
+  let committedProtocol = [];
+  let votesError = null;
+  let protocolError = null;
+
+  if (nodeVotes.length > 0 || protocolChanges.length > 0) {
+    const client = await acquireClient();
+    try {
+      if (nodeVotes.length > 0) {
+        try {
+          const enrichedRows = await Promise.resolve()
+            .then(() => enrichFn(nodeVotes, {
+              client,
+              maxUnknownLookups: 8,
+              lookupTimeoutMs: 2_500
+            }))
+            .catch(() => nodeVotes);
+          const rowsToPersist = Array.isArray(enrichedRows) && enrichedRows.length > 0
+            ? enrichedRows
+            : nodeVotes;
+          const upserted = await upsertVotesFn(client, rowsToPersist);
+          committedVotes = rowsToPersist;
+          if (recordMetrics) {
+            nodeVoteEventsSeen += rowsToPersist.length;
+            nodeVoteEventsUpserted += Number(upserted) || rowsToPersist.length;
+            lastNodeVoteAt = Date.now();
+          }
+          for (const row of rowsToPersist) {
+            logger(`Node vote detected: ${row.node_address.slice(-6)} ${row.mimir_key}=${row.vote_value} at block ${row.height}`);
+          }
+        } catch (error) {
+          votesError = error;
+          for (const key of voteClaim.keys) deduper.release(key);
+          logger(`Error persisting node vote events: ${error?.message || error}`);
+        }
+      }
+
+      if (protocolChanges.length > 0) {
+        try {
+          await upsertProtocolFn(client, protocolChanges);
+          committedProtocol = protocolChanges;
+          for (const row of protocolChanges) {
+            logger(`Protocol Mimir change: ${row.mimir_key}=${row.mimir_value} at block ${row.height}`);
+          }
+        } catch (error) {
+          protocolError = error;
+          for (const key of protocolClaim.keys) deduper.release(key);
+          logger(`Error persisting protocol Mimir events: ${error?.message || error}`);
+        }
+      }
+    } finally {
+      client.release?.();
     }
-  } finally {
-    client.release();
   }
+
+  for (const row of versionEvents) {
+    logger(`Node version update detected: ${row.node_address.slice(-6)} -> ${row.version} (${row.origin}) at block ${row.height}`);
+  }
+  for (const row of statusEvents) {
+    logger(`Node status change detected: ${row.node_address.slice(-6)} ${row.former_status || '?'} -> ${row.current_status || '?'} at block ${row.height}`);
+  }
+
+  const eventKindsSet = new Set();
+  for (const row of committedVotes) {
+    const kind = String(row.raw_event?.type || 'set_node_mimir');
+    eventKindsSet.add(kind);
+  }
+  if (committedProtocol.length > 0) eventKindsSet.add('set_mimir');
+  if (upgradeProposals.length > 0) eventKindsSet.add('propose_upgrade');
+  if (versionEvents.length > 0) eventKindsSet.add('set_version');
+  if (statusEvents.length > 0) eventKindsSet.add('UpdateNodeAccountStatus');
+
+  if (eventKindsSet.size === 0) {
+    return {
+      votesCommitted: 0,
+      protocolCommitted: 0,
+      proposalsObserved: 0,
+      versionsObserved: 0,
+      statusChangesObserved: 0,
+      woke: false,
+      wakePayload: null,
+      votesError,
+      protocolError
+    };
+  }
+
+  const heights = [
+    Number(envelope.height || envelope.blockHeight || 0) || 0,
+    ...committedVotes.map((row) => Number(row.height) || 0),
+    ...committedProtocol.map((row) => Number(row.height) || 0),
+    ...upgradeProposals.map((row) => Number(row.height) || 0),
+    ...versionEvents.map((row) => Number(row.height) || 0),
+    ...statusEvents.map((row) => Number(row.height) || 0)
+  ];
+  const height = Math.max(0, ...heights);
+
+  const cappedKeys = capUniqueStrings([
+    ...committedVotes.map((row) => row.mimir_key),
+    ...committedProtocol.map((row) => row.mimir_key),
+    ...upgradeProposals.map((row) => row.mimir_key)
+  ]);
+  const cappedNodes = capUniqueStrings([
+    ...committedVotes.map((row) => row.node_address),
+    ...upgradeProposals.map((row) => row.node_address),
+    ...versionEvents.map((row) => row.node_address),
+    ...statusEvents.map((row) => row.node_address)
+  ]);
+
+  const versionChanged = versionEvents.length > 0;
+  const versionFromFinalizeBlock = versionEvents.some((row) => row.origin === 'finalize_block');
+  const churnChanged = statusEvents.length > 0;
+  const mimirChanged = committedProtocol.length > 0
+    || committedVotes.some((row) => row.raw_event?.type === 'set_node_mimir');
+  const statusHaltChanged = committedProtocol.some((row) => isStatusHaltMimirKey(row.mimir_key));
+
+  const wakePayload = {
+    kind: 'vote',
+    height,
+    keys: cappedKeys.items,
+    nodes: cappedNodes.items,
+    eventKinds: [...eventKindsSet],
+    versionChanged,
+    churnChanged,
+    mimirChanged,
+    statusHaltChanged,
+    ...(versionFromFinalizeBlock ? { versionFromFinalizeBlock: true } : {}),
+    ...(cappedKeys.truncated || cappedNodes.truncated ? { truncated: true } : {})
+  };
+
+  let woke = false;
+  // Strictly post-commit (after DB upserts have committed and client is released).
+  // Never run runThorNodeCoreSnapshot or runNodeVotesSummary inside listener.js (H1).
+  if (wakeEnabled && wakeClient) {
+    const notifyResult = await notifyWakeFn(wakeClient, wakePayload);
+    woke = Boolean(notifyResult?.notified ?? notifyResult?.ok ?? true);
+  }
+
+  return {
+    votesCommitted: committedVotes.length,
+    protocolCommitted: committedProtocol.length,
+    proposalsObserved: upgradeProposals.length,
+    versionsObserved: versionEvents.length,
+    statusChangesObserved: statusEvents.length,
+    woke,
+    wakePayload,
+    votesError,
+    protocolError
+  };
 }
 
-async function processProtocolMimirChanges(rows) {
-  if (!Array.isArray(rows) || rows.length === 0) return;
-  const client = await getClient();
-  try {
-    await upsertProtocolMimirChanges(client, rows);
-    for (const row of rows) {
-      log(`Protocol Mimir change: ${row.mimir_key}=${row.mimir_value} at block ${row.height}`);
-    }
-  } finally {
-    client.release();
-  }
+function classifyFinancialRewardsStatus(parsedRewards) {
+  if (!parsedRewards || typeof parsedRewards !== 'object') return WRITER_STATUS.COMPLETE_EMPTY;
+  const hasNonZero = Boolean(
+    parsedRewards.hasPayout
+    || Number(parsedRewards.eventCount || 0) > 0
+    || Number(parsedRewards.payoutCount || 0) > 0
+    || (Array.isArray(parsedRewards.payouts) && parsedRewards.payouts.length > 0)
+    || (parsedRewards.totalPayoutE8 != null && String(parsedRewards.totalPayoutE8) !== '0')
+    || (parsedRewards.bondRewardE8 != null && String(parsedRewards.bondRewardE8) !== '0')
+  );
+  return hasNonZero ? WRITER_STATUS.COMPLETE_NONEMPTY : WRITER_STATUS.COMPLETE_EMPTY;
 }
 
 export async function processConsolidatedBlock(data, deps = {}) {
@@ -329,9 +637,21 @@ export async function processConsolidatedBlock(data, deps = {}) {
   const logger = deps.log || log;
   const sipolActivationHeight = deps.systemIncomePolActivationHeight ?? config.systemIncomePolActivationHeight;
 
+  const writerStatus = {
+    header: WRITER_STATUS.INCOMPLETE,
+    collector: WRITER_STATUS.INCOMPLETE,
+    system_income_pol: WRITER_STATUS.INCOMPLETE,
+    financial_rewards: WRITER_STATUS.INCOMPLETE,
+    pool_swaps: WRITER_STATUS.INCOMPLETE,
+    reserve_payments: WRITER_STATUS.INCOMPLETE,
+    base_fees: WRITER_STATUS.INCOMPLETE
+  };
+
+  let storedHeader = null;
+  let baseFeeResult = null;
   const client = await acquireClient();
   try {
-    const storedHeader = await upsertHeaderFn(client, {
+    storedHeader = await upsertHeaderFn(client, {
       ...parsed.header,
       incomeBurnE8: parsed.incomeBurnE8,
       systemIncomeTotalE8: parsed.systemIncomePol.systemIncomeE8,
@@ -341,7 +661,15 @@ export async function processConsolidatedBlock(data, deps = {}) {
       systemIncomePolPoolFees: parsed.systemIncomePol.poolFees
     });
     if (!storedHeader) throw new Error(`Unable to persist block header ${parsed.header.height}`);
-    await recordCollectorFn(client, data);
+    writerStatus.header = WRITER_STATUS.COMPLETE_NONEMPTY;
+
+    const collectorResult = await recordCollectorFn(client, data);
+    writerStatus.collector = collectorResult?.incomplete
+      ? WRITER_STATUS.INCOMPLETE
+      : Number(collectorResult?.events || collectorResult?.matchedEvents || 0) > 0
+        ? WRITER_STATUS.COMPLETE_NONEMPTY
+        : WRITER_STATUS.COMPLETE_EMPTY;
+
     if (storedHeader.height >= sipolActivationHeight) {
       await saveSipolFn(client, {
         height: storedHeader.height,
@@ -353,25 +681,129 @@ export async function processConsolidatedBlock(data, deps = {}) {
         poolFees: parsed.systemIncomePol.poolFees,
         source: 'liquify-ws'
       });
+      if (parsed.systemIncomePol.observed !== true) {
+        writerStatus.system_income_pol = WRITER_STATUS.INCOMPLETE;
+      } else {
+        const hasPolActivity = (parsed.systemIncomePol.deployments?.length || 0) > 0
+          || (parsed.systemIncomePol.rewardE8 != null && String(parsed.systemIncomePol.rewardE8) !== '0');
+        writerStatus.system_income_pol = hasPolActivity
+          ? WRITER_STATUS.COMPLETE_NONEMPTY
+          : WRITER_STATUS.COMPLETE_EMPTY;
+      }
+    } else {
+      writerStatus.system_income_pol = WRITER_STATUS.COMPLETE_EMPTY;
     }
+
     // Isolated per-block consumers reuse the existing finalized block. Their
-    // own failures leave repairable gaps without stalling other consumers.
+    // own failures leave repairable gaps without stalling other consumers, and
+    // B1 explicitly records complete/incomplete/failed per writer so no failed
+    // or unpersisted write is ever promoted as complete_empty.
     if (parsed.financialRewards) {
-      await saveRewardsFn(client, [{ ...parsed.financialRewards,
-        blockTime: storedHeader.blockTime, source: 'liquify-ws:rev_share.payout'
-      }]).catch(error => logger(`Financials rewards block ${storedHeader.height}: ${error.message}`));
+      try {
+        await saveRewardsFn(client, [{
+          ...parsed.financialRewards,
+          blockTime: storedHeader.blockTime,
+          source: 'liquify-ws:rev_share.payout'
+        }]);
+        writerStatus.financial_rewards = classifyFinancialRewardsStatus(parsed.financialRewards);
+      } catch (error) {
+        writerStatus.financial_rewards = WRITER_STATUS.FAILED;
+        logger(`Financials rewards block ${storedHeader.height}: ${error.message}`);
+      }
     } else if (parsed.financialRewardsError) {
+      writerStatus.financial_rewards = WRITER_STATUS.INCOMPLETE;
       logger(`Financials rewards block ${storedHeader.height}: ${parsed.financialRewardsError}`);
+    } else {
+      writerStatus.financial_rewards = WRITER_STATUS.COMPLETE_EMPTY;
     }
+
     if (parsed.poolSwaps) {
-      await activePoolSwapWriter.writeBlock(parsed.poolSwaps, {
-        client,
-        blockTime: storedHeader.blockTime,
-        source: 'liquify-ws'
-      }).catch(error => logger(`Pool Analysis swap block ${storedHeader.height}: ${error.message}`));
+      try {
+        const swapWriteResult = await activePoolSwapWriter.writeBlock(parsed.poolSwaps, {
+          client,
+          blockTime: storedHeader.blockTime,
+          source: 'liquify-ws'
+        });
+        const explicitStatus = swapWriteResult?.status;
+        if (
+          explicitStatus === WRITER_STATUS.COMPLETE_EMPTY
+          || explicitStatus === WRITER_STATUS.COMPLETE_NONEMPTY
+          || explicitStatus === WRITER_STATUS.INCOMPLETE
+          || explicitStatus === WRITER_STATUS.FAILED
+        ) {
+          writerStatus.pool_swaps = explicitStatus;
+        } else if (swapWriteResult && swapWriteResult.persisted === false) {
+          writerStatus.pool_swaps = WRITER_STATUS.INCOMPLETE;
+        } else if (parsed.poolSwaps.complete === false) {
+          writerStatus.pool_swaps = WRITER_STATUS.INCOMPLETE;
+        } else {
+          const swapCount = Number(
+            swapWriteResult?.swapEventCount
+              ?? parsed.poolSwaps.swapEventCount
+              ?? parsed.poolSwaps.pools?.length
+              ?? 0
+          );
+          writerStatus.pool_swaps = swapCount > 0
+            ? WRITER_STATUS.COMPLETE_NONEMPTY
+            : WRITER_STATUS.COMPLETE_EMPTY;
+        }
+      } catch (error) {
+        writerStatus.pool_swaps = WRITER_STATUS.FAILED;
+        logger(`Pool Analysis swap block ${storedHeader.height}: ${error.message}`);
+      }
     } else if (parsed.poolSwapsError) {
+      writerStatus.pool_swaps = WRITER_STATUS.INCOMPLETE;
       logger(`Pool Analysis swap block ${storedHeader.height}: ${parsed.poolSwapsError}`);
     }
+
+    if (parsed.reservePayments.events.length > 0) {
+      await saveReserveFn(client, storedHeader.height, data, {
+        blockTime: storedHeader.blockTime,
+        source: 'liquify-ws'
+      });
+      writerStatus.reserve_payments = WRITER_STATUS.COMPLETE_NONEMPTY;
+      reserveEventsSeen += parsed.reservePayments.events.length;
+      const totalRune = parsed.reservePayments.events.reduce(
+        (sum, event) => sum + event.amount_rune,
+        0
+      );
+      logger(`Reserve payment detected: ${parsed.reservePayments.events.length} event(s), ${totalRune.toFixed(8)} RUNE at block ${storedHeader.height}`);
+    } else {
+      const hasFinalize = Boolean(data?.result_finalize_block || data?.result_end_block);
+      writerStatus.reserve_payments = hasFinalize
+        ? WRITER_STATUS.COMPLETE_EMPTY
+        : WRITER_STATUS.INCOMPLETE;
+    }
+
+    try {
+      baseFeeResult = await recordBaseFeesFn(client, parsed, {
+        blockTime: storedHeader.blockTime,
+        source: 'liquify-ws'
+      });
+      if (!baseFeeResult || baseFeeResult.incomplete === true) {
+        writerStatus.base_fees = WRITER_STATUS.INCOMPLETE;
+      } else if (Number(baseFeeResult.events || 0) > 0) {
+        writerStatus.base_fees = WRITER_STATUS.COMPLETE_NONEMPTY;
+      } else {
+        writerStatus.base_fees = WRITER_STATUS.COMPLETE_EMPTY;
+      }
+    } catch (error) {
+      writerStatus.base_fees = WRITER_STATUS.FAILED;
+      baseFeeResult = null;
+      logger(`Rujira base-fee block ${storedHeader.height}: ${error.message}`);
+    }
+    if (baseFeeResult && baseFeeResult.events > 0) {
+      baseFeeEventsSeen += baseFeeResult.events;
+      logger(`Generated base-fee event(s): ${baseFeeResult.events} total, ${baseFeeResult.includedEvents} included, ${Number(baseFeeResult.includedFeeRune || 0).toFixed(8)} RUNE at block ${storedHeader.height}`);
+    }
+
+    const completeWriters = Object.entries(writerStatus)
+      .filter(([, status]) => status === WRITER_STATUS.COMPLETE_EMPTY || status === WRITER_STATUS.COMPLETE_NONEMPTY)
+      .map(([name]) => name);
+    const incompleteWriters = Object.entries(writerStatus)
+      .filter(([, status]) => status === WRITER_STATUS.INCOMPLETE || status === WRITER_STATUS.FAILED)
+      .map(([name]) => name);
+
     persistedHeaders += 1;
     await saveStreamStateFn(client, {
       lastSeenHeight: storedHeader.height,
@@ -379,36 +811,23 @@ export async function processConsolidatedBlock(data, deps = {}) {
       stats: {
         queued_blocks: queuedChainBlocks,
         persisted_headers: persistedHeaders,
+        writer_status: writerStatus,
+        complete_writers: completeWriters,
+        incomplete_writers: incompleteWriters,
         ...activePoolSwapWriter.getStats()
       }
     });
-    if (parsed.reservePayments.events.length > 0) {
-      await saveReserveFn(client, storedHeader.height, data, {
-        blockTime: storedHeader.blockTime,
-        source: 'liquify-ws'
-      });
-      reserveEventsSeen += parsed.reservePayments.events.length;
-      const totalRune = parsed.reservePayments.events.reduce(
-        (sum, event) => sum + event.amount_rune,
-        0
-      );
-      logger(`Reserve payment detected: ${parsed.reservePayments.events.length} event(s), ${totalRune.toFixed(8)} RUNE at block ${storedHeader.height}`);
-    }
 
-    const baseFeeResult = await recordBaseFeesFn(client, parsed, {
-      blockTime: storedHeader.blockTime,
-      source: 'liquify-ws'
-    }).catch((error) => {
-      logger(`Rujira base-fee block ${storedHeader.height}: ${error.message}`);
-      return null;
-    });
-    if (baseFeeResult && baseFeeResult.events > 0) {
-      baseFeeEventsSeen += baseFeeResult.events;
-      logger(`Generated base-fee event(s): ${baseFeeResult.events} total, ${baseFeeResult.includedEvents} included, ${Number(baseFeeResult.includedFeeRune || 0).toFixed(8)} RUNE at block ${storedHeader.height}`);
-    }
-    await notifyHeadFn(client, storedHeader);
+    // Post-commit head notification (all per-block DB writes above have already
+    // committed; notify failure is caught and never poisons block state).
+    await Promise.resolve()
+      .then(() => notifyHeadFn(client, storedHeader))
+      .catch((error) => {
+        logger(`Head notification failed at block ${storedHeader.height}: ${error?.message || error}`);
+      });
+
     lastChainError = '';
-    return { parsed, storedHeader, baseFeeResult };
+    return { parsed, storedHeader, baseFeeResult, writerStatus };
   } finally {
     client.release?.();
   }
@@ -465,47 +884,30 @@ function enqueueConsolidatedBlock(data, blockHeight) {
     });
 }
 
-function parseNodeVotesFromTxMessage(message, data) {
+export function extractTxGovernanceEnvelope(message, data, options = {}) {
   const value = data?.TxResult || data?.tx_result || data;
   const txResult = value?.result || value?.tx_result || value?.txResult || value;
   const height = Number(value?.height || data?.height || 0) || 0;
   const txIndex = Number(value?.index || data?.index || 0) || 0;
   const txId = String(
-    message.result?.events?.['tx.hash']?.[0] ||
-    message.result?.events?.['tx.hash'] ||
-    value?.hash ||
-    data?.hash ||
-    ''
-  ).toUpperCase();
-
-  return parseNodeVoteEvents(txResult?.events || [], {
-    txId,
-    txIndex,
-    height,
-    blockTime: recentBlockTimes.get(height) || new Date().toISOString(),
-    source: 'ws'
-  });
-}
-
-function parseProtocolMimirFromTxMessage(message, data) {
-  const value = data?.TxResult || data?.tx_result || data;
-  const txResult = value?.result || value?.tx_result || value?.txResult || value;
-  const height = Number(value?.height || data?.height || 0) || 0;
-  const txIndex = Number(value?.index || data?.index || 0) || 0;
-  const txId = String(
-    message.result?.events?.['tx.hash']?.[0]
-    || message.result?.events?.['tx.hash']
+    message?.result?.events?.['tx.hash']?.[0]
+    || message?.result?.events?.['tx.hash']
     || value?.hash
     || data?.hash
     || ''
   ).toUpperCase();
-  return parseProtocolMimirChanges(txResult?.events || [], {
-    txId,
-    txIndex,
-    height,
-    blockTime: recentBlockTimes.get(height) || new Date().toISOString(),
-    source: 'ws'
-  });
+  const blockTimes = options.recentBlockTimes || recentBlockTimes;
+  return {
+    events: Array.isArray(txResult?.events) ? txResult.events : [],
+    envelope: {
+      txId,
+      txIndex,
+      height,
+      blockTime: blockTimes.get(height) || options.fallbackBlockTime || new Date().toISOString(),
+      origin: 'tx',
+      source: 'ws'
+    }
+  };
 }
 
 function handleMessage(message) {
@@ -525,13 +927,9 @@ function handleMessage(message) {
     // before this connection has proved it is streaming current blocks.
     if (!connectionHasFreshBlock) return;
     if (config.nodeVotesWsIngestionEnabled) {
-      const nodeVotes = parseNodeVotesFromTxMessage(message, data);
-      processNodeVotes(nodeVotes).catch((error) => {
-        log(`Error processing node vote tx: ${error.message}`);
-      });
-      const protocolChanges = parseProtocolMimirFromTxMessage(message, data);
-      processProtocolMimirChanges(protocolChanges).catch((error) => {
-        log(`Error processing protocol Mimir tx: ${error.message}`);
+      const { events: txEvents, envelope } = extractTxGovernanceEnvelope(message, data);
+      processGovernanceEvents(txEvents, envelope).catch((error) => {
+        log(`Error processing governance tx: ${error.message}`);
       });
     }
     return;
@@ -589,22 +987,14 @@ function handleMessage(message) {
     lastStreamingSwapEventAt = Date.now();
   }
 
-  if (config.nodeVotesWsIngestionEnabled) {
-    const nodeVotes = parseNodeVoteEvents(events, {
+  if (config.nodeVotesWsIngestionEnabled && events.length > 0) {
+    processGovernanceEvents(events, {
       height: blockHeight,
       blockTime,
+      origin: 'finalize_block',
       source: 'ws'
-    });
-    processNodeVotes(nodeVotes).catch((error) => {
-      log(`Error processing node vote block ${blockHeight}: ${error.message}`);
-    });
-    const protocolChanges = parseProtocolMimirChanges(events, {
-      height: blockHeight,
-      blockTime,
-      source: 'ws'
-    });
-    processProtocolMimirChanges(protocolChanges).catch((error) => {
-      log(`Error processing protocol Mimir block ${blockHeight}: ${error.message}`);
+    }).catch((error) => {
+      log(`Error processing governance block ${blockHeight}: ${error.message}`);
     });
   }
 }
@@ -654,28 +1044,8 @@ function connect() {
     connectedAt = Date.now();
     chainProcessQueue = chainProcessQueue.catch(() => {}).then(() => resetWsCoverageOnOpen());
 
-    ws.send(JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      id: 1,
-      params: { query: "tm.event='NewBlock'" }
-    }));
-
-    if (config.nodeVotesWsIngestionEnabled) {
-      Object.values(NODE_VOTE_EVENT_QUERIES).forEach((eventQuery, index) => {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'subscribe',
-          id: index + 2,
-          params: { query: `tm.event='Tx' AND ${eventQuery}` }
-        }));
-      });
-      ws.send(JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'subscribe',
-        id: Object.keys(NODE_VOTE_EVENT_QUERIES).length + 2,
-        params: { query: `tm.event='Tx' AND ${PROTOCOL_MIMIR_EVENT_QUERY}` }
-      }));
+    for (const subscription of buildWsSubscriptionRequests(config)) {
+      ws.send(JSON.stringify(subscription));
     }
 
     startHeartbeat();

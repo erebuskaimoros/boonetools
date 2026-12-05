@@ -3,8 +3,10 @@ import test from 'node:test';
 
 import {
   THORNODE_CORE_FIELDS,
+  buildTargetedThorNodeCoreSnapshot,
   buildThorNodeCoreSnapshot,
-  isThorNodeCoreSnapshotStale
+  isThorNodeCoreSnapshotStale,
+  refreshThorNodeCoreFields
 } from '../src/shared/thornode-core-snapshot.js';
 
 const START = new Date('2026-07-27T12:00:00.000Z');
@@ -533,4 +535,200 @@ test('midgard_network and churns use a 60m baseline and fast-refresh on churn si
   });
   assert.equal(networkCalls, 7);
   assert.equal(churnCalls, 7);
+});
+
+test('H7: core snapshot configures Liquify-first providerMode fallback while preserving baseline cadences', async () => {
+  const seenModes = [];
+  await buildThorNodeCoreSnapshot({
+    now: () => START,
+    fetchThorchain: async (path, options = {}) => {
+      seenModes.push({ path, providerMode: options.providerMode });
+      return payloadFor(path);
+    },
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({ nextChurnHeight: '123456' }),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  });
+
+  assert.ok(seenModes.length > 0);
+  for (const call of seenModes) {
+    assert.equal(call.providerMode, 'fallback', `expected fallback mode for ${call.path}`);
+  }
+  const byKey = new Map(THORNODE_CORE_FIELDS.map((field) => [field.key, field.cadenceMs]));
+  assert.equal(byKey.get('mimir'), 60_000);
+  assert.equal(byKey.get('node_mimirs'), 60_000);
+  assert.equal(byKey.get('inbound_addresses'), 60_000);
+  assert.equal(byKey.get('pools'), 120_000);
+  assert.equal(byKey.get('network'), 120_000);
+  assert.equal(byKey.get('nodes'), 300_000);
+  assert.equal(byKey.get('upgrade_proposals'), 300_000);
+  assert.equal(byKey.get('version'), 900_000);
+});
+
+test('B4/H7: refreshThorNodeCoreFields fetches ONLY requested THORNode fields, bypasses overdue Midgard/scanners, reports per-field status, and notifies post-commit', async () => {
+  const initial = await buildThorNodeCoreSnapshot({
+    now: () => START,
+    fetchThorchain: async (path) => payloadFor(path),
+    fetchMidgardChurns: async () => [{ height: '100' }],
+    fetchMidgardNetwork: async () => ({ nextChurnHeight: '123456' }),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  });
+  // Mark an unrelated field as reused so we verify targeted refreshes do not falsely heal it.
+  initial.field_meta.oracle_prices = { ...initial.field_meta.oracle_prices, status: 'reused', error: 'prior error' };
+  initial.errors.oracle_prices = 'prior error';
+
+  const events = [];
+  const thorCalls = [];
+  let publishedPayload = null;
+  let midgardOrScannerCalls = 0;
+
+  const result = await refreshThorNodeCoreFields({
+    // Overdue by 2 hours — regular buildThorNodeCoreSnapshot would trigger Midgard + scanners + all fields!
+    now: () => new Date(START.getTime() + 2 * 3_600_000),
+    forceFields: ['mimir', 'node_mimirs', 'midgard_network', 'churns', 'bifrost_scanners'],
+    minimumHeight: 27957900,
+    lockRunner: async (_lockKey, callback) => {
+      events.push('lock:acquire');
+      const out = await callback({ query: async () => ({ rows: [] }) });
+      events.push('lock:release');
+      return out;
+    },
+    getReadModel: async () => ({ payload: initial }),
+    fetchThorchain: async (path, options = {}) => {
+      thorCalls.push({ path, providerMode: options.providerMode });
+      if (path === '/thorchain/lastblock') return [{ chain: 'BTC', thorchain: 27957905 }];
+      if (path === '/thorchain/mimir') return { HALTTRADING: 0, ADR030: 1 };
+      if (path === '/thorchain/mimir/nodes_all') throw new Error('503 upstream busy');
+      throw new Error(`Unexpected THORNode path fetched: ${path}`);
+    },
+    fetchMidgardChurns: async () => {
+      midgardOrScannerCalls += 1;
+      throw new Error('Midgard churns must never run in targeted refresh');
+    },
+    fetchMidgardNetwork: async () => {
+      midgardOrScannerCalls += 1;
+      throw new Error('Midgard network must never run in targeted refresh');
+    },
+    fetchBifrostScannerInfo: async () => {
+      midgardOrScannerCalls += 1;
+      throw new Error('Bifrost scanners must never run in targeted refresh');
+    },
+    publish: async ({ build }) => {
+      const built = await build();
+      publishedPayload = built.payload;
+      events.push('publish:commit');
+      return {
+        ok: true,
+        runId: 'run-42',
+        model: {
+          key: 'thornode-core:v1',
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          publishedAt: built.generatedAt,
+          runId: 'run-42'
+        }
+      };
+    },
+    notifyModelReady: async (_client, notification) => {
+      events.push(`notify:${notification.model}:${notification.revision}`);
+      assert.equal(notification.model, 'thornode-core:v1');
+      assert.equal(notification.height, 27957905);
+      assert.deepEqual(notification.meta, {
+        refreshedFields: ['lastblock', 'mimir'],
+        observedSourceHeight: 27957905
+      });
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(midgardOrScannerCalls, 0);
+  assert.deepEqual(thorCalls.map((c) => c.path), [
+    '/thorchain/lastblock',
+    '/thorchain/mimir',
+    '/thorchain/mimir/nodes_all'
+  ]);
+  assert.ok(thorCalls.every((c) => c.providerMode === 'fallback'));
+  assert.equal(result.ok, true);
+  assert.equal(result.skipped, false);
+  assert.equal(result.committed, true);
+  assert.equal(result.height, 27957905);
+  assert.equal(result.observedSourceHeight, 27957905);
+  assert.deepEqual(result.refreshedFields, ['lastblock', 'mimir']);
+  assert.deepEqual(result.reusedFields, ['node_mimirs']);
+  assert.deepEqual(result.failedFields, ['node_mimirs']);
+  assert.match(result.revision, /#27957905#run-42$/);
+  // Notification strictly post-commit AND after advisory lock release!
+  assert.deepEqual(events.slice(0, 4), [
+    'lock:acquire',
+    'publish:commit',
+    'lock:release',
+    `notify:thornode-core:v1:${result.revision}`
+  ]);
+  // Unrelated fields preserved with original status (reused stays reused, never falsely healed).
+  assert.equal(publishedPayload.field_meta.oracle_prices.status, 'reused');
+  assert.deepEqual(publishedPayload.midgard_network, initial.midgard_network);
+  assert.deepEqual(publishedPayload.churns, initial.churns);
+});
+
+test('B4: refreshThorNodeCoreFields rejects lagging provider below minimumHeight and returns skipped on lock contention without notifying', async () => {
+  const initial = await buildThorNodeCoreSnapshot({
+    now: () => START,
+    fetchThorchain: async (path) => payloadFor(path),
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({}),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  });
+
+  let publishCalls = 0;
+  let notifyCalls = 0;
+  const lagging = await refreshThorNodeCoreFields({
+    now: () => new Date(START.getTime() + 5_000),
+    forceFields: ['mimir', 'node_mimirs'],
+    minimumHeight: 27958000,
+    lockRunner: async (_lockKey, callback) => callback({ query: async () => ({ rows: [] }) }),
+    getReadModel: async () => ({ payload: initial }),
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/lastblock') return [{ chain: 'BTC', thorchain: 27957999 }];
+      return payloadFor(path);
+    },
+    publish: async () => {
+      publishCalls += 1;
+      return { ok: true };
+    },
+    notifyModelReady: async () => {
+      notifyCalls += 1;
+      return { ok: true };
+    }
+  });
+  assert.equal(lagging.ok, false);
+  assert.equal(lagging.committed, false);
+  assert.equal(lagging.reason, 'source_unavailable');
+  assert.deepEqual(lagging.refreshedFields, []);
+  assert.deepEqual(lagging.failedFields, ['lastblock', 'mimir', 'node_mimirs']);
+  assert.equal(publishCalls, 0);
+  assert.equal(notifyCalls, 0);
+
+  const lockSkipped = await refreshThorNodeCoreFields({
+    forceFields: ['mimir'],
+    minimumHeight: 27958000,
+    lockRunner: async () => ({ ok: true, skipped: true, reason: 'lock_not_acquired' }),
+    notifyModelReady: async () => {
+      notifyCalls += 1;
+      return { ok: true };
+    }
+  });
+  assert.equal(lockSkipped.ok, true);
+  assert.equal(lockSkipped.skipped, true);
+  assert.equal(lockSkipped.committed, false);
+  assert.equal(lockSkipped.reason, 'lock_not_acquired');
+  assert.deepEqual(lockSkipped.refreshedFields, []);
+  assert.equal(notifyCalls, 0);
+
+  // Direct targeted builder check on non-allowed fields returns empty safely.
+  const ignored = await buildTargetedThorNodeCoreSnapshot({
+    forceFields: ['midgard_network', 'churns'],
+    previousSnapshot: initial
+  });
+  assert.equal(ignored.payload, null);
+  assert.deepEqual(ignored.refreshedFields, []);
 });

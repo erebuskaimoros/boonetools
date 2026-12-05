@@ -988,3 +988,278 @@ test('buildNodeGroups creates node rollups for the node page', async () => {
   assert.equal(standby.economic_vote_key_count, 0);
   assert.equal(standby.economic_voted_percent, 0);
 });
+
+test('H2: parseNodeVersionEvents, parseNodeStatusChangeEvents, and parseUpgradeProposalEvents parse plaintext and base64 ThorNode wire shapes', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const {
+    parseNodeStatusChangeEvents,
+    parseNodeVersionEvents,
+    parseUpgradeProposalEvents
+  } = await import('../src/shared/node-votes.js');
+
+  const versions = parseNodeVersionEvents([
+    event('set_version', { thor_address: 'thor1nodeversion1', version: '3.22.0' }),
+    {
+      type: 'set_version',
+      attributes: [
+        { key: Buffer.from('thor_address').toString('base64'), value: Buffer.from('thor1nodeversion2').toString('base64') },
+        { key: Buffer.from('version').toString('base64'), value: Buffer.from('3.22.1').toString('base64') }
+      ]
+    }
+  ], { height: 28965500, origin: 'finalize_block' });
+  assert.equal(versions.length, 2);
+  assert.equal(versions[0].node_address, 'thor1nodeversion1');
+  assert.equal(versions[0].version, '3.22.0');
+  assert.equal(versions[0].origin, 'finalize_block');
+  assert.equal(versions[1].node_address, 'thor1nodeversion2');
+  assert.equal(versions[1].version, '3.22.1');
+
+  const statusChanges = parseNodeStatusChangeEvents([
+    event('UpdateNodeAccountStatus', {
+      Address: 'thor1churned1',
+      'Former:': 'Standby',
+      'Current:': 'Active'
+    }),
+    {
+      type: 'UpdateNodeAccountStatus',
+      attributes: [
+        { key: Buffer.from('Address').toString('base64'), value: Buffer.from('thor1churned2').toString('base64') },
+        { key: Buffer.from('Former:').toString('base64'), value: Buffer.from('Active').toString('base64') },
+        { key: Buffer.from('Current:').toString('base64'), value: Buffer.from('Disabled').toString('base64') }
+      ]
+    }
+  ], { height: 28965500 });
+  assert.equal(statusChanges.length, 2);
+  assert.deepEqual(
+    statusChanges.map((row) => [row.node_address, row.former_status, row.current_status]),
+    [
+      ['thor1churned1', 'Standby', 'Active'],
+      ['thor1churned2', 'Active', 'Disabled']
+    ]
+  );
+
+  const proposals = parseUpgradeProposalEvents([
+    event('propose_upgrade', {
+      thor_address: 'thor1proposer',
+      name: '3.22.0',
+      height: '29100000',
+      info: 'mainnet upgrade'
+    })
+  ], { height: 28965500, txId: 'PROP1' });
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].height, 28965500, 'event height stays block height');
+  assert.equal(proposals[0].target_height, 29100000, 'target_height preserved separately from block height');
+  assert.equal(proposals[0].mimir_key, 'UPGRADE-3.22.0');
+});
+
+test('H2: enrichRowsWithNodeMetadata reads cached DB thornode-core:v1 nodes with 0 HTTP calls, coalesces unknown lookups, and never throws', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const {
+    clearNodeMetadataLookupCacheForTest,
+    enrichRowsWithNodeMetadata
+  } = await import('../src/shared/node-votes.js');
+  clearNodeMetadataLookupCacheForTest();
+
+  let httpCalls = 0;
+  const cachedEnriched = await enrichRowsWithNodeMetadata([
+    { node_address: 'thor1known', node_operator_address: '', node_status: '', height: 28965500 }
+  ], {
+    getCoreSnapshot: async () => ({
+      payload: {
+        nodes: [{
+          node_address: 'thor1known',
+          node_operator_address: 'thor1operator1',
+          status: 'active'
+        }]
+      }
+    }),
+    fetchThornode: async () => {
+      httpCalls += 1;
+      throw new Error('must not make HTTP call when DB core snapshot has node');
+    }
+  });
+  assert.equal(httpCalls, 0);
+  assert.equal(cachedEnriched[0].node_operator_address, 'thor1operator1');
+  assert.equal(cachedEnriched[0].node_status, 'Active');
+
+  // Coalesce concurrent unknown node lookups into 1 HTTP request and bound maxUnknownLookups.
+  clearNodeMetadataLookupCacheForTest();
+  let unknownHttpCalls = 0;
+  const unknownRows = [
+    { node_address: 'thor1unknownA', node_operator_address: '', node_status: '', height: 28965500 }
+  ];
+  const fetchThornode = async (path) => {
+    unknownHttpCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return {
+      node_address: 'thor1unknownA',
+      node_operator_address: 'thor1opUnknownA',
+      status: 'Standby'
+    };
+  };
+  const [first, second] = await Promise.all([
+    enrichRowsWithNodeMetadata(unknownRows, {
+      getCoreSnapshot: async () => ({ payload: { nodes: [{ node_address: 'thor1other', status: 'Active' }] } }),
+      fetchThornode,
+      requestDelayMs: 0
+    }),
+    enrichRowsWithNodeMetadata(unknownRows, {
+      getCoreSnapshot: async () => ({ payload: { nodes: [{ node_address: 'thor1other', status: 'Active' }] } }),
+      fetchThornode,
+      requestDelayMs: 0
+    })
+  ]);
+  assert.equal(unknownHttpCalls, 1, 'concurrent unknown-node lookups must coalesce');
+  assert.equal(first[0].node_operator_address, 'thor1opUnknownA');
+  assert.equal(second[0].node_status, 'Standby');
+});
+
+test('B5/H3: voteEventHistoryRows exposes canonical event_id and ordering tuple; model_revision is deterministic', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const {
+    buildNodeVotesModelRevision,
+    voteEventHistoryRows
+  } = await import('../src/handlers/node-votes.js');
+
+  const dto = voteEventHistoryRows([
+    {
+      canonical_key: 'node-vote:TX1:2',
+      event_key: 'TX1:2',
+      tx_id: 'TX1',
+      height: 28965500,
+      event_index: 2,
+      block_time: '2026-12-05T16:20:00.000Z',
+      mimir_key: 'ADR030',
+      node_address: 'thor1a',
+      operator_address: 'thor1opa',
+      node_status: 'Active',
+      vote_value: '1',
+      source: 'ws'
+    }
+  ]);
+  assert.equal(dto.length, 1);
+  assert.equal(dto[0].event_id, 'node-vote:TX1:2');
+  assert.equal(dto[0].id, 'node-vote:TX1:2');
+  assert.equal(dto[0].event_key, 'TX1:2');
+  assert.equal(dto[0].block_height, 28965500);
+  assert.equal(dto[0].height, 28965500);
+  assert.equal(dto[0].event_index, 2);
+
+  const rev1 = buildNodeVotesModelRevision({
+    generatedAt: '2026-12-05T16:20:00.000Z',
+    runId: '101',
+    payload: { stats: { latest_height: 28965500 } }
+  });
+  const rev2 = buildNodeVotesModelRevision({
+    generatedAt: '2026-12-05T16:20:05.000Z',
+    runId: '102',
+    payload: { stats: { latest_height: 28965500 } }
+  });
+  assert.equal(rev1, '2026-12-05T16:20:00.000Z#28965500#101');
+  assert.notEqual(rev1, rev2, 'same-height republish must still advance model_revision');
+});
+
+test('B5/H3: PostgreSQL handlers return canonical event_id DTO, max-age=5 must-revalidate, model_revision, ETag 304, and keyset pagination', {
+  skip: !process.env.ACQUISITION_TEST_DATABASE_URL
+}, async (t) => {
+  const { closePool, getClient } = await import('../src/db/pool.js');
+  const { parseNodeVoteEvents, upsertNodeVotes } = await import('../src/shared/node-votes.js');
+  const { refreshNodeVotesReadModel } = await import('../src/shared/node-votes-read-model.js');
+  const {
+    handleNodeVoteDetails,
+    handleNodeVoteNodeDetails,
+    handleNodeVotesSummary
+  } = await import('../src/handlers/node-votes.js');
+  const { clearReadModelRequestCache } = await import('../src/shared/read-models.js');
+
+  t.after(async () => {
+    clearReadModelRequestCache();
+    await closePool();
+  });
+
+  const nodeAddr = 'thor1pgtestnodeaddress0000000000000000001';
+  const now = new Date();
+  const rows = [
+    ...parseNodeVoteEvents([event('set_node_mimir', { key: 'ADR030', value: '1', address: nodeAddr })], {
+      txId: 'PGVOTE001', height: 28965501, blockTime: new Date(now.getTime() - 180_000).toISOString(), source: 'ws'
+    }),
+    ...parseNodeVoteEvents([event('set_node_mimir', { key: 'ADR030', value: '2', address: nodeAddr })], {
+      txId: 'PGVOTE002', height: 28965502, blockTime: new Date(now.getTime() - 120_000).toISOString(), source: 'ws'
+    }),
+    ...parseNodeVoteEvents([event('set_node_mimir', { key: 'ADR030', value: '-1', address: nodeAddr })], {
+      txId: 'PGVOTE003', height: 28965503, blockTime: new Date(now.getTime() - 60_000).toISOString(), source: 'ws'
+    })
+  ];
+
+  const client = await getClient();
+  try {
+    await upsertNodeVotes(client, rows);
+  } finally {
+    client.release();
+  }
+
+  const published = await refreshNodeVotesReadModel({
+    force: true,
+    now,
+    chainState: {
+      currentMimirValues: { ADR030: 1 },
+      currentMimirValuesAvailable: true,
+      currentConstants: {},
+      currentConstantsAvailable: true,
+      currentNodeMimirsByKey: {},
+      currentNodeMimirsAvailable: true,
+      currentUpgradeVotesByKey: {},
+      currentUpgradeProposalsByKey: {},
+      currentUpgradeVotesAvailable: true,
+      upgradeProposals: [],
+      activeNodeCount: 3,
+      activeNodes: [{ node_address: nodeAddr, operator_address: 'thor1pgop000000000000000000000000000001' }],
+      source: 'test'
+    }
+  });
+
+  assert.equal(published.committed, true);
+  assert.ok(published.revision);
+
+  const summaryUrl = new URL('http://localhost/node-votes-summary');
+  const summaryRes = await handleNodeVotesSummary({ headers: {} }, summaryUrl);
+  assert.equal(summaryRes.status, 200);
+  assert.equal(summaryRes.headers['Cache-Control'], 'public, max-age=5, must-revalidate');
+  assert.ok(summaryRes.headers.ETag);
+  assert.equal(summaryRes.body.model_revision, published.revision);
+
+  const notModified = await handleNodeVotesSummary({ headers: { 'if-none-match': summaryRes.headers.ETag } }, summaryUrl);
+  assert.equal(notModified.status, 304);
+
+  // Vote detail pagination (limit=2 -> page 1 has 2 events + next_cursor, page 2 has 1 event)
+  const page1Res = await handleNodeVoteDetails({}, new URL('http://localhost/node-votes/vote?key=ADR030&limit=2'));
+  assert.equal(page1Res.status, 200);
+  assert.equal(page1Res.headers['Cache-Control'], 'public, max-age=5, must-revalidate');
+  assert.equal(page1Res.body.model_revision, published.revision);
+  assert.equal(page1Res.body.vote_history.length, 2);
+  assert.equal(page1Res.body.vote_history[0].event_id, 'node-vote:PGVOTE003:0');
+  assert.equal(page1Res.body.vote_history[0].id, 'node-vote:PGVOTE003:0');
+  assert.equal(page1Res.body.vote_history[0].block_height, 28965503);
+  assert.equal(page1Res.body.vote_history[0].event_index, 0);
+  assert.equal(page1Res.body.node_votes[0].vote_removed, true);
+  assert.equal(page1Res.body.pagination.has_next, true);
+
+  const page2Res = await handleNodeVoteDetails(
+    {},
+    new URL(`http://localhost/node-votes/vote?key=ADR030&limit=2&cursor=${encodeURIComponent(page1Res.body.pagination.next_cursor)}`)
+  );
+  assert.equal(page2Res.status, 200);
+  assert.equal(page2Res.body.vote_history.length, 1);
+  assert.equal(page2Res.body.vote_history[0].event_id, 'node-vote:PGVOTE001:0');
+  assert.equal(page2Res.body.pagination.has_next, false);
+
+  // Node detail endpoint also exposes canonical DTO, model_revision, and max-age=5 must-revalidate
+  const nodeRes = await handleNodeVoteNodeDetails(
+    {},
+    new URL(`http://localhost/node-votes/node?address=${nodeAddr}&limit=2`)
+  );
+  assert.equal(nodeRes.status, 200);
+  assert.equal(nodeRes.headers['Cache-Control'], 'public, max-age=5, must-revalidate');
+  assert.equal(nodeRes.body.model_revision, published.revision);
+  assert.equal(nodeRes.body.vote_history[0].event_id, 'node-vote:PGVOTE003:0');
+});

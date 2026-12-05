@@ -1,0 +1,517 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import test from 'node:test';
+
+process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
+
+const {
+  createVoteLiveHandler,
+  createVoteLiveWorker,
+  resolveForceFieldsForVoteWake
+} = await import('../src/shared/vote-live-worker.js');
+const { WORK_WAKE_NOTIFY_CHANNEL } = await import('../src/shared/live-events.js');
+
+function createFakeClock(startMs = 1_700_000_000_000) {
+  let currentMs = startMs;
+  let nextId = 1;
+  const timers = new Map();
+
+  function setTimeoutFn(fn, delay = 0) {
+    const id = nextId++;
+    timers.set(id, {
+      id,
+      fn,
+      at: currentMs + Math.max(0, Number(delay) || 0),
+      interval: null
+    });
+    return id;
+  }
+
+  function clearTimeoutFn(id) {
+    timers.delete(id);
+  }
+
+  function setIntervalFn(fn, delay) {
+    const id = nextId++;
+    const safeDelay = Math.max(1, Number(delay) || 1);
+    timers.set(id, {
+      id,
+      fn,
+      at: currentMs + safeDelay,
+      interval: safeDelay
+    });
+    return id;
+  }
+
+  function clearIntervalFn(id) {
+    timers.delete(id);
+  }
+
+  async function advanceBy(ms) {
+    const target = currentMs + ms;
+    while (true) {
+      let earliest = null;
+      for (const timer of timers.values()) {
+        if (timer.at <= target && (!earliest || timer.at < earliest.at)) {
+          earliest = timer;
+        }
+      }
+      if (!earliest) break;
+      currentMs = earliest.at;
+      if (earliest.interval != null) {
+        earliest.at = currentMs + earliest.interval;
+      } else {
+        timers.delete(earliest.id);
+      }
+      earliest.fn();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    currentMs = target;
+  }
+
+  return {
+    now: () => currentMs,
+    setTimeoutFn,
+    clearTimeoutFn,
+    setIntervalFn,
+    clearIntervalFn,
+    advanceBy
+  };
+}
+
+function createMockPgClient({ hangOnProbe = false } = {}) {
+  const emitter = new EventEmitter();
+  const queries = [];
+  let connected = false;
+  let ended = false;
+  let streamDestroyed = false;
+
+  return Object.assign(emitter, {
+    queries,
+    connection: {
+      stream: {
+        destroy() {
+          streamDestroyed = true;
+        }
+      }
+    },
+    isConnected: () => connected,
+    isEnded: () => ended,
+    isStreamDestroyed: () => streamDestroyed,
+    async connect() {
+      connected = true;
+    },
+    async query(sql) {
+      queries.push(sql);
+      if (hangOnProbe && sql.toLowerCase() === 'select 1') {
+        return new Promise(() => {});
+      }
+      return { rows: [] };
+    },
+    async end() {
+      ended = true;
+    }
+  });
+}
+
+test('resolveForceFieldsForVoteWake maps all 6 governance/membership paths accurately', () => {
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ eventKinds: ['set_node_mimir'], keys: ['ADR030'] }).sort(),
+    ['lastblock', 'mimir', 'node_mimirs']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ eventKinds: ['set_mimir'], keys: ['MAXSYNTHPERPOOLDEPTH'] }).sort(),
+    ['lastblock', 'mimir', 'node_mimirs']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['set_mimir'],
+      keys: ['HALTBTCTRADING'],
+      statusHaltChanged: true
+    }).sort(),
+    ['inbound_addresses', 'lastblock', 'mimir', 'node_mimirs']
+  );
+
+  for (const kind of ['propose_upgrade', 'approve_upgrade', 'reject_upgrade']) {
+    assert.deepEqual(
+      resolveForceFieldsForVoteWake({ eventKinds: [kind], keys: ['UPGRADE-3.22.0'] }).sort(),
+      ['lastblock', 'upgrade_proposals']
+    );
+  }
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ eventKinds: ['set_version'], versionChanged: true }).sort(),
+    ['lastblock', 'nodes', 'version']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['set_version'],
+      versionChanged: true,
+      versionFromFinalizeBlock: true
+    }).sort(),
+    ['lastblock', 'nodes', 'upgrade_proposals', 'version']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['UpdateNodeAccountStatus'],
+      churnChanged: true
+    }).sort(),
+    ['lastblock', 'network', 'nodes', 'version']
+  );
+});
+
+test('vote-live handler coalesces bursts with trailing debounce + maxBatchAge, releases core lock before summary, caps meta lists, and triggers status-live only on halt/churn', async () => {
+  const clock = createFakeClock();
+  const order = [];
+  const notifications = [];
+  let statusCalls = 0;
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    sleepFn: (ms) => new Promise((resolve) => clock.setTimeoutFn(resolve, ms)),
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields, minimumHeight }) => {
+      order.push({ step: 'core:start', forceFields: [...forceFields].sort(), minimumHeight });
+      order.push({ step: 'core:release' });
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: '2026-12-05T16:20:03.000Z#28965505#core-1',
+        height: 28965505,
+        observedSourceHeight: 28965505,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: []
+      };
+    },
+    runNodeVotesSummary: async ({ force, notify }) => {
+      order.push({ step: 'summary:start', force, notify });
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: '2026-12-05T16:20:04.000Z#28965505#sum-1',
+        model: {
+          generatedAt: '2026-12-05T16:20:04.000Z',
+          publishedAt: '2026-12-05T16:20:04.000Z',
+          sourceUpdatedAt: '2026-12-05T16:20:02.000Z',
+          payload: { stats: { latest_height: 28965505, total_vote_events: 999 } }
+        }
+      };
+    },
+    runStatusLiveScheduler: async () => {
+      statusCalls += 1;
+      order.push({ step: 'status-live:start' });
+      return {
+        ok: true,
+        runId: 'st-1',
+        model: { generatedAt: '2026-12-05T16:20:04.500Z', publishedAt: '2026-12-05T16:20:04.500Z' }
+      };
+    },
+    notifyModelReady: async (_client, payload) => {
+      notifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  // Burst of wakes every 1s (below 1.5s trailing debounce) must still flush at 5s maxBatchAge!
+  for (let i = 0; i < 25; i += 1) {
+    handler.handleWake({
+      kind: 'vote',
+      height: 28965500 + (i % 6),
+      keys: [`KEY_${i}`],
+      nodes: [`thor1node_${i}`],
+      eventKinds: ['set_node_mimir'],
+      mimirChanged: true
+    });
+    if (i < 5) await clock.advanceBy(1_000);
+  }
+
+  // Should have flushed at t = 5_000 ms (maxBatchAge) despite continuous wakes!
+  assert.equal(order[0].step, 'core:start');
+  assert.equal(order[1].step, 'core:release');
+  assert.equal(order[2].step, 'summary:start');
+  assert.equal(order[2].force, true);
+  assert.equal(order[2].notify, false);
+  // Ordinary economic vote must NOT invoke status-live!
+  assert.equal(statusCalls, 0);
+
+  // Advance past cooldown + debounce for the remaining wakes merged after t=5s.
+  await clock.advanceBy(6_000);
+  const summaryNote = notifications.find((n) => n.model === 'node-votes-summary:v1');
+  assert.ok(summaryNote);
+  assert.equal(summaryNote.revision, '2026-12-05T16:20:04.000Z#28965505#sum-1');
+  assert.ok(summaryNote.meta.keys.length <= 20);
+  assert.ok(summaryNote.meta.nodes.length <= 20);
+  assert.ok(summaryNote.meta.historyRevision);
+
+  // Now send a halt mimir wake -> must trigger status-live + status-live:v1 notification!
+  await clock.advanceBy(6_000);
+  handler.handleWake({
+    kind: 'vote',
+    height: 28965510,
+    keys: ['HALTBTCTRADING'],
+    nodes: [],
+    eventKinds: ['set_mimir'],
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(2_000);
+  assert.equal(statusCalls, 1);
+  assert.ok(notifications.some((n) => n.model === 'status-live:v1'));
+  await handler.stop();
+});
+
+test('B4: skipped core locks retry 3x with 600ms backoff counting against hourly budget, retain dirtiness on exhaustion & partial reuse, and never notify on preserved_last_good summary', async () => {
+  const clock = createFakeClock();
+  const sleepDelays = [];
+  let coreMode = 'lock_skip';
+  let summaryMode = 'preserved_last_good';
+  const notifications = [];
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    sleepFn: async (ms) => {
+      sleepDelays.push(ms);
+      await clock.advanceBy(ms);
+    },
+    maxFlushesPerHour: 10,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields }) => {
+      if (coreMode === 'lock_skip') {
+        return {
+          ok: true,
+          skipped: true,
+          committed: false,
+          reason: 'lock_not_acquired',
+          refreshedFields: [],
+          reusedFields: [],
+          failedFields: []
+        };
+      }
+      if (coreMode === 'partial_reuse') {
+        return {
+          ok: true,
+          skipped: false,
+          committed: true,
+          revision: '2026-12-05T16:21:00.000Z#28965520#c2',
+          height: 28965520,
+          observedSourceHeight: 28965520,
+          refreshedFields: ['lastblock', 'mimir'],
+          reusedFields: ['node_mimirs'],
+          failedFields: ['node_mimirs']
+        };
+      }
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: '2026-12-05T16:22:00.000Z#28965525#c3',
+        height: 28965525,
+        observedSourceHeight: 28965525,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: []
+      };
+    },
+    runNodeVotesSummary: async () => {
+      if (summaryMode === 'preserved_last_good') {
+        return {
+          ok: true,
+          skipped: true,
+          committed: false,
+          reason: 'preserved_last_good',
+          model: { generatedAt: '2026-12-05T16:00:00.000Z' }
+        };
+      }
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: '2026-12-05T16:22:01.000Z#28965525#s3',
+        model: {
+          generatedAt: '2026-12-05T16:22:01.000Z',
+          publishedAt: '2026-12-05T16:22:01.000Z',
+          payload: { stats: { latest_height: 28965525, total_vote_events: 100 } }
+        }
+      };
+    },
+    notifyModelReady: async (_client, payload) => {
+      notifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  // 1. Lock contention: initial attempt + 3 retries with 600ms backoff = 4 hourly attempts counted!
+  handler.handleWake({
+    kind: 'vote',
+    height: 28965520,
+    keys: ['ADR030'],
+    eventKinds: ['set_node_mimir'],
+    mimirChanged: true
+  });
+  await handler.flushNow();
+
+  assert.deepEqual(sleepDelays, [600, 600, 600]);
+  let state = handler.getState();
+  assert.equal(state.hourlyAttemptsUsed, 4, 'retries must count toward hourly flush ceiling');
+  assert.deepEqual(
+    state.pendingBatch.dirtyFields.sort(),
+    ['lastblock', 'mimir', 'node_mimirs'],
+    'all dirty fields must be retained on lock exhaustion'
+  );
+  assert.equal(notifications.length, 0);
+
+  // 2. Partial refresh (mimir refreshed, node_mimirs reused) + summary preserved_last_good:
+  // clears ONLY refreshedFields, retains reusedFields AND summaryDirty, emits NO summary model_ready!
+  coreMode = 'partial_reuse';
+  summaryMode = 'preserved_last_good';
+  await clock.advanceBy(6_000);
+  await handler.flushNow();
+
+  state = handler.getState();
+  assert.equal(state.hourlyAttemptsUsed, 5);
+  assert.deepEqual(state.pendingBatch.dirtyFields, ['node_mimirs'], 'reused field must remain dirty');
+  assert.equal(state.pendingBatch.summaryDirty, true, 'preserved_last_good must retain summaryDirty');
+  assert.equal(notifications.length, 0, 'must NEVER emit model_ready on preserved_last_good');
+
+  // 3. Full recovery clears remaining dirtyFields and commits summary -> emits model_ready!
+  coreMode = 'ok';
+  summaryMode = 'ok';
+  await clock.advanceBy(6_000);
+  await handler.flushNow();
+
+  state = handler.getState();
+  assert.equal(state.pendingBatch, null);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].model, 'node-votes-summary:v1');
+  await handler.stop();
+});
+
+test('nodes 15s spacing does not starve fast Mimir wakes at 5s spacing', async () => {
+  const clock = createFakeClock();
+  const flushes = [];
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields }) => {
+      flushes.push({ at: clock.now(), fields: [...forceFields].sort() });
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: `rev-${clock.now()}`,
+        height: 28965600,
+        observedSourceHeight: 28965600,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: []
+      };
+    },
+    runNodeVotesSummary: async () => ({
+      ok: true,
+      skipped: false,
+      committed: true,
+      revision: `sum-${clock.now()}`,
+      model: { generatedAt: new Date(clock.now()).toISOString(), payload: { stats: { latest_height: 28965600 } } }
+    }),
+    notifyModelReady: async () => ({ ok: true, notified: true })
+  });
+
+  // t=0: set_version arrives -> flushes nodes+version at t=1500ms.
+  handler.handleWake({ kind: 'vote', height: 28965600, eventKinds: ['set_version'], versionChanged: true });
+  await clock.advanceBy(1_500);
+  assert.equal(flushes.length, 1);
+  assert.deepEqual(flushes[0].fields, ['lastblock', 'nodes', 'version']);
+
+  // t=3000ms: another set_version arrives (blocked by 15s nodes cooldown until t=16500ms).
+  await clock.advanceBy(1_500);
+  handler.handleWake({ kind: 'vote', height: 28965601, eventKinds: ['set_version'], versionChanged: true });
+
+  // t=6000ms: Mimir vote arrives -> should flush mimir+node_mimirs at t=7500ms WITHOUT waiting for t=16500ms!
+  await clock.advanceBy(3_000);
+  handler.handleWake({ kind: 'vote', height: 28965602, keys: ['ADR030'], eventKinds: ['set_node_mimir'], mimirChanged: true });
+  await clock.advanceBy(2_000);
+
+  assert.equal(flushes.length, 2);
+  assert.deepEqual(flushes[1].fields, ['lastblock', 'mimir', 'node_mimirs']);
+
+  // At t=16500ms (15s after first nodes flush): deferred nodes+version flushes!
+  await clock.advanceBy(9_000);
+  assert.equal(flushes.length, 3);
+  assert.deepEqual(flushes[2].fields, ['lastblock', 'nodes', 'version']);
+  await handler.stop();
+});
+
+test('vote-live-worker listens on boonetools_work_wake, supports extensible handlersByKind, reconnects on probe timeout, and unlistens on stop', async () => {
+  const clock = createFakeClock();
+  const clients = [];
+  const voteWakes = [];
+  const appLayerWakes = [];
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => {
+      const client = createMockPgClient({ hangOnProbe: clients.length === 0 });
+      clients.push(client);
+      return client;
+    },
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: {
+      handleWake: (payload) => voteWakes.push(payload),
+      stop: async () => {}
+    },
+    handlersByKind: {
+      app_layer: {
+        handleWake: (payload) => appLayerWakes.push(payload),
+        stop: async () => {}
+      }
+    },
+    log: () => {}
+  });
+
+  await worker.start();
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].isConnected(), true);
+  assert.deepEqual(clients[0].queries, [`listen ${WORK_WAKE_NOTIFY_CHANNEL}`]);
+
+  // Dispatch both built-in `vote` and extensible `app_layer` wakes!
+  clients[0].emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: 'vote', height: 28965700, keys: ['ADR030'] })
+  });
+  clients[0].emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: 'app_layer', height: 28965700, balancesDirty: true })
+  });
+  assert.equal(voteWakes.length, 1);
+  assert.equal(appLayerWakes.length, 1);
+
+  // First client hangs on 30s SELECT 1 probe -> 5s probe timeout force-destroys & reconnects!
+  await clock.advanceBy(30_000);
+  assert.ok(clients[0].queries.includes('select 1'));
+  await clock.advanceBy(5_000);
+  assert.equal(clients[0].isStreamDestroyed(), true);
+  await clock.advanceBy(3_000);
+  assert.equal(clients.length, 2);
+  assert.deepEqual(clients[1].queries, [`listen ${WORK_WAKE_NOTIFY_CHANNEL}`]);
+
+  // Clean stop issues UNLISTEN and closes client.
+  await worker.stop();
+  assert.ok(clients[1].queries.includes(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`));
+  assert.equal(clients[1].isEnded(), true);
+});

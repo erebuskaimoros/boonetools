@@ -5,9 +5,14 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
 const { parseConsolidatedChainBlock } = await import('../src/shared/chain-stream.js');
 const {
+  WRITER_STATUS,
   buildRapidSwapHeartbeatStats,
   buildSharedListenerStats,
+  buildWsSubscriptionRequests,
+  createGovernanceEventDeduper,
+  extractTxGovernanceEnvelope,
   processConsolidatedBlock,
+  processGovernanceEvents,
   resetWsCoverageOnOpen
 } = await import('../src/listener.js');
 const { ingestPoolAnalysisHistory } = await import('../src/shared/pool-analysis-ingestion.js');
@@ -322,4 +327,281 @@ test('Pool Analysis Phase 3 routes /health through shared fetchMidgardHealth wit
   assert.equal(healthOptionsSeen[0].minWatermarkMs, Date.parse('2026-12-04T00:00:00Z'));
   assert.equal(res.historical_requests, 1);
   assert.equal(sealedRows.find((r) => r.day === '2026-12-03')?.completed_at, now);
+});
+
+test('H2: buildWsSubscriptionRequests subscribes id:7 for set_version.version EXISTS alongside ids 1..6', () => {
+  const subs = buildWsSubscriptionRequests({ nodeVotesWsIngestionEnabled: true });
+  assert.equal(subs.length, 7);
+  assert.deepEqual(subs.map((s) => s.id), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(subs[0].params.query, "tm.event='NewBlock'");
+  assert.equal(subs[5].params.query, "tm.event='Tx' AND set_mimir.key EXISTS");
+  assert.equal(subs[6].params.query, "tm.event='Tx' AND set_version.version EXISTS");
+});
+
+test('B4/H1/H2: processGovernanceEvents deduplicates Tx vs finalize_block, preserves vote persistence when enrichment fails, captures exact set_version/UpdateNodeAccountStatus shapes, and emits wake strictly post-commit', async () => {
+  const deduper = createGovernanceEventDeduper();
+  const order = [];
+  const wakes = [];
+  const upsertedVotes = [];
+  const upsertedProtocol = [];
+
+  const fakeClient = {
+    query: async () => ({ rows: [] }),
+    release: () => order.push('client:release')
+  };
+
+  // 1. Plaintext + base64 Tx with propose_upgrade + approve_upgrade + set_version;
+  // enrichment throws, yet vote STILL persists and wake fires strictly post-commit after client release!
+  const txMessage = {
+    result: {
+      events: { 'tx.hash': ['ABCDEF123456'] }
+    }
+  };
+  const txData = {
+    TxResult: {
+      height: '28965500',
+      index: 1,
+      result: {
+        events: [
+          {
+            type: 'propose_upgrade',
+            attributes: [
+              { key: 'thor_address', value: 'thor1validator1xxxxxxxxxxxxxxxxxxxxxxxx' },
+              { key: 'name', value: '3.22.0' },
+              { key: 'height', value: '29100000' },
+              { key: 'info', value: 'release 3.22.0' }
+            ]
+          },
+          {
+            type: 'approve_upgrade',
+            attributes: [
+              { key: 'thor_address', value: 'thor1validator1xxxxxxxxxxxxxxxxxxxxxxxx' },
+              { key: 'name', value: '3.22.0' }
+            ]
+          },
+          {
+            type: 'set_version',
+            attributes: [
+              { key: Buffer.from('thor_address').toString('base64'), value: Buffer.from('thor1validator1xxxxxxxxxxxxxxxxxxxxxxxx').toString('base64') },
+              { key: Buffer.from('version').toString('base64'), value: Buffer.from('3.22.0').toString('base64') }
+            ]
+          }
+        ]
+      }
+    }
+  };
+
+  const { events: txEvents, envelope: txEnvelope } = extractTxGovernanceEnvelope(txMessage, txData, {
+    fallbackBlockTime: '2026-12-05T16:20:00.000Z'
+  });
+
+  const txResult = await processGovernanceEvents(txEvents, txEnvelope, {
+    deduper,
+    recordMetrics: false,
+    voteLiveWakeEnabled: true,
+    getClient: async () => {
+      order.push('client:acquire');
+      return fakeClient;
+    },
+    enrichRowsWithNodeMetadata: async () => {
+      throw new Error('simulated metadata outage');
+    },
+    upsertNodeVotes: async (_client, rows) => {
+      order.push('votes:commit');
+      upsertedVotes.push(...rows);
+      return rows.length;
+    },
+    upsertProtocolMimirChanges: async (_client, rows) => {
+      order.push('protocol:commit');
+      upsertedProtocol.push(...rows);
+      return rows.length;
+    },
+    notifyClient: { query: async () => ({ rows: [] }) },
+    notifyWorkWake: async (_client, payload) => {
+      order.push('wake:notify');
+      wakes.push(payload);
+      return { ok: true, notified: true };
+    },
+    log: () => {}
+  });
+
+  assert.equal(txResult.votesCommitted, 1);
+  assert.equal(txResult.proposalsObserved, 1);
+  assert.equal(txResult.versionsObserved, 1);
+  assert.equal(txResult.woke, true);
+  assert.equal(upsertedVotes.length, 1);
+  assert.deepEqual(order, ['client:acquire', 'votes:commit', 'client:release', 'wake:notify']);
+  assert.equal(wakes[0].kind, 'vote');
+  assert.equal(wakes[0].height, 28965500);
+  assert.equal(wakes[0].versionChanged, true);
+  assert.ok(wakes[0].eventKinds.includes('propose_upgrade'));
+  assert.ok(wakes[0].eventKinds.includes('approve_upgrade'));
+  assert.ok(wakes[0].eventKinds.includes('set_version'));
+
+  // 2. Duplicate delivery of the exact same Tx (from overlapping approve_upgrade subscription) is deduped!
+  const dupResult = await processGovernanceEvents(txEvents, txEnvelope, {
+    deduper,
+    recordMetrics: false,
+    voteLiveWakeEnabled: true,
+    getClient: async () => fakeClient,
+    upsertNodeVotes: async () => { throw new Error('must not duplicate upsert'); },
+    notifyClient: { query: async () => ({ rows: [] }) },
+    notifyWorkWake: async () => { throw new Error('must not duplicate wake'); },
+    log: () => {}
+  });
+  assert.equal(dupResult.votesCommitted, 0);
+  assert.equal(dupResult.versionsObserved, 0);
+  assert.equal(dupResult.woke, false);
+
+  // 3. Finalize block delivery with duplicate set_version (deduped!) + NEW UpdateActiveValidatorVersions set_version
+  //    + UpdateNodeAccountStatus with exact ThorNode keys (Address, Former:, Current:) + halt set_mimir!
+  const finalizeEvents = [
+    // Same validator + version at same height -> deduped against Tx delivery!
+    {
+      type: 'set_version',
+      attributes: [
+        { key: 'thor_address', value: 'thor1validator1xxxxxxxxxxxxxxxxxxxxxxxx' },
+        { key: 'version', value: '3.22.0' }
+      ]
+    },
+    // Different validator updated via UpdateActiveValidatorVersions in finalize_block -> captured!
+    {
+      type: 'set_version',
+      attributes: [
+        { key: 'thor_address', value: 'thor1validator2xxxxxxxxxxxxxxxxxxxxxxxx' },
+        { key: 'version', value: '3.22.0' }
+      ]
+    },
+    // Exact ThorNode manager_validator_current.go attributes (Address, Former:, Current:)
+    {
+      type: 'UpdateNodeAccountStatus',
+      attributes: [
+        { key: Buffer.from('Address').toString('base64'), value: Buffer.from('thor1validator3xxxxxxxxxxxxxxxxxxxxxxxx').toString('base64') },
+        { key: Buffer.from('Former:').toString('base64'), value: Buffer.from('Standby').toString('base64') },
+        { key: Buffer.from('Current:').toString('base64'), value: Buffer.from('Active').toString('base64') }
+      ]
+    },
+    {
+      type: 'set_mimir',
+      attributes: [
+        { key: 'key', value: 'HALTBTCTRADING' },
+        { key: 'value', value: '1' }
+      ]
+    }
+  ];
+
+  const finalizeResult = await processGovernanceEvents(finalizeEvents, {
+    height: 28965500,
+    blockTime: '2026-12-05T16:20:00.000Z',
+    origin: 'finalize_block',
+    source: 'ws'
+  }, {
+    deduper,
+    recordMetrics: false,
+    voteLiveWakeEnabled: true,
+    getClient: async () => fakeClient,
+    upsertProtocolMimirChanges: async (_client, rows) => {
+      upsertedProtocol.push(...rows);
+      return rows.length;
+    },
+    notifyClient: { query: async () => ({ rows: [] }) },
+    notifyWorkWake: async (_client, payload) => {
+      wakes.push(payload);
+      return { ok: true, notified: true };
+    },
+    log: () => {}
+  });
+
+  assert.equal(finalizeResult.versionsObserved, 1, 'duplicate set_version from Tx must be deduped');
+  assert.equal(finalizeResult.statusChangesObserved, 1);
+  assert.equal(finalizeResult.protocolCommitted, 1);
+  assert.equal(finalizeResult.woke, true);
+  const finalizeWake = wakes.at(-1);
+  assert.equal(finalizeWake.versionChanged, true);
+  assert.equal(finalizeWake.versionFromFinalizeBlock, true);
+  assert.equal(finalizeWake.churnChanged, true);
+  assert.equal(finalizeWake.mimirChanged, true);
+  assert.equal(finalizeWake.statusHaltChanged, true);
+  assert.ok(finalizeWake.eventKinds.includes('UpdateNodeAccountStatus'));
+  assert.ok(finalizeWake.eventKinds.includes('set_mimir'));
+  assert.ok(finalizeWake.nodes.includes('thor1validator3xxxxxxxxxxxxxxxxxxxxxxxx'));
+
+  // 4. Failed vote DB write must NEVER emit wake and must release dedup key for retry.
+  const failedWakeCountBefore = wakes.length;
+  const failedVoteEvents = [{
+    type: 'set_node_mimir',
+    attributes: [
+      { key: 'key', value: 'ADR030' },
+      { key: 'value', value: '1' },
+      { key: 'address', value: 'thor1validator4xxxxxxxxxxxxxxxxxxxxxxxx' }
+    ]
+  }];
+  const failedResult = await processGovernanceEvents(failedVoteEvents, {
+    txId: 'FAILTX1',
+    height: 28965501,
+    origin: 'tx',
+    source: 'ws'
+  }, {
+    deduper,
+    recordMetrics: false,
+    voteLiveWakeEnabled: true,
+    getClient: async () => fakeClient,
+    enrichRowsWithNodeMetadata: async (rows) => rows,
+    upsertNodeVotes: async () => { throw new Error('db write timeout'); },
+    notifyClient: { query: async () => ({ rows: [] }) },
+    notifyWorkWake: async (_client, payload) => {
+      wakes.push(payload);
+      return { ok: true, notified: true };
+    },
+    log: () => {}
+  });
+  assert.equal(failedResult.votesCommitted, 0);
+  assert.equal(failedResult.woke, false);
+  assert.equal(wakes.length, failedWakeCountBefore);
+});
+
+test('B1: processConsolidatedBlock distinguishes complete_empty, complete_nonempty, incomplete ({persisted:false}), and failed per writer', async () => {
+  const data = makeNewBlock(28953520, '2026-12-04T19:17:00.000000000Z', {
+    events: [
+      swapEvent({
+        pool: 'BTC.BTC',
+        coin: '100000000 THOR.RUNE',
+        emit_asset: '50000000 BTC.BTC',
+        liquidity_fee_in_rune: '1000000'
+      })
+    ]
+  });
+
+  const savedStates = [];
+  let headNotified = 0;
+
+  const res = await processConsolidatedBlock(data, {
+    getClient: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
+    systemIncomePolActivationHeight: 27636623,
+    upsertChainHeader: async (_client, input) => ({ height: input.height, blockTime: input.blockTime }),
+    recordCollectorEventBlock: async () => ({ events: 0 }),
+    saveSystemIncomePolBlock: async () => {},
+    saveFinancialRewardBlocks: async () => { throw new Error('rewards db deadlocked'); },
+    poolSwapWriter: {
+      // Astra B1 exact failure mode: resolves successfully with { persisted: false, swapEventCount: 0 }!
+      writeBlock: async () => ({ persisted: false, swapEventCount: 0 }),
+      getStats: () => ({ pool_swap_blocks_persisted: 0, pool_swap_events_seen: 0 })
+    },
+    saveChainStreamState: async (_client, state) => { savedStates.push(state); },
+    saveParsedRujiraReservePaymentBlock: async () => {},
+    recordRujiraBaseFeeWsBlock: async () => ({ height: 28953520, events: 0, includedEvents: 0 }),
+    notifyChainHead: async () => { headNotified += 1; },
+    log: () => {}
+  });
+
+  assert.equal(headNotified, 1);
+  assert.equal(res.writerStatus.header, WRITER_STATUS.COMPLETE_NONEMPTY);
+  assert.equal(res.writerStatus.collector, WRITER_STATUS.COMPLETE_EMPTY);
+  assert.equal(res.writerStatus.financial_rewards, WRITER_STATUS.FAILED);
+  assert.equal(res.writerStatus.pool_swaps, WRITER_STATUS.INCOMPLETE, 'persisted:false must NEVER be recorded as complete_empty');
+  assert.equal(res.writerStatus.base_fees, WRITER_STATUS.COMPLETE_EMPTY);
+  assert.ok(!savedStates[0].stats.complete_writers.includes('pool_swaps'));
+  assert.ok(!savedStates[0].stats.complete_writers.includes('financial_rewards'));
+  assert.ok(savedStates[0].stats.incomplete_writers.includes('pool_swaps'));
+  assert.ok(savedStates[0].stats.incomplete_writers.includes('financial_rewards'));
 });

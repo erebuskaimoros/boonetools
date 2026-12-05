@@ -39,6 +39,11 @@ test('every deploy-managed unit follows the atomic current release and keeps dur
     if (setting(service, 'ExecStart').startsWith('/usr/bin/node ')) {
       assert.equal(setting(service, 'WorkingDirectory'), '/opt/boonetools-backend/current/backend', service);
     }
+    if (setting(service, 'Type') === 'simple') {
+      assert.equal(setting(service, 'Restart'), 'always', `${service} long-running daemon must set Restart=always`);
+      assert.equal(setting(service, 'SyslogIdentifier'), service.replace(/\.service$/, ''), `${service} SyslogIdentifier must match unit name`);
+      assert.equal(setting(service, 'WantedBy'), 'multi-user.target', `${service} long-running daemon must install under multi-user.target`);
+    }
     for (const [, directory] of contents.matchAll(/^Environment=\w+_CACHE_DIR=(.+)$/gm)) {
       assert.equal(directory, `/var/lib/${setting(service, 'StateDirectory')}`, `${service} cache must survive release rotation`);
     }

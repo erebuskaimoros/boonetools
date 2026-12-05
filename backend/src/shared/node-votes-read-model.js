@@ -3,6 +3,7 @@ import {
   loadCurrentNodeVoteChainState
 } from '../handlers/node-votes.js';
 import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
+import { buildNodeVotesModelRevision } from './node-votes.js';
 import { buildAndPublishReadModel, publishReadModel, getReadModel } from './read-models.js';
 import {
   getRecentlyBuiltReadModel,
@@ -11,13 +12,20 @@ import {
 } from './scheduled-read-model.js';
 
 export const NODE_VOTES_READ_MODEL_TTL_MS = 150_000;
+export { buildNodeVotesModelRevision };
 
 export async function refreshNodeVotesReadModel(options = {}) {
   const modelKey = ANALYTICS_READ_MODEL_KEYS.nodeVotes;
   const existing = await getRecentlyBuiltReadModel(modelKey, options, 45_000);
-  if (existing) return minimumIntervalResult(existing);
+  if (existing) {
+    return {
+      ...minimumIntervalResult(existing),
+      committed: false,
+      revision: buildNodeVotesModelRevision(existing)
+    };
+  }
   const now = scheduledNow(options);
-  return buildAndPublishReadModel({
+  const published = await buildAndPublishReadModel({
     modelKey,
     client: options.client,
     ttlMs: NODE_VOTES_READ_MODEL_TTL_MS,
@@ -62,4 +70,9 @@ export async function refreshNodeVotesReadModel(options = {}) {
       return result;
     }
   });
+  return {
+    ...published,
+    committed: true,
+    revision: buildNodeVotesModelRevision(published?.model)
+  };
 }

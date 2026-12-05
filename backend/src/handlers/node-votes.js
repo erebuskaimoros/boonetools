@@ -1,7 +1,9 @@
 import { query } from '../db/pool.js';
 import { json, parseIntegerParam } from '../lib/http.js';
+import { canonicalNodeVoteKey } from '../lib/provenance.js';
 import { toIsoString } from '../lib/utils.js';
 import {
+  buildNodeVotesModelRevision,
   fetchCurrentUpgradeProposals,
   NODE_VOTES_SYNC_KEY
 } from '../shared/node-votes.js';
@@ -13,6 +15,7 @@ import {
 } from '../shared/thornode-core-snapshot.js';
 
 export const NODE_VOTES_READ_MODEL_KEY = ANALYTICS_READ_MODEL_KEYS.nodeVotes;
+export { buildNodeVotesModelRevision };
 
 const DEFAULT_DAYS = 183;
 const MAX_ROWS = 10000;
@@ -259,12 +262,27 @@ function normalizeVoteRow(row) {
   const mimirKey = normalizeMimirKey(row.mimir_key);
   const voteKind = voteKindForKey(mimirKey);
   const voteCategory = classifyMimirKey(mimirKey);
+  const height = Number(row.height) || 0;
+  const eventIndex = Number(row.event_index) || 0;
+  const canonicalKey = String(row.canonical_key || row.event_id || '').trim()
+    || canonicalNodeVoteKey({
+      tx_id: row.tx_id,
+      height,
+      event_index: eventIndex,
+      node_address: row.node_address,
+      mimir_key: mimirKey,
+      vote_value: row.vote_value
+    });
   return {
+    id: canonicalKey,
+    event_id: canonicalKey,
+    canonical_key: canonicalKey,
     event_key: String(row.event_key || ''),
     tx_id: String(row.tx_id || ''),
-    height: Number(row.height) || 0,
+    height,
+    block_height: height,
     block_time: toIsoString(row.block_time),
-    event_index: Number(row.event_index) || 0,
+    event_index: eventIndex,
     node_address: String(row.node_address || ''),
     node_operator_address: operator,
     operator_address: operator || String(row.node_address || ''),
@@ -322,7 +340,10 @@ function compareRowsAsc(left, right) {
   if (timeDiff !== 0) return timeDiff;
   const heightDiff = (left.height || 0) - (right.height || 0);
   if (heightDiff !== 0) return heightDiff;
-  return (left.event_index || 0) - (right.event_index || 0);
+  const indexDiff = (left.event_index || 0) - (right.event_index || 0);
+  if (indexDiff !== 0) return indexDiff;
+  return String(left.event_key || left.event_id || left.canonical_key || '')
+    .localeCompare(String(right.event_key || right.event_id || right.canonical_key || ''));
 }
 
 function compareRowsDesc(left, right) {
@@ -406,10 +427,30 @@ function currentNodeVoteRows(historicalRows) {
     }));
 }
 
-function voteEventHistoryRows(historicalRows) {
-  return [...historicalRows]
-    .sort((left, right) => compareRowsDesc(left, right))
-    .map((row) => ({
+export function voteEventHistoryRows(historicalRows, options = {}) {
+  const ordered = options.preserveOrder === true
+    ? [...(Array.isArray(historicalRows) ? historicalRows : [])]
+    : [...(Array.isArray(historicalRows) ? historicalRows : [])].sort((left, right) => compareRowsDesc(left, right));
+
+  return ordered.map((row) => {
+    const height = Number(row.block_height ?? row.height) || 0;
+    const eventIndex = Number(row.event_index) || 0;
+    const eventId = String(row.event_id || row.canonical_key || row.id || '').trim()
+      || canonicalNodeVoteKey({
+        tx_id: row.tx_id,
+        height,
+        event_index: eventIndex,
+        node_address: row.node_address,
+        mimir_key: row.mimir_key,
+        vote_value: row.vote_value
+      });
+    return {
+      id: eventId,
+      event_id: eventId,
+      event_key: String(row.event_key || ''),
+      block_height: height,
+      height,
+      event_index: eventIndex,
       mimir_key: row.mimir_key,
       vote_key: row.mimir_key,
       vote_kind: row.vote_kind || voteKindForKey(row.mimir_key),
@@ -424,10 +465,10 @@ function voteEventHistoryRows(historicalRows) {
       vote_value: row.vote_value,
       vote_removed: isVoteRemoval(row),
       block_time: toIsoString(row.block_time),
-      height: row.height,
       tx_id: row.tx_id,
       source: row.source
-    }));
+    };
+  });
 }
 
 function effectiveValueFromVotes(votes, currentValue, activeNodeCount, threshold, targetValue = null) {
@@ -1262,7 +1303,7 @@ function compactNodeGroup(group) {
 
 async function loadNodeVoteRows(client, since) {
   const result = await client.query(
-    `select event_key, tx_id, height, block_time, event_index, node_address,
+    `select canonical_key, event_key, tx_id, height, block_time, event_index, node_address,
             node_operator_address, node_status, mimir_key, vote_value,
             vote_value_numeric, source, observed_at
      from node_votes
@@ -1447,7 +1488,7 @@ async function loadNodeVoteDetailPage({ column, value, cursor, limit }) {
   }
   params.push(safeLimit + 1);
   const result = await query(
-    `select event_key, tx_id, height, block_time, event_index, node_address,
+    `select canonical_key, event_key, tx_id, height, block_time, event_index, node_address,
             node_operator_address, node_status, mimir_key, vote_value,
             vote_value_numeric, source, observed_at
      from node_votes
@@ -1485,7 +1526,7 @@ export async function handleNodeVoteDetails(_request, url) {
     }),
     query(
       `with ranked as (
-         select event_key, tx_id, height, block_time, event_index, node_address,
+         select canonical_key, event_key, tx_id, height, block_time, event_index, node_address,
                 node_operator_address, node_status, mimir_key, vote_value,
                 vote_value_numeric, source, observed_at,
                 count(*) over (partition by node_address) as event_count,
@@ -1520,13 +1561,14 @@ export async function handleNodeVoteDetails(_request, url) {
   });
   return json({
     schema_version: 4,
+    model_revision: buildNodeVotesModelRevision(model),
     mimir_key: key,
     summary,
     ...page,
     node_votes: nodeVotes,
-    vote_history: voteEventHistoryRows(page.events),
+    vote_history: voteEventHistoryRows(page.events, { preserveOrder: true }),
     effective_history: summary?.effective_history || []
-  }, 200, { 'Cache-Control': 'public, max-age=30' });
+  }, 200, { 'Cache-Control': 'public, max-age=5, must-revalidate' });
 }
 
 export async function handleNodeVoteNodeDetails(_request, url) {
@@ -1545,15 +1587,20 @@ export async function handleNodeVoteNodeDetails(_request, url) {
   });
   return json({
     schema_version: 4,
+    model_revision: buildNodeVotesModelRevision(model),
     node_address: address,
     summary: model?.payload?.by_node?.find((row) => row.node_address === address) || null,
     ...page,
-    vote_history: voteEventHistoryRows(page.events)
-  }, 200, { 'Cache-Control': 'public, max-age=30' });
+    vote_history: voteEventHistoryRows(page.events, { preserveOrder: true })
+  }, 200, { 'Cache-Control': 'public, max-age=5, must-revalidate' });
 }
 
-export async function handleNodeVotesSummary(request, _url) {
-  const model = await getReadModel(NODE_VOTES_READ_MODEL_KEY);
+export async function handleNodeVotesSummary(request, url) {
+  const requestedRevision = String(url?.searchParams?.get('rev') || '').trim();
+  let model = await getReadModel(NODE_VOTES_READ_MODEL_KEY);
+  if (requestedRevision && model && buildNodeVotesModelRevision(model) !== requestedRevision) {
+    model = await getReadModel(NODE_VOTES_READ_MODEL_KEY, { cache: false });
+  }
   if (!model) {
     return json({
       error: 'Node votes snapshot is warming',
@@ -1561,8 +1608,9 @@ export async function handleNodeVotesSummary(request, _url) {
       model_key: NODE_VOTES_READ_MODEL_KEY
     }, 503, { 'Cache-Control': 'no-store', 'Retry-After': '30' });
   }
+  const modelRevision = buildNodeVotesModelRevision(model);
   const headers = {
-    'Cache-Control': 'public, max-age=30',
+    'Cache-Control': 'public, max-age=5, must-revalidate',
     ...(!model.stale ? { ETag: model.etag } : {}),
     'X-Boone-Cache': model.stale ? 'read-model-stale' : 'read-model',
     'X-Boone-Age': String(model.ageSeconds ?? 0)
@@ -1570,11 +1618,16 @@ export async function handleNodeVotesSummary(request, _url) {
   if (!model.stale && String(request?.headers?.['if-none-match'] || '') === model.etag) {
     return json({}, 304, headers);
   }
-  return json(model.stale ? {
+  const body = model.stale ? {
     ...model.payload,
+    model_revision: modelRevision,
     stale: true,
     warning: model.payload?.warning || 'Serving the last successful node-votes snapshot'
-  } : model.payload, 200, headers);
+  } : {
+    ...model.payload,
+    model_revision: modelRevision
+  };
+  return json(body, 200, headers);
 }
 
 export async function handleNodeVotes(request, url) {
@@ -1604,5 +1657,8 @@ export async function handleNodeVotes(request, url) {
     chainState: chainStateModel.payload,
     allowProvider: false
   });
-  return json(result.payload, 200, { 'Cache-Control': 'private, no-store' });
+  return json({
+    ...result.payload,
+    model_revision: `${result.generatedAt}#${Number(result.payload?.stats?.latest_height) || 0}`
+  }, 200, { 'Cache-Control': 'private, no-store' });
 }

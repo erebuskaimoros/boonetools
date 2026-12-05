@@ -15,10 +15,28 @@ import { fetchThorchainRpc } from './rpc.js';
 import { fetchThorchain } from './thornode.js';
 import { resolveThorchainBlockTime } from './chain-data.js';
 import { loadVoteScan, saveVoteScan, voteScanWindow } from './node-vote-acquisition.js';
+import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 
 const THORNODE_TIMEOUT_MS = 8000;
 const TX_SEARCH_MAX_PAGE_SIZE = 100;
 const SYNC_KEY = 'node-votes-backfill';
+const UNKNOWN_NODE_CACHE_HIT_TTL_MS = 5 * 60_000;
+const UNKNOWN_NODE_CACHE_MISS_TTL_MS = 60_000;
+const UNKNOWN_NODE_CACHE_MAX_ENTRIES = 256;
+
+const NODE_STATUS_CANONICAL = Object.freeze({
+  active: 'Active',
+  standby: 'Standby',
+  disabled: 'Disabled',
+  ready: 'Ready',
+  whitelisted: 'Whitelisted',
+  unknown: 'Unknown'
+});
+
+const STATUS_HALT_MIMIR_PATTERN = /^(HALT|PAUSE|SOLVENCYHALT|NODEPAUSE|CHURNINTERVAL|STOPSOLVENCYCHECK)/i;
+
+export const NODE_VERSION_EVENT_QUERY = 'set_version.version EXISTS';
+export const NODE_STATUS_CHANGE_EVENT_TYPE = 'UpdateNodeAccountStatus';
 
 export const NODE_VOTE_EVENT_QUERIES = Object.freeze({
   mimir: 'set_node_mimir.key EXISTS',
@@ -26,6 +44,28 @@ export const NODE_VOTE_EVENT_QUERIES = Object.freeze({
   upgradeApprove: 'approve_upgrade.name EXISTS',
   upgradeReject: 'reject_upgrade.name EXISTS'
 });
+
+export function isStatusHaltMimirKey(key) {
+  return STATUS_HALT_MIMIR_PATTERN.test(String(key || '').trim());
+}
+
+export function normalizeNodeStatus(status) {
+  const trimmed = String(status ?? '').trim();
+  if (!trimmed) return '';
+  return NODE_STATUS_CANONICAL[trimmed.toLowerCase()] || trimmed;
+}
+
+export function buildNodeVotesModelRevision(model) {
+  if (!model) return null;
+  const payload = model.payload || model;
+  const generatedAt = model.generatedAt || payload?.as_of || null;
+  if (!generatedAt) return null;
+  const height = Number(payload?.stats?.latest_height) || 0;
+  const suffix = model.runId
+    ? `#${model.runId}`
+    : (model.etag ? `#${String(model.etag).replace(/^"|"$/g, '').slice(0, 12)}` : '');
+  return `${generatedAt}#${height}${suffix}`;
+}
 
 const NODE_VOTE_COLUMNS = [
   'event_key',
@@ -237,6 +277,128 @@ export function parseNodeVoteEvents(events, envelope = {}) {
   return rows;
 }
 
+export function parseUpgradeProposalEvents(events, envelope = {}) {
+  const rows = [];
+  const height = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const txId = String(envelope.txId || envelope.tx_id || '').trim().toUpperCase();
+  const blockTime = toIsoOrNull(envelope.blockTime) || null;
+  const origin = envelope.origin || (txId ? 'tx' : 'finalize_block');
+
+  (events || []).forEach((event, index) => {
+    if (String(event?.type || '') !== 'propose_upgrade') return;
+    const attrs = eventAttributes(event);
+    const upgradeName = String(attrs.name || '').trim();
+    const nodeAddress = String(attrs.thor_address || attrs.address || attrs.signer || '').trim();
+    if (!upgradeName) return;
+    const mimirKey = `UPGRADE-${upgradeName}`.toUpperCase();
+    const targetHeight = Math.max(0, Math.trunc(Number(attrs.height) || 0));
+    rows.push({
+      event_type: 'propose_upgrade',
+      canonical_key: [
+        'propose-upgrade',
+        String(height),
+        upgradeName.toUpperCase(),
+        nodeAddress.toLowerCase()
+      ].join(':'),
+      height,
+      target_height: targetHeight,
+      upgrade_name: upgradeName,
+      mimir_key: mimirKey,
+      node_address: nodeAddress,
+      info: String(attrs.info || ''),
+      tx_id: txId,
+      event_index: index,
+      block_time: blockTime,
+      origin,
+      source: envelope.source || 'ws'
+    });
+  });
+
+  return rows;
+}
+
+export function parseNodeVersionEvents(events, envelope = {}) {
+  const rows = [];
+  const height = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const txId = String(envelope.txId || envelope.tx_id || '').trim().toUpperCase();
+  const blockTime = toIsoOrNull(envelope.blockTime) || null;
+  const origin = envelope.origin || (txId ? 'tx' : 'finalize_block');
+
+  (events || []).forEach((event, index) => {
+    if (String(event?.type || '') !== 'set_version') return;
+    const attrs = eventAttributes(event);
+    const nodeAddress = String(
+      attrs.thor_address || attrs.address || attrs.node_address || attrs.signer || ''
+    ).trim();
+    const version = String(attrs.version || '').trim();
+    if (!nodeAddress || !version) return;
+    rows.push({
+      event_type: 'set_version',
+      canonical_key: [
+        'set-version',
+        String(height),
+        nodeAddress.toLowerCase(),
+        version
+      ].join(':'),
+      height,
+      tx_id: txId,
+      event_index: index,
+      node_address: nodeAddress,
+      version,
+      block_time: blockTime,
+      origin,
+      source: envelope.source || 'ws'
+    });
+  });
+
+  return rows;
+}
+
+export function parseNodeStatusChangeEvents(events, envelope = {}) {
+  const rows = [];
+  const height = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const txId = String(envelope.txId || envelope.tx_id || '').trim().toUpperCase();
+  const blockTime = toIsoOrNull(envelope.blockTime) || null;
+  const origin = envelope.origin || (txId ? 'tx' : 'finalize_block');
+
+  (events || []).forEach((event, index) => {
+    if (String(event?.type || '') !== NODE_STATUS_CHANGE_EVENT_TYPE) return;
+    const attrs = eventAttributes(event);
+    // Exact ThorNode manager_validator_current.go attribute keys: Address, Former:, Current:
+    const nodeAddress = String(
+      attrs.Address ?? attrs.address ?? attrs.node_address ?? ''
+    ).trim();
+    const formerStatus = normalizeNodeStatus(
+      attrs['Former:'] ?? attrs.Former ?? attrs.former ?? ''
+    );
+    const currentStatus = normalizeNodeStatus(
+      attrs['Current:'] ?? attrs.Current ?? attrs.current ?? ''
+    );
+    if (!nodeAddress || (!formerStatus && !currentStatus)) return;
+    rows.push({
+      event_type: NODE_STATUS_CHANGE_EVENT_TYPE,
+      canonical_key: [
+        'node-status',
+        String(height),
+        nodeAddress.toLowerCase(),
+        formerStatus,
+        currentStatus
+      ].join(':'),
+      height,
+      tx_id: txId,
+      event_index: index,
+      node_address: nodeAddress,
+      former_status: formerStatus,
+      current_status: currentStatus,
+      block_time: blockTime,
+      origin,
+      source: envelope.source || 'ws'
+    });
+  });
+
+  return rows;
+}
+
 export function parseNodeVoteTxSearchTx(tx, blockTime = null) {
   return parseNodeVoteEvents(tx?.tx_result?.events || [], {
     txId: tx?.hash || '',
@@ -290,19 +452,38 @@ export async function upsertNodeVotes(client, rows) {
 }
 
 function normalizeNodeMetadata(node) {
-  if (!node?.node_address) {
+  const nodeAddress = String(node?.node_address || '').trim();
+  if (!nodeAddress) {
     return null;
   }
 
   return {
-    node_address: String(node.node_address || ''),
-    node_operator_address: String(node.node_operator_address || ''),
-    node_status: String(node.status || '')
+    node_address: nodeAddress,
+    node_operator_address: String(node.node_operator_address || '').trim(),
+    node_status: normalizeNodeStatus(node.status || node.node_status || '')
   };
 }
 
-async function fetchCurrentNodeMap() {
-  const nodes = await fetchThornodeApi('/thorchain/nodes');
+const unknownNodeMetadataInflight = new Map();
+const unknownNodeMetadataCache = new Map();
+
+export function clearNodeMetadataLookupCacheForTest() {
+  unknownNodeMetadataInflight.clear();
+  unknownNodeMetadataCache.clear();
+}
+
+function pruneUnknownNodeMetadataCache(nowMs) {
+  for (const [key, entry] of unknownNodeMetadataCache.entries()) {
+    if (entry.expiresAt <= nowMs) unknownNodeMetadataCache.delete(key);
+  }
+  while (unknownNodeMetadataCache.size > UNKNOWN_NODE_CACHE_MAX_ENTRIES) {
+    const oldestKey = unknownNodeMetadataCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    unknownNodeMetadataCache.delete(oldestKey);
+  }
+}
+
+function buildNodeMetadataMap(nodes) {
   const map = new Map();
   for (const node of Array.isArray(nodes) ? nodes : []) {
     const metadata = normalizeNodeMetadata(node);
@@ -313,12 +494,82 @@ async function fetchCurrentNodeMap() {
   return map;
 }
 
-async function fetchHistoricalNodeMetadata(nodeAddress, height) {
-  const node = await fetchThornodeApi(`/thorchain/node/${nodeAddress}`, {
+async function loadCachedCoreNodeMap(options = {}) {
+  try {
+    const reader = options.getCoreSnapshot || getThorNodeCoreSnapshot;
+    const snapshot = await reader({
+      client: options.client,
+      allowStale: true
+    });
+    const nodes = snapshot?.payload?.nodes ?? snapshot?.nodes;
+    if (!Array.isArray(nodes) || nodes.length === 0) return null;
+    return buildNodeMetadataMap(nodes);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCurrentNodeMap(options = {}) {
+  const fetcher = options.fetchThornode || fetchThornodeApi;
+  const nodes = await fetcher('/thorchain/nodes', {
+    timeoutMs: options.lookupTimeoutMs || THORNODE_TIMEOUT_MS
+  });
+  return buildNodeMetadataMap(nodes);
+}
+
+async function fetchHistoricalNodeMetadata(nodeAddress, height, options = {}) {
+  const fetcher = options.fetchThornode || fetchThornodeApi;
+  const node = await fetcher(`/thorchain/node/${nodeAddress}`, {
     historical: true,
+    timeoutMs: options.lookupTimeoutMs || THORNODE_TIMEOUT_MS,
     params: height > 0 ? { height } : {}
   });
   return normalizeNodeMetadata(node);
+}
+
+async function lookupUnknownNodeMetadataCoalesced(nodeAddress, height, options = {}) {
+  const normalizedHeight = Math.max(0, Math.trunc(Number(height) || 0));
+  const cacheKey = `${nodeAddress}:${normalizedHeight}`;
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const nowMs = nowFn();
+
+  const cached = unknownNodeMetadataCache.get(cacheKey);
+  if (cached && cached.expiresAt > nowMs) {
+    return cached.value;
+  }
+
+  const existingInflight = unknownNodeMetadataInflight.get(cacheKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const promise = (async () => {
+    try {
+      const metadata = await fetchHistoricalNodeMetadata(nodeAddress, normalizedHeight, options);
+      const settledMs = nowFn();
+      pruneUnknownNodeMetadataCache(settledMs);
+      unknownNodeMetadataCache.set(cacheKey, {
+        value: metadata || null,
+        expiresAt: settledMs + (metadata ? UNKNOWN_NODE_CACHE_HIT_TTL_MS : UNKNOWN_NODE_CACHE_MISS_TTL_MS)
+      });
+      return metadata || null;
+    } catch {
+      const settledMs = nowFn();
+      pruneUnknownNodeMetadataCache(settledMs);
+      unknownNodeMetadataCache.set(cacheKey, {
+        value: null,
+        expiresAt: settledMs + UNKNOWN_NODE_CACHE_MISS_TTL_MS
+      });
+      return null;
+    } finally {
+      if (unknownNodeMetadataInflight.get(cacheKey) === promise) {
+        unknownNodeMetadataInflight.delete(cacheKey);
+      }
+    }
+  })();
+
+  unknownNodeMetadataInflight.set(cacheKey, promise);
+  return promise;
 }
 
 async function runConcurrent(items, concurrency, worker) {
@@ -332,46 +583,71 @@ async function runConcurrent(items, concurrency, worker) {
   await Promise.all(workers);
 }
 
-export async function enrichRowsWithNodeMetadata(rows) {
+export async function enrichRowsWithNodeMetadata(rows, options = {}) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return [];
   }
 
-  const nodeMap = await fetchCurrentNodeMap().catch(() => new Map());
-  const missingByNode = new Map();
-
-  for (const row of rows) {
-    if (!nodeMap.has(row.node_address) && !missingByNode.has(row.node_address)) {
-      missingByNode.set(row.node_address, row);
+  try {
+    // H2: Read cached nodes from DB thornode-core:v1 first (<1ms, 0 HTTP calls),
+    // falling back to live /thorchain/nodes only when the DB cache is absent/empty.
+    let nodeMap = await loadCachedCoreNodeMap(options);
+    if (!nodeMap || nodeMap.size === 0) {
+      nodeMap = options.allowLiveNodesFallback === false
+        ? new Map()
+        : await fetchCurrentNodeMap(options).catch(() => new Map());
     }
-  }
 
-  await runConcurrent(
-    [...missingByNode.values()],
-    Math.max(1, config.nodeVotesNodeMetadataConcurrency),
-    async (row) => {
-      try {
-        const metadata = await fetchHistoricalNodeMetadata(row.node_address, row.height);
-        if (metadata) {
-          nodeMap.set(row.node_address, metadata);
+    const missingByNode = new Map();
+    for (const row of rows) {
+      if (!row?.node_address) continue;
+      if (!nodeMap.has(row.node_address) && !missingByNode.has(row.node_address)) {
+        missingByNode.set(row.node_address, row);
+      }
+    }
+
+    const maxUnknownLookups = options.maxUnknownLookups === undefined
+      ? missingByNode.size
+      : Math.max(0, Math.trunc(Number(options.maxUnknownLookups) || 0));
+    const missingList = [...missingByNode.values()].slice(0, maxUnknownLookups);
+
+    if (missingList.length > 0) {
+      await runConcurrent(
+        missingList,
+        Math.max(1, Number(options.concurrency) || config.nodeVotesNodeMetadataConcurrency),
+        async (row) => {
+          const metadata = await lookupUnknownNodeMetadataCoalesced(
+            row.node_address,
+            row.height,
+            options
+          );
+          if (metadata) {
+            nodeMap.set(row.node_address, metadata);
+          }
+          const delayMs = options.requestDelayMs ?? config.nodeVotesRequestDelayMs;
+          if (delayMs > 0) {
+            await sleep(delayMs);
+          }
         }
-      } catch {
-        // Metadata is nice-to-have; keep the vote even if a historical node lookup fails.
-      }
-      if (config.nodeVotesRequestDelayMs > 0) {
-        await sleep(config.nodeVotesRequestDelayMs);
-      }
+      );
     }
-  );
 
-  return rows.map((row) => {
-    const metadata = nodeMap.get(row.node_address);
-    return {
+    return rows.map((row) => {
+      const metadata = nodeMap.get(row.node_address);
+      return {
+        ...row,
+        node_operator_address: metadata?.node_operator_address || row.node_operator_address || '',
+        node_status: normalizeNodeStatus(metadata?.node_status || row.node_status || '')
+      };
+    });
+  } catch {
+    // Metadata enrichment must never block or drop vote persistence (H2).
+    return rows.map((row) => ({
       ...row,
-      node_operator_address: metadata?.node_operator_address || row.node_operator_address || '',
-      node_status: metadata?.node_status || row.node_status || ''
-    };
-  });
+      node_operator_address: row.node_operator_address || '',
+      node_status: normalizeNodeStatus(row.node_status || '')
+    }));
+  }
 }
 
 function sixMonthsAgo(reference) {
@@ -932,7 +1208,9 @@ export async function runNodeVoteBackfill(client, options = {}) {
   }
   rows = [...mergedRows.values()];
 
-  rows = await (options.enrichRows || enrichRowsWithNodeMetadata)(rows);
+  rows = options.enrichRows
+    ? await options.enrichRows(rows)
+    : await enrichRowsWithNodeMetadata(rows, { client });
 
   const inserted = await (options.upsertVotes || upsertNodeVotes)(client, rows);
   if (primaryRange) savedPrimary = await saveVoteScan(client, 'mimir', { ...primaryRange, source: 'rpc' });

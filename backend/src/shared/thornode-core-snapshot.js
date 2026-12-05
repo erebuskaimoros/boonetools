@@ -1,3 +1,4 @@
+import { config } from '../lib/config.js';
 import { withAdvisoryLock } from '../db/lock.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
 import {
@@ -5,6 +6,7 @@ import {
   fetchBifrostScannerInfo,
   isBifrostScannerInfo
 } from './bifrost-scanner.js';
+import { notifyModelReady } from './live-events.js';
 import { fetchMidgardChurns, fetchMidgardNetwork } from './midgard.js';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import { loadLatestChainHead } from './chain-headers.js';
@@ -13,6 +15,18 @@ export const THORNODE_CORE_MODEL_KEY = 'thornode-core:v1';
 export const THORNODE_CORE_SCHEMA_VERSION = 4;
 export const THORNODE_CORE_TTL_MS = 45_000;
 export const THORNODE_CORE_LOCK_KEY = 'boonetools:thornode-core';
+export const TARGETED_THORNODE_CORE_FIELDS = Object.freeze([
+  'lastblock',
+  'mimir',
+  'node_mimirs',
+  'upgrade_proposals',
+  'nodes',
+  'version',
+  'network',
+  'inbound_addresses'
+]);
+
+const TARGETED_THORNODE_CORE_FIELD_SET = new Set(TARGETED_THORNODE_CORE_FIELDS);
 
 const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
@@ -58,8 +72,51 @@ async function knownChainHeight(options) {
   }
 }
 
+function resolveThorNodeProviderMode(options = {}) {
+  return options.providerMode ?? config.thornodeCoreProviderMode ?? 'fallback';
+}
+
+export function buildThorNodeCoreRevision(model, height = null) {
+  if (!model) return null;
+  const payload = model.payload || model;
+  const generatedAt = model.generatedAt || payload?.as_of || null;
+  if (!generatedAt) return null;
+  const resolvedHeight = Number(height)
+    || (lastblockValue(payload?.lastblock) ? extractThorHeight(payload.lastblock) : 0);
+  const suffix = model.runId
+    ? `#${model.runId}`
+    : (model.etag ? `#${String(model.etag).replace(/^"|"$/g, '').slice(0, 12)}` : '');
+  return `${generatedAt}#${resolvedHeight}${suffix}`;
+}
+
+async function resolveNotifyClient(options = {}) {
+  if (options.notifyClient !== undefined) return options.notifyClient;
+  if (options.client && typeof options.client.query === 'function') return options.client;
+  if (options.lockRunner || options.publish) return null;
+  const { pool } = await import('../db/pool.js');
+  return pool;
+}
+
+async function emitCoreModelReady(options, { revision, height, committedAt, refreshedFields, observedSourceHeight }) {
+  if (options.notify === false || !revision) return null;
+  const notifyFn = options.notifyModelReady || notifyModelReady;
+  const notifyClient = await resolveNotifyClient(options);
+  if (!notifyClient && !options.notifyModelReady) return null;
+  return notifyFn(notifyClient, {
+    model: THORNODE_CORE_MODEL_KEY,
+    revision,
+    height,
+    committedAt,
+    meta: {
+      refreshedFields,
+      observedSourceHeight
+    }
+  });
+}
+
 async function selectThorNodeSource(fetchThor, options, minimumHeight) {
   let base = null;
+  const providerMode = resolveThorNodeProviderMode(options);
   const validate = (value, context = {}) => {
     if (!lastblockValue(value)) return 'Invalid /thorchain/lastblock response';
     const height = extractThorHeight(value);
@@ -71,6 +128,7 @@ async function selectThorNodeSource(fetchThor, options, minimumHeight) {
   };
   const lastblock = await fetchThor('/thorchain/lastblock', {
     bases: options.thornodeBases,
+    providerMode,
     cooldownClient: options.client,
     sharedCooldown: options.sharedCooldown,
     validateResponse: validate
@@ -78,7 +136,7 @@ async function selectThorNodeSource(fetchThor, options, minimumHeight) {
   // Injected fetchers need not implement the transport's validation hook.
   const invalid = validate(lastblock);
   if (invalid) throw new Error(invalid);
-  return { base, lastblock };
+  return { base, lastblock, observedHeight: extractThorHeight(lastblock) };
 }
 
 // THORNode answers null when no upgrade is proposed; store that as an empty list.
@@ -234,6 +292,7 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
   const fetchChurns = options.fetchMidgardChurns || fetchMidgardChurns;
   const fetchNetwork = options.fetchMidgardNetwork || fetchMidgardNetwork;
   const fetchScanners = options.fetchBifrostScannerInfo || fetchBifrostScannerInfo;
+  const providerMode = resolveThorNodeProviderMode(options);
   let thorSource = null;
   let thorSourceError = null;
   if (dueFields.some((field) => field.provider === 'thornode')) {
@@ -245,8 +304,9 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
       thorSourceError = error;
     }
   }
+  const observedSourceHeight = thorSource?.observedHeight || 0;
   const currentHeight = Math.max(
-    lastblockValue(thorSource?.lastblock) ? extractThorHeight(thorSource.lastblock) : 0,
+    observedSourceHeight,
     previousHeight,
     knownHeight
   );
@@ -274,6 +334,7 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
                 // A healthy head from one source cannot validate another
                 // source's Mimir, nodes, or inbound state after fallback.
                 bases: thorSource.base ? [thorSource.base] : options.thornodeBases,
+                providerMode,
                 cooldownClient: options.client,
                 sharedCooldown: options.sharedCooldown,
                 validateResponse: (value) => field.valid(field.normalize ? field.normalize(value) : value)
@@ -317,7 +378,10 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
         provider: result.field.provider,
         cadence_ms: result.field.cadenceMs,
         fetched_at: nowIso,
-        status: 'fresh'
+        status: 'fresh',
+        ...(result.field.provider === 'thornode' && observedSourceHeight > 0
+          ? { observed_source_height: observedSourceHeight }
+          : {})
       };
     } else {
       const reused = Object.prototype.hasOwnProperty.call(payload, result.field.key);
@@ -374,6 +438,328 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
   return payload;
 }
 
+function normalizeTargetedForceFields(forceFields) {
+  const raw = typeof forceFields === 'string'
+    ? [forceFields]
+    : (Array.isArray(forceFields) ? forceFields : Array.from(forceFields || []));
+  const requestedSet = new Set();
+  for (const item of raw) {
+    const key = String(item || '').trim();
+    if (TARGETED_THORNODE_CORE_FIELD_SET.has(key)) {
+      requestedSet.add(key);
+    }
+  }
+  if (requestedSet.size === 0) return [];
+  requestedSet.add('lastblock');
+  const fields = [];
+  const headField = THORNODE_CORE_FIELDS.find((field) => field.key === 'lastblock');
+  if (headField) fields.push(headField);
+  for (const field of THORNODE_CORE_FIELDS) {
+    if (field.provider !== 'thornode') continue;
+    if (field.key === 'lastblock') continue;
+    if (requestedSet.has(field.key)) fields.push(field);
+  }
+  return fields;
+}
+
+/**
+ * Targeted THORNode-only field refresh (B4, H7).
+ *
+ * Explicitly bypasses the "all due fields" and Midgard fast-churn branches so
+ * event-driven refreshes NEVER trigger Midgard (`midgard_network` / `churns`)
+ * or Bifrost scanner calls, and reports exact per-field refresh vs reuse/error
+ * outcomes so callers retain dirtiness on skips or partial failures.
+ */
+export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
+  const targetFields = normalizeTargetedForceFields(options.forceFields);
+  const previous = previousPayload(options.previousSnapshot);
+  const previousHeight = lastblockValue(previous?.lastblock) ? extractThorHeight(previous.lastblock) : 0;
+
+  if (targetFields.length === 0) {
+    return {
+      payload: null,
+      height: previousHeight,
+      observedSourceHeight: 0,
+      refreshedFields: [],
+      reusedFields: [],
+      failedFields: [],
+      thorSourceError: null
+    };
+  }
+
+  const now = typeof options.now === 'function' ? options.now() : new Date();
+  const nowIso = now.toISOString();
+  const knownHeight = await knownChainHeight(options);
+  const requestedMinHeight = Math.max(0, Math.trunc(Number(options.minimumHeight) || 0));
+  const minimumHeight = Math.max(previousHeight, knownHeight - 2, requestedMinHeight);
+  const fetchThor = options.fetchThorchain || fetchThorchain;
+  const providerMode = resolveThorNodeProviderMode(options);
+
+  let thorSource = null;
+  let thorSourceError = null;
+  try {
+    thorSource = await selectThorNodeSource(fetchThor, options, minimumHeight);
+  } catch (error) {
+    thorSourceError = error;
+  }
+
+  const observedSourceHeight = thorSource?.observedHeight || 0;
+  const results = await mapWithConcurrency(
+    targetFields,
+    Math.max(1, Math.trunc(Number(options.concurrency) || 3)),
+    async (field) => {
+      try {
+        if (thorSourceError) throw thorSourceError;
+        const value = field.key === 'lastblock'
+          ? thorSource.lastblock
+          : (field.normalize || ((candidate) => candidate))(await fetchThor(field.path, {
+            bases: thorSource.base ? [thorSource.base] : options.thornodeBases,
+            providerMode,
+            cooldownClient: options.client,
+            sharedCooldown: options.sharedCooldown,
+            validateResponse: (candidate) => field.valid(field.normalize ? field.normalize(candidate) : candidate)
+              ? null : `Invalid ${field.path} response`
+          }));
+        if (!field.valid(value)) throw new Error(`Invalid ${field.path} response`);
+        return { field, ok: true, value };
+      } catch (error) {
+        return { field, ok: false, error: message(error) };
+      }
+    }
+  );
+
+  const targetKeySet = new Set(targetFields.map((field) => field.key));
+  const payload = {
+    schema_version: THORNODE_CORE_SCHEMA_VERSION,
+    source: { live: 'thornode', churns: 'midgard', scanner: BIFROST_SCANNER_PROVIDER },
+    as_of: nowIso,
+    field_meta: { ...(previous?.field_meta || {}) },
+    errors: { ...(previous?.errors && typeof previous.errors === 'object' ? previous.errors : {}) },
+    warnings: []
+  };
+
+  for (const field of THORNODE_CORE_FIELDS) {
+    if (previous
+      && Object.prototype.hasOwnProperty.call(previous, field.key)
+      && field.valid(previous[field.key])) {
+      payload[field.key] = previous[field.key];
+      if (!targetKeySet.has(field.key) && payload.field_meta[field.key]) {
+        const priorStatus = payload.field_meta[field.key].status;
+        payload.field_meta[field.key] = {
+          ...payload.field_meta[field.key],
+          status: priorStatus === 'fresh' ? 'cached' : priorStatus
+        };
+      }
+    }
+  }
+
+  const refreshedFields = [];
+  const reusedFields = [];
+  const failedFields = [];
+
+  for (const result of results) {
+    const key = result.field.key;
+    const priorMeta = payload.field_meta[key] || {};
+    if (result.ok) {
+      payload[key] = result.value;
+      payload.field_meta[key] = {
+        provider: result.field.provider,
+        cadence_ms: result.field.cadenceMs,
+        fetched_at: nowIso,
+        status: 'fresh',
+        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {})
+      };
+      delete payload.errors[key];
+      refreshedFields.push(key);
+    } else {
+      const reused = Object.prototype.hasOwnProperty.call(payload, key);
+      payload.field_meta[key] = {
+        ...priorMeta,
+        provider: result.field.provider,
+        cadence_ms: result.field.cadenceMs,
+        status: reused ? 'reused' : 'error',
+        last_error_at: nowIso,
+        error: result.error
+      };
+      payload.errors[key] = result.error;
+      failedFields.push(key);
+      if (reused) reusedFields.push(key);
+    }
+  }
+
+  for (const [errorKey, errorText] of Object.entries(payload.errors)) {
+    const reused = Object.prototype.hasOwnProperty.call(payload, errorKey);
+    payload.warnings.push(`${errorKey}: ${errorText}${reused ? '; reused last successful value' : ''}`);
+  }
+
+  const missing = THORNODE_CORE_FIELDS
+    .filter((field) => !Object.prototype.hasOwnProperty.call(payload, field.key))
+    .map((field) => field.key);
+  payload.partial = payload.warnings.length > 0 || missing.length > 0;
+  payload.stale = refreshedFields.length === 0;
+  payload.missing_fields = missing;
+
+  const fetchedTimes = Object.values(payload.field_meta)
+    .map((meta) => timestampMs(meta?.fetched_at))
+    .filter((value) => value > 0);
+  payload.source_updated_at = fetchedTimes.length
+    ? new Date(Math.max(...fetchedTimes)).toISOString()
+    : null;
+
+  const height = lastblockValue(payload.lastblock) ? extractThorHeight(payload.lastblock) : previousHeight;
+  return {
+    payload,
+    height,
+    observedSourceHeight,
+    refreshedFields,
+    reusedFields,
+    failedFields,
+    thorSourceError
+  };
+}
+
+export async function refreshThorNodeCoreFields(options = {}) {
+  const targetFields = normalizeTargetedForceFields(options.forceFields);
+  if (targetFields.length === 0) {
+    return {
+      ok: true,
+      skipped: true,
+      committed: false,
+      reason: 'no_requested_fields',
+      revision: null,
+      height: 0,
+      observedSourceHeight: 0,
+      refreshedFields: [],
+      reusedFields: [],
+      failedFields: [],
+      model: null
+    };
+  }
+
+  const lockRunner = options.lockRunner || withAdvisoryLock;
+  const lockedResult = await lockRunner(THORNODE_CORE_LOCK_KEY, async (client) => {
+    const previous = await (options.getReadModel || getReadModel)(THORNODE_CORE_MODEL_KEY, {
+      client,
+      allowStale: true,
+      cache: false
+    });
+    const prevPayload = previousPayload(previous);
+    if (!prevPayload) {
+      return {
+        ok: true,
+        skipped: true,
+        committed: false,
+        reason: 'missing_previous_snapshot',
+        revision: null,
+        height: 0,
+        observedSourceHeight: 0,
+        refreshedFields: [],
+        reusedFields: [],
+        failedFields: targetFields.map((field) => field.key),
+        model: null
+      };
+    }
+
+    const built = await buildTargetedThorNodeCoreSnapshot({
+      ...options,
+      client,
+      previousSnapshot: previous,
+      forceFields: targetFields.map((field) => field.key)
+    });
+
+    if (built.refreshedFields.length === 0) {
+      return {
+        ok: false,
+        skipped: false,
+        committed: false,
+        reason: built.thorSourceError ? 'source_unavailable' : 'no_fields_refreshed',
+        error: built.thorSourceError ? message(built.thorSourceError) : 'No targeted THORNode fields refreshed',
+        revision: null,
+        height: built.height,
+        observedSourceHeight: built.observedSourceHeight,
+        refreshedFields: [],
+        reusedFields: built.reusedFields,
+        failedFields: built.failedFields,
+        model: null
+      };
+    }
+
+    const published = await (options.publish || buildAndPublishReadModel)({
+      modelKey: THORNODE_CORE_MODEL_KEY,
+      schemaVersion: THORNODE_CORE_SCHEMA_VERSION,
+      ttlMs: options.ttlMs || THORNODE_CORE_TTL_MS,
+      client,
+      now: options.now,
+      build: async () => ({
+        payload: built.payload,
+        generatedAt: built.payload.as_of,
+        sourceUpdatedAt: built.payload.source_updated_at,
+        metadata: {
+          partial: built.payload.partial,
+          stale: built.payload.stale,
+          warnings: built.payload.warnings,
+          field_meta: built.payload.field_meta,
+          targeted: true,
+          refreshed_fields: built.refreshedFields,
+          observed_source_height: built.observedSourceHeight
+        },
+        stats: {
+          targeted: true,
+          refreshed: built.refreshedFields.length,
+          reused: built.reusedFields.length,
+          failed: built.failedFields.length,
+          observed_source_height: built.observedSourceHeight,
+          stale: built.payload.stale
+        }
+      })
+    });
+
+    const revision = buildThorNodeCoreRevision(published?.model || { payload: built.payload, runId: published?.runId }, built.height);
+    return {
+      ok: true,
+      skipped: false,
+      committed: true,
+      reason: null,
+      revision,
+      height: built.height,
+      observedSourceHeight: built.observedSourceHeight,
+      refreshedFields: built.refreshedFields,
+      reusedFields: built.reusedFields,
+      failedFields: built.failedFields,
+      runId: published?.runId || null,
+      model: published?.model || null
+    };
+  });
+
+  if (lockedResult?.skipped === true && lockedResult?.reason === 'lock_not_acquired') {
+    return {
+      ok: true,
+      skipped: true,
+      committed: false,
+      reason: 'lock_not_acquired',
+      revision: null,
+      height: 0,
+      observedSourceHeight: 0,
+      refreshedFields: [],
+      reusedFields: [],
+      failedFields: [],
+      model: null
+    };
+  }
+
+  if (lockedResult?.committed === true) {
+    await emitCoreModelReady(options, {
+      revision: lockedResult.revision,
+      height: lockedResult.height,
+      committedAt: lockedResult.model?.publishedAt || lockedResult.model?.generatedAt || new Date().toISOString(),
+      refreshedFields: lockedResult.refreshedFields,
+      observedSourceHeight: lockedResult.observedSourceHeight
+    });
+  }
+
+  return lockedResult;
+}
+
 export async function getThorNodeCoreSnapshot(options = {}) {
   return getReadModel(THORNODE_CORE_MODEL_KEY, {
     ...options,
@@ -383,12 +769,14 @@ export async function getThorNodeCoreSnapshot(options = {}) {
 
 export async function runThorNodeCoreSnapshot(options = {}) {
   const lockRunner = options.lockRunner || withAdvisoryLock;
-  return lockRunner(THORNODE_CORE_LOCK_KEY, async (client) => {
+  let publishedMeta = null;
+  const result = await lockRunner(THORNODE_CORE_LOCK_KEY, async (client) => {
     const previous = await (options.getReadModel || getReadModel)(THORNODE_CORE_MODEL_KEY, {
       client,
-      allowStale: true
+      allowStale: true,
+      cache: false
     });
-    return (options.publish || buildAndPublishReadModel)({
+    const published = await (options.publish || buildAndPublishReadModel)({
       modelKey: THORNODE_CORE_MODEL_KEY,
       schemaVersion: THORNODE_CORE_SCHEMA_VERSION,
       ttlMs: options.ttlMs || THORNODE_CORE_TTL_MS,
@@ -400,6 +788,12 @@ export async function runThorNodeCoreSnapshot(options = {}) {
           client,
           previousSnapshot: previous
         });
+        const refreshedFields = Object.entries(payload.field_meta || {})
+          .filter(([, meta]) => meta?.status === 'fresh')
+          .map(([key]) => key);
+        const height = lastblockValue(payload.lastblock) ? extractThorHeight(payload.lastblock) : 0;
+        const observedSourceHeight = Number(payload.field_meta?.lastblock?.observed_source_height) || height;
+        publishedMeta = { refreshedFields, height, observedSourceHeight, generatedAt: payload.as_of };
         return {
           payload,
           generatedAt: payload.as_of,
@@ -411,7 +805,7 @@ export async function runThorNodeCoreSnapshot(options = {}) {
             field_meta: payload.field_meta
           },
           stats: {
-            refreshed: Object.values(payload.field_meta).filter((meta) => meta.status === 'fresh').length,
+            refreshed: refreshedFields.length,
             cached: Object.values(payload.field_meta).filter((meta) => meta.status === 'cached').length,
             reused: Object.values(payload.field_meta).filter((meta) => meta.status === 'reused').length,
             errors: payload.warnings.length,
@@ -420,5 +814,29 @@ export async function runThorNodeCoreSnapshot(options = {}) {
         };
       }
     });
+    return published;
   });
+
+  if (result && !result.skipped && result.model && publishedMeta) {
+    const revision = buildThorNodeCoreRevision(result.model, publishedMeta.height);
+    if (publishedMeta.refreshedFields.length > 0) {
+      await emitCoreModelReady(options, {
+        revision,
+        height: publishedMeta.height,
+        committedAt: result.model.publishedAt || result.model.generatedAt || publishedMeta.generatedAt,
+        refreshedFields: publishedMeta.refreshedFields,
+        observedSourceHeight: publishedMeta.observedSourceHeight
+      });
+    }
+    return {
+      ...result,
+      committed: true,
+      revision,
+      height: publishedMeta.height,
+      observedSourceHeight: publishedMeta.observedSourceHeight,
+      refreshedFields: publishedMeta.refreshedFields
+    };
+  }
+
+  return result;
 }
