@@ -5,7 +5,7 @@ import { requestFromProviders } from '../lib/provider-client.js';
 import { createBackendProviderServices } from '../lib/provider-services.js';
 import { config } from '../lib/config.js';
 import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
-import { createFinancialsService } from '../shared/financials-service.js';
+import { createFinancialsService, WS_LIVE_REFRESH_MS } from '../shared/financials-service.js';
 import { createFinancialLiveBucketStore } from '../shared/financials-history.js';
 import { FINANCIALS_MODEL_TTL_MS, financialsModelKey } from '../shared/financials-read-model.js';
 import { createReadModelEtag, getReadModel, publishReadModel } from '../shared/read-models.js';
@@ -16,7 +16,7 @@ import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-poo
 import { refreshFinancialDayQueue } from '../shared/financials-day-detail.js';
 import { verifyFinancialSwapCandidates } from '../shared/financials-swap-candidates.js';
 import { acquisitionMetrics } from '../lib/acquisition-metrics.js';
-import { createFinancialsHourlyService } from '../shared/financials-hourly.js';
+import { createFinancialsHourlyService, WS_HOURLY_REFRESH_MS } from '../shared/financials-hourly.js';
 import { FINANCIALS_HOURLY_MODEL_KEY } from '../../../shared/financials/hourly.js';
 import { createFinancialsRequestCache } from '../shared/financials-request-cache.js';
 import { readFinancialsWsHourly, readFinancialsWsLiveDay } from '../shared/financials-ws-intraday.js';
@@ -360,6 +360,35 @@ export async function runFinancialsCollector(options = {}) {
         await delay(waitMs, undefined, { signal }).catch((error) => { if (error.name !== 'AbortError') throw error; });
       }
     }
+    let publishInFlight = null;
+    let publishQueued = false;
+    async function publishNow() {
+      if (signal.aborted) return;
+      if (publishInFlight) {
+        publishQueued = true;
+        return publishInFlight;
+      }
+      publishInFlight = (async () => {
+        do {
+          publishQueued = false;
+          if (signal.aborted) break;
+          const dailyPublished = await publishFinancialsSnapshots(service, client, {
+            published, publish: options.publish, notifyModelReady: options.notifyModelReady
+          });
+          if (hourly) {
+            await publishFinancialHourlySnapshot(hourly, client, {
+              published,
+              publish: options.publish,
+              notifyModelReady: options.notifyModelReady,
+              emitModelReady: dailyPublished.length === 0
+            });
+          }
+        } while (publishQueued && !signal.aborted);
+      })().finally(() => {
+        publishInFlight = null;
+      });
+      return publishInFlight;
+    }
     try {
       await Promise.all([
         (async () => {
@@ -367,14 +396,21 @@ export async function runFinancialsCollector(options = {}) {
           await loop(5 * 60_000, () => service.refreshHistory('all'), { phaseMs: HISTORY_PHASE_OFFSET_MS });
         })(),
         loop(
-          () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? 15_000 : 30_000),
-          async () => { await service.refreshLive(); await service.refreshRewardAccounting?.(); },
-          { phaseMs: () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? 0 : HEALTH_PHASE_OFFSET_MS) }
+          () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? WS_LIVE_REFRESH_MS : 30_000),
+          async () => {
+            await service.refreshLive();
+            await service.refreshRewardAccounting?.();
+            if (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live') await publishNow();
+          },
+          { phaseMs: () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? null : HEALTH_PHASE_OFFSET_MS) }
         ),
         ...(hourly ? [loop(
-          () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? 15_000 : 60_000),
-          () => hourly.refresh(),
-          { phaseMs: () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? 0 : HEALTH_PHASE_OFFSET_MS) }
+          () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? WS_HOURLY_REFRESH_MS : 60_000),
+          async () => {
+            await hourly.refresh();
+            if (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live') await publishNow();
+          },
+          { phaseMs: () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? null : HEALTH_PHASE_OFFSET_MS) }
         )] : []),
         ...(options.service && !options.refreshDayDetails ? [] : [loop(5000, () =>
           (options.refreshDayDetails || refreshFinancialDayQueue)(client, { signal,
@@ -410,19 +446,7 @@ export async function runFinancialsCollector(options = {}) {
           }
           await service.refreshRewardAccounting?.();
         })]),
-        loop(5000, async () => {
-          const dailyPublished = await publishFinancialsSnapshots(service, client, {
-            published, publish: options.publish, notifyModelReady: options.notifyModelReady
-          });
-          if (hourly) {
-            await publishFinancialHourlySnapshot(hourly, client, {
-              published,
-              publish: options.publish,
-              notifyModelReady: options.notifyModelReady,
-              emitModelReady: dailyPublished.length === 0
-            });
-          }
-        })
+        loop(5000, () => publishNow())
       ]);
     } finally {
       stop();

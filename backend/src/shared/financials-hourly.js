@@ -5,7 +5,7 @@ import { financialHourlyPoint, financialHourlyWindow, sliceFinancialHourlyPayloa
 import { integerAmount } from '../../../shared/financials/model.js';
 import { fetchFinancialLiveTotals } from './financials-history.js';
 
-export const WS_HOURLY_REFRESH_MS = 15_000;
+export const WS_HOURLY_REFRESH_MS = 10_000;
 export const MIDGARD_HOURLY_REFRESH_MS = 60_000;
 
 // Separate bounded cache: hourly acquisition never starts validator queries or
@@ -49,7 +49,7 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
     for (const [start, entry] of accepted) cache[kind][start] = entry;
     await save();
   }
-  async function acquire() {
+  async function acquire(startedAt = now()) {
     await ready;
     const window = financialHourlyWindow('30d', now());
     const current = window.to - 3600;
@@ -88,23 +88,23 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
         }
         if (!anyMissing) {
           health = { inSync: true, lastAggregated: { timestamp: Number(ws.headSec) } };
-          nextRefresh = now() + WS_HOURLY_REFRESH_MS;
+          nextRefresh = startedAt + WS_HOURLY_REFRESH_MS;
           return;
         }
         // M3: Keep historical Midgard backfill strictly on its 60s cadence while
-        // allowing proven local WS live-hour refreshes every 15s.
+        // allowing proven local WS live-hour refreshes at WS_HOURLY_REFRESH_MS.
         if (now() < nextMidgardRefresh) {
           health = { inSync: true, lastAggregated: { timestamp: Number(ws.headSec) } };
-          nextRefresh = now() + WS_HOURLY_REFRESH_MS;
+          nextRefresh = startedAt + WS_HOURLY_REFRESH_MS;
           return;
         }
       } else {
         wsLiveProven = false;
         wsThroughHeight = null;
         wsThroughTime = null;
-        // M3: Never accelerate Midgard fallback acquisition to 15s when WS coverage fails.
+        // M3: Never accelerate Midgard fallback acquisition when WS coverage fails.
         if (now() < nextMidgardRefresh) {
-          nextRefresh = Math.min(nextMidgardRefresh, now() + WS_HOURLY_REFRESH_MS);
+          nextRefresh = Math.min(nextMidgardRefresh, startedAt + WS_HOURLY_REFRESH_MS);
           return;
         }
       }
@@ -112,7 +112,7 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
       wsLiveProven = false;
     }
     nextMidgardRefresh = now() + MIDGARD_HOURLY_REFRESH_MS;
-    nextRefresh = typeof readWsHourly === 'function' ? now() + WS_HOURLY_REFRESH_MS : nextMidgardRefresh;
+    nextRefresh = typeof readWsHourly === 'function' ? startedAt + WS_HOURLY_REFRESH_MS : nextMidgardRefresh;
     health = await getJson('/health');
     const indexed = Number(health?.lastAggregated?.timestamp);
     if (!(indexed > 0)) throw new Error('Hourly source watermark is unavailable');
@@ -172,9 +172,10 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
     async refresh() {
       if (stopped) return;
       if (active) return active;
-      if (now() < nextRefresh) return;
-      nextRefresh = now() + (typeof readWsHourly === 'function' ? WS_HOURLY_REFRESH_MS : MIDGARD_HOURLY_REFRESH_MS);
-      active = acquire().then(() => { error = ''; }).catch(failure => {
+      const startedAt = now();
+      if (startedAt < nextRefresh) return;
+      nextRefresh = startedAt + (typeof readWsHourly === 'function' ? WS_HOURLY_REFRESH_MS : MIDGARD_HOURLY_REFRESH_MS);
+      active = acquire(startedAt).then(() => { error = ''; }).catch(failure => {
         if (stopped) return;
         error = failure.message;
         const retryAt = Date.parse(failure.retryAt || failure.blockedUntil) || 0;

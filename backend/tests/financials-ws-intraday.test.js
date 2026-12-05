@@ -9,8 +9,8 @@ import { parseFinancialRevshareBlock, saveFinancialRewardBlocks } from '../src/s
 import {
   readFinancialsWsHead, readFinancialsWsHourly, readFinancialsWsLiveDay, readFinancialsWsLiveSpan, readFinancialsWsWindow
 } from '../src/shared/financials-ws-intraday.js';
-import { createFinancialsService } from '../src/shared/financials-service.js';
-import { createFinancialsHourlyService } from '../src/shared/financials-hourly.js';
+import { createFinancialsService, WS_LIVE_REFRESH_MS } from '../src/shared/financials-service.js';
+import { createFinancialsHourlyService, WS_HOURLY_REFRESH_MS } from '../src/shared/financials-hourly.js';
 import { createFinancialsRequestCache } from '../src/shared/financials-request-cache.js';
 import { saveAcquisition } from '../src/shared/acquisition-cache.js';
 import { acquisitionSourceKey } from '../src/shared/acquisition-cache.js';
@@ -928,4 +928,90 @@ test('Phase 3a M3: DayDetail prices post-900s swaps immediately, folds live WS p
     });
     assert.equal(rankingWrites, 4);
   });
+});
+
+test('WS live daily and hourly refreshes do not skip consecutive ticks when SQL takes non-zero wall time', async () => {
+  const dayStart = Date.parse('2026-12-05T00:00:00Z') / 1000;
+  let clock = Date.parse('2026-12-05T12:00:00.000Z');
+  let dailyCalls = 0;
+  let hourlyCalls = 0;
+
+  const daily = createFinancialsService({
+    now: () => clock,
+    requestJson: async () => { throw new Error('Midgard must not be called during healthy WS ticks'); },
+    readLiveBond: async () => ({ activeBondE8: '100000000000000', bondAsOf: new Date(clock).toISOString() }),
+    readWsLive: async () => {
+      dailyCalls += 1;
+      // Simulate 80ms SQL read latency advancing wall clock inside the refresh.
+      clock += 80;
+      const through = Math.floor(clock / 1000) - 2;
+      return {
+        from: dayStart,
+        through,
+        throughHeight: 28_968_000 + dailyCalls,
+        throughTime: new Date(through * 1000).toISOString(),
+        headSec: through,
+        emissionsAsOfHeight: 28_968_000 + dailyCalls,
+        swaps: { totalVolume: '100000000', totalVolumeUSD: '200', totalCount: '1', source: 'ws-block-ledger' },
+        earnings: { earnings: '100000000', liquidityFees: '80000000', blockRewards: '20000000', bondingEarnings: '50000000', runePriceUSD: '2', source: 'ws-block-ledger' }
+      };
+    }
+  });
+
+  const hourly = createFinancialsHourlyService({
+    now: () => clock,
+    requestJson: async () => { throw new Error('Midgard must not be called during healthy WS ticks'); },
+    readWsHourly: async ({ current }) => {
+      hourlyCalls += 1;
+      clock += 80;
+      const through = Math.floor(clock / 1000) - 2;
+      const hours = {};
+      for (let start = current - 30 * 86400; start < current; start += 3600) {
+        hours[start] = {
+          swaps: { startTime: String(start), endTime: String(start + 3600), totalVolume: '100000000', totalVolumeUSD: '200', totalCount: '1' },
+          earnings: { startTime: String(start), endTime: String(start + 3600), earnings: '100000000', liquidityFees: '80000000', blockRewards: '20000000', bondingEarnings: '50000000', runePriceUSD: '2' }
+        };
+      }
+      return {
+        headSec: through,
+        throughHeight: 28_968_000 + hourlyCalls,
+        throughTime: new Date(through * 1000).toISOString(),
+        hours,
+        live: {
+          from: current,
+          through,
+          throughHeight: 28_968_000 + hourlyCalls,
+          throughTime: new Date(through * 1000).toISOString(),
+          swaps: { totalVolume: '100000000', totalVolumeUSD: '200', totalCount: '1' },
+          earnings: { earnings: '100000000', liquidityFees: '80000000', blockRewards: '20000000', bondingEarnings: '50000000', runePriceUSD: '2' }
+        }
+      };
+    }
+  });
+
+  try {
+    const start0 = clock;
+    await daily.refreshLive();
+    assert.equal(dailyCalls, 1);
+    // Advance exactly WS_LIVE_REFRESH_MS from tick start (even though SQL consumed 80ms!)
+    clock = start0 + WS_LIVE_REFRESH_MS;
+    await daily.refreshLive();
+    assert.equal(dailyCalls, 2, 'daily WS refresh must not skip consecutive tick due to SQL latency');
+    clock = start0 + 2 * WS_LIVE_REFRESH_MS;
+    await daily.refreshLive();
+    assert.equal(dailyCalls, 3);
+
+    const hStart0 = clock;
+    await hourly.refresh();
+    assert.equal(hourlyCalls, 1);
+    clock = hStart0 + WS_HOURLY_REFRESH_MS;
+    await hourly.refresh();
+    assert.equal(hourlyCalls, 2, 'hourly WS refresh must not skip consecutive tick due to SQL latency');
+    clock = hStart0 + 2 * WS_HOURLY_REFRESH_MS;
+    await hourly.refresh();
+    assert.equal(hourlyCalls, 3);
+  } finally {
+    await hourly.stop();
+    await daily.stop();
+  }
 });

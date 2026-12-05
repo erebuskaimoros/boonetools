@@ -13,7 +13,7 @@ const RECENT_CLOSE_REFRESH_MS = 15 * 60_000;
 const YESTERDAY_REFRESH_MS = 6 * 60 * 60_000;
 const TWO_DAY_REFRESH_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
-export const WS_LIVE_REFRESH_MS = 15_000;
+export const WS_LIVE_REFRESH_MS = 10_000;
 export const LIVE_REFRESH_MS = 30_000;
 export const LIVE_BOND_REFRESH_MS = 5 * 60_000;
 export const LIVE_BOND_MAX_CARRY_AGE_MS = 30 * 60_000;
@@ -303,8 +303,9 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
       touchState();
     }
     if (livePromise) { await livePromise; return refreshLive(dayStart, { forceWs }); }
-    if (!forceWs && now() < liveExpires) return;
-    liveExpires = now() + (typeof readWsLive === 'function' ? WS_LIVE_REFRESH_MS : LIVE_REFRESH_MS);
+    const startedAt = now();
+    if (!forceWs && startedAt < liveExpires) return;
+    liveExpires = startedAt + (typeof readWsLive === 'function' ? WS_LIVE_REFRESH_MS : LIVE_REFRESH_MS);
     const work = async () => {
       try {
         if (typeof readWsLive === 'function') {
@@ -352,19 +353,19 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
               touchState();
             }
             liveError = '';
-            liveExpires = now() + WS_LIVE_REFRESH_MS;
+            liveExpires = startedAt + WS_LIVE_REFRESH_MS;
             queueLiveBond(live);
             return;
           }
-          // M3: Never accelerate Midgard fallback acquisition to 15s when WS
+          // M3: Never accelerate Midgard fallback acquisition to WS cadence when WS
           // coverage fails; keep Midgard fallback strictly on its 30s cadence.
           if (now() < midgardLiveExpires) {
-            liveExpires = Math.min(midgardLiveExpires, now() + WS_LIVE_REFRESH_MS);
+            liveExpires = Math.min(midgardLiveExpires, startedAt + WS_LIVE_REFRESH_MS);
             return;
           }
         }
         midgardLiveExpires = now() + LIVE_REFRESH_MS;
-        liveExpires = typeof readWsLive === 'function' ? now() + WS_LIVE_REFRESH_MS : midgardLiveExpires;
+        liveExpires = typeof readWsLive === 'function' ? startedAt + WS_LIVE_REFRESH_MS : midgardLiveExpires;
         const latest = await getJson('/health', { lane: 'live' });
         const indexed = Number(latest?.lastAggregated?.timestamp);
         if (!Number.isFinite(indexed) || indexed < dayStart) throw new Error('Today is not indexed yet');
