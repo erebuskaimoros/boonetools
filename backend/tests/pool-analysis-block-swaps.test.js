@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  POOL_ANALYSIS_SWAP_WRITE_STATUS,
   POOL_ANALYSIS_WS_SOURCE,
   RPC_MAX_BATCH_SIZE,
   attachBlockRunePrice,
@@ -413,10 +414,99 @@ test('createListenerPoolSwapWriter caches thornode-core network.rune_price_in_to
   });
   const resFail = await failingWriter.writeBlock(block1);
   assert.equal(resFail.persisted, false);
+  assert.equal(resFail.status, POOL_ANALYSIS_SWAP_WRITE_STATUS.FAILED);
+  assert.equal(resFail.complete, false);
   assert.match(resFail.error, /db write timeout/);
   assert.match(failingWriter.getStats().last_pool_swap_error, /db write timeout/);
   assert.equal(writer.getStats().pool_swap_blocks_persisted, 4);
   assert.equal(writer.getStats().pool_swap_events_seen, 4);
+});
+
+test('createListenerPoolSwapWriter returns explicit B1 persistence status distinguishing complete_empty, complete_nonempty, incomplete, and failed', async () => {
+  const saved = [];
+  const fakeClient = { query: async () => ({ rows: [] }) };
+  const corePayload = {
+    payload: {
+      network: { rune_price_in_tor: '50000000' },
+      field_meta: { network: { status: 'fresh', fetched_at: '2026-12-04T19:05:00Z' } }
+    }
+  };
+  const writer = createListenerPoolSwapWriter({
+    client: fakeClient,
+    getThorNodeCoreSnapshot: async () => corePayload,
+    now: () => Date.parse('2026-12-04T19:05:00Z'),
+    save: async (_client, blocks) => {
+      saved.push(...blocks);
+      return blocks.length;
+    }
+  });
+
+  // 1. complete_empty (valid zero-swap block)
+  const emptyBlock = parsePoolAnalysisSwapBlock({
+    block: { header: { height: '28953200', time: '2026-12-04T19:05:00.000000000Z' } },
+    result_finalize_block: { events: [{ type: 'rewards', attributes: [] }] }
+  }, 28953200);
+  const emptyRes = await writer.writeBlock(emptyBlock);
+  assert.equal(emptyRes.persisted, true);
+  assert.equal(emptyRes.status, 'complete_empty');
+  assert.equal(emptyRes.complete, true);
+  assert.equal(emptyRes.swapEventCount, 0);
+
+  // 2. complete_nonempty (valid block with swaps)
+  const swapBlock = parsePoolAnalysisSwapBlock({
+    block: { header: { height: '28953201', time: '2026-12-04T19:05:06.000000000Z' } },
+    result_finalize_block: {
+      events: [swapEvent({
+        pool: 'BTC.BTC',
+        coin: '100000000 THOR.RUNE',
+        emit_asset: '10000 BTC.BTC',
+        liquidity_fee_in_rune: '1000000'
+      })]
+    }
+  }, 28953201);
+  const nonemptyRes = await writer.writeBlock(swapBlock);
+  assert.equal(nonemptyRes.persisted, true);
+  assert.equal(nonemptyRes.status, 'complete_nonempty');
+  assert.equal(nonemptyRes.complete, true);
+  assert.equal(nonemptyRes.swapEventCount, 1);
+
+  // 3. incomplete (block containing a malformed swap event)
+  const incompleteBlock = parsePoolAnalysisSwapBlock({
+    block: { header: { height: '28953202', time: '2026-12-04T19:05:12.000000000Z' } },
+    result_finalize_block: {
+      events: [swapEvent({
+        pool: 'ETH.ETH',
+        coin: 'bad-coin-payload',
+        emit_asset: '10000 ETH.ETH',
+        liquidity_fee_in_rune: '1000000'
+      })]
+    }
+  }, 28953202);
+  const incompleteRes = await writer.writeBlock(incompleteBlock);
+  assert.equal(incompleteRes.persisted, true);
+  assert.equal(incompleteRes.status, 'incomplete');
+  assert.equal(incompleteRes.complete, false);
+  assert.equal(incompleteRes.swapEventCount, 0);
+
+  // 4. failed (missing block / missing client / DB failure) - NEVER confused with complete_empty!
+  const missingRes = await writer.writeBlock(null);
+  assert.equal(missingRes.persisted, false);
+  assert.equal(missingRes.status, 'failed');
+  assert.equal(missingRes.complete, false);
+  assert.equal(missingRes.swapEventCount, 0);
+
+  const failingWriter = createListenerPoolSwapWriter({
+    client: fakeClient,
+    getThorNodeCoreSnapshot: async () => corePayload,
+    now: () => Date.parse('2026-12-04T19:05:00Z'),
+    save: async () => { throw new Error('connection lost'); }
+  });
+  const failRes = await failingWriter.writeBlock(emptyBlock);
+  assert.equal(failRes.persisted, false);
+  assert.equal(failRes.status, 'failed');
+  assert.equal(failRes.complete, false);
+  assert.equal(failRes.swapEventCount, 0);
+  assert.notEqual(failRes.status, emptyRes.status);
 });
 
 test('fetchPoolAnalysisSwapBlockBatch enforces max batch 10, unwraps NativeSwap single-item responses, and keeps aborts cooldown-safe', async () => {

@@ -15,7 +15,11 @@ import {
   fetchPoolAnalysisDepthHistory,
   ingestPoolAnalysisHistory
 } from '../src/shared/pool-analysis-ingestion.js';
-import { runPoolAnalysisBackfill, runPoolAnalysisScheduler } from '../src/jobs/pool-analysis.js';
+import {
+  refreshPoolAnalysisReadModelOnly,
+  runPoolAnalysisBackfill,
+  runPoolAnalysisScheduler
+} from '../src/jobs/pool-analysis.js';
 import { handlePoolAnalysis, handlePoolAnalysisSeries } from '../src/handlers/pool-analysis.js';
 
 test('Pool Analysis parses exact pool-generated liquidity fees without distribution fields', () => {
@@ -345,6 +349,69 @@ test('scheduled and backfill jobs share the Pool Analysis lock and publication c
     ['lock', 'boonetools:pool-analysis'],
     ['ingest', true],
     ['publish', 'pool-analysis:v2']
+  ]);
+});
+
+test('refreshPoolAnalysisReadModelOnly and --refresh-read-model-only acquire the shared lock, skip 15m ingestion, and emit model_ready post-commit', async () => {
+  const events = [];
+  const baseOptions = {
+    lockRunner: async (key, callback) => {
+      events.push(['lock', key]);
+      return callback({ id: 'db' });
+    },
+    ingest: async () => {
+      assert.fail('Read-model-only refresh must never invoke 15m ingestion');
+    },
+    publish: async (input) => {
+      events.push(['publish', input.modelKey]);
+      return {
+        ok: true,
+        model: {
+          generatedAt: '2026-12-04T19:15:30.000Z',
+          publishedAt: '2026-12-04T19:15:30.100Z',
+          etag: '"etag-1"',
+          payload: {
+            model_revision: '2026-12-04T19:15:30.000Z#28953485#abc123',
+            depth_as_of: '2026-12-04T19:15:28.000Z',
+            live: {
+              active: true,
+              through_height: 28953485,
+              through_time: '2026-12-04T19:15:30.000Z',
+              base_cutoff: '2026-12-04T19:15:00.000Z',
+              model_revision: '2026-12-04T19:15:30.000Z#28953485#abc123',
+              depth_as_of: '2026-12-04T19:15:28.000Z'
+            }
+          }
+        }
+      };
+    },
+    notify: async (_client, payload) => {
+      events.push(['notify', payload.model, payload.revision, payload.height, payload.meta.live_overlay]);
+      return { ok: true, notified: true };
+    }
+  };
+
+  const direct = await refreshPoolAnalysisReadModelOnly(baseOptions);
+  assert.equal(direct.ok, true);
+  assert.equal(direct.mode, 'read-model-only');
+  assert.equal(direct.published, true);
+  assert.equal(direct.notified, true);
+  assert.equal(direct.height, 28953485);
+  assert.equal(direct.revision, '2026-12-04T19:15:30.000Z#28953485#abc123');
+
+  const viaFlag = await runPoolAnalysisScheduler({
+    ...baseOptions,
+    argv: ['node', 'src/run-job.js', 'pool-analysis-scheduler', '--refresh-read-model-only']
+  });
+  assert.equal(viaFlag.mode, 'read-model-only');
+  assert.equal(viaFlag.notified, true);
+  assert.deepEqual(events, [
+    ['lock', 'boonetools:pool-analysis'],
+    ['publish', 'pool-analysis:v2'],
+    ['notify', 'pool-analysis:v2', '2026-12-04T19:15:30.000Z#28953485#abc123', 28953485, true],
+    ['lock', 'boonetools:pool-analysis'],
+    ['publish', 'pool-analysis:v2'],
+    ['notify', 'pool-analysis:v2', '2026-12-04T19:15:30.000Z#28953485#abc123', 28953485, true]
   ]);
 });
 

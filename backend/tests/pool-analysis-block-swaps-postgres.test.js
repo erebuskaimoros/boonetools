@@ -7,6 +7,7 @@ import pg from 'pg';
 import {
   POOL_ANALYSIS_WS_SOURCE,
   auditPoolAnalysisDayParity,
+  loadDailyRowTailFromBlocks,
   loadLocalPoolAnalysisWindowFromBlocks,
   parseIsoTimestampNs,
   prunePoolAnalysisSwapBlocks,
@@ -15,12 +16,16 @@ import {
 } from '../src/shared/pool-analysis-block-swaps.js';
 import { ingestPoolAnalysisHistory } from '../src/shared/pool-analysis-ingestion.js';
 import {
+  POOL_ANALYSIS_ROLLING_NAMESPACE,
   loadPoolAnalysisRollingAggregates,
   loadPoolAnalysisRollingEdges,
+  loadPoolAnalysisSeries,
+  markPoolAnalysisRollingFailure,
   savePoolAnalysisIntradaySnapshot,
+  savePoolAnalysisRollingSnapshot,
   upsertPoolAnalysisDays
 } from '../src/shared/pool-analysis-store.js';
-import { parsePoolAnalysisSwapInterval } from '../src/shared/pool-analysis.js';
+import { buildPoolAnalysisReadModel, parsePoolAnalysisSwapInterval } from '../src/shared/pool-analysis.js';
 import { priceFinancialSwapRows } from '../src/shared/financials-swap-pricing.js';
 import { readFinancialPoolWindow } from '../src/shared/financials-day-detail.js';
 
@@ -526,6 +531,157 @@ test('PostgreSQL Pool Analysis WS block-swap rollups, repair, fallback, parity a
             0,
             'partial WS write must never overwrite a sealed Midgard day'
           );
+        });
+      });
+
+      await t.test('PostgreSQL Phase 4 B7: live rolling head+tail expiry on zero-swap block, metadata_json preservation, incomplete historical block degradation, and midnight-clamped daily tail', async () => {
+        await withClient(async (client) => {
+          await client.query('truncate pool_analysis_swap_blocks, pool_analysis_intraday_snapshots, pool_analysis_daily, pool_analysis_depth_daily, pool_analysis_sync_state, pool_analysis_refresh_state, source_observations cascade');
+
+          const asset = 'BTC.BTC';
+          // Seed blocks spanning 2026-12-03 19:14:55Z .. 2026-12-04 19:15:30Z:
+          // - 8000: Dec 3 19:14:55Z (boundary before 24h start)
+          // - 8001: Dec 3 19:15:10Z (LARGE trade 500 RUNE / $250 / 5 RUNE fee = $2.50 -> expires at 19:15:30Z!)
+          // - 8002: Dec 3 19:15:35Z (still inside live 24h window -> 100 RUNE / $50 / 1 RUNE fee = $0.50)
+          // - 8003: Dec 3 23:59:55Z (boundary before Dec 4 midnight)
+          // - 8004: Dec 4 12:00:00Z (today trade 400 RUNE / $200 / 4 RUNE fee = $2.00)
+          // - 8005: Dec 4 19:14:55Z (coverageHeight for 19:15:00Z cutoff!)
+          // - 8006: Dec 4 19:15:05Z (first block >= 19:15:00Z, zero swaps)
+          // - 8007: Dec 4 19:15:30Z (live head block, ZERO swaps!)
+          await savePoolAnalysisSwapBlocks(client, [
+            makeBlock(8000, '2026-12-03T19:14:55.000000000Z', { runePriceUsdE8: '50000000' }),
+            makeBlock(8001, '2026-12-03T19:15:10.000000000Z', {
+              runePriceUsdE8: '50000000',
+              pools: [{ asset, volumeRuneE8: '50000000000', feesRuneE8: '500000000', swapCount: 1 }]
+            }),
+            makeBlock(8002, '2026-12-03T19:15:35.000000000Z', {
+              runePriceUsdE8: '50000000',
+              pools: [{ asset, volumeRuneE8: '10000000000', feesRuneE8: '100000000', swapCount: 1 }]
+            }),
+            makeBlock(8003, '2026-12-03T23:59:55.000000000Z', { runePriceUsdE8: '50000000' }),
+            makeBlock(8004, '2026-12-04T12:00:00.000000000Z', {
+              runePriceUsdE8: '50000000',
+              pools: [{ asset, volumeRuneE8: '40000000000', feesRuneE8: '400000000', swapCount: 1 }]
+            }),
+            makeBlock(8005, '2026-12-04T19:14:55.000000000Z', { runePriceUsdE8: '50000000' }),
+            makeBlock(8006, '2026-12-04T19:15:05.000000000Z', { runePriceUsdE8: '50000000' }),
+            makeBlock(8007, '2026-12-04T19:15:30.000000000Z', { runePriceUsdE8: '50000000' })
+          ]);
+
+          const now = '2026-12-04T19:15:32Z';
+          const coreSnapshot = {
+            sourceUpdatedAt: '2026-12-04T19:15:25Z',
+            payload: {
+              field_meta: {
+                pools: { status: 'fresh', fetched_at: '2026-12-04T19:15:25Z' },
+                oracle_prices: { status: 'fresh', fetched_at: '2026-12-04T19:15:25Z' }
+              },
+              oracle_prices: { prices: [{ symbol: 'RUNE', price: '0.5' }] },
+              pools: [{
+                asset,
+                status: 'Available',
+                balance_rune: '100000000000',
+                balance_asset: '100000000',
+                asset_tor_price: '8000000000000'
+              }]
+            }
+          };
+
+          // 1. Seed a storage-managed metadata key before ingestion to verify it is NEVER blindly wiped!
+          await savePoolAnalysisRollingSnapshot(client, asset, [], '2026-12-04T19:00:00.000Z', {
+            source: `${POOL_ANALYSIS_WS_SOURCE}+completed-days`,
+            metadata: { storage_tag: 'preserve-me' }
+          });
+
+          await ingestPoolAnalysisHistory(client, {
+            rolling: true,
+            wsRollups: true,
+            assets: [asset],
+            now,
+            coreSnapshot,
+            pruneSwapBlocks: false,
+            loadPendingDays: async () => []
+          });
+
+          const obsRow = (await client.query(
+            'select metadata_json from source_observations where namespace = $1 and identity = $2',
+            [POOL_ANALYSIS_ROLLING_NAMESPACE, asset]
+          )).rows[0];
+          assert.equal(obsRow.metadata_json.storage_tag, 'preserve-me', 'savePoolAnalysisRollingSnapshot must preserve storage-managed metadata_json fields');
+          assert.equal(obsRow.metadata_json.coverage_height, 8005);
+          assert.equal(obsRow.metadata_json.periods['24h'].valuationBasis, 'ws-block-swaps');
+          assert.equal(obsRow.metadata_json.periods['24h'].coverageHeight, 8005);
+
+          // 2. Build pool-analysis:v2 live overlay from real Postgres blocks:
+          // Large 500 RUNE trade at height 8001 expires on zero-swap live head 8007 -> drops from $500 to $250!
+          const liveModel = await buildPoolAnalysisReadModel(client, {
+            now,
+            getCoreSnapshot: async () => coreSnapshot
+          });
+          const live24h = liveModel.payload.pools[0].period_metrics['24h'];
+          assert.equal(live24h.live_overlay, true);
+          assert.equal(live24h.volume_rune_e8, '50000000000');
+          assert.equal(live24h.volume_usd, 250);
+          assert.equal(live24h.fees_rune_e8, '500000000');
+          assert.equal(live24h.fees_usd, 2.5);
+          assert.equal(live24h.window_start, '2026-12-03T19:15:30.000Z');
+          assert.equal(live24h.window_end, '2026-12-04T19:15:30.000Z');
+          assert.equal(liveModel.payload.live.active, true);
+          assert.equal(liveModel.payload.live.through_height, 8007);
+          assert.equal(liveModel.payload.depth_as_of, '2026-12-04T19:15:25.000Z');
+
+          // 3. Mark historical block 8001 incomplete -> live overlay must degrade cleanly to proven $500 base!
+          await client.query('update pool_analysis_swap_blocks set complete = false where height = 8001');
+          const degradedModel = await buildPoolAnalysisReadModel(client, {
+            now,
+            getCoreSnapshot: async () => coreSnapshot
+          });
+          const degraded24h = degradedModel.payload.pools[0].period_metrics['24h'];
+          assert.equal(degraded24h.live_overlay, false);
+          assert.equal(degraded24h.volume_usd, 500);
+          assert.equal(degraded24h.fees_usd, 5);
+          assert.equal(degraded24h.window_end, '2026-12-04T19:15:00.000Z');
+          assert.equal(degradedModel.payload.live.active, false);
+
+          // 4. Error path preserves storage-managed metadata + provenance alongside last_error
+          await markPoolAnalysisRollingFailure(client, asset, 'transient error');
+          const afterErr = (await client.query(
+            'select metadata_json from source_observations where namespace = $1 and identity = $2',
+            [POOL_ANALYSIS_ROLLING_NAMESPACE, asset]
+          )).rows[0];
+          assert.equal(afterErr.metadata_json.last_error, 'transient error');
+          assert.equal(afterErr.metadata_json.storage_tag, 'preserve-me');
+          assert.equal(afterErr.metadata_json.periods['24h'].valuationBasis, 'ws-block-swaps');
+
+          // 5. Daily row tail folding across midnight clamps strictly to day end and excludes next day's swaps
+          await client.query('truncate pool_analysis_swap_blocks cascade');
+          await savePoolAnalysisSwapBlocks(client, [
+            makeBlock(9000, '2026-12-04T23:44:55.000000000Z', { runePriceUsdE8: '50000000' }),
+            makeBlock(9001, '2026-12-04T23:50:00.000000000Z', {
+              runePriceUsdE8: '50000000',
+              pools: [{ asset, volumeRuneE8: '20000000000', feesRuneE8: '200000000', swapCount: 1 }]
+            }),
+            makeBlock(9002, '2026-12-05T00:00:05.000000000Z', {
+              runePriceUsdE8: '50000000',
+              pools: [{ asset, volumeRuneE8: '99900000000', feesRuneE8: '999000000', swapCount: 1 }]
+            })
+          ]);
+          const clampedTail = await loadDailyRowTailFromBlocks(client, {
+            asset,
+            cutoffIso: '2026-12-04T23:45:00.000Z',
+            dayEndIso: '2026-12-05T00:00:00.000Z'
+          });
+          assert.equal(clampedTail.ok, true);
+          assert.equal(clampedTail.clampedToDayEnd, true);
+          assert.equal(clampedTail.volume_rune_e8, '20000000000', 'must include only Dec 4 23:50 swap and exclude Dec 5 00:00:05 swap');
+          assert.equal(clampedTail.volume_usd_e2, '10000');
+
+          // Verify loadPoolAnalysisSeries returns interval_start, interval_end, completed_at
+          const seriesRows = await loadPoolAnalysisSeries(client, asset);
+          assert.equal(seriesRows.length, 1);
+          assert.ok(seriesRows[0].interval_end);
+          assert.equal(seriesRows[0].completed_at, null);
+          assert.equal(seriesRows[0].partial, true);
         });
       });
     } finally {

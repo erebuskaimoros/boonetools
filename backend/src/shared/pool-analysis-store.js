@@ -106,6 +106,7 @@ export async function loadPoolAnalysisSeries(client, asset) {
     `select coalesce(swaps.day, depth.day) as day,
             swaps.volume_rune_e8::text, swaps.volume_usd_e2::text,
             swaps.fees_rune_e8::text, swaps.rune_price_usd::text,
+            swaps.interval_start, swaps.interval_end, swaps.completed_at,
             swaps.partial, coalesce(swaps.source, 'missing') as source,
             depth.rune_depth_e8::text, depth.asset_depth_e8::text,
             depth.asset_price_usd::text, depth.partial as depth_partial,
@@ -246,25 +247,59 @@ export async function loadPoolAnalysisCompletedDays(client, asset, cutoff) {
   return rows;
 }
 
+function buildRollingSnapshotMetadata(periods = [], extraMetadata = null) {
+  const metadata = extraMetadata && typeof extraMetadata === 'object' && !Array.isArray(extraMetadata)
+    ? { ...extraMetadata }
+    : {};
+  delete metadata.last_error;
+  const periodMeta = {};
+  for (const period of Array.isArray(periods) ? periods : []) {
+    const id = String(period?.period_id || '').trim();
+    if (!id) continue;
+    const prov = period?.provenance && typeof period.provenance === 'object' ? period.provenance : {};
+    periodMeta[id] = {
+      baseRevision: prov.baseRevision ?? period.base_revision ?? null,
+      windowMode: prov.windowMode ?? period.window_mode ?? null,
+      exactStart: prov.exactStart ?? period.exact_start ?? period.window_start ?? null,
+      exactEnd: prov.exactEnd ?? period.exact_end ?? period.window_end ?? null,
+      coverageHeight: prov.coverageHeight ?? period.coverage_height ?? null,
+      valuationBasis: prov.valuationBasis ?? period.valuation_basis ?? null,
+      wsTailEnd: prov.wsTailEnd ?? period.ws_tail_end ?? null
+    };
+  }
+  if (Object.keys(periodMeta).length) {
+    metadata.periods = periodMeta;
+  }
+  return metadata;
+}
+
 export async function savePoolAnalysisRollingSnapshot(client, asset, periods, observedAt, options = {}) {
   const source = String(options?.source || 'liquify-midgard:exact-swaps+completed-days').trim()
     || 'liquify-midgard:exact-swaps+completed-days';
+  const metadata = buildRollingSnapshotMetadata(periods, options?.metadata);
+  // Preserve storage-managed metadata_json fields while clearing any prior
+  // last_error on a successful save and updating per-period provenance.
   await client.query(
     `insert into source_observations as current
        (namespace, identity, payload_json, source, observed_at, metadata_json)
-     values ($1, $2, $3::jsonb, $5, $4, '{}'::jsonb)
+     values ($1, $2, $3::jsonb, $5, $4, $6::jsonb)
      on conflict (namespace, identity) do update set
-       payload_json = excluded.payload_json, source = excluded.source,
-       observed_at = excluded.observed_at, metadata_json = excluded.metadata_json
+       payload_json = excluded.payload_json,
+       source = excluded.source,
+       observed_at = excluded.observed_at,
+       metadata_json = (coalesce(current.metadata_json, '{}'::jsonb) - 'last_error') || excluded.metadata_json
      where current.observed_at <= excluded.observed_at`,
-    [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, JSON.stringify({ periods }), observedAt, source]);
+    [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, JSON.stringify({ periods }), observedAt, source, JSON.stringify(metadata)]);
 }
 
 export async function markPoolAnalysisRollingFailure(client, asset, message) {
-  // Preserve the successful observation and its timestamp; a failed attempt is never fresh data.
+  // Preserve the successful observation, its timestamp, and existing metadata_json
+  // keys; a failed attempt must never wipe stored provenance or appear fresh.
   await client.query(
-    `update source_observations set metadata_json = jsonb_build_object('last_error', $3::text)
-     where namespace = $1 and identity = $2`, [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, message]);
+    `update source_observations
+     set metadata_json = coalesce(metadata_json, '{}'::jsonb) || jsonb_build_object('last_error', $3::text)
+     where namespace = $1 and identity = $2`,
+    [POOL_ANALYSIS_ROLLING_NAMESPACE, asset, message]);
 }
 
 export async function loadPoolAnalysisRollingAggregates(client, asOf, periods = []) {
@@ -272,13 +307,45 @@ export async function loadPoolAnalysisRollingAggregates(client, asOf, periods = 
     `select payload_json, observed_at, metadata_json, source from source_observations where namespace = $1`,
     [POOL_ANALYSIS_ROLLING_NAMESPACE]);
   const now = new Date(asOf).getTime();
-  const snapshots = rows.flatMap((row) => (Array.isArray(row.payload_json) ? row.payload_json : row.payload_json?.periods || []).map((period) => ({
-    ...period,
-    snapshot_source: row.source || null,
-    stale: period.window_mode === 'rolling' && (Boolean(row.metadata_json?.last_error)
-      || now - new Date(row.observed_at).getTime() > 20 * 60 * 1000 || new Date(row.observed_at).getTime() > now),
-    refresh_error: row.metadata_json?.last_error || ''
-  })));
+  const snapshots = rows.flatMap((row) => {
+    const metaPeriods = row.metadata_json?.periods && typeof row.metadata_json.periods === 'object'
+      ? row.metadata_json.periods
+      : {};
+    const list = Array.isArray(row.payload_json) ? row.payload_json : row.payload_json?.periods || [];
+    return list.map((period) => {
+      const periodMeta = metaPeriods[period.period_id] || {};
+      const prov = period.provenance && typeof period.provenance === 'object' ? period.provenance : {};
+      const baseRevision = prov.baseRevision ?? period.base_revision ?? periodMeta.baseRevision ?? row.metadata_json?.base_revision ?? null;
+      const windowMode = prov.windowMode ?? period.window_mode ?? periodMeta.windowMode ?? null;
+      const exactStart = prov.exactStart ?? period.exact_start ?? periodMeta.exactStart ?? period.window_start ?? null;
+      const exactEnd = prov.exactEnd ?? period.exact_end ?? periodMeta.exactEnd ?? period.window_end ?? null;
+      const coverageHeight = prov.coverageHeight ?? period.coverage_height ?? periodMeta.coverageHeight ?? null;
+      const valuationBasis = prov.valuationBasis ?? period.valuation_basis ?? periodMeta.valuationBasis ?? null;
+      const wsTailEnd = prov.wsTailEnd ?? period.ws_tail_end ?? periodMeta.wsTailEnd ?? null;
+      return {
+        ...period,
+        base_revision: baseRevision,
+        exact_start: exactStart,
+        exact_end: exactEnd,
+        coverage_height: coverageHeight,
+        valuation_basis: valuationBasis,
+        ws_tail_end: wsTailEnd,
+        provenance: {
+          baseRevision,
+          windowMode,
+          exactStart,
+          exactEnd,
+          coverageHeight,
+          valuationBasis,
+          wsTailEnd
+        },
+        snapshot_source: row.source || null,
+        stale: period.window_mode === 'rolling' && (Boolean(row.metadata_json?.last_error)
+          || now - new Date(row.observed_at).getTime() > 20 * 60 * 1000 || new Date(row.observed_at).getTime() > now),
+        refresh_error: row.metadata_json?.last_error || ''
+      };
+    });
+  });
   if (!periods.length) return snapshots;
   const midnight = Math.floor(now / 86400000) * 86400000;
   const completedDay = new Date(midnight - 86400000).toISOString().slice(0, 10);
@@ -287,16 +354,46 @@ export async function loadPoolAnalysisRollingAggregates(client, asOf, periods = 
   const legacy = await loadPoolAnalysisAggregates(client, completedDay, periods);
   const merged = new Map(legacy.map((row) => {
     const days = Number(row.period_days);
-    return [`${row.asset}:${row.period_id}`, { ...row,
-      window_mode: 'completed-days', snapshot_ready: false, snapshot_resolution_seconds: 900,
-      window_start: new Date(midnight - days * 86400000).toISOString(),
-      window_end: new Date(midnight).toISOString(), stale: false,
-      incomplete: Number(row.observed_days) < days, usd_fee_estimate: true }];
+    const windowStart = new Date(midnight - days * 86400000).toISOString();
+    const windowEnd = new Date(midnight).toISOString();
+    return [`${row.asset}:${row.period_id}`, {
+      ...row,
+      window_mode: 'completed-days',
+      snapshot_ready: false,
+      snapshot_resolution_seconds: 900,
+      window_start: windowStart,
+      window_end: windowEnd,
+      exact_start: windowStart,
+      exact_end: windowEnd,
+      base_revision: null,
+      coverage_height: null,
+      valuation_basis: 'completed-days',
+      ws_tail_end: null,
+      provenance: {
+        baseRevision: null,
+        windowMode: 'completed-days',
+        exactStart: windowStart,
+        exactEnd: windowEnd,
+        coverageHeight: null,
+        valuationBasis: 'completed-days',
+        wsTailEnd: null
+      },
+      stale: false,
+      incomplete: Number(row.observed_days) < days,
+      usd_fee_estimate: true
+    }];
   }));
   for (const row of snapshots) {
     const key = `${row.asset}:${row.period_id}`;
     if (row.window_mode === 'rolling' || !merged.has(key)) merged.set(key, row);
-    else merged.set(key, { ...merged.get(key), snapshot_cutoff: row.snapshot_cutoff, refresh_error: row.refresh_error });
+    else {
+      merged.set(key, {
+        ...merged.get(key),
+        snapshot_cutoff: row.snapshot_cutoff,
+        refresh_error: row.refresh_error,
+        base_revision: row.base_revision ?? merged.get(key).base_revision
+      });
+    }
   }
   return [...merged.values()];
 }

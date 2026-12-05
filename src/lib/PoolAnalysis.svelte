@@ -1,6 +1,8 @@
 <script>
   import { formatLocalDateTime, localTimeZone } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
+  import { subscribeLiveStream } from './api/chain-stream.js';
+  import { createVisiblePoll } from './utils/visible-poll.js';
   import RangeSummary from './charts/RangeSummary.svelte';
   import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { toggleHiddenChartTrend } from './charts/terminal.js';
@@ -31,7 +33,11 @@
     sortPoolAnalysisRows
   } from './pool-analysis/model.js';
 
-  const REFRESH_MS = 5 * 60 * 1000;
+  const REFRESH_MS = 2 * 60 * 1000;
+  const RESORT_DEBOUNCE_MS = 30_000;
+  const JITTER_MIN_MS = 150;
+  const JITTER_MAX_MS = 500;
+  const MAX_SERIES_CACHE_ENTRIES = 64;
   const FALLBACK_LOGO = '/assets/coins/fallback-logo.svg';
   let payload = null;
   let selectedAsset = '';
@@ -63,12 +69,99 @@
   let seriesLoading = false;
   let seriesError = '';
   let zoomWindow = null;
-  let refreshTimer;
+  let streamState = 'connecting';
+  let lastRevision = '';
+  let summaryGeneration = 0;
+  let summaryController;
+  let streamSubscription;
+  let refreshPoll;
+  let pendingRefreshTimer;
+  let pendingTargetRevision = '';
+  let pendingForceRerun = false;
+  let resortTimer;
+  let pinnedAssetOrder = [];
+  let lastResortAt = 0;
+  let lastSortSignature = '';
+  let resortEpoch = 0;
   let seriesController;
   let seriesSequence = 0;
   const seriesCache = new Map();
 
+  function extractBaseRevision(data) {
+    return String(
+      data?.model_revision
+      || data?.live?.model_revision
+      || data?.live?.base_cutoff
+      || data?.as_of
+      || ''
+    );
+  }
+
+  function scheduleDebouncedResort(remainingMs) {
+    if (typeof window === 'undefined' || resortTimer) return;
+    resortTimer = window.setTimeout(() => {
+      resortTimer = null;
+      lastResortAt = 0;
+      resortEpoch += 1;
+    }, Math.max(50, remainingMs));
+  }
+
+  function orderTablePools(rows, currentSort, periodId, query, status, _epoch) {
+    const filtered = filterPoolAnalysisRows(rows, { search: query, status });
+    const signature = `${currentSort.column}:${currentSort.direction}:${periodId}:${String(query || '').trim().toUpperCase()}:${status}`;
+    const now = Date.now();
+    const shouldSortNow = !pinnedAssetOrder.length
+      || signature !== lastSortSignature
+      || !lastResortAt
+      || (now - lastResortAt) >= RESORT_DEBOUNCE_MS;
+
+    if (shouldSortNow) {
+      if (resortTimer && typeof window !== 'undefined') {
+        window.clearTimeout(resortTimer);
+        resortTimer = null;
+      }
+      const sorted = sortPoolAnalysisRows(filtered, currentSort);
+      pinnedAssetOrder = sorted.map((row) => row.asset);
+      lastSortSignature = signature;
+      lastResortAt = now;
+      return sorted;
+    }
+
+    const byAsset = new Map(filtered.map((row) => [row.asset, row]));
+    const ordered = [];
+    const placed = new Set();
+    for (const asset of pinnedAssetOrder) {
+      const row = byAsset.get(asset);
+      if (row) {
+        ordered.push(row);
+        placed.add(asset);
+      }
+    }
+    const extras = filtered.filter((row) => !placed.has(row.asset));
+    if (extras.length) {
+      ordered.push(...sortPoolAnalysisRows(extras, currentSort));
+      pinnedAssetOrder = ordered.map((row) => row.asset);
+    }
+    scheduleDebouncedResort(RESORT_DEBOUNCE_MS - (now - lastResortAt));
+    return ordered;
+  }
+
   $: dashboard = normalizePoolAnalysisSummary(payload || {});
+  $: currentBaseRevision = extractBaseRevision(payload);
+  $: liveMeta = payload?.live && typeof payload.live === 'object' ? payload.live : null;
+  $: liveOverlayActive = Boolean(liveMeta?.active);
+  $: liveThroughTime = liveMeta?.through_time || dashboard.period?.through_time || null;
+  $: liveThroughHeight = Number.isFinite(Number(liveMeta?.through_height)) && Number(liveMeta?.through_height) > 0
+    ? Math.trunc(Number(liveMeta.through_height))
+    : null;
+  $: liveBaseCutoff = liveMeta?.base_cutoff || dashboard.period?.base_cutoff || null;
+  $: depthAsOf = payload?.depth_as_of || liveMeta?.depth_as_of || null;
+  $: rawPeriodByAsset = new Map(
+    (Array.isArray(payload?.pools) ? payload.pools : []).map((row) => [
+      String(row?.asset || '').toUpperCase(),
+      row?.period_metrics?.[tablePeriodId] || null
+    ])
+  );
   $: tablePeriod = POOL_ANALYSIS_TABLE_PERIODS.find((period) => period.id === tablePeriodId)
     || POOL_ANALYSIS_TABLE_PERIODS[2];
   $: rollingPeriods = dashboard.period.mode === 'rolling';
@@ -76,10 +169,7 @@
   $: timedPeriods = rollingPeriods || bucketedPeriods;
   $: tableColumns = poolAnalysisColumns(tablePeriodId);
   $: tablePools = dashboard.pools.map((pool) => selectPoolAnalysisPeriod(pool, tablePeriodId));
-  $: filteredPools = sortPoolAnalysisRows(
-    filterPoolAnalysisRows(tablePools, { search, status: statusFilter }),
-    sort
-  );
+  $: filteredPools = orderTablePools(tablePools, sort, tablePeriodId, search, statusFilter, resortEpoch);
   $: fallbackCount = filteredPools.filter((pool) => poolAnalysisActivityStatus(pool, dashboard.period) === 'FALLBACK').length;
   $: displayedPoints = selectedSeries?.asset === selectedAsset ? selectedSeries.points : [];
   $: lineMetric = poolAnalysisLineMetric(lineMetricId);
@@ -88,40 +178,140 @@
     loadRollingHistory(selectedAsset, selectedSeries);
   }
 
+  function randomJitterMs(minMs = JITTER_MIN_MS, maxMs = JITTER_MAX_MS) {
+    const span = Math.max(0, maxMs - minMs);
+    return minMs + Math.floor(Math.random() * (span + 1));
+  }
+
+  function scheduleSilentRefresh(delayMs = randomJitterMs(), targetRevision = '') {
+    if (targetRevision) {
+      pendingTargetRevision = targetRevision;
+    } else {
+      pendingTargetRevision = '';
+    }
+    if (typeof window === 'undefined') {
+      void loadSummary(true, true);
+      return;
+    }
+    if (pendingRefreshTimer) window.clearTimeout(pendingRefreshTimer);
+    pendingRefreshTimer = window.setTimeout(() => {
+      pendingRefreshTimer = null;
+      const target = pendingTargetRevision;
+      pendingTargetRevision = '';
+      if (target && target === lastRevision) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadSummary(true, true);
+    }, Math.max(0, Math.trunc(delayMs)));
+  }
+
   onMount(() => {
-    loadSummary();
-    refreshTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') loadSummary(true, true);
-    }, REFRESH_MS);
+    // Subscribe before initial HTTP fetch so model_ready hints arriving during
+    // initial load are never missed.
+    streamSubscription = subscribeLiveStream({
+      models: ['pool-analysis:v2'],
+      onStateChange(state) {
+        streamState = state?.status || 'closed';
+      },
+      onModelReady(event) {
+        if (event?.revision && event.revision === lastRevision) return;
+        scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, JITTER_MAX_MS), event?.revision || '');
+      },
+      onReset(event) {
+        const maxJitter = Math.max(
+          JITTER_MAX_MS,
+          Math.min(3_500, Number(event?.resync_jitter_ms) || JITTER_MAX_MS)
+        );
+        scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, maxJitter), '');
+      }
+    });
+    streamState = streamSubscription?.getState?.()?.status || streamState;
+
+    void loadSummary(false, false);
+    refreshPoll = createVisiblePoll(() => loadSummary(true, true), {
+      intervalMs: REFRESH_MS,
+      immediate: false
+    });
   });
 
   onDestroy(() => {
-    window.clearInterval(refreshTimer);
+    streamSubscription?.close();
+    refreshPoll?.stop();
+    if (pendingRefreshTimer && typeof window !== 'undefined') window.clearTimeout(pendingRefreshTimer);
+    if (resortTimer && typeof window !== 'undefined') window.clearTimeout(resortTimer);
+    summaryController?.abort();
     seriesController?.abort();
     cancelRollingHistory();
   });
 
   async function loadSummary(forceRefresh = false, silent = false) {
-    if (refreshing) return;
+    if (refreshing && silent) {
+      pendingForceRerun = true;
+      return;
+    }
+    const generation = ++summaryGeneration;
+    summaryController?.abort();
+    summaryController = new AbortController();
     refreshing = true;
-    if (!silent) loading = !payload;
-    summaryError = '';
+    if (!silent) {
+      loading = !payload;
+      summaryError = '';
+    }
     try {
-      payload = await fetchPoolAnalysis({ forceRefresh });
+      const nextPayload = await fetchPoolAnalysis({
+        forceRefresh,
+        signal: summaryController.signal
+      });
+      if (generation !== summaryGeneration) return;
+      const previousRevision = extractBaseRevision(payload);
+      payload = nextPayload;
+      const nextRevision = extractBaseRevision(nextPayload);
+      if (nextRevision) lastRevision = nextRevision;
+      summaryError = '';
+      if (selectedAsset && nextRevision && nextRevision !== previousRevision) {
+        void loadSelectedSeries(selectedAsset, rangeId, true, {
+          silent: true,
+          revision: nextRevision
+        });
+        if (rollingAverages.length && rangeId !== 'all') {
+          void loadRollingHistory(selectedAsset, null, true, { revision: nextRevision });
+        }
+      }
     } catch (error) {
-      summaryError = error?.message || 'Pool Analysis snapshot could not be loaded';
+      if (error?.name !== 'AbortError' && generation === summaryGeneration) {
+        summaryError = error?.message || 'Pool Analysis snapshot could not be loaded';
+      }
     } finally {
-      loading = false;
-      refreshing = false;
+      if (generation === summaryGeneration) {
+        loading = false;
+        refreshing = false;
+        if (pendingForceRerun) {
+          pendingForceRerun = false;
+          scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, JITTER_MAX_MS));
+        }
+      }
     }
   }
 
-  function cacheKey(asset, range) {
-    return `${asset}|${range}`;
+  function cacheKey(asset, range, revision = currentBaseRevision) {
+    return `${asset}|${range}|${revision || 'init'}`;
   }
 
-  async function loadSelectedSeries(asset, range, forceRefresh = false) {
-    const key = cacheKey(asset, range);
+  function setSeriesCache(asset, range, revision, value) {
+    const prefix = `${asset}|${range}|`;
+    for (const existingKey of seriesCache.keys()) {
+      if (existingKey.startsWith(prefix)) seriesCache.delete(existingKey);
+    }
+    if (seriesCache.size >= MAX_SERIES_CACHE_ENTRIES) {
+      const oldestKey = seriesCache.keys().next().value;
+      if (oldestKey) seriesCache.delete(oldestKey);
+    }
+    seriesCache.set(cacheKey(asset, range, revision), value);
+  }
+
+  async function loadSelectedSeries(asset, range, forceRefresh = false, options = {}) {
+    const revision = options.revision ?? currentBaseRevision;
+    const silent = Boolean(options.silent);
+    const key = cacheKey(asset, range, revision);
     const cached = !forceRefresh ? seriesCache.get(key) : null;
     if (cached) {
       selectedSeries = cached;
@@ -131,16 +321,19 @@
     const sequence = ++seriesSequence;
     seriesController?.abort();
     seriesController = new AbortController();
-    seriesLoading = true;
-    seriesError = '';
+    if (!silent || selectedSeries?.asset !== asset) seriesLoading = true;
+    if (!silent) seriesError = '';
     try {
-      const result = normalizePoolAnalysisSeries(await fetchPoolAnalysisSeries(asset, range, {
+      const raw = await fetchPoolAnalysisSeries(asset, range, {
         forceRefresh,
         signal: seriesController.signal
-      }));
+      });
+      const result = normalizePoolAnalysisSeries(raw);
       if (sequence !== seriesSequence || asset !== selectedAsset || range !== rangeId) return;
-      seriesCache.set(key, result);
+      const resolvedRevision = raw?.model_revision || revision || currentBaseRevision;
+      setSeriesCache(asset, range, resolvedRevision, result);
       selectedSeries = result;
+      seriesError = '';
     } catch (error) {
       if (error?.name !== 'AbortError' && sequence === seriesSequence) {
         seriesError = error?.message || 'Pool daily history could not be loaded';
@@ -197,8 +390,13 @@
     rollingError = '';
   }
 
-  async function loadRollingHistory(asset, currentSeries, forceRefresh = false) {
-    const cached = currentSeries?.range === 'all' ? currentSeries : !forceRefresh ? seriesCache.get(cacheKey(asset, 'all')) : null;
+  async function loadRollingHistory(asset, currentSeries, forceRefresh = false, options = {}) {
+    const revision = options.revision ?? currentBaseRevision;
+    const cached = !forceRefresh && currentSeries?.range === 'all'
+      ? currentSeries
+      : !forceRefresh
+        ? seriesCache.get(cacheKey(asset, 'all', revision))
+        : null;
     if (cached) {
       cancelRollingHistory();
       rollingHistory = cached;
@@ -211,11 +409,13 @@
     rollingController = new AbortController();
     rollingLoading = true;
     try {
-      const result = normalizePoolAnalysisSeries(await fetchPoolAnalysisSeries(asset, 'all', {
+      const raw = await fetchPoolAnalysisSeries(asset, 'all', {
         forceRefresh, signal: rollingController.signal
-      }));
+      });
+      const result = normalizePoolAnalysisSeries(raw);
       if (sequence !== rollingSequence || asset !== selectedAsset) return;
-      seriesCache.set(cacheKey(asset, 'all'), result);
+      const resolvedRevision = raw?.model_revision || revision || currentBaseRevision;
+      setSeriesCache(asset, 'all', resolvedRevision, result);
       rollingHistory = result;
     } catch (error) {
       if (error?.name !== 'AbortError' && sequence === rollingSequence) {
@@ -233,6 +433,11 @@
   function selectSort(columnId) {
     const column = tableColumns.find((candidate) => candidate.id === columnId);
     if (!column || column.sortable === false) return;
+    if (resortTimer && typeof window !== 'undefined') {
+      window.clearTimeout(resortTimer);
+      resortTimer = null;
+    }
+    lastResortAt = 0;
     sort = sort.column === columnId
       ? { column: columnId, direction: sort.direction === 'asc' ? 'desc' : 'asc' }
       : { column: columnId, direction: column.defaultDirection };
@@ -256,10 +461,22 @@
     return formatLocalDateTime(value);
   }
 
+  function streamStateLabel(state) {
+    if (state === 'live') return 'LIVE';
+    if (state === 'reconnecting') return 'RECONNECTING';
+    if (state === 'connecting') return 'CONNECTING';
+    if (state === 'paused') return 'PAUSED';
+    return 'POLLING';
+  }
+
   function periodBounds(pool) {
     if (!timedPeriods) return '';
+    const rawPeriod = rawPeriodByAsset.get(pool.asset);
+    const label = rawPeriod?.live_overlay
+      ? 'LIVE ROLLING'
+      : poolAnalysisWindowLabel(pool, dashboard.period);
     const state = pool.periodIncomplete ? 'INCOMPLETE · ' : pool.periodStale ? 'STALE · ' : '';
-    return `${poolAnalysisWindowLabel(pool, dashboard.period)} · ${state}${displayTimestamp(pool.windowStart)} → ${displayTimestamp(pool.windowEnd)}`;
+    return `${label} · ${state}${displayTimestamp(pool.windowStart)} → ${displayTimestamp(pool.windowEnd)}`;
   }
 
   function displayDay(value) {
@@ -296,10 +513,34 @@
       <h1>POOL ANALYSIS</h1>
       <p>Current total pool liquidity and pricing consolidated with selectable pool-generated liquidity fees.</p>
     </div>
-    <div class="header-status" class:refreshing class:stale={dashboard.stale}>
-      <span class="status-dot"></span>
-      <span>{refreshing ? 'RECONCILING' : dashboard.stale ? 'STALE MODEL' : 'LIVE SNAPSHOT'}</span>
-      <small>{displayTimestamp(dashboard.asOf)}</small>
+    <div class="header-telemetry">
+      <div class="status-pills">
+        <span
+          class="status-pill stream-pill"
+          class:live={streamState === 'live'}
+          class:warn={streamState === 'connecting' || streamState === 'reconnecting'}
+          title="Live event stream health (independent of model freshness)"
+        >
+          <span class="status-dot"></span>
+          <span>STREAM · {streamStateLabel(streamState)}</span>
+        </span>
+        <span
+          class="status-pill model-pill"
+          class:refreshing
+          class:stale={dashboard.stale}
+          class:live={!dashboard.stale && liveOverlayActive}
+          title="Authoritative server read-model state"
+        >
+          <span class="status-dot"></span>
+          <span>{refreshing ? 'RECONCILING' : dashboard.stale ? 'STALE MODEL' : liveOverlayActive ? 'LIVE OVERLAY' : '15M SNAPSHOT'}</span>
+        </span>
+      </div>
+      <div class="freshness-meta">
+        <span>THROUGH · {displayTimestamp(liveThroughTime || dashboard.asOf)}{liveThroughHeight ? ` · BLK ${formatPoolAnalysisNumber(liveThroughHeight, { maximumFractionDigits: 0 })}` : ''}</span>
+        {#if depthAsOf}
+          <span>DEPTH AS OF · {displayTimestamp(depthAsOf)}</span>
+        {/if}
+      </div>
     </div>
   </header>
 
@@ -552,7 +793,13 @@
       <footer class="table-foot">
         <span>{filteredPools.length} / {dashboard.pools.length} POOLS</span>
         <span>RUNE / USD · {formatPoolAnalysisUsd(dashboard.runePriceUsd)}</span>
-        <span>{bucketedPeriods ? 'SNAPSHOTS THROUGH' : `${tablePeriod.label} ${timedPeriods ? 'OLDEST CUTOFF' : 'THROUGH'}`} · {timedPeriods ? displayTimestamp(dashboard.period.through_time) : dashboard.period?.through_day || '—'}</span>
+        <span>{liveOverlayActive ? 'LIVE OVERLAY THROUGH' : bucketedPeriods ? 'SNAPSHOTS THROUGH' : `${tablePeriod.label} ${timedPeriods ? 'OLDEST CUTOFF' : 'THROUGH'}`} · {timedPeriods ? displayTimestamp(liveThroughTime) : dashboard.period?.through_day || '—'}</span>
+        {#if liveOverlayActive && liveBaseCutoff}
+          <span>BASE ANCHOR · {displayTimestamp(liveBaseCutoff)}</span>
+        {/if}
+        {#if depthAsOf}
+          <span>DEPTH AS OF · {displayTimestamp(depthAsOf)}</span>
+        {/if}
       </footer>
     {/if}
   </section>
@@ -579,16 +826,22 @@
   .pool-analysis { width: min(1600px, calc(100% - 40px)); margin: 0 auto; padding: 24px 0 56px; color: var(--term-text-body, #c8c8c8); }
   .terminal-header, .panel-heading, .table-controls, .period-picker, .period-control, .status-control, .detail-heading, .chart-controls, .range-buttons, .zoom-buttons, .table-foot, .detail-foot, .method-line { display: flex; align-items: center; }
   .terminal-header { justify-content: space-between; gap: 24px; padding: 24px 0 26px; border-bottom: 1px solid var(--term-border, #1a1a1a); }
-  .eyebrow, h1, h2, h3, button, input, th, td, .header-status, .section-index, .detail-kicker, .range-copy, .table-foot, .detail-foot, .method-line { font-family: var(--term-font-mono, 'JetBrains Mono', monospace); }
+  .eyebrow, h1, h2, h3, button, input, th, td, .header-telemetry, .status-pill, .freshness-meta, .section-index, .detail-kicker, .range-copy, .table-foot, .detail-foot, .method-line { font-family: var(--term-font-mono, 'JetBrains Mono', monospace); }
   .eyebrow { color: var(--term-accent, #00cc66); font-size: 11px; font-weight: 700; letter-spacing: .12em; }
   h1 { margin: 7px 0 0; color: var(--term-text, #e8e8e8); font-size: clamp(24px, 3vw, 32px); letter-spacing: .07em; }
   .terminal-header p { margin: 9px 0 0; color: var(--term-text-3, #666); font-size: 13px; }
-  .header-status { display: grid; grid-template-columns: 7px auto; gap: 4px 8px; justify-items: end; color: var(--term-accent, #00cc66); font-size: 11px; letter-spacing: .08em; }
-  .header-status.stale { color: var(--term-amber, #d4a017); }
-  .header-status.refreshing .status-dot { animation: pulse .9s steps(2) infinite; }
-  .status-dot { width: 6px; height: 6px; background: currentColor; }
-  .header-status small { grid-column: 1 / -1; color: var(--term-text-5, #444); font: inherit; letter-spacing: 0; }
+  .header-telemetry { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; font-variant-numeric: tabular-nums; }
+  .status-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border: 1px solid var(--term-border, #1a1a1a); border-radius: 999px; background: var(--term-surface, #0a0a0a); color: var(--term-text-muted, #c8c8c8); font-size: 10px; font-weight: 700; letter-spacing: .1em; white-space: nowrap; }
+  .status-pill.live { border-color: var(--term-accent-edge, rgba(0, 204, 102, 0.4)); color: var(--term-accent, #00cc66); }
+  .status-pill.warn, .status-pill.stale { border-color: rgba(212, 160, 23, 0.4); color: var(--term-amber, #d4a017); }
+  .status-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+  .status-pill.live .status-dot { box-shadow: 0 0 6px rgba(0, 204, 102, 0.4); animation: pulse-dot 2s infinite; }
+  .status-pill.refreshing .status-dot { animation: pulse .9s steps(2) infinite; }
+  .freshness-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 12px; color: var(--term-text-dim, #bcbcbc); font-size: 11px; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
   @keyframes pulse { 50% { opacity: .25; } }
+  @keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+  @media (prefers-reduced-motion: reduce) { .status-pill.live .status-dot, .status-pill.refreshing .status-dot { animation: none; } }
   .inline-action { padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; cursor: pointer; }
 
   .table-panel { margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
@@ -702,7 +955,8 @@
 
   @media (max-width: 900px) {
     .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
-    .header-status { justify-items: start; }
+    .header-telemetry { align-items: flex-start; }
+    .status-pills, .freshness-meta { justify-content: flex-start; }
     .table-controls { justify-content: flex-start; }
     .detail-panel { padding: 13px 10px; }
     .zoom-hint { width: 100%; margin-left: 0; }

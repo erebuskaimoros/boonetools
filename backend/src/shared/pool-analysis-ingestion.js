@@ -387,7 +387,12 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
             const row = { ...head, partial: true, completed_at: null };
             await persist('swaps', [row]);
             state.rows.push(row);
-            rollingEdges.set(asset, { asset, cutoff: wsCutoff, head });
+            rollingEdges.set(asset, {
+              asset,
+              cutoff: wsCutoff,
+              head,
+              coverageHeight: head.coverage_height ?? wsResult.coverageHeight ?? null
+            });
           } catch (error) {
             state.errors.push(error?.message || String(error));
             await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
@@ -430,7 +435,7 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
             ...options, client, bases, onHead, onRequest: () => { state.pages++; }
           });
           if (cached) await onHead(cached.head);
-          rollingEdges.set(asset, result);
+          rollingEdges.set(asset, { ...result, coverageHeight: null });
         } catch (error) {
           state.errors.push(error?.message || String(error));
           await (options.markRollingFailure || markPoolAnalysisRollingFailure)(client, asset, error?.message || String(error));
@@ -595,17 +600,30 @@ export async function ingestPoolAnalysisHistory(client, options = {}) {
         }
       }
       const periods = combinePoolAnalysisSnapshots(edges, daily, prefixes, {
-        tailSlices: tailSlicesByAsset.get(asset) || []
+        tailSlices: tailSlicesByAsset.get(asset) || [],
+        coverageHeight: edges.coverageHeight ?? null
       });
       const snapshotSource = edges.head?.source === POOL_ANALYSIS_WS_SOURCE
         ? `${POOL_ANALYSIS_WS_SOURCE}+completed-days`
         : 'liquify-midgard:exact-swaps+completed-days';
+      const cutoffIso = new Date(edges.cutoff * 1000).toISOString();
+      const assetBaseRevision = periods.find((period) => period.period_id === '24h')?.base_revision
+        || periods[0]?.base_revision
+        || `${cutoffIso}#${edges.coverageHeight ?? 0}`;
       await (options.saveRollingSnapshot || savePoolAnalysisRollingSnapshot)(
         client,
         asset,
         periods,
-        new Date(edges.cutoff * 1000).toISOString(),
-        { source: snapshotSource }
+        cutoffIso,
+        {
+          source: snapshotSource,
+          metadata: {
+            base_revision: assetBaseRevision,
+            cutoff: cutoffIso,
+            coverage_height: edges.coverageHeight ?? null,
+            head_source: edges.head?.source || 'liquify-midgard-swaps'
+          }
+        }
       );
     } catch (error) {
       byAsset.get(asset).swaps.errors.push(error?.message || String(error));

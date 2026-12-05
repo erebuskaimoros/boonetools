@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { getReadModel } from './read-models.js';
 import {
   coreSnapshotValue,
@@ -9,6 +10,11 @@ import {
   loadPoolAnalysisRollingAggregates,
   loadPoolAnalysisSyncStates
 } from './pool-analysis-store.js';
+import {
+  loadExpiringTailFromBlocks,
+  loadLiveHeadDeltaFromBlocks,
+  parseIsoTimestampNs
+} from './pool-analysis-block-swaps.js';
 
 export const POOL_ANALYSIS_MODEL_KEY = 'pool-analysis:v2';
 export const POOL_ANALYSIS_SCHEMA_VERSION = 2;
@@ -24,7 +30,289 @@ export const POOL_ANALYSIS_TABLE_PERIODS = Object.freeze([
 export const POOL_ANALYSIS_START_DATE = '2021-04-01';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const DAY_SECONDS = 86_400;
+const NS_PER_SECOND = 1_000_000_000n;
+const NS_PER_MS = 1_000_000n;
+const WS_VALUATION_BASIS = 'ws-block-swaps';
 const INTEGER = /^\d+$/;
+
+function nonNegativeBigInt(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  const normalized = String(value ?? '').trim();
+  return INTEGER.test(normalized) ? BigInt(normalized) : null;
+}
+
+function positiveHeight(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+}
+
+function overlayRowFees(row) {
+  const e16 = nonNegativeBigInt(row?.fees_usd_e16);
+  if (e16 !== null) return { e16, usd: Number(e16) / 1e16 };
+  const usd = finite(row?.fees_usd);
+  if (usd !== null && usd >= 0) {
+    return { e16: BigInt(Math.round(usd * 1e8)) * 100_000_000n, usd };
+  }
+  return { e16: 0n, usd: 0 };
+}
+
+/**
+ * Server-authoritative live rolling overlay combining head addition
+ * `(coverageHeight, liveHeadHeight]` and exact rolling-tail expiry subtraction
+ * `[exactStart, exactStart + (liveHeadTime - exactEnd))` under the Single
+ * Valuation Rule (`B7`): only periods whose base is `window_mode === 'rolling'`
+ * AND `valuation_basis === 'ws-block-swaps'` with contiguous, complete, priced
+ * blocks on BOTH head and expiring tail are overlaid. All others cleanly retain
+ * their last proven base window without negative clamping.
+ */
+export async function applyLivePoolAnalysisOverlay(client, aggregates = [], options = {}) {
+  const list = Array.isArray(aggregates) ? [...aggregates] : [];
+  if (options.liveOverlay === false || !list.length) {
+    return { aggregates: list, liveOverlayCount: 0, throughHeight: null, throughTime: null };
+  }
+  const hasQuery = Boolean(client && typeof client.query === 'function');
+  const loadHeadDelta = options.loadHeadDelta || (hasQuery ? loadLiveHeadDeltaFromBlocks : null);
+  const loadExpiringTail = options.loadExpiringTail || (hasQuery ? loadExpiringTailFromBlocks : null);
+  if (!loadHeadDelta || !loadExpiringTail) {
+    return { aggregates: list, liveOverlayCount: 0, throughHeight: null, throughTime: null };
+  }
+
+  const allowedAssets = options.assets instanceof Set ? options.assets : null;
+  const candidatesByHeadKey = new Map();
+
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const aggregate = list[idx];
+    if (!aggregate) continue;
+    const asset = assetIdentity(aggregate.asset).asset;
+    if (!asset || (allowedAssets && !allowedAssets.has(asset))) continue;
+    if (aggregate.window_mode !== 'rolling' || !aggregate.snapshot_ready) continue;
+    if (aggregate.stale || aggregate.refresh_error) continue;
+
+    const prov = aggregate.provenance && typeof aggregate.provenance === 'object' ? aggregate.provenance : {};
+    const valuationBasis = aggregate.valuation_basis ?? prov.valuationBasis ?? null;
+    if (valuationBasis !== WS_VALUATION_BASIS) continue;
+
+    const coverageHeight = positiveHeight(aggregate.coverage_height ?? prov.coverageHeight);
+    if (coverageHeight === null) continue;
+
+    const exactStartIso = aggregate.exact_start ?? prov.exactStart ?? aggregate.window_start;
+    const exactEndIso = aggregate.exact_end ?? prov.exactEnd ?? aggregate.window_end;
+    const exactStartNs = parseIsoTimestampNs(exactStartIso);
+    const exactEndNs = parseIsoTimestampNs(exactEndIso);
+    if (exactStartNs === null || exactEndNs === null || exactEndNs <= exactStartNs) continue;
+
+    const baseVolRune = nonNegativeBigInt(aggregate.volume_rune_e8);
+    const baseFeesRune = nonNegativeBigInt(aggregate.fees_rune_e8);
+    const baseVolUsdE2 = nonNegativeBigInt(aggregate.volume_usd_e2)
+      ?? (finite(aggregate.volume_usd) !== null && Number(aggregate.volume_usd) >= 0
+        ? BigInt(Math.round(Number(aggregate.volume_usd) * 100))
+        : null);
+    const baseFeesUsd = finite(aggregate.fees_usd);
+    const periodDays = Number(aggregate.period_days || 0);
+    if (baseVolRune === null || baseFeesRune === null || baseVolUsdE2 === null
+      || baseFeesUsd === null || baseFeesUsd < 0
+      || !Number.isSafeInteger(periodDays) || periodDays <= 0) {
+      continue;
+    }
+
+    const explicitWsTailEnd = aggregate.ws_tail_end ?? prov.wsTailEnd ?? null;
+    const wsTailEndNs = explicitWsTailEnd
+      ? parseIsoTimestampNs(explicitWsTailEnd)
+      : periodDays === 1
+        ? exactEndNs
+        : BigInt((Math.floor(Number(exactStartNs / NS_PER_SECOND) / DAY_SECONDS) + 1) * DAY_SECONDS) * NS_PER_SECOND;
+    if (wsTailEndNs === null) continue;
+
+    const headKey = `${coverageHeight}:${exactEndNs.toString()}`;
+    let group = candidatesByHeadKey.get(headKey);
+    if (!group) {
+      group = { coverageHeight, exactEndNs, assets: new Set(), candidates: [] };
+      candidatesByHeadKey.set(headKey, group);
+    }
+    group.assets.add(asset);
+    group.candidates.push({
+      idx,
+      asset,
+      aggregate,
+      coverageHeight,
+      exactStartIso,
+      exactEndIso,
+      exactStartNs,
+      exactEndNs,
+      wsTailEndNs,
+      baseVolRune,
+      baseVolUsdE2,
+      baseFeesRune,
+      baseFeesUsd
+    });
+  }
+
+  if (!candidatesByHeadKey.size) {
+    return { aggregates: list, liveOverlayCount: 0, throughHeight: null, throughTime: null };
+  }
+
+  const headResults = new Map();
+  const tailGroups = new Map();
+
+  for (const [headKey, group] of candidatesByHeadKey) {
+    let headDelta;
+    try {
+      headDelta = await loadHeadDelta(client, {
+        coverageHeight: group.coverageHeight,
+        exactEndNs: group.exactEndNs,
+        assets: [...group.assets],
+        priceMaxAgeMs: options.priceMaxAgeMs
+      });
+    } catch {
+      headDelta = { ok: false, reason: 'head-query-error' };
+    }
+    if (!headDelta?.ok || !headDelta.liveHeadTimeNs || !headDelta.liveHeadTime) continue;
+    const liveHeadTimeNs = typeof headDelta.liveHeadTimeNs === 'bigint'
+      ? headDelta.liveHeadTimeNs
+      : parseIsoTimestampNs(headDelta.liveHeadTime);
+    if (liveHeadTimeNs === null || liveHeadTimeNs < group.exactEndNs) continue;
+    const deltaNs = liveHeadTimeNs - group.exactEndNs;
+    headResults.set(headKey, { ...headDelta, liveHeadTimeNs, deltaNs });
+
+    for (const candidate of group.candidates) {
+      if (headDelta.unpricedAssets?.has(candidate.asset)) continue;
+      const liveTailEndNs = candidate.exactStartNs + deltaNs;
+      if (liveTailEndNs > candidate.wsTailEndNs) continue;
+      const tailKey = `${candidate.exactStartNs.toString()}:${liveTailEndNs.toString()}`;
+      let tailGroup = tailGroups.get(tailKey);
+      if (!tailGroup) {
+        tailGroup = { fromNs: candidate.exactStartNs, toNs: liveTailEndNs, assets: new Set() };
+        tailGroups.set(tailKey, tailGroup);
+      }
+      tailGroup.assets.add(candidate.asset);
+      candidate.tailKey = tailKey;
+      candidate.liveTailEndNs = liveTailEndNs;
+    }
+  }
+
+  const tailResults = new Map();
+  for (const [tailKey, tailGroup] of tailGroups) {
+    let tailResult;
+    try {
+      tailResult = await loadExpiringTail(client, {
+        fromNs: tailGroup.fromNs,
+        toNs: tailGroup.toNs,
+        assets: [...tailGroup.assets]
+      });
+    } catch {
+      tailResult = { ok: false, reason: 'tail-query-error' };
+    }
+    if (tailResult?.ok) tailResults.set(tailKey, tailResult);
+  }
+
+  let liveOverlayCount = 0;
+  let maxOverlaidHeight = null;
+  const overlaidEndMs = [];
+
+  for (const [headKey, group] of candidatesByHeadKey) {
+    const headDelta = headResults.get(headKey);
+    if (!headDelta) continue;
+    for (const candidate of group.candidates) {
+      if (!candidate.tailKey) continue;
+      if (headDelta.unpricedAssets?.has(candidate.asset)) continue;
+      const tailResult = tailResults.get(candidate.tailKey);
+      if (!tailResult?.ok || tailResult.unpricedAssets?.has(candidate.asset)) continue;
+
+      const headRow = headDelta.byAsset?.get(candidate.asset);
+      const tailRow = tailResult.byAsset?.get(candidate.asset);
+
+      const addVolRune = nonNegativeBigInt(headRow?.volume_rune_e8 ?? '0');
+      const addVolUsdE2 = nonNegativeBigInt(headRow?.volume_usd_e2 ?? '0');
+      const addFeesRune = nonNegativeBigInt(headRow?.fees_rune_e8 ?? '0');
+      const subVolRune = nonNegativeBigInt(tailRow?.volume_rune_e8 ?? '0');
+      const subVolUsdE2 = nonNegativeBigInt(tailRow?.volume_usd_e2 ?? '0');
+      const subFeesRune = nonNegativeBigInt(tailRow?.fees_rune_e8 ?? '0');
+      if (addVolRune === null || addVolUsdE2 === null || addFeesRune === null
+        || subVolRune === null || subVolUsdE2 === null || subFeesRune === null) {
+        continue;
+      }
+
+      // Strictly forbid negative tail subtraction (never clamp valuation drift!).
+      const remainingVolRune = candidate.baseVolRune - subVolRune;
+      const remainingVolUsdE2 = candidate.baseVolUsdE2 - subVolUsdE2;
+      const remainingFeesRune = candidate.baseFeesRune - subFeesRune;
+      if (remainingVolRune < 0n || remainingVolUsdE2 < 0n || remainingFeesRune < 0n) {
+        continue;
+      }
+
+      const addFees = overlayRowFees(headRow);
+      const subFees = overlayRowFees(tailRow);
+      let liveFeesUsd;
+      const baseWsFeesE16 = nonNegativeBigInt(candidate.aggregate.ws_fees_usd_e16);
+      const fixedFeesUsd = finite(candidate.aggregate.fixed_fees_usd);
+      if (baseWsFeesE16 !== null && fixedFeesUsd !== null && fixedFeesUsd >= 0) {
+        const remainingWsFeesE16 = baseWsFeesE16 - subFees.e16;
+        if (remainingWsFeesE16 < 0n) continue;
+        liveFeesUsd = fixedFeesUsd + Number(remainingWsFeesE16 + addFees.e16) / 1e16;
+      } else {
+        const remainingFeesUsd = candidate.baseFeesUsd - subFees.usd;
+        if (remainingFeesRune === 0n && Math.abs(remainingFeesUsd) <= 1e-9) {
+          liveFeesUsd = addFees.usd;
+        } else if (remainingFeesUsd < 0) {
+          continue;
+        } else {
+          liveFeesUsd = remainingFeesUsd + addFees.usd;
+        }
+      }
+
+      const liveVolRune = remainingVolRune + addVolRune;
+      const liveVolUsdE2 = remainingVolUsdE2 + addVolUsdE2;
+      const liveFeesRune = remainingFeesRune + addFeesRune;
+      const liveWindowStartIso = new Date(Number(candidate.liveTailEndNs / NS_PER_MS)).toISOString();
+      const liveWindowEndIso = headDelta.liveHeadTime;
+      const endMs = Date.parse(liveWindowEndIso);
+
+      list[candidate.idx] = {
+        ...candidate.aggregate,
+        window_start: liveWindowStartIso,
+        window_end: liveWindowEndIso,
+        exact_start: liveWindowStartIso,
+        exact_end: liveWindowEndIso,
+        first_day: liveWindowStartIso.slice(0, 10),
+        last_day: Number.isFinite(endMs) ? new Date(endMs - 1).toISOString().slice(0, 10) : candidate.aggregate.last_day,
+        volume_rune_e8: liveVolRune.toString(),
+        volume_usd_e2: liveVolUsdE2.toString(),
+        volume_usd: Number(liveVolUsdE2) / 100,
+        fees_rune_e8: liveFeesRune.toString(),
+        fees_usd: liveFeesUsd,
+        coverage_height: headDelta.liveHeadHeight,
+        base_window_start: candidate.exactStartIso,
+        base_window_end: candidate.exactEndIso,
+        base_coverage_height: candidate.coverageHeight,
+        live_overlay: true,
+        source_updated_at: liveWindowEndIso,
+        provenance: {
+          ...(candidate.aggregate.provenance || {}),
+          baseRevision: candidate.aggregate.base_revision ?? candidate.aggregate.provenance?.baseRevision ?? null,
+          windowMode: 'rolling',
+          exactStart: liveWindowStartIso,
+          exactEnd: liveWindowEndIso,
+          coverageHeight: headDelta.liveHeadHeight,
+          valuationBasis: WS_VALUATION_BASIS
+        }
+      };
+      liveOverlayCount += 1;
+      if (maxOverlaidHeight === null || headDelta.liveHeadHeight > maxOverlaidHeight) {
+        maxOverlaidHeight = headDelta.liveHeadHeight;
+      }
+      if (Number.isFinite(endMs)) overlaidEndMs.push(endMs);
+    }
+  }
+
+  return {
+    aggregates: list,
+    liveOverlayCount,
+    throughHeight: maxOverlaidHeight,
+    throughTime: overlaidEndMs.length ? new Date(Math.min(...overlaidEndMs)).toISOString() : null
+  };
+}
 
 export function nonNegativeBaseString(value, fallback = null) {
   const normalized = String(value ?? '').trim();
@@ -238,6 +526,11 @@ export function buildPoolAnalysisRows({
           window_mode: aggregate.window_mode || 'completed-days',
           snapshot_ready: Boolean(aggregate.snapshot_ready),
           snapshot_resolution_seconds: 900,
+          live_overlay: Boolean(aggregate.live_overlay),
+          base_revision: aggregate.base_revision ?? aggregate.provenance?.baseRevision ?? null,
+          coverage_height: positiveHeight(aggregate.coverage_height ?? aggregate.provenance?.coverageHeight),
+          valuation_basis: aggregate.valuation_basis ?? aggregate.provenance?.valuationBasis ?? null,
+          base_cutoff: aggregate.snapshot_cutoff || null,
           stale: aggregate.stale ?? false,
           incomplete: coverage.short_history ? coverage.missing_days > 0 : aggregate.incomplete ?? coveredDays < period.days,
           usd_fee_estimate: true,
@@ -321,7 +614,32 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
     : networkRunePriceUsd !== null
       ? 'network'
       : null;
-  const rows = buildPoolAnalysisRows({ pools, oraclePayload, networkPayload, aggregates, syncStates });
+  const rawDepthAsOf = core?.payload?.field_meta?.pools?.fetched_at
+    || core?.sourceUpdatedAt
+    || core?.payload?.source_updated_at
+    || core?.payload?.as_of
+    || null;
+  const depthAsOf = Number.isFinite(Date.parse(String(rawDepthAsOf || '')))
+    ? new Date(Date.parse(String(rawDepthAsOf))).toISOString()
+    : null;
+  const activePoolAssets = new Set(
+    (Array.isArray(pools) ? pools : [])
+      .filter((pool) => ['available', 'staged'].includes(String(pool?.status || '').toLowerCase()))
+      .map((pool) => assetIdentity(pool.asset).asset)
+      .filter(Boolean)
+  );
+  const overlay = await applyLivePoolAnalysisOverlay(client, aggregates, {
+    ...options,
+    assets: activePoolAssets
+  });
+  const effectiveAggregates = overlay.aggregates;
+  const rows = buildPoolAnalysisRows({
+    pools,
+    oraclePayload,
+    networkPayload,
+    aggregates: effectiveAggregates,
+    syncStates
+  });
   if (!rows.length) throw new Error('Pool Analysis found no Available or Staged pools');
   const warnings = [];
   if (isThorNodeCoreSnapshotStale(core, ['pools', runePriceSource || 'oracle_prices'])) {
@@ -337,10 +655,15 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
   )).length;
   if (incomplete) warnings.push(`${incomplete} pool(s) have incomplete 30-day history coverage`);
   const currentAssets = new Set(rows.map((row) => row.asset));
-  const currentAggregates = aggregates.filter((row) => currentAssets.has(row.asset));
+  const currentAggregates = effectiveAggregates.filter((row) => currentAssets.has(row.asset));
   const ends = currentAggregates.map((row) => Date.parse(row.snapshot_cutoff)).filter(Number.isFinite);
-  const throughTime = ends.length ? new Date(Math.min(...ends)).toISOString() : null;
+  const baseCutoff = ends.length ? new Date(Math.min(...ends)).toISOString() : null;
+  const throughTime = overlay.throughTime || baseCutoff;
   const rollingAggregates = currentAggregates.filter((row) => row.window_mode === 'rolling');
+  const baseHeights = rollingAggregates
+    .map((row) => positiveHeight(row.coverage_height ?? row.provenance?.coverageHeight))
+    .filter((h) => h !== null);
+  const throughHeight = overlay.throughHeight ?? (baseHeights.length ? Math.max(...baseHeights) : null);
   const hasWsRolling = rollingAggregates.some((row) => String(row.snapshot_source || '').startsWith('thorchain-block-swaps'));
   const hasMidgardRolling = rollingAggregates.some((row) => String(row.snapshot_source || '').startsWith('liquify-midgard'));
   const historySource = hasWsRolling && !hasMidgardRolling
@@ -354,13 +677,35 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
   const sourceUpdatedAt = sourceTime(
     core?.sourceUpdatedAt,
     core?.payload?.source_updated_at,
-    ...aggregates.map((row) => row.source_updated_at),
+    depthAsOf,
+    overlay.throughTime,
+    ...effectiveAggregates.map((row) => row.source_updated_at),
     ...syncStates.map((row) => row.updated_at)
   );
+  const revisionDigest = createHash('sha256').update(JSON.stringify({
+    rune_price_usd: runePriceUsd,
+    depth_as_of: depthAsOf,
+    through_height: throughHeight,
+    through_time: throughTime,
+    base_cutoff: baseCutoff,
+    warnings,
+    pools: rows
+  })).digest('base64url').slice(0, 12);
+  const modelRevision = `${throughTime || depthAsOf || generatedAt}#${throughHeight ?? 0}#${revisionDigest}`;
   return {
     payload: {
       schema_version: POOL_ANALYSIS_SCHEMA_VERSION,
       as_of: generatedAt,
+      model_revision: modelRevision,
+      depth_as_of: depthAsOf,
+      live: {
+        active: overlay.liveOverlayCount > 0,
+        through_height: throughHeight,
+        through_time: throughTime,
+        model_revision: modelRevision,
+        base_cutoff: baseCutoff,
+        depth_as_of: depthAsOf
+      },
       period: {
         id: '30d',
         days: POOL_ANALYSIS_PERIOD_DAYS,
@@ -368,6 +713,7 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
         snapshot_resolution_seconds: 900,
         through_time: throughTime,
         through_day: throughTime?.slice(0, 10) || currentDay,
+        base_cutoff: baseCutoff,
         available: POOL_ANALYSIS_TABLE_PERIODS
       },
       rune_price_usd: runePriceUsd,
@@ -382,8 +728,22 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
     },
     generatedAt,
     sourceUpdatedAt,
-    metadata: { partial: warnings.length > 0, warnings },
-    stats: { pools: rows.length, incomplete_pools: incomplete, sync_errors: syncErrors.length }
+    metadata: {
+      partial: warnings.length > 0,
+      warnings,
+      model_revision: modelRevision,
+      live_overlay_periods: overlay.liveOverlayCount,
+      through_height: throughHeight,
+      through_time: throughTime,
+      base_cutoff: baseCutoff,
+      depth_as_of: depthAsOf
+    },
+    stats: {
+      pools: rows.length,
+      incomplete_pools: incomplete,
+      sync_errors: syncErrors.length,
+      live_overlay_periods: overlay.liveOverlayCount
+    }
   };
 }
 
@@ -404,7 +764,10 @@ export function buildPoolAnalysisSeries(rows = [], options = {}) {
       const runePrice = finite(row.rune_price_usd);
       if (feesBase !== null) cumulativeFees += BigInt(feesBase);
       const feeRune = feesBase === null ? null : Number(feesBase) / 1e8;
-      const feeUsd = feeRune === null || runePrice === null ? null : feeRune * runePrice;
+      const explicitFeeUsd = finite(row.fees_usd);
+      const feeUsd = explicitFeeUsd !== null && explicitFeeUsd >= 0
+        ? explicitFeeUsd
+        : (feeRune === null || runePrice === null ? null : feeRune * runePrice);
       if (feesBase !== null && BigInt(feesBase) > 0n && feeUsd === null) usdComplete = false;
       if (feeUsd !== null) cumulativeFeesUsd += feeUsd;
       return {

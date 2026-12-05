@@ -8,6 +8,12 @@ import { coreSnapshotValue, getThorNodeCoreSnapshot } from './thornode-core-snap
 
 export const POOL_ANALYSIS_WS_SOURCE = 'thorchain-block-swaps';
 export const POOL_ANALYSIS_MIDGARD_SOURCE = 'liquify-midgard-swaps';
+export const POOL_ANALYSIS_SWAP_WRITE_STATUS = Object.freeze({
+  COMPLETE_EMPTY: 'complete_empty',
+  COMPLETE_NONEMPTY: 'complete_nonempty',
+  INCOMPLETE: 'incomplete',
+  FAILED: 'failed'
+});
 export const RPC_MAX_BATCH_SIZE = 10;
 export const POOL_ANALYSIS_NATIVE_THOR_POOLS = Object.freeze(new Set([
   'THOR.TCY',
@@ -781,7 +787,15 @@ export function createListenerPoolSwapWriter({
       activeClient = options.client;
     }
     if (!parsedBlock || !activeClient) {
-      return { persisted: false, height: null, swapEventCount: 0, priced: false, error: 'Missing client or block' };
+      return {
+        persisted: false,
+        status: POOL_ANALYSIS_SWAP_WRITE_STATUS.FAILED,
+        complete: false,
+        height: null,
+        swapEventCount: 0,
+        priced: false,
+        error: 'Missing client or block'
+      };
     }
     try {
       // Prefer exact nanosecond timestamp parsed directly from WS block.header.time
@@ -798,13 +812,22 @@ export function createListenerPoolSwapWriter({
         source: String(options.source || parsedBlock.source || 'liquify-ws')
       }, priceInfo);
       await save(activeClient, [pricedBlock]);
+      const complete = Boolean(pricedBlock.complete);
+      const swapEventCount = Number(pricedBlock.swapEventCount ?? pricedBlock.swap_event_count ?? 0) || 0;
+      const status = !complete
+        ? POOL_ANALYSIS_SWAP_WRITE_STATUS.INCOMPLETE
+        : swapEventCount > 0
+          ? POOL_ANALYSIS_SWAP_WRITE_STATUS.COMPLETE_NONEMPTY
+          : POOL_ANALYSIS_SWAP_WRITE_STATUS.COMPLETE_EMPTY;
       blocksPersisted += 1;
-      swapEventsSeen += Number(pricedBlock.swapEventCount) || 0;
+      swapEventsSeen += swapEventCount;
       lastError = '';
       return {
         persisted: true,
+        status,
+        complete,
         height: pricedBlock.height,
-        swapEventCount: pricedBlock.swapEventCount,
+        swapEventCount,
         priced: pricedBlock.runePriceUsdE8 !== null,
         error: ''
       };
@@ -814,6 +837,8 @@ export function createListenerPoolSwapWriter({
       log(`Pool Analysis swap block ${parsedBlock?.height ?? 'unknown'}: ${message}`);
       return {
         persisted: false,
+        status: POOL_ANALYSIS_SWAP_WRITE_STATUS.FAILED,
+        complete: false,
         height: parsedBlock?.height ?? null,
         swapEventCount: 0,
         priced: false,
@@ -1172,6 +1197,21 @@ function buildZeroHead(asset, cutoff, source = POOL_ANALYSIS_WS_SOURCE) {
   };
 }
 
+async function resolveCutoffCoverageHeight(client, fromSec, toSec) {
+  const fromNs = BigInt(fromSec) * NS_PER_SECOND;
+  const toNs = BigInt(toSec) * NS_PER_SECOND;
+  const bounds = await loadSwapBlockBoundaries(client, fromNs, toNs);
+  if (bounds.prevHeight === null || bounds.nextHeight === null) return null;
+  if (fromSec === toSec) {
+    if (bounds.nextHeight !== bounds.prevHeight + 1) return null;
+    const check = await checkRangeContiguity(client, bounds.prevHeight, bounds.nextHeight, fromNs, toNs);
+    return check.contiguous ? bounds.prevHeight : null;
+  }
+  if (bounds.nextHeight <= bounds.prevHeight) return null;
+  const check = await checkRangeContiguity(client, bounds.prevHeight, bounds.nextHeight, fromNs, toNs);
+  return check.contiguous ? bounds.nextHeight - 1 : null;
+}
+
 /**
  * WS-first live intraday prefix resolver for Pool Analysis (`[midnight, cutoff)`).
  * Determines cutoff from local Postgres block ledgers (0 Midgard calls), repairs
@@ -1233,18 +1273,25 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
     };
   }
 
-  // 2. Midnight synthetic zero prefix (0 DB/RPC/Midgard swap queries).
+  // 2. Midnight synthetic zero prefix (0 RPC/Midgard swap queries).
   const dayMidnight = midnightSeconds(wsCutoff);
   if (wsCutoff === dayMidnight) {
-    const heads = new Map(assets.map((asset) => [asset, buildZeroHead(asset, wsCutoff, POOL_ANALYSIS_WS_SOURCE)]));
+    const midnightCoverageHeight = await resolveCutoffCoverageHeight(client, wsCutoff, wsCutoff).catch(() => null);
+    const heads = new Map(assets.map((asset) => [asset, {
+      ...buildZeroHead(asset, wsCutoff, POOL_ANALYSIS_WS_SOURCE),
+      fees_usd: 0,
+      fees_usd_e16: '0',
+      coverage_height: midnightCoverageHeight
+    }]));
     return {
       ok: true,
       cutoff: wsCutoff,
       source: POOL_ANALYSIS_WS_SOURCE,
       midnight: true,
       cached: false,
+      coverageHeight: midnightCoverageHeight,
       heads,
-      stats: { repairedBlocks: 0, missingBlocks: 0, cachedAll: false }
+      stats: { repairedBlocks: 0, missingBlocks: 0, cachedAll: false, coverageHeight: midnightCoverageHeight }
     };
   }
 
@@ -1255,14 +1302,25 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
   if (cachedByAsset.size === assets.length) {
     const sources = new Set([...cachedByAsset.values()].map((head) => head.source));
     const singleSource = sources.size === 1 ? [...sources][0] : POOL_ANALYSIS_WS_SOURCE;
+    const cachedCoverageHeight = singleSource === POOL_ANALYSIS_WS_SOURCE
+      ? await resolveCutoffCoverageHeight(client, dayMidnight, wsCutoff).catch(() => null)
+      : null;
+    if (cachedCoverageHeight !== null) {
+      for (const [asset, head] of cachedByAsset) {
+        if (head.source === POOL_ANALYSIS_WS_SOURCE) {
+          cachedByAsset.set(asset, { ...head, coverage_height: cachedCoverageHeight });
+        }
+      }
+    }
     return {
       ok: true,
       cutoff: wsCutoff,
       source: singleSource,
       midnight: false,
       cached: true,
+      coverageHeight: cachedCoverageHeight,
       heads: cachedByAsset,
-      stats: { repairedBlocks: 0, missingBlocks: 0, cachedAll: true }
+      stats: { repairedBlocks: 0, missingBlocks: 0, cachedAll: true, coverageHeight: cachedCoverageHeight }
     };
   }
 
@@ -1467,21 +1525,25 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
   // 6. Single-query rollup across all pools in (prevHeight, nextHeight).
   const { rows: poolRows } = await client.query(
     `select
-       asset,
-       coalesce(sum(volume_rune_e8), 0)::text as volume_rune_e8,
-       coalesce(sum(fees_rune_e8), 0)::text as fees_rune_e8,
-       coalesce(sum(volume_usd_e2), 0)::text as volume_usd_e2,
-       bool_or(volume_rune_e8 > 0 and volume_usd_e2 is null) as has_unpriced_volume,
-       coalesce(sum(swap_count), 0)::integer as swap_count
-     from pool_analysis_swap_block_pools
-     where height > $1::bigint and height < $2::bigint
-     group by asset`,
+       p.asset,
+       coalesce(sum(p.volume_rune_e8), 0)::text as volume_rune_e8,
+       coalesce(sum(p.fees_rune_e8), 0)::text as fees_rune_e8,
+       coalesce(sum(p.volume_usd_e2), 0)::text as volume_usd_e2,
+       coalesce(sum((p.fees_rune_e8 / 100000000::numeric) * (b.rune_price_usd_e8 / 100000000::numeric)), 0)::text as fees_usd,
+       coalesce(sum(p.fees_rune_e8 * b.rune_price_usd_e8), 0)::text as fees_usd_e16,
+       bool_or(p.volume_rune_e8 > 0 and p.volume_usd_e2 is null) as has_unpriced_volume,
+       bool_or(p.fees_rune_e8 > 0 and b.rune_price_usd_e8 is null) as has_unpriced_fees,
+       coalesce(sum(p.swap_count), 0)::integer as swap_count
+     from pool_analysis_swap_block_pools p
+     join pool_analysis_swap_blocks b on b.height = p.height
+     where p.height > $1::bigint and p.height < $2::bigint
+     group by p.asset`,
     [swapBounds.prevHeight, swapBounds.nextHeight]
   );
 
   const byAsset = new Map();
   for (const row of poolRows) {
-    if (row.has_unpriced_volume) {
+    if (row.has_unpriced_volume || row.has_unpriced_fees) {
       return {
         ok: false,
         fallbackReason: 'missing-block-prices',
@@ -1492,6 +1554,7 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
     byAsset.set(row.asset, row);
   }
 
+  const coverageHeight = swapBounds.nextHeight - 1;
   const dayLabel = dayFromSeconds(dayMidnight);
   const startIso = isoFromSeconds(dayMidnight);
   const endIso = isoFromSeconds(wsCutoff);
@@ -1499,7 +1562,9 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
   for (const asset of assets) {
     const cached = cachedByAsset.get(asset);
     if (cached) {
-      heads.set(asset, cached);
+      heads.set(asset, cached.source === POOL_ANALYSIS_WS_SOURCE
+        ? { ...cached, coverage_height: coverageHeight }
+        : cached);
       continue;
     }
     const agg = byAsset.get(asset);
@@ -1511,9 +1576,12 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
       volume_rune_e8: agg ? agg.volume_rune_e8 : '0',
       volume_usd_e2: agg ? agg.volume_usd_e2 : '0',
       fees_rune_e8: agg ? agg.fees_rune_e8 : '0',
+      fees_usd: agg ? Number(agg.fees_usd) : 0,
+      fees_usd_e16: agg ? agg.fees_usd_e16 : '0',
       rune_price_usd: closingPriceUsd,
       partial: true,
-      source: POOL_ANALYSIS_WS_SOURCE
+      source: POOL_ANALYSIS_WS_SOURCE,
+      coverage_height: coverageHeight
     });
   }
 
@@ -1523,6 +1591,7 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
     source: POOL_ANALYSIS_WS_SOURCE,
     midnight: false,
     cached: false,
+    coverageHeight,
     closingRunePriceUsd: closingPriceUsd,
     heads,
     stats: {
@@ -1531,6 +1600,7 @@ export async function resolveLivePoolAnalysisRollupFromBlocks(client, options = 
       cachedAll: false,
       prevHeight: swapBounds.prevHeight,
       nextHeight: swapBounds.nextHeight,
+      coverageHeight,
       windowBlocks: Math.max(0, swapBounds.nextHeight - swapBounds.prevHeight - 1)
     }
   };
@@ -1559,9 +1629,10 @@ export async function loadLocalPoolAnalysisWindowFromBlocks(client, {
   if (to === from) {
     const byAsset = new Map((normalizedAssets || []).map((asset) => [asset, {
       ...buildZeroHead(asset, from, POOL_ANALYSIS_WS_SOURCE),
-      fees_usd: 0
+      fees_usd: 0,
+      fees_usd_e16: '0'
     }]));
-    return { ok: true, from, to, source: POOL_ANALYSIS_WS_SOURCE, closingRunePriceUsd: '0', byAsset };
+    return { ok: true, from, to, source: POOL_ANALYSIS_WS_SOURCE, closingRunePriceUsd: '0', coverageHeight: null, byAsset };
   }
   const fromNs = BigInt(from) * NS_PER_SECOND;
   const toNs = BigInt(to) * NS_PER_SECOND;
@@ -1590,6 +1661,7 @@ export async function loadLocalPoolAnalysisWindowFromBlocks(client, {
        coalesce(sum(p.fees_rune_e8), 0)::text as fees_rune_e8,
        coalesce(sum(p.volume_usd_e2), 0)::text as volume_usd_e2,
        coalesce(sum((p.fees_rune_e8 / 100000000::numeric) * (b.rune_price_usd_e8 / 100000000::numeric)), 0)::text as fees_usd,
+       coalesce(sum(p.fees_rune_e8 * b.rune_price_usd_e8), 0)::text as fees_usd_e16,
        bool_or(p.volume_rune_e8 > 0 and p.volume_usd_e2 is null) as has_unpriced_volume,
        bool_or(p.fees_rune_e8 > 0 and b.rune_price_usd_e8 is null) as has_unpriced_fees,
        coalesce(sum(p.swap_count), 0)::integer as swap_count
@@ -1624,6 +1696,7 @@ export async function loadLocalPoolAnalysisWindowFromBlocks(client, {
       volume_usd_e2: agg ? agg.volume_usd_e2 : '0',
       fees_rune_e8: agg ? agg.fees_rune_e8 : '0',
       fees_usd: agg ? Number(agg.fees_usd) : 0,
+      fees_usd_e16: agg ? agg.fees_usd_e16 : '0',
       rune_price_usd: closingPriceUsd,
       partial: true,
       source: POOL_ANALYSIS_WS_SOURCE
@@ -1635,7 +1708,377 @@ export async function loadLocalPoolAnalysisWindowFromBlocks(client, {
     to,
     source: POOL_ANALYSIS_WS_SOURCE,
     closingRunePriceUsd: closingPriceUsd,
+    prevHeight: bounds.prevHeight,
+    nextHeight: bounds.nextHeight,
+    coverageHeight: bounds.nextHeight - 1,
     byAsset
+  };
+}
+
+function normalizeNsInput(value) {
+  if (typeof value === 'bigint') return value > 0n ? value : null;
+  if (typeof value === 'string' && INTEGER_RE.test(value.trim())) {
+    const parsed = BigInt(value.trim());
+    return parsed > 0n ? parsed : null;
+  }
+  return parseIsoTimestampNs(value);
+}
+
+/**
+ * Read-only server-side live head delta `(coverageHeight, liveHeadHeight]` from
+ * `pool_analysis_swap_blocks` + `pool_analysis_swap_block_pools`.
+ * Verifies contiguous completeness across `[coverageHeight, liveHeadHeight]`
+ * and records any assets with unpriced blocks so callers fail closed per asset.
+ */
+export async function loadLiveHeadDeltaFromBlocks(client, {
+  coverageHeight,
+  exactEndNs,
+  assets = null,
+  priceMaxAgeMs = config.poolAnalysisSwapPriceMaxAgeMs ?? 300_000
+} = {}) {
+  const anchorHeight = Number(coverageHeight);
+  const cutoffNs = normalizeNsInput(exactEndNs);
+  if (!Number.isSafeInteger(anchorHeight) || anchorHeight < 1 || cutoffNs === null) {
+    return { ok: false, reason: 'invalid-anchor' };
+  }
+  const headRes = await client.query(
+    `select height::text, block_time, block_time_ns::text
+     from pool_analysis_swap_blocks
+     order by height desc
+     limit 1`
+  );
+  const headRow = headRes.rows?.[0];
+  if (!headRow) return { ok: false, reason: 'no-head' };
+  const liveHeadHeight = Number(headRow.height);
+  const liveHeadTimeNs = positiveBigInt(headRow.block_time_ns) ?? parseIsoTimestampNs(headRow.block_time);
+  const liveHeadTime = isoFromTimeOrNs(headRow.block_time, liveHeadTimeNs);
+  if (!Number.isSafeInteger(liveHeadHeight) || liveHeadTimeNs === null || !liveHeadTime) {
+    return { ok: false, reason: 'invalid-head' };
+  }
+  if (liveHeadHeight < anchorHeight) {
+    return { ok: false, reason: 'head-behind-cutoff', liveHeadHeight, liveHeadTime, liveHeadTimeNs };
+  }
+  if (liveHeadHeight === anchorHeight) {
+    return { ok: false, reason: 'no-head-advance', liveHeadHeight, liveHeadTime, liveHeadTimeNs };
+  }
+  if (liveHeadTimeNs < cutoffNs) {
+    return { ok: false, reason: 'head-before-cutoff', liveHeadHeight, liveHeadTime, liveHeadTimeNs };
+  }
+
+  const expected = liveHeadHeight - anchorHeight + 1;
+  const contiguityRes = await client.query(
+    `select
+       count(*)::integer as total_rows,
+       count(*) filter (where complete)::integer as complete_rows,
+       count(*) filter (
+         where height = $1::bigint and block_time_ns >= $3::bigint
+       )::integer as anchor_after_cutoff,
+       count(*) filter (
+         where height > $1::bigint and height <= $2::bigint
+           and (block_time_ns < $3::bigint or block_time_ns > $4::bigint)
+       )::integer as out_of_range_rows
+     from pool_analysis_swap_blocks
+     where height between $1::bigint and $2::bigint`,
+    [anchorHeight, liveHeadHeight, cutoffNs.toString(), liveHeadTimeNs.toString()]
+  );
+  const check = contiguityRes.rows?.[0] || {};
+  const contiguous = expected >= 2
+    && Number(check.total_rows || 0) === expected
+    && Number(check.complete_rows || 0) === expected
+    && Number(check.anchor_after_cutoff || 0) === 0
+    && Number(check.out_of_range_rows || 0) === 0;
+  if (!contiguous) {
+    return { ok: false, reason: 'incomplete-head-blocks', liveHeadHeight, liveHeadTime, liveHeadTimeNs };
+  }
+
+  const normalizedAssets = Array.isArray(assets)
+    ? [...new Set(assets.map((asset) => normalizeAsset(asset).asset).filter(Boolean))].sort()
+    : null;
+  const params = [anchorHeight, liveHeadHeight];
+  const assetClause = normalizedAssets ? 'and p.asset = any($3::text[])' : '';
+  if (normalizedAssets) params.push(normalizedAssets);
+
+  const { rows } = await client.query(
+    `select
+       p.asset,
+       coalesce(sum(p.volume_rune_e8), 0)::text as volume_rune_e8,
+       coalesce(sum(p.fees_rune_e8), 0)::text as fees_rune_e8,
+       coalesce(sum(p.volume_usd_e2), 0)::text as volume_usd_e2,
+       coalesce(sum((p.fees_rune_e8 / 100000000::numeric) * (b.rune_price_usd_e8 / 100000000::numeric)), 0)::text as fees_usd,
+       coalesce(sum(p.fees_rune_e8 * b.rune_price_usd_e8), 0)::text as fees_usd_e16,
+       bool_or(p.volume_rune_e8 > 0 and p.volume_usd_e2 is null) as has_unpriced_volume,
+       bool_or(p.fees_rune_e8 > 0 and b.rune_price_usd_e8 is null) as has_unpriced_fees,
+       coalesce(sum(p.swap_count), 0)::integer as swap_count
+     from pool_analysis_swap_block_pools p
+     join pool_analysis_swap_blocks b on b.height = p.height
+     where p.height > $1::bigint and p.height <= $2::bigint
+       ${assetClause}
+     group by p.asset`,
+    params
+  );
+
+  const byAsset = new Map();
+  const unpricedAssets = new Set();
+  for (const row of rows) {
+    if (row.has_unpriced_volume || row.has_unpriced_fees) {
+      unpricedAssets.add(row.asset);
+      continue;
+    }
+    byAsset.set(row.asset, {
+      asset: row.asset,
+      volume_rune_e8: row.volume_rune_e8,
+      fees_rune_e8: row.fees_rune_e8,
+      volume_usd_e2: row.volume_usd_e2,
+      fees_usd: Number(row.fees_usd),
+      fees_usd_e16: row.fees_usd_e16,
+      swap_count: Number(row.swap_count || 0)
+    });
+  }
+
+  const effectivePriceMaxAgeMs = Math.max(1, Number(priceMaxAgeMs) || 300_000);
+  const closingPriceE8 = await resolveClosingRunePriceE8(client, liveHeadTimeNs, effectivePriceMaxAgeMs, null);
+
+  return {
+    ok: true,
+    coverageHeight: anchorHeight,
+    liveHeadHeight,
+    liveHeadTime,
+    liveHeadTimeNs,
+    closingRunePriceUsd: formatE8Decimal(closingPriceE8),
+    byAsset,
+    unpricedAssets
+  };
+}
+
+/**
+ * Read-only server-side expiring rolling-tail query for exact half-open
+ * nanosecond interval `[fromNs, toNs)` across `pool_analysis_swap_blocks`
+ * and `pool_analysis_swap_block_pools`.
+ */
+export async function loadExpiringTailFromBlocks(client, {
+  fromNs,
+  toNs,
+  assets = null
+} = {}) {
+  const startNs = normalizeNsInput(fromNs);
+  const endNs = normalizeNsInput(toNs);
+  if (startNs === null || endNs === null || endNs < startNs) {
+    return { ok: false, reason: 'invalid-tail-window' };
+  }
+  if (endNs === startNs) {
+    return {
+      ok: true,
+      fromNs: startNs,
+      toNs: endNs,
+      prevHeight: null,
+      nextHeight: null,
+      byAsset: new Map(),
+      unpricedAssets: new Set()
+    };
+  }
+  const bounds = await loadSwapBlockBoundaries(client, startNs, endNs);
+  if (bounds.prevHeight === null || bounds.nextHeight === null || bounds.nextHeight <= bounds.prevHeight) {
+    return { ok: false, reason: 'missing-tail-boundaries' };
+  }
+  const contiguity = await checkRangeContiguity(client, bounds.prevHeight, bounds.nextHeight, startNs, endNs);
+  if (!contiguity.contiguous) {
+    return { ok: false, reason: 'incomplete-tail-blocks' };
+  }
+
+  const normalizedAssets = Array.isArray(assets)
+    ? [...new Set(assets.map((asset) => normalizeAsset(asset).asset).filter(Boolean))].sort()
+    : null;
+  const params = [bounds.prevHeight, bounds.nextHeight];
+  const assetClause = normalizedAssets ? 'and p.asset = any($3::text[])' : '';
+  if (normalizedAssets) params.push(normalizedAssets);
+
+  const { rows } = await client.query(
+    `select
+       p.asset,
+       coalesce(sum(p.volume_rune_e8), 0)::text as volume_rune_e8,
+       coalesce(sum(p.fees_rune_e8), 0)::text as fees_rune_e8,
+       coalesce(sum(p.volume_usd_e2), 0)::text as volume_usd_e2,
+       coalesce(sum((p.fees_rune_e8 / 100000000::numeric) * (b.rune_price_usd_e8 / 100000000::numeric)), 0)::text as fees_usd,
+       coalesce(sum(p.fees_rune_e8 * b.rune_price_usd_e8), 0)::text as fees_usd_e16,
+       bool_or(p.volume_rune_e8 > 0 and p.volume_usd_e2 is null) as has_unpriced_volume,
+       bool_or(p.fees_rune_e8 > 0 and b.rune_price_usd_e8 is null) as has_unpriced_fees,
+       coalesce(sum(p.swap_count), 0)::integer as swap_count
+     from pool_analysis_swap_block_pools p
+     join pool_analysis_swap_blocks b on b.height = p.height
+     where p.height > $1::bigint and p.height < $2::bigint
+       ${assetClause}
+     group by p.asset`,
+    params
+  );
+
+  const byAsset = new Map();
+  const unpricedAssets = new Set();
+  for (const row of rows) {
+    if (row.has_unpriced_volume || row.has_unpriced_fees) {
+      unpricedAssets.add(row.asset);
+      continue;
+    }
+    byAsset.set(row.asset, {
+      asset: row.asset,
+      volume_rune_e8: row.volume_rune_e8,
+      fees_rune_e8: row.fees_rune_e8,
+      volume_usd_e2: row.volume_usd_e2,
+      fees_usd: Number(row.fees_usd),
+      fees_usd_e16: row.fees_usd_e16,
+      swap_count: Number(row.swap_count || 0)
+    });
+  }
+
+  return {
+    ok: true,
+    fromNs: startNs,
+    toNs: endNs,
+    prevHeight: bounds.prevHeight,
+    nextHeight: bounds.nextHeight,
+    byAsset,
+    unpricedAssets
+  };
+}
+
+/**
+ * Read-only daily-series tail loader for a single unsealed partial WS row.
+ * Folds swaps ONLY from that row's own `cutoffIso` up to `min(liveHead, dayEndIso)`,
+ * never crossing UTC midnight into the next day and never touching sealed days.
+ */
+export async function loadDailyRowTailFromBlocks(client, {
+  asset,
+  cutoffIso,
+  dayEndIso,
+  priceMaxAgeMs = config.poolAnalysisSwapPriceMaxAgeMs ?? 300_000
+} = {}) {
+  const normalizedAsset = normalizeAsset(asset).asset;
+  const fromNs = normalizeNsInput(cutoffIso);
+  const dayEndNs = normalizeNsInput(dayEndIso);
+  if (!normalizedAsset || fromNs === null || dayEndNs === null || fromNs >= dayEndNs) {
+    return { ok: false, reason: 'invalid-daily-tail-bounds' };
+  }
+  const headRes = await client.query(
+    `select height::text, block_time, block_time_ns::text
+     from pool_analysis_swap_blocks
+     order by height desc
+     limit 1`
+  );
+  const headRow = headRes.rows?.[0];
+  if (!headRow) return { ok: false, reason: 'no-head' };
+  const liveHeadHeight = Number(headRow.height);
+  const liveHeadTimeNs = positiveBigInt(headRow.block_time_ns) ?? parseIsoTimestampNs(headRow.block_time);
+  const liveHeadTime = isoFromTimeOrNs(headRow.block_time, liveHeadTimeNs);
+  if (!Number.isSafeInteger(liveHeadHeight) || liveHeadTimeNs === null || !liveHeadTime) {
+    return { ok: false, reason: 'invalid-head' };
+  }
+  if (liveHeadTimeNs < fromNs) {
+    return { ok: false, reason: 'no-tail-blocks' };
+  }
+
+  const effectivePriceMaxAgeMs = Math.max(1, Number(priceMaxAgeMs) || 300_000);
+
+  // If the live head already crossed UTC midnight past this partial day's end,
+  // fold ONLY the exact remaining same-day slice [fromNs, dayEndNs).
+  if (liveHeadTimeNs >= dayEndNs) {
+    const tail = await loadExpiringTailFromBlocks(client, {
+      fromNs,
+      toNs: dayEndNs,
+      assets: [normalizedAsset]
+    });
+    if (!tail.ok) return { ok: false, reason: tail.reason };
+    if (tail.unpricedAssets.has(normalizedAsset)) {
+      return { ok: false, reason: 'missing-block-prices' };
+    }
+    const agg = tail.byAsset.get(normalizedAsset);
+    const closingPriceE8 = await resolveClosingRunePriceE8(client, dayEndNs, effectivePriceMaxAgeMs, null);
+    return {
+      ok: true,
+      throughHeight: tail.nextHeight - 1,
+      throughTime: isoFromTimeOrNs(dayEndIso, dayEndNs),
+      clampedToDayEnd: true,
+      volume_rune_e8: agg ? agg.volume_rune_e8 : '0',
+      fees_rune_e8: agg ? agg.fees_rune_e8 : '0',
+      volume_usd_e2: agg ? agg.volume_usd_e2 : '0',
+      fees_usd: agg ? agg.fees_usd : 0,
+      fees_usd_e16: agg ? agg.fees_usd_e16 : '0',
+      swap_count: agg ? agg.swap_count : 0,
+      closingRunePriceUsd: formatE8Decimal(closingPriceE8)
+    };
+  }
+
+  // Same-day live tail: all blocks in (prevHeight, liveHeadHeight] where
+  // prevHeight is the last block strictly before `fromNs`.
+  const prevRes = await client.query(
+    `select height::text as prev_height
+     from pool_analysis_swap_blocks
+     where block_time_ns < $1::bigint
+     order by block_time_ns desc, height desc
+     limit 1`,
+    [fromNs.toString()]
+  );
+  const prevHeight = prevRes.rows?.[0]?.prev_height == null ? null : Number(prevRes.rows[0].prev_height);
+  if (prevHeight === null || liveHeadHeight <= prevHeight) {
+    return { ok: false, reason: 'missing-tail-boundaries' };
+  }
+  const expected = liveHeadHeight - prevHeight + 1;
+  const contiguityRes = await client.query(
+    `select
+       count(*)::integer as total_rows,
+       count(*) filter (where complete)::integer as complete_rows,
+       count(*) filter (
+         where height = $1::bigint and block_time_ns >= $3::bigint
+       )::integer as anchor_after_cutoff,
+       count(*) filter (
+         where height > $1::bigint and height <= $2::bigint
+           and (block_time_ns < $3::bigint or block_time_ns > $4::bigint)
+       )::integer as out_of_range_rows
+     from pool_analysis_swap_blocks
+     where height between $1::bigint and $2::bigint`,
+    [prevHeight, liveHeadHeight, fromNs.toString(), liveHeadTimeNs.toString()]
+  );
+  const check = contiguityRes.rows?.[0] || {};
+  const contiguous = expected >= 2
+    && Number(check.total_rows || 0) === expected
+    && Number(check.complete_rows || 0) === expected
+    && Number(check.anchor_after_cutoff || 0) === 0
+    && Number(check.out_of_range_rows || 0) === 0;
+  if (!contiguous) {
+    return { ok: false, reason: 'incomplete-tail-blocks' };
+  }
+
+  const { rows } = await client.query(
+    `select
+       coalesce(sum(p.volume_rune_e8), 0)::text as volume_rune_e8,
+       coalesce(sum(p.fees_rune_e8), 0)::text as fees_rune_e8,
+       coalesce(sum(p.volume_usd_e2), 0)::text as volume_usd_e2,
+       coalesce(sum((p.fees_rune_e8 / 100000000::numeric) * (b.rune_price_usd_e8 / 100000000::numeric)), 0)::text as fees_usd,
+       coalesce(sum(p.fees_rune_e8 * b.rune_price_usd_e8), 0)::text as fees_usd_e16,
+       bool_or(p.volume_rune_e8 > 0 and p.volume_usd_e2 is null) as has_unpriced_volume,
+       bool_or(p.fees_rune_e8 > 0 and b.rune_price_usd_e8 is null) as has_unpriced_fees,
+       coalesce(sum(p.swap_count), 0)::integer as swap_count
+     from pool_analysis_swap_block_pools p
+     join pool_analysis_swap_blocks b on b.height = p.height
+     where p.height > $1::bigint and p.height <= $2::bigint
+       and p.asset = $3`,
+    [prevHeight, liveHeadHeight, normalizedAsset]
+  );
+  const agg = rows?.[0];
+  if (agg?.has_unpriced_volume || agg?.has_unpriced_fees) {
+    return { ok: false, reason: 'missing-block-prices' };
+  }
+  const closingPriceE8 = await resolveClosingRunePriceE8(client, liveHeadTimeNs, effectivePriceMaxAgeMs, null);
+  return {
+    ok: true,
+    throughHeight: liveHeadHeight,
+    throughTime: liveHeadTime,
+    clampedToDayEnd: false,
+    volume_rune_e8: agg ? agg.volume_rune_e8 : '0',
+    fees_rune_e8: agg ? agg.fees_rune_e8 : '0',
+    volume_usd_e2: agg ? agg.volume_usd_e2 : '0',
+    fees_usd: agg ? Number(agg.fees_usd) : 0,
+    fees_usd_e16: agg ? agg.fees_usd_e16 : '0',
+    swap_count: agg ? Number(agg.swap_count || 0) : 0,
+    closingRunePriceUsd: formatE8Decimal(closingPriceE8)
   };
 }
 
