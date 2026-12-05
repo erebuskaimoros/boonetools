@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { financialDayPollDelay } from '../src/lib/financials/day-poll.js';
+import {
+  FINANCIAL_DAY_SSE_DEBOUNCE_MS,
+  financialDayLiveRefreshDelay,
+  financialDayPollDelay,
+  shouldRefreshFinancialDayOnModelReady
+} from '../src/lib/financials/day-poll.js';
 
 test('completed snapshots stop polling even when excluded pending swaps remain', () => {
   assert.equal(financialDayPollDelay({ loading: false, partial: false, pendingSwaps: 82, finalized: false }), null);
@@ -49,4 +54,19 @@ test('finished swap rankings keep polling independent incomplete or delayed pool
   assert.equal(financialDayPollDelay({...closed,poolRanking:{complete:true,through:closed.windowTo,stale:true}},'',now),60_000);
   assert.equal(financialDayPollDelay({...closed,poolRanking:{complete:true,through:'2026-10-29T21:30:00Z',fallback:true}},'',now),60_000);
   assert.equal(financialDayPollDelay({...closed,poolRanking:{complete:true,through:closed.windowTo,stale:false}},'',now),null);
+});
+
+test('open partial days refresh on financials:all:v1 model_ready with 15s debounce while closed/deferred days ignore SSE', () => {
+  assert.equal(FINANCIAL_DAY_SSE_DEBOUNCE_MS, 15_000);
+  assert.equal(shouldRefreshFinancialDayOnModelReady({ partial: true }), true);
+  assert.equal(shouldRefreshFinancialDayOnModelReady({ partial: false }), false);
+  assert.equal(shouldRefreshFinancialDayOnModelReady({ partial: true, deferred: true }), false);
+  assert.equal(shouldRefreshFinancialDayOnModelReady({ partial: true, availability: 'before-tracking' }), false);
+  assert.equal(shouldRefreshFinancialDayOnModelReady(null), false);
+
+  const now = 1_000_000;
+  assert.equal(financialDayLiveRefreshDelay(NaN, now), 0);
+  assert.equal(financialDayLiveRefreshDelay(now - 20_000, now), 0);
+  assert.equal(financialDayLiveRefreshDelay(now - 5_000, now), 10_000);
+  assert.equal(financialDayLiveRefreshDelay(now, now), 15_000);
 });

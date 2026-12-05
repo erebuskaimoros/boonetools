@@ -141,16 +141,20 @@ test('persisted payouts retain e8 precision and reject unverified observations',
   await assert.rejects(saveFinancialRewardBlocks(client, [{ height: 28204119, blockTime: '2026-10-12T00:00:05Z' }]), /observation/i);
 });
 
-test('compact Reserve evidence is retained with signed precision for later exact replay', async () => {
+test('compact Reserve evidence is retained while raw observation upserts never write derived reserve_emissions_e8', async () => {
   let written;
-  const client = { query: async (_sql, values) => { written = JSON.parse(values[0]); return { rowCount: 1 }; } };
+  let capturedSql = '';
+  const client = { query: async (sql, values) => { capturedSql = sql; written = JSON.parse(values[0]); return { rowCount: 1 }; } };
   const reserveObservation = { schemaVersion: 1, height: 28204118,
     reserveDeltaE8: '-9007199254740993', afterRewardsDeltaE8: '-100',
     rewardTransfersE8: '282329907', rewardEventCount: 1, configChanges: [] };
   await saveFinancialRewardBlocks(client, [{ height: 28204118, blockTime: '2026-10-11T23:59:59.672Z',
     revshareE8: '147625', reserveObservation, reserveEmissionsE8: '4822', emissionsMethod: 'historical-reserve-formula-v1' }]);
   assert.deepEqual(written[0].reserve_observation, reserveObservation);
-  assert.equal(written[0].reserve_emissions_e8, '4822');
+  assert.equal('reserve_emissions_e8' in written[0], false, 'raw observation upsert must strip derived reserve_emissions_e8');
+  assert.equal('emissions_method' in written[0], false, 'raw observation upsert must strip derived emissions_method');
+  assert.doesNotMatch(capturedSql, /reserve_emissions_e8|emissions_method|emissions_evidence/,
+    'SQL upsert boundary must not touch derived emissions columns');
   await assert.rejects(saveFinancialRewardBlocks(client, [{ height: 28204118, blockTime: '2026-10-11T23:59:59.672Z',
     revshareE8: '147625', reserveObservation: { ...reserveObservation, height: 28204119 } }]), /observation/i);
 });

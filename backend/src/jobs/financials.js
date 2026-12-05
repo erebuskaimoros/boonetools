@@ -20,6 +20,7 @@ import { createFinancialsHourlyService } from '../shared/financials-hourly.js';
 import { FINANCIALS_HOURLY_MODEL_KEY } from '../../../shared/financials/hourly.js';
 import { createFinancialsRequestCache } from '../shared/financials-request-cache.js';
 import { readFinancialsWsHourly, readFinancialsWsLiveDay } from '../shared/financials-ws-intraday.js';
+import { notifyModelReady } from '../shared/live-events.js';
 
 // Liquify's block-results archive currently starts on October 6. Begin at the
 // next complete UTC day, including the full first REVSHARE day (October 7).
@@ -201,20 +202,57 @@ export async function publishFinancialsSnapshots(service, client, options = {}) 
   const published = options.published || new Map();
   const now = options.now?.() ?? Date.now();
   const results = [];
+  let allPayload = null;
+  let anyContentChanged = false;
+  let allContentChanged = false;
+  const allKey = financialsModelKey('all');
   for (const { id: range } of FINANCIALS_RANGES) {
     const payload = await service.getSnapshot(range);
     if (!payload.points.some((point) => point.volumeRune !== null || point.incomeRune !== null)) continue;
     const key = financialsModelKey(range);
+    if (key === allKey) allPayload = payload;
     const etag = createReadModelEtag(payload);
     const previous = published.get(key);
-    if (previous?.etag === etag && now - previous.at < FINANCIALS_MODEL_TTL_MS / 2) continue;
+    const contentChanged = previous?.etag !== etag;
+    if (!contentChanged && now - previous.at < FINANCIALS_MODEL_TTL_MS / 2) continue;
+    const intervalSeconds = payload.live?.mode === 'ws-live' ? null : 300;
     await (options.publish || publishReadModel)(key, payload, {
       client, schemaVersion: 1, ttlMs: FINANCIALS_MODEL_TTL_MS,
-      generatedAt: new Date(now).toISOString(), sourceUpdatedAt: payload.live?.through || payload.asOf,
-      metadata: { collector: 'financials', interval_seconds: 300 }
+      generatedAt: new Date(now).toISOString(), sourceUpdatedAt: payload.live?.throughTime || payload.live?.through || payload.asOf,
+      metadata: {
+        collector: 'financials',
+        mode: payload.live?.mode || 'midgard-5m',
+        ...(intervalSeconds !== null ? { interval_seconds: intervalSeconds } : {}),
+        ...(payload.model_revision ? { model_revision: payload.model_revision } : {})
+      }
     });
     published.set(key, { etag, at: now });
     results.push(key);
+    if (contentChanged) {
+      anyContentChanged = true;
+      if (key === allKey) allContentChanged = true;
+    }
+  }
+  if ((allContentChanged || anyContentChanged)
+    && (typeof options.notifyModelReady === 'function' || typeof client?.query === 'function')) {
+    const notifyPayload = allPayload || (results.length ? await service.getSnapshot('all').catch(() => null) : null);
+    const revision = notifyPayload?.model_revision
+      || published.get(allKey)?.etag?.replaceAll('"', '')
+      || published.get(results[0])?.etag?.replaceAll('"', '')
+      || null;
+    if (revision) {
+      await (options.notifyModelReady || notifyModelReady)(client, {
+        model: allKey,
+        revision,
+        height: notifyPayload?.live?.throughHeight ?? null,
+        committedAt: new Date(now).toISOString(),
+        meta: {
+          mode: notifyPayload?.live?.mode || 'midgard-5m',
+          ...(notifyPayload?.live?.emissionsAsOfHeight != null
+            ? { emissionsAsOfHeight: notifyPayload.live.emissionsAsOfHeight } : {})
+        }
+      });
+    }
   }
   if (typeof service.getCompletedEarnings === 'function' && (typeof options.saveEarnings === 'function' || typeof client?.query === 'function')) {
     const earningsPayload = await service.getCompletedEarnings();
@@ -240,12 +278,33 @@ export async function publishFinancialHourlySnapshot(service, client, options = 
   if (!payload.points.some(point => point.volumeRune !== null || point.incomeRune !== null)) return;
   const now = options.now?.() ?? Date.now(), etag = createReadModelEtag(payload);
   const previous = options.published?.get(FINANCIALS_HOURLY_MODEL_KEY);
-  if (previous?.etag === etag && now - previous.at < FINANCIALS_MODEL_TTL_MS / 2) return;
+  const contentChanged = previous?.etag !== etag;
+  if (!contentChanged && now - previous.at < FINANCIALS_MODEL_TTL_MS / 2) return;
   await (options.publish || publishReadModel)(FINANCIALS_HOURLY_MODEL_KEY, payload, {
     client, schemaVersion: 1, ttlMs: FINANCIALS_MODEL_TTL_MS, generatedAt: new Date(now).toISOString(),
-    sourceUpdatedAt: payload.live?.through || payload.asOf, metadata: { collector: 'financials', interval_seconds: 3600 }
+    sourceUpdatedAt: payload.live?.throughTime || payload.live?.through || payload.asOf,
+    metadata: {
+      collector: 'financials',
+      interval_seconds: 3600,
+      mode: payload.live?.mode || 'midgard-5m',
+      ...(payload.model_revision ? { model_revision: payload.model_revision } : {})
+    }
   });
   options.published?.set(FINANCIALS_HOURLY_MODEL_KEY, { etag, at: now });
+  if (contentChanged && options.emitModelReady
+    && (typeof options.notifyModelReady === 'function' || typeof client?.query === 'function')) {
+    const revision = payload.model_revision || etag.replaceAll('"', '');
+    await (options.notifyModelReady || notifyModelReady)(client, {
+      model: financialsModelKey('all'),
+      revision,
+      height: payload.live?.throughHeight ?? null,
+      committedAt: new Date(now).toISOString(),
+      meta: {
+        mode: payload.live?.mode || 'midgard-5m',
+        bucket: 'hour'
+      }
+    });
+  }
 }
 
 // Independent acquisition and publication loops keep the live read model
@@ -295,7 +354,9 @@ export async function runFinancialsCollector(options = {}) {
     async function loop(interval, operation, { phaseMs = null } = {}) {
       while (!signal.aborted) {
         try { await operation(); } catch (error) { if (!signal.aborted) log(error.message); }
-        const waitMs = phaseMs === null ? interval : nextPhaseAlignedDelayMs(interval, phaseMs);
+        const stepMs = typeof interval === 'function' ? interval() : interval;
+        const resolvedPhase = typeof phaseMs === 'function' ? phaseMs() : phaseMs;
+        const waitMs = resolvedPhase === null ? stepMs : nextPhaseAlignedDelayMs(stepMs, resolvedPhase);
         await delay(waitMs, undefined, { signal }).catch((error) => { if (error.name !== 'AbortError') throw error; });
       }
     }
@@ -305,8 +366,16 @@ export async function runFinancialsCollector(options = {}) {
           if (!signal.aborted) await service.refreshHistory('30d');
           await loop(5 * 60_000, () => service.refreshHistory('all'), { phaseMs: HISTORY_PHASE_OFFSET_MS });
         })(),
-        loop(30_000, async () => { await service.refreshLive(); await service.refreshRewardAccounting?.(); }, { phaseMs: HEALTH_PHASE_OFFSET_MS }),
-        ...(hourly ? [loop(60_000, () => hourly.refresh(), { phaseMs: HEALTH_PHASE_OFFSET_MS })] : []),
+        loop(
+          () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? 15_000 : 30_000),
+          async () => { await service.refreshLive(); await service.refreshRewardAccounting?.(); },
+          { phaseMs: () => (wsIntradayEnabled && service.getLiveMode?.() === 'ws-live' ? 0 : HEALTH_PHASE_OFFSET_MS) }
+        ),
+        ...(hourly ? [loop(
+          () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? 15_000 : 60_000),
+          () => hourly.refresh(),
+          { phaseMs: () => (wsIntradayEnabled && hourly.getLiveMode?.() === 'ws-live' ? 0 : HEALTH_PHASE_OFFSET_MS) }
+        )] : []),
         ...(options.service && !options.refreshDayDetails ? [] : [loop(5000, () =>
           (options.refreshDayDetails || refreshFinancialDayQueue)(client, { signal,
             getJson: dayRequest }))]),
@@ -336,11 +405,23 @@ export async function runFinancialsCollector(options = {}) {
           });
           if (result.reconstructed) log(`Reserve emissions: verified ${result.reconstructed} blocks`);
           if (result.deferred) log(`Reserve emissions: deferred ${result.deferred} blocks: ${result.errors.join('; ')}`);
+          if (result.checksumMismatches && wsIntradayEnabled) {
+            await service.refreshLive?.({ forceWs: true });
+          }
           await service.refreshRewardAccounting?.();
         })]),
         loop(5000, async () => {
-          await publishFinancialsSnapshots(service, client, { published, publish: options.publish });
-          if (hourly) await publishFinancialHourlySnapshot(hourly, client, { published, publish: options.publish });
+          const dailyPublished = await publishFinancialsSnapshots(service, client, {
+            published, publish: options.publish, notifyModelReady: options.notifyModelReady
+          });
+          if (hourly) {
+            await publishFinancialHourlySnapshot(hourly, client, {
+              published,
+              publish: options.publish,
+              notifyModelReady: options.notifyModelReady,
+              emitModelReady: dailyPublished.length === 0
+            });
+          }
         })
       ]);
     } finally {

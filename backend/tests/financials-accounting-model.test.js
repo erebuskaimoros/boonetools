@@ -55,3 +55,47 @@ test('live source coverage is matched to the same five-minute cutoff, not the la
   assert.equal(row.reserveEmissionsRune, 2);
   assert.equal(buildLiveFinancialsPoint({ from, through, earnings, rewardAccounting: evidence }).revshareRune, null);
 });
+
+test('Phase 3a: live reward accounting accepts exact height-matched evidence and rejects mismatched heights', () => {
+  const through = from + 47;
+  const liveEvidence = {
+    ...evidence,
+    through,
+    throughHeight: 28965500,
+    emissionsAsOfHeight: 28965500
+  };
+  const matched = buildLiveFinancialsPoint({
+    from, through, throughHeight: 28965500, throughTime: new Date(through * 1000).toISOString(),
+    earnings, rewardAccounting: liveEvidence
+  });
+  assert.equal(matched.revshareRune, 5);
+  assert.equal(matched.reserveEmissionsRune, 2);
+  assert.equal(matched.throughHeight, 28965500);
+  assert.equal(matched.rewardAccounting.throughHeight, 28965500);
+  assert.equal(matched.rewardAccounting.emissionsAsOfHeight, 28965500);
+
+  // Stale height at the identical rounded second fails closed.
+  const staleHeight = buildLiveFinancialsPoint({
+    from, through, throughHeight: 28965501,
+    earnings, rewardAccounting: liveEvidence
+  });
+  assert.equal(staleHeight.revshareRune, null);
+  assert.equal(staleHeight.reserveEmissionsRune, null);
+
+  // Partial emissions (checksum cleared tail) keeps revshare while reporting emissionsAsOfHeight separately.
+  const partialEmissions = buildLiveFinancialsPoint({
+    from, through, throughHeight: 28965500,
+    earnings,
+    rewardAccounting: {
+      ...liveEvidence,
+      emissionsComplete: false,
+      reserveEmissionsE8: null,
+      emissionsMethod: null,
+      emissionsAsOfHeight: 28965450
+    }
+  });
+  assert.equal(partialEmissions.revshareRune, 5);
+  assert.equal(partialEmissions.reserveEmissionsRune, null);
+  assert.equal(partialEmissions.rewardAccounting.emissionsComplete, false);
+  assert.equal(partialEmissions.rewardAccounting.emissionsAsOfHeight, 28965450);
+});

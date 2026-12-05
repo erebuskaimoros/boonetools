@@ -1,14 +1,20 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { financialHourlyPoint, financialHourlyWindow, sliceFinancialHourlyPayload } from '../../../shared/financials/hourly.js';
 import { integerAmount } from '../../../shared/financials/model.js';
 import { fetchFinancialLiveTotals } from './financials-history.js';
 
+export const WS_HOURLY_REFRESH_MS = 15_000;
+export const MIDGARD_HOURLY_REFRESH_MS = 60_000;
+
 // Separate bounded cache: hourly acquisition never starts validator queries or
 // touches the daily roster. Production supplies the shared provider dispatcher.
 export function createFinancialsHourlyService({ cacheDir, requestJson, liveBuckets, readWsHourly, now = Date.now } = {}) {
   let cache = { version: 1, swaps: {}, earnings: {} }, live = null, health = null;
-  let active, stopped = false, nextRefresh = 0, error = '';
+  let active, stopped = false, nextRefresh = 0, nextMidgardRefresh = 0, error = '';
+  let wsLiveProven = false, wsThroughHeight = null, wsThroughTime = null;
+  let revisionSeq = 0, lastRevisionDigest = '', currentModelRevision = '';
   const controller = new AbortController();
   const file = cacheDir && path.join(cacheDir, 'hourly-v1.json');
   const ready = (async () => {
@@ -64,8 +70,11 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
           cache.earnings[start] = { row: pair.earnings, fetchedAt: now(), source: 'ws-block-ledger' };
           updated = true;
         }
-        if (ws.live) live = ws.live;
+        live = ws.live ? { ...ws.live, mode: 'ws-live' } : null;
         wsCoveredLive = true;
+        wsLiveProven = true;
+        wsThroughHeight = Number.isSafeInteger(ws.throughHeight) && ws.throughHeight > 0 ? ws.throughHeight : null;
+        wsThroughTime = ws.throughTime || null;
         for (const kind of ['swaps', 'earnings']) {
           for (const start of Object.keys(cache[kind])) if (Number(start) < window.from) delete cache[kind][start];
         }
@@ -79,10 +88,31 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
         }
         if (!anyMissing) {
           health = { inSync: true, lastAggregated: { timestamp: Number(ws.headSec) } };
+          nextRefresh = now() + WS_HOURLY_REFRESH_MS;
+          return;
+        }
+        // M3: Keep historical Midgard backfill strictly on its 60s cadence while
+        // allowing proven local WS live-hour refreshes every 15s.
+        if (now() < nextMidgardRefresh) {
+          health = { inSync: true, lastAggregated: { timestamp: Number(ws.headSec) } };
+          nextRefresh = now() + WS_HOURLY_REFRESH_MS;
+          return;
+        }
+      } else {
+        wsLiveProven = false;
+        wsThroughHeight = null;
+        wsThroughTime = null;
+        // M3: Never accelerate Midgard fallback acquisition to 15s when WS coverage fails.
+        if (now() < nextMidgardRefresh) {
+          nextRefresh = Math.min(nextMidgardRefresh, now() + WS_HOURLY_REFRESH_MS);
           return;
         }
       }
+    } else {
+      wsLiveProven = false;
     }
+    nextMidgardRefresh = now() + MIDGARD_HOURLY_REFRESH_MS;
+    nextRefresh = typeof readWsHourly === 'function' ? now() + WS_HOURLY_REFRESH_MS : nextMidgardRefresh;
     health = await getJson('/health');
     const indexed = Number(health?.lastAggregated?.timestamp);
     if (!(indexed > 0)) throw new Error('Hourly source watermark is unavailable');
@@ -111,7 +141,7 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
             getJson, retainFrom: Math.floor(current / 86400) * 86400
           })
           : await fetchFinancialLiveTotals(current, through, { getJson });
-        live = { from: current, through, ...totals };
+        live = { from: current, through, mode: 'midgard-5m', ...totals };
       }
     }
     for (const kind of ['swaps', 'earnings']) {
@@ -128,16 +158,28 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
     }
     await save();
   }
+  function resolveHourlyRevision(points, liveMeta) {
+    const digest = createHash('sha256').update(JSON.stringify({ points, liveMeta, error })).digest('hex').slice(0, 12);
+    if (digest !== lastRevisionDigest) {
+      revisionSeq += 1;
+      lastRevisionDigest = digest;
+      currentModelRevision = `finh:${revisionSeq}:${liveMeta.throughHeight || 0}:${digest}`;
+    }
+    return currentModelRevision;
+  }
   return {
+    getLiveMode: () => (wsLiveProven && !error ? 'ws-live' : 'midgard-5m'),
     async refresh() {
       if (stopped) return;
       if (active) return active;
       if (now() < nextRefresh) return;
-      nextRefresh = now() + 60_000;
+      nextRefresh = now() + (typeof readWsHourly === 'function' ? WS_HOURLY_REFRESH_MS : MIDGARD_HOURLY_REFRESH_MS);
       active = acquire().then(() => { error = ''; }).catch(failure => {
         if (stopped) return;
         error = failure.message;
-        nextRefresh = Math.max(nextRefresh, Date.parse(failure.retryAt || failure.blockedUntil) || 0);
+        const retryAt = Date.parse(failure.retryAt || failure.blockedUntil) || 0;
+        nextMidgardRefresh = Math.max(nextMidgardRefresh, retryAt);
+        if (!wsLiveProven) nextRefresh = Math.max(nextRefresh, retryAt);
       }).finally(() => { active = null; });
       return active;
     },
@@ -151,9 +193,29 @@ export function createFinancialsHourlyService({ cacheDir, requestJson, liveBucke
           : financialHourlyPoint(start, cache.swaps[start]?.row, cache.earnings[start]?.row));
       }
       const latest = points.findLast(point => point.volumeRune !== null && point.incomeRune !== null);
+      const mode = (live?.mode === 'ws-live' || wsLiveProven) ? 'ws-live' : 'midgard-5m';
+      const throughHeight = mode === 'ws-live'
+        ? (live?.from === to - 3600 ? (live.throughHeight ?? wsThroughHeight) : wsThroughHeight)
+        : null;
+      const through = (live?.from === to - 3600 && live?.throughTime)
+        ? live.throughTime
+        : (latest ? new Date(latest.through * 1000).toISOString() : null);
+      const throughTime = (live?.from === to - 3600 && live?.throughTime)
+        ? live.throughTime
+        : (mode === 'ws-live' && wsThroughTime ? wsThroughTime : through);
+      const liveMeta = {
+        through,
+        throughHeight,
+        throughTime,
+        mode,
+        refreshMs: mode === 'ws-live' ? WS_HOURLY_REFRESH_MS : MIDGARD_HOURLY_REFRESH_MS,
+        intervalSeconds: mode === 'ws-live' ? null : 300
+      };
+      const modelRevision = resolveHourlyRevision(points, liveMeta);
       return sliceFinancialHourlyPayload({ points, error, stale: Boolean(error) || health?.inSync === false,
+        model_revision: modelRevision,
         asOf: health?.lastAggregated?.timestamp ? new Date(health.lastAggregated.timestamp * 1000).toISOString() : null,
-        live: { through: latest ? new Date(latest.through * 1000).toISOString() : null, refreshMs: 60_000, intervalSeconds: 300 }
+        live: liveMeta
       }, range, now());
     },
     async stop() { stopped = true; controller.abort(); await active; }

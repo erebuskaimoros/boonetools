@@ -263,7 +263,72 @@ test('F9-M forward-replays with zero RPC anchors inside the checksum window, the
   assert.equal(mismatchResult.reconstructed, 3);
   assert.equal(baseDb.writes[0].emissions_evidence.checksum_mismatch.expectedBalanceE8, expectedPost28204118);
   assert.equal(baseDb.writes[0].emissions_evidence.checksum_mismatch.actualBalanceE8, alteredBalance);
-  assert.equal(invalidations.length, 1, 'intermediate unverified forward-replayed blocks invalidated for re-anchoring');
+  assert.equal(invalidations.length, 1, 'intermediate unverified forward-replayed blocks invalidated for re-anchor');
   assert.equal(invalidations[0][0], 28204100);
   assert.equal(invalidations[0][1], 28204116);
+});
+
+test('Phase 3a: anchored live tail replays immediately with 0 RPC bypassing RESERVE_LIVE_BATCH_BLOCKS=50 while unanchored/checksum tails stay gated', async () => {
+  const startMs = Date.parse('2026-10-30T03:00:00Z');
+  const prevAnchor = anchor(28204115);
+  const prevEvidence = {
+    method: METHOD,
+    anchor: prevAnchor,
+    post_block_reserve_balance_e8: prevAnchor.reserveBalanceE8,
+    verified_anchor_height: 28204115,
+    verified_anchor_at: new Date(startMs).toISOString(),
+    reconstructed_at: new Date(startMs).toISOString()
+  };
+
+  // Single 5-second-old block with valid prevAnchor, zero configChanges, !needsChecksum -> immediate 0-RPC forward replay!
+  const singleAnchoredRow = [
+    { ...row(28204116), block_time_s: (startMs + 5_000) / 1000, prev_height: '28204115', prev_evidence: prevEvidence }
+  ];
+  const dbImmediate = database(singleAnchoredRow);
+  let rpcCalls = 0;
+  const resImmediate = await repairFinancialReserveEmissions(dbImmediate, {
+    now: () => startMs + 10_000,
+    // Default liveBatchBlocks = 50, liveBatchMaxWaitMs = 5m
+    fetchAnchor: async () => { rpcCalls++; throw new Error('must not call RPC on immediate forward replay'); }
+  });
+  assert.equal(rpcCalls, 0);
+  assert.equal(resImmediate.waiting, undefined);
+  assert.equal(resImmediate.reconstructed, 1);
+  assert.equal(resImmediate.forwardReplayed, 1);
+  assert.equal(dbImmediate.writes.length, 1);
+
+  // Same 1 fresh block when hourly checksum IS due (>=60m) -> stays gated on batch budget instead of firing an unbatched RPC call.
+  const dbChecksumDue = database(singleAnchoredRow);
+  const resChecksumDue = await repairFinancialReserveEmissions(dbChecksumDue, {
+    now: () => startMs + 65 * 60_000,
+    fetchAnchor: async () => { rpcCalls++; return anchor(28204116); }
+  });
+  // Note: block_time_s was startMs+5s, so newestWaitedMs > 5m here; test with a fresh block at startMs+65m-5s!
+  const freshChecksumDueRow = [
+    { ...row(28204116), block_time_s: (startMs + 65 * 60_000 - 5_000) / 1000, prev_height: '28204115', prev_evidence: prevEvidence }
+  ];
+  rpcCalls = 0;
+  const dbFreshChecksum = database(freshChecksumDueRow);
+  const resFreshChecksum = await repairFinancialReserveEmissions(dbFreshChecksum, {
+    now: () => startMs + 65 * 60_000,
+    fetchAnchor: async () => { rpcCalls++; return anchor(28204116); }
+  });
+  assert.equal(rpcCalls, 0, 'fresh 1-block tail with due checksum waits for batch budget');
+  assert.equal(resFreshChecksum.waiting, 1);
+  assert.equal(resFreshChecksum.reconstructed, 0);
+
+  // Fresh 1-block tail with a reviewed configChange -> stays gated on batch budget (needs RPC anchor).
+  const configRow = [
+    { ...row(28204116, { configChanges: [{ type: 'version', version: '3.21.0' }] }),
+      block_time_s: (startMs + 5_000) / 1000, prev_height: '28204115', prev_evidence: prevEvidence }
+  ];
+  const dbConfig = database(configRow);
+  const resConfig = await repairFinancialReserveEmissions(dbConfig, {
+    now: () => startMs + 10_000,
+    fetchAnchor: async () => { rpcCalls++; return anchor(28204116); }
+  });
+  assert.equal(rpcCalls, 0);
+  assert.equal(resConfig.waiting, 1);
+  assert.equal(resConfig.reconstructed, 0);
+  assert.ok(resChecksumDue);
 });

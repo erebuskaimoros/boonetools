@@ -1,6 +1,7 @@
 <script>
   import TimeSeriesChart from '../charts/TimeSeriesChart.svelte';
   import ChartTools from '../charts/ChartTools.svelte';
+  import { createSpecMemoizer } from '../charts/controller.js';
   import { analysisLegend, analysisRollingSeries } from '../charts/analytics.js';
   import { buildFinancialEChartsOption, buildFinancialHourlyOption, buildFinancialChartOption } from './echarts-options.js';
 
@@ -16,11 +17,20 @@
   export let onSelect = (_day) => {};
   export let grain = 'day';
   export let onGrainChange = (_grain) => {};
+  export let liveThrottleMs = 15_000;
   let lineMetric = 'runePriceUsd';
   let rolling = [];
+  const memoBaseSpec = createSpecMemoizer();
+  const memoHistorySpec = createSpecMemoizer();
   $: hourly = grain === 'hour';
-  $: baseSpec = (hourly ? buildFinancialHourlyOption(points, { currency }) : buildFinancialEChartsOption(points, { currency, lineMetric }))._spec;
-  $: historySpec = historyPoints.length && !hourly ? buildFinancialEChartsOption(historyPoints, { currency, lineMetric })._spec : baseSpec;
+  $: baseSpec = memoBaseSpec(
+    hourly ? buildFinancialHourlyOption : buildFinancialEChartsOption,
+    points,
+    hourly ? { currency } : { currency, lineMetric }
+  );
+  $: historySpec = historyPoints.length && !hourly
+    ? memoHistorySpec(buildFinancialEChartsOption, historyPoints, { currency, lineMetric })
+    : baseSpec;
   $: options = { currency, hidden, lineMetric, bucket: hourly ? 'hour' : 'day', selectWithZoom: !hourly,
     ...(!hourly ? { analysis: { grain, hidden, rolling, baseSpec, historySpec, historyRows: historyPoints } } : {}) };
 </script>
@@ -36,7 +46,7 @@
     <span class:active={lineMetric === 'bondingApr'}>BONDING APR</span>
   </button>{/if}</svelte:fragment>
 </ChartTools>
-<TimeSeriesChart {points} {options} buildOption={buildFinancialChartOption} tools={false} {zoomWindow} {loading} {hasData} {onZoom}
+<TimeSeriesChart {points} {options} buildOption={buildFinancialChartOption} tools={false} {zoomWindow} {loading} {hasData} {liveThrottleMs} {onZoom}
   onSelect={(day) => { if (grain === 'day') onSelect(day); }}
   ariaLabel={`${hourly ? 'Hourly' : 'Daily'} THORChain volume and system income bars, plus ${!hourly && lineMetric === 'bondingApr' ? 'bonding APR' : 'RUNE price in USD'} on three independent axes. Use the day picker below for daily top swaps and pools.`}
   emptyText={hourly ? 'Hourly history is loading; saved observations will appear as they arrive.' : 'No protocol history is available for this range.'} />

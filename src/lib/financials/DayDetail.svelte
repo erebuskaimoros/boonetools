@@ -2,7 +2,13 @@
   import { onMount, onDestroy } from 'svelte';
   import { fetchFinancialDay } from './api.js';
   import { fetchPoolAnalysisSwaps } from '../pool-analysis/api.js';
-  import { financialDayPollDelay } from './day-poll.js';
+  import { subscribeLiveStream } from '../api/chain-stream.js';
+  import {
+    FINANCIAL_DAY_SSE_DEBOUNCE_MS,
+    financialDayLiveRefreshDelay,
+    financialDayPollDelay,
+    shouldRefreshFinancialDayOnModelReady
+  } from './day-poll.js';
   import { financialDayStatus } from './day-status.js';
   import { formatFinancialAmount } from '../../../shared/financials/model.js';
   import { formatLocalDateTime, localTimeZone } from '../utils/datetime.js';
@@ -10,21 +16,44 @@
   export let poolAsset = '';
   export let timeZone = localTimeZone();
   export let onClose = () => {};
-  let detail = null, error = '', loading = true, request, timer, destroyed = false, sequence = 0;
+  let detail = null, error = '', loading = true, request, timer, sseTimer, streamHandle, destroyed = false, sequence = 0;
+  let lastLoadedAt = NaN, lastRevision = null, pendingSseRefresh = false;
   $: dayStatus = financialDayStatus(detail, { timeZone });
   const usd = value => formatFinancialAmount(value, 'usd', false);
   const assetLabel = value => String(value || '—').split('-')[0];
   const time = value => formatLocalDateTime(value, { year: undefined, timeZone });
   const bps = value => Number.isFinite(value) ? `${(value * 10000).toFixed(2)} bps` : '—';
-  async function load() {
+  function scheduleLiveRefresh(revision = null) {
+    if (destroyed || !shouldRefreshFinancialDayOnModelReady(detail)) return;
+    if (revision && revision === lastRevision) return;
+    if (revision) lastRevision = revision;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      pendingSseRefresh = true;
+      return;
+    }
+    if (sseTimer) return;
+    const baseDelay = financialDayLiveRefreshDelay(lastLoadedAt, Date.now(), FINANCIAL_DAY_SSE_DEBOUNCE_MS);
+    const jitter = 150 + Math.floor(Math.random() * 351);
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      if (!destroyed && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+        load(true);
+      }
+    }, baseDelay + jitter);
+  }
+  async function load(silent = false) {
     const id = ++sequence;
     clearTimeout(timer);
+    clearTimeout(sseTimer);
+    sseTimer = null;
+    if (!silent && !detail) loading = true;
     request?.abort(); request = new AbortController();
     try {
       const result = await (poolAsset ? fetchPoolAnalysisSwaps(poolAsset, day, { signal: request.signal, timeZone })
         : fetchFinancialDay(day, { signal: request.signal, timeZone }));
       if (destroyed || id !== sequence) return;
       detail = result; error = '';
+      lastLoadedAt = Date.now();
     } catch (failure) { if (!destroyed && id === sequence && failure.name !== 'AbortError') error = failure.message; }
     finally {
       if (!destroyed && id === sequence) {
@@ -36,11 +65,33 @@
   }
   function refreshWhenVisible() {
     if (destroyed) return;
-    if (document.visibilityState === 'visible') load();
+    if (document.visibilityState === 'visible') load(true);
     else timer = setTimeout(refreshWhenVisible, 5000);
   }
-  onMount(() => { load(); });
-  onDestroy(() => { destroyed = true; sequence++; request?.abort(); clearTimeout(timer); });
+  onMount(() => {
+    streamHandle = subscribeLiveStream({
+      models: ['financials:all:v1'],
+      onModelReady: (event) => scheduleLiveRefresh(event?.revision || null),
+      onReset: () => scheduleLiveRefresh(null)
+    });
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && pendingSseRefresh) {
+        pendingSseRefresh = false;
+        scheduleLiveRefresh(null);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    load();
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  });
+  onDestroy(() => {
+    destroyed = true;
+    sequence++;
+    streamHandle?.close();
+    request?.abort();
+    clearTimeout(timer);
+    clearTimeout(sseTimer);
+  });
 </script>
 
 <section class="day-detail" aria-label={`Top swaps by fees ${poolAsset ? `for ${poolAsset}` : 'and pools'} for ${day} in ${timeZone}`} aria-busy={loading || detail?.loading}>
@@ -51,7 +102,7 @@
     {#if !error && detail?.deferred}
       {dayStatus.pauseLabel}{detail.retryAt ? ` until ${formatLocalDateTime(detail.retryAt)}` : ''} · saved progress is preserved.
       <span class="deferred-reason">{detail.error}</span>
-    {:else if error || detail?.error}{error || detail.error} <button on:click={load}>[R] retry</button>
+    {:else if error || detail?.error}{error || detail.error} <button on:click={() => load(false)}>[R] retry</button>
     {:else if loading || detail?.loading}Loading {poolAsset ? 'saved pool swaps' : detail?.poolRanking ? 'swap rankings' : 'the full day’s rankings'}{detail?.progress?.pages ? ` · ${detail.progress.pages} swap pages checked` : ''}…
     {:else if detail?.availability === 'before-tracking'}Pool swap tracking {detail.trackingSince ? `began ${formatLocalDateTime(detail.trackingSince)}` : 'has not started'}. Earlier days are not backfilled.
     {:else if poolAsset && !detail?.through}Waiting for the first captured blocks…

@@ -2,12 +2,18 @@ import { financialCalendarWindow, financialLocalDay } from '../../../shared/fina
 import { midgardActionTimestampSeconds } from '../../../shared/dynamic-fees/affiliate-volume.js';
 import { financialSwapLedgerCovers, financialSwapRow, financialSwapSettlement, readFinancialSwapLedgerDay,
   readFinancialSwapLedgerStart, priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-candidates.js';
+import { getReadModel } from './read-models.js';
 
 const DAY = 86400;
+const NS_PER_SECOND = 1_000_000_000n;
+const NS_PER_MS = 1_000_000n;
 export const FINANCIAL_DAY_REFRESH_MS = 15 * 60_000;
 export const FINANCIAL_DAY_VISITOR_LEASE_MS = 2 * 60_000;
 export const FINANCIAL_DAY_ROSTER_HORIZON_SECONDS = 900;
 export const FINANCIAL_DAY_ROSTER_SOURCE_LAG_SECONDS = 180;
+export const FINANCIAL_DAY_OPEN_CACHE_TTL_MS = 10_000;
+const MAX_DAY_DETAIL_CACHE_ENTRIES = 256;
+const dayDetailCachesByDb = new WeakMap();
 const MAX_EXCLUSION_IDS = 512;
 const SETTLEMENT_BACKOFF_MS = [3600_000, 6 * 3600_000, 24 * 3600_000];
 const iso = seconds => new Date(seconds * 1000).toISOString();
@@ -386,12 +392,117 @@ export async function readFinancialPoolWindow(db, assets, { from, through }) {
   return totals;
 }
 
+/** Prove contiguous, complete, priced WS swap blocks after a 900s cutoff (or
+ * from local-day start before the first 900s snapshot) and sum executed-leg
+ * volume per pool in one snapshot. Fails closed (null) on any gap or missing price. */
+async function readFinancialPoolWsTail(db, { tailStart, cap }) {
+  if (typeof db?.query !== 'function' || !Number.isSafeInteger(tailStart) || !Number.isSafeInteger(cap) || cap <= tailStart) {
+    return null;
+  }
+  try {
+    const reg = await db.query(
+      `select to_regclass('pool_analysis_swap_blocks') as blocks_rel,
+              to_regclass('pool_analysis_swap_block_pools') as pools_rel`
+    );
+    if (!reg?.rows?.[0]?.blocks_rel || !reg?.rows?.[0]?.pools_rel) return null;
+    const tailStartNs = (BigInt(tailStart) * NS_PER_SECOND).toString();
+    const capNs = (BigInt(cap) * NS_PER_SECOND).toString();
+    const { rows } = await db.query(
+      `with bounds as (
+         select
+           (select height from pool_analysis_swap_blocks where block_time_ns < $1::bigint order by height desc limit 1) as prev_height,
+           (select height from pool_analysis_swap_blocks where complete and block_time_ns >= $1::bigint and block_time_ns < $2::bigint order by height desc limit 1) as head_height
+       ), span as (
+         select
+           count(*)::int as observed_blocks,
+           min(height)::text as first_height,
+           max(height)::text as last_height,
+           max(block_time_ns)::text as last_block_time_ns,
+           count(*) filter (where not complete)::int as incomplete_blocks,
+           count(*) filter (where block_time_ns < $1::bigint or block_time_ns >= $2::bigint)::int as out_of_bounds_blocks,
+           count(*) filter (where swap_event_count > 0 and (rune_price_usd_e8 is null or rune_price_usd_e8 <= 0))::int as unpriced_swap_blocks
+         from pool_analysis_swap_blocks, bounds
+         where bounds.prev_height is not null and bounds.head_height is not null
+           and height > bounds.prev_height and height <= bounds.head_height
+       ), pool_rows as (
+         select
+           asset,
+           coalesce(sum(volume_rune_e8), 0)::text as volume_rune_e8,
+           coalesce(sum(volume_usd_e2), 0)::text as volume_usd_e2,
+           count(*) filter (where volume_usd_e2 is null)::int as null_usd_rows
+         from pool_analysis_swap_block_pools, bounds
+         where bounds.prev_height is not null and bounds.head_height is not null
+           and height > bounds.prev_height and height <= bounds.head_height
+         group by asset
+       ), pool_agg as (
+         select
+           coalesce(sum(null_usd_rows), 0)::int as null_usd_rows,
+           coalesce(json_agg(json_build_object(
+             'asset', asset,
+             'volume_rune_e8', volume_rune_e8,
+             'volume_usd_e2', volume_usd_e2
+           )), '[]'::json) as pools
+         from pool_rows
+       )
+       select
+         bounds.prev_height::text as prev_height,
+         bounds.head_height::text as head_height,
+         span.observed_blocks,
+         span.first_height,
+         span.last_height,
+         span.last_block_time_ns,
+         span.incomplete_blocks,
+         span.out_of_bounds_blocks,
+         span.unpriced_swap_blocks,
+         pool_agg.null_usd_rows,
+         pool_agg.pools
+       from bounds
+       cross join span
+       cross join pool_agg`,
+      [tailStartNs, capNs]
+    );
+    const row = rows[0];
+    if (!row || row.prev_height == null || row.head_height == null) return null;
+    const prevHeight = Number(row.prev_height);
+    const headHeight = Number(row.head_height);
+    if (!Number.isSafeInteger(prevHeight) || !Number.isSafeInteger(headHeight) || headHeight <= prevHeight) return null;
+    const expectedBlocks = headHeight - prevHeight;
+    if (Number(row.observed_blocks) !== expectedBlocks) return null;
+    if (Number(row.first_height) !== prevHeight + 1 || Number(row.last_height) !== headHeight) return null;
+    if (Number(row.incomplete_blocks) !== 0 || Number(row.out_of_bounds_blocks) !== 0
+      || Number(row.unpriced_swap_blocks) !== 0 || Number(row.null_usd_rows) !== 0) {
+      return null;
+    }
+    if (!row.last_block_time_ns || !/^\d+$/.test(String(row.last_block_time_ns))) return null;
+    const lastBlockMs = Number(BigInt(row.last_block_time_ns) / NS_PER_MS);
+    if (!Number.isFinite(lastBlockMs) || lastBlockMs <= 0) return null;
+    const pools = (Array.isArray(row.pools) ? row.pools : [])
+      .filter(item => item?.asset && integer(item.volume_rune_e8) && integer(item.volume_usd_e2))
+      .map(item => ({
+        asset: String(item.asset),
+        volumeRune: Number(BigInt(item.volume_rune_e8)) / 1e8,
+        volumeUsd: Number(BigInt(item.volume_usd_e2)) / 100
+      }));
+    return {
+      throughIso: new Date(lastBlockMs).toISOString(),
+      throughSec: Math.min(cap, Math.floor(lastBlockMs / 1000) + 1),
+      headHeight,
+      expectedBlocks,
+      pools
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Pool activity is already captured independently of the action scan. Rank
  * every tracked pool at one exact cutoff; never carry an older pool's total
- * into a newer window, or restrict the universe to yesterday's top ten. */
+ * into a newer window, or restrict the universe to yesterday's top ten. For
+ * open days (cap < to), fold proven contiguous WS tail sums onto the 900s prefix. */
 async function financialDayPools(db, bounds, payload, now) {
   const { from, to } = bounds;
   const cap = Math.min(to, Math.floor(now / 1000));
+  const isOpenDay = cap < to;
   const firstDay = iso(from).slice(0, 10), lastDay = iso(Math.max(from, cap - 1)).slice(0, 10);
   const { rows: universe } = await db.query(`select asset from pool_analysis_sync_state
       where first_day is null or first_day <= $2::date
@@ -418,7 +529,13 @@ async function financialDayPools(db, bounds, payload, now) {
     if (cutoffs.length) through = Math.max(...cutoffs);
   }
   const savedThrough = Date.parse(payload?.through || '') / 1000;
-  const canRead = assets.length && through > from && through >= (Number.isFinite(savedThrough) ? savedThrough : 0);
+  let preloadedTail = null;
+  let effectiveThrough = through;
+  if (assets.length && through > from && Number.isFinite(savedThrough) && through < savedThrough && isOpenDay && through < cap) {
+    preloadedTail = await readFinancialPoolWsTail(db, { tailStart: through, cap });
+    if (preloadedTail) effectiveThrough = preloadedTail.throughSec;
+  }
+  const canRead = assets.length && through > from && effectiveThrough >= (Number.isFinite(savedThrough) ? savedThrough : 0);
   const rows = canRead ? await readFinancialPoolWindow(db, assets, { from, through }) : [];
   const found = new Set(rows.map(row => row.asset));
   // Retired/untracked pools may only exist in the saved ranking. Reuse those
@@ -430,11 +547,48 @@ async function financialDayPools(db, bounds, payload, now) {
     }
   }
   const missingPools = assets.filter(asset => !found.has(asset));
+  const missingSet = new Set(missingPools);
   const stale = cutoff => !Number.isFinite(cutoff) || cap - cutoff > 20 * 60;
-  if (rows.length) return { pools: topPools(rows), poolRanking: {
-    from: iso(from), through: iso(through), source: 'pool-analysis-cache',
-    complete: missingPools.length === 0, missingPools, stale: stale(through), fallback: false
-  } };
+  if (rows.length) {
+    let effectiveThroughIso = iso(through);
+    let effectiveThroughSec = through;
+    let source = 'pool-analysis-cache';
+    if (isOpenDay && through < cap) {
+      const tail = preloadedTail ?? await readFinancialPoolWsTail(db, { tailStart: through, cap });
+      if (tail) {
+        const byAsset = new Map(rows.map(row => [row.asset, { ...row }]));
+        for (const tp of tail.pools) {
+          if (byAsset.has(tp.asset)) {
+            const current = byAsset.get(tp.asset);
+            current.volumeRune += tp.volumeRune;
+            current.volumeUsd += tp.volumeUsd;
+          } else if (!missingSet.has(tp.asset)) {
+            byAsset.set(tp.asset, { asset: tp.asset, volumeRune: tp.volumeRune, volumeUsd: tp.volumeUsd });
+          }
+        }
+        rows.length = 0;
+        rows.push(...byAsset.values());
+        effectiveThroughIso = tail.throughIso;
+        effectiveThroughSec = tail.throughSec;
+        source = 'pool-analysis-cache+ws-tail';
+      }
+    }
+    return { pools: topPools(rows), poolRanking: {
+      from: iso(from), through: effectiveThroughIso, source,
+      complete: missingPools.length === 0, missingPools, stale: stale(effectiveThroughSec), fallback: false
+    } };
+  }
+  // Open local day before its first 900s prefix snapshot: prove contiguous WS
+  // coverage directly from the local-day start.
+  if (isOpenDay && (!through || through <= from) && cap > from) {
+    const tail = await readFinancialPoolWsTail(db, { tailStart: from, cap });
+    if (tail) {
+      return { pools: topPools(tail.pools), poolRanking: {
+        from: iso(from), through: tail.throughIso, source: 'pool-analysis-ws-live',
+        complete: true, missingPools: [], stale: stale(tail.throughSec), fallback: false
+      } };
+    }
+  }
   // A previously published action-scan ranking covered all its pools at that
   // saved cutoff. Keep it whole instead of mixing it with newer partial rows.
   if (Array.isArray(payload?.pools) && savedThrough > from && savedThrough <= cap) {
@@ -486,12 +640,24 @@ async function ledgerPayload(db, day, payload, now, bounds, ledgerStart, { wsSwa
   return { ...merged, finalized: financialDaySnapshotFinalized(day, merged, now) };
 }
 
-export async function readFinancialDay(day, options = {}) {
-  const now = options.now?.() ?? Date.now();
-  const bounds = financialDetailDay(day, now, options.timeZone || 'UTC');
+function getDayDetailCache(db) {
+  let store = dayDetailCachesByDb.get(db);
+  if (!store) {
+    store = { cache: new Map(), inflight: new Map() };
+    dayDetailCachesByDb.set(db, store);
+  }
+  return store;
+}
+
+export function clearFinancialDayDetailCache(db = null) {
+  if (db) {
+    dayDetailCachesByDb.delete(db);
+  }
+}
+
+async function loadFinancialDayUncached(db, day, bounds, { now, wsSwapPricing }) {
   const { from } = bounds;
   const timeZone = bounds.timeZone || 'UTC';
-  const db = options.client || await import('../db/pool.js');
   const { rows } = await db.query(`insert into financials_day_rankings (day, time_zone, background, window_start, window_end)
     values ($1::date, $2, $3, $4::timestamptz, $5::timestamptz)
     on conflict (day, time_zone) do update set requested_at = now()
@@ -501,7 +667,7 @@ export async function readFinancialDay(day, options = {}) {
   const ledgerStart = await readFinancialSwapLedgerStart(db);
   const ledger = financialSwapLedgerCovers(ledgerStart, bounds)
     ? await ledgerPayload(db, day, row?.payload_json || null, now, bounds, ledgerStart, {
-      wsSwapPricing: Boolean(options.wsSwapPricing)
+      wsSwapPricing
     }) : null;
   const payload = ledger || row?.payload_json;
   const complete = financialDaySnapshotComplete(day, payload);
@@ -511,7 +677,10 @@ export async function readFinancialDay(day, options = {}) {
     const eligibleAt = Math.max(Date.parse(settlement.nextCheckAt) || 0, new Date(row?.available_at).getTime() || 0);
     if (eligibleAt > now) settlement.nextCheckAt = new Date(eligibleAt).toISOString();
   }
-  const poolRanking = await financialDayPools(db, bounds, payload, now);
+  // Pass only a persisted action-scan payload (row.payload_json) into
+  // financialDayPools so a synthetic ledger payload's live swap head does not
+  // masquerade as a saved pool-ranking cutoff or empty 'saved-ranking'.
+  const poolRanking = await financialDayPools(db, bounds, row?.payload_json || null, now);
   // Scan rows keep the prices used before top-ten truncation. Repricing just
   // the ten saved winners could miss a previously eleventh-ranked transaction.
   // Ledger reads price every candidate before choosing their winners above.
@@ -522,6 +691,60 @@ export async function readFinancialDay(day, options = {}) {
     deferred: Boolean(!ledger && working && row?.last_error && new Date(row.available_at).getTime() > now),
     progress: { phase: settlement?.status === 'pending' ? 'settlement' : complete ? 'done' : ledger ? 'live' : row?.phase || (row?.payload_json ? 'done' : 'queued'), pages: ledger ? 0 : Number(row?.pages) || 0 },
     error: !ledger && working ? row?.last_error || '' : '' };
+}
+
+export async function readFinancialDay(day, options = {}) {
+  const now = options.now?.() ?? Date.now();
+  const bounds = financialDetailDay(day, now, options.timeZone || 'UTC');
+  const timeZone = bounds.timeZone || 'UTC';
+  const db = options.client || await import('../db/pool.js');
+  const wsSwapPricing = Boolean(options.wsSwapPricing);
+  const isOpenDay = bounds.to > Math.floor(now / 1000);
+  const cacheEnabled = options.cache !== false && isOpenDay;
+  if (!cacheEnabled) {
+    return loadFinancialDayUncached(db, day, bounds, { now, wsSwapPricing });
+  }
+  const asset = String(options.asset || '').trim().toUpperCase();
+  let modelRevision = '';
+  if (options.modelRevision !== undefined) {
+    modelRevision = String(options.modelRevision ?? '');
+  } else if (!options.client || typeof options.getReadModel === 'function') {
+    const model = await (options.getReadModel || getReadModel)('financials:all:v1').catch(() => null);
+    modelRevision = String(model?.payload?.model_revision || model?.etag || '');
+  }
+  const ttlMs = Math.max(0, Number(options.cacheTtlMs ?? FINANCIAL_DAY_OPEN_CACHE_TTL_MS));
+  const cacheKey = `${day}|${timeZone}|${asset}|${modelRevision}|${wsSwapPricing ? 1 : 0}|${bounds.from}|${bounds.to}`;
+  const store = getDayDetailCache(db);
+  const cached = store.cache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return structuredClone(cached.value);
+  }
+  if (cached) {
+    store.cache.delete(cacheKey);
+  }
+  const existing = store.inflight.get(cacheKey);
+  if (existing) {
+    return structuredClone(await existing);
+  }
+  const work = (async () => {
+    const result = await loadFinancialDayUncached(db, day, bounds, { now, wsSwapPricing });
+    if (!result.loading && ttlMs > 0) {
+      if (store.cache.size >= MAX_DAY_DETAIL_CACHE_ENTRIES) {
+        const oldestKey = store.cache.keys().next().value;
+        if (oldestKey !== undefined) store.cache.delete(oldestKey);
+      }
+      store.cache.set(cacheKey, { value: result, expiresAt: now + ttlMs });
+    }
+    return result;
+  })();
+  store.inflight.set(cacheKey, work);
+  try {
+    return structuredClone(await work);
+  } finally {
+    if (store.inflight.get(cacheKey) === work) {
+      store.inflight.delete(cacheKey);
+    }
+  }
 }
 
 // Eligibility examines retained IDs, never a bare count. CASE protects older

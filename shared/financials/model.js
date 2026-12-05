@@ -57,15 +57,26 @@ function positive(value) {
 }
 
 // Independently observed payouts and protocol emissions must cover exactly the
-// same UTC interval as the source earnings. Never manufacture either component
-// from Midgard's residual, a current rate, a missing observation, or a clamp.
-export function financialRewardBreakdown(income, evidence, { from, through }) {
-  const covered = evidence?.complete === true && evidence.from === from && evidence.through === through
+// same UTC interval (or exact live block-height span) as the source earnings.
+// Never manufacture either component from Midgard's residual, a current rate,
+// a missing observation, or a clamp.
+export function financialRewardBreakdown(income, evidence, { from, through, throughHeight = null }) {
+  const targetHeight = Number.isSafeInteger(throughHeight) && throughHeight > 0 ? throughHeight : null;
+  const evidenceHeight = Number.isSafeInteger(evidence?.throughHeight) && evidence.throughHeight > 0
+    ? evidence.throughHeight : null;
+  const heightMatched = targetHeight !== null && evidenceHeight !== null
+    && evidence?.from === from && evidenceHeight === targetHeight
+    && (evidence.through == null || evidence.through === through);
+  const timeMatched = evidence?.from === from && evidence?.through === through
+    && (targetHeight === null || evidenceHeight === null || evidenceHeight === targetHeight);
+  const covered = evidence?.complete === true && (heightMatched || timeMatched)
     && ['finalized-revshare-payouts', 'before-first-finalized-revshare-payout'].includes(evidence.method);
   const revshareE8 = covered ? integerAmount(evidence.revshareE8) : null;
   const emissionsE8 = covered && evidence.emissionsComplete === true
     && evidence.emissionsMethod === 'historical-reserve-formula-v1'
     ? integerAmount(evidence.reserveEmissionsE8) : null;
+  const emissionsAsOfHeight = Number.isSafeInteger(evidence?.emissionsAsOfHeight) && evidence.emissionsAsOfHeight > 0
+    ? evidence.emissionsAsOfHeight : null;
   const feesE8 = integerAmount(income?.liquidityFees);
   const earningsE8 = integerAmount(income?.earnings);
   const grossE8 = feesE8 !== null && emissionsE8 !== null ? BigInt(feesE8) + BigInt(emissionsE8) : null;
@@ -87,6 +98,8 @@ export function financialRewardBreakdown(income, evidence, { from, through }) {
       method: evidence?.method ?? null,
       emissionsMethod: evidence?.emissionsMethod ?? null,
       from, through,
+      ...(targetHeight !== null ? { throughHeight: targetHeight } : {}),
+      ...(emissionsAsOfHeight !== null ? { emissionsAsOfHeight } : {}),
       observedBlocks: evidence?.observedBlocks ?? 0,
       expectedBlocks: evidence?.expectedBlocks ?? null
     }
@@ -144,14 +157,18 @@ export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, r
   return points;
 }
 
-export function buildLiveFinancialsPoint({ from, through = from, swaps, earnings, bond, rewardAccounting }) {
+export function buildLiveFinancialsPoint({ from, through = from, throughHeight = null, throughTime = null, swaps, earnings, bond, bondAsOf = null, rewardAccounting }) {
   const day = utcDay(from);
   const interval = (row) => row ? [{ ...row, startTime: from, endTime: from + DAY_SECONDS }] : [];
   const point = buildFinancialsPoints({ from, to: from + DAY_SECONDS,
     swaps: interval(swaps), earnings: interval(earnings), bonds: { [day]: bond }
   })[0];
+  const resolvedBondAsOf = bondAsOf || bond?.bondAsOf || bond?.fetchedAt || null;
   return { ...point, partial: true, through, elapsedSeconds: through - from,
-    ...financialRewardBreakdown(earnings, rewardAccounting, { from, through }),
+    ...(Number.isSafeInteger(throughHeight) && throughHeight > 0 ? { throughHeight } : {}),
+    ...(throughTime ? { throughTime } : {}),
+    ...(resolvedBondAsOf ? { bondAsOf: resolvedBondAsOf } : {}),
+    ...financialRewardBreakdown(earnings, rewardAccounting, { from, through, throughHeight }),
     bondingApr: dailyBondingApr(earnings?.bondingEarnings, bond?.activeBondE8, through - from) };
 }
 

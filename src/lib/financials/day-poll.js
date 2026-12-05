@@ -1,3 +1,22 @@
+export const FINANCIAL_DAY_SSE_DEBOUNCE_MS = 15_000;
+
+/** Open partial days can react to committed `financials:all:v1` revisions on
+ * SSE while the server coalesces refreshes per (day, timezone, asset, revision). */
+export function shouldRefreshFinancialDayOnModelReady(detail) {
+  return Boolean(
+    detail
+    && detail.partial === true
+    && !detail.deferred
+    && detail.availability !== 'before-tracking'
+  );
+}
+
+/** Remaining debounce wait before issuing an SSE-triggered DayDetail refresh. */
+export function financialDayLiveRefreshDelay(lastLoadedAt, now = Date.now(), debounceMs = FINANCIAL_DAY_SSE_DEBOUNCE_MS) {
+  if (!Number.isFinite(lastLoadedAt)) return 0;
+  return Math.max(0, debounceMs - Math.max(0, now - lastLoadedAt));
+}
+
 /** Polls only our database-backed endpoint. Keep an actively viewed queue
  * lease alive without spinning on a provider/budget deferral. Hidden panels
  * do not call this endpoint; only untracked historical scans pause when their

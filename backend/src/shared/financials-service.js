@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DAY_SECONDS, appendFinancialsLivePoint, buildFinancialsPoints, buildLiveFinancialsPoint, daySeconds, financialsWindow, utcDay } from '../../../shared/financials/model.js';
@@ -12,7 +13,31 @@ const RECENT_CLOSE_REFRESH_MS = 15 * 60_000;
 const YESTERDAY_REFRESH_MS = 6 * 60 * 60_000;
 const TWO_DAY_REFRESH_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
-const LIVE_REFRESH_MS = 30_000;
+export const WS_LIVE_REFRESH_MS = 15_000;
+export const LIVE_REFRESH_MS = 30_000;
+export const LIVE_BOND_REFRESH_MS = 5 * 60_000;
+export const LIVE_BOND_MAX_CARRY_AGE_MS = 30 * 60_000;
+
+function resolveBondAsOf(bond, fallbackMs) {
+  if (!bond?.activeBondE8) return null;
+  const parsed = Date.parse(bond.bondAsOf || bond.fetchedAt || '');
+  if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  const ts = Number(bond.timestamp);
+  if (Number.isFinite(ts) && ts > 0) return new Date(ts * 1000).toISOString();
+  return Number.isFinite(fallbackMs) ? new Date(fallbackMs).toISOString() : null;
+}
+
+function carryForwardSameDayBond(previousLive, dayStart, nowMs, maxCarryAgeMs = LIVE_BOND_MAX_CARRY_AGE_MS) {
+  if (!previousLive || previousLive.from !== dayStart || !previousLive.bond?.activeBondE8) {
+    return { bond: undefined, bondAsOf: null };
+  }
+  const bondAsOf = previousLive.bondAsOf || resolveBondAsOf(previousLive.bond);
+  const bondAsOfMs = bondAsOf ? Date.parse(bondAsOf) : NaN;
+  if (!Number.isFinite(bondAsOfMs) || nowMs - bondAsOfMs > maxCarryAgeMs || bondAsOfMs > nowMs + 60_000) {
+    return { bond: undefined, bondAsOf: null };
+  }
+  return { bond: previousLive.bond, bondAsOf };
+}
 
 // Completed UTC days only settle briefly after midnight. Refresh yesterday
 // every 15m during the first UTC hour, then every 6h; refresh today-2d at most
@@ -69,6 +94,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let liveBondPromise = null;
   let live = null;
   let liveExpires = 0;
+  let midgardLiveExpires = 0;
   let liveError = '';
   let liveBondError = '';
   let rewardAccounting = {};
@@ -84,6 +110,13 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let bondError = '';
   const pendingDays = new Set();
   const failedDays = new Map();
+  let stateEpoch = 1;
+  let lastDigestEpoch = 0;
+  let lastDigestDay = 0;
+  let lastRevisionDigest = '';
+  let revisionSeq = 0;
+  let currentModelRevision = '';
+  const touchState = () => { stateEpoch++; };
   const cacheFile = cacheDir && path.join(cacheDir, 'history-v1.json');
   const ready = (async () => {
     if (!cacheFile) return;
@@ -201,6 +234,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
               for (const row of rows) {
                 if (Number(row.endTime) <= Number(health.lastAggregated.timestamp)) {
                   cache[kind][row.startTime] = { row, fetchedAt: now() };
+                  touchState();
                 }
               }
               await save();
@@ -217,7 +251,15 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   }
 
   function queueLiveBond(snapshot) {
-    if (liveBondPromise || snapshot.bond || snapshot.through <= snapshot.from || stopped) return;
+    if (liveBondPromise || snapshot.through <= snapshot.from || stopped) return;
+    const nowMs = now();
+    const bondAsOfMs = snapshot.bondAsOf ? Date.parse(snapshot.bondAsOf) : NaN;
+    const hasFreshBond = Boolean(snapshot.bond?.activeBondE8)
+      && Number.isFinite(bondAsOfMs)
+      && nowMs - bondAsOfMs < LIVE_BOND_REFRESH_MS
+      && bondAsOfMs <= nowMs + 60_000;
+    if (hasFreshBond) return;
+    const targetDay = snapshot.from;
     liveBondPromise = (async () => {
       if (typeof readLiveBond === 'function') {
         const coreBond = await readLiveBond({ from: snapshot.from, to: snapshot.through }).catch(() => null);
@@ -228,57 +270,137 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         head: health?.lastAggregated, to: snapshot.through, readClosingBlock
       });
     })().then((bond) => {
-      if (live === snapshot) { snapshot.bond = bond; liveBondError = ''; }
+      if (live?.from === targetDay) {
+        const bondAsOf = resolveBondAsOf(bond, now());
+        live.bond = bond;
+        live.bondAsOf = bondAsOf;
+        liveBondError = '';
+        touchState();
+      }
     }).catch((error) => {
-      if (live === snapshot) liveBondError = error.message;
+      if (live?.from === targetDay) {
+        liveBondError = error.message;
+        const carried = carryForwardSameDayBond(live, targetDay, now());
+        if (!carried.bond) {
+          delete live.bond;
+          live.bondAsOf = null;
+        }
+        touchState();
+      }
     }).finally(() => { liveBondPromise = null; });
   }
 
-  async function refreshLive(dayStart) {
+  async function refreshLive(dayStart, { forceWs = false } = {}) {
     // In-progress data is memory-only. It must never become a cached closing
     // day, especially across UTC midnight or a dev-server restart.
     if (live?.from !== dayStart) {
-      live = { from: dayStart, through: dayStart };
+      live = { from: dayStart, through: dayStart, mode: typeof readWsLive === 'function' ? 'ws-live' : 'midgard-5m' };
       sharedLiveBuckets.pruneBefore(dayStart);
       liveExpires = 0;
+      midgardLiveExpires = 0;
       liveError = '';
       liveBondError = '';
+      touchState();
     }
-    if (livePromise) { await livePromise; return refreshLive(dayStart); }
-    if (now() < liveExpires) return;
-    liveExpires = now() + LIVE_REFRESH_MS;
+    if (livePromise) { await livePromise; return refreshLive(dayStart, { forceWs }); }
+    if (!forceWs && now() < liveExpires) return;
+    liveExpires = now() + (typeof readWsLive === 'function' ? WS_LIVE_REFRESH_MS : LIVE_REFRESH_MS);
     const work = async () => {
       try {
         if (typeof readWsLive === 'function') {
           const ws = await readWsLive({ dayStart, now: now() }).catch(() => null);
           if (ws && ws.from === dayStart && ws.through >= dayStart) {
             if (Number(ws.headSec) > 0) wsHeadSec = Math.max(wsHeadSec, Number(ws.headSec));
-            if (ws.through > dayStart && ws.swaps && ws.earnings && (ws.through > live.through || !live.swaps)) {
-              live = { from: dayStart, through: ws.through, swaps: ws.swaps, earnings: ws.earnings, source: 'ws-block-ledger' };
-              liveBondError = '';
+            const carried = carryForwardSameDayBond(live, dayStart, now());
+            const nextHeight = Number.isSafeInteger(ws.throughHeight) && ws.throughHeight > 0 ? ws.throughHeight : null;
+            const prevHeight = Number.isSafeInteger(live.throughHeight) && live.throughHeight > 0 ? live.throughHeight : null;
+            const nextEmissionsHeight = ws.emissionsAsOfHeight ?? ws.rewardAccounting?.emissionsAsOfHeight ?? null;
+            if (ws.through > dayStart && ws.swaps && ws.earnings) {
+              const heightAllowsUpdate = live.mode !== 'ws-live'
+                || nextHeight === null
+                || prevHeight === null
+                || nextHeight >= prevHeight;
+              if (heightAllowsUpdate) {
+                live = {
+                  from: dayStart,
+                  through: ws.through,
+                  throughHeight: nextHeight,
+                  throughTime: ws.throughTime || new Date(ws.through * 1000).toISOString(),
+                  mode: 'ws-live',
+                  emissionsAsOfHeight: nextEmissionsHeight,
+                  swaps: ws.swaps,
+                  earnings: ws.earnings,
+                  rewardAccounting: ws.rewardAccounting || null,
+                  ...(carried.bond ? { bond: carried.bond, bondAsOf: carried.bondAsOf } : {}),
+                  source: 'ws-block-ledger'
+                };
+                if (carried.bond) liveBondError = '';
+                touchState();
+              }
+            } else {
+              live = {
+                ...live,
+                from: dayStart,
+                through: live.through > dayStart ? live.through : dayStart,
+                throughHeight: nextHeight ?? live.throughHeight ?? null,
+                throughTime: ws.throughTime ?? live.throughTime ?? null,
+                mode: 'ws-live',
+                emissionsAsOfHeight: nextEmissionsHeight ?? live.emissionsAsOfHeight ?? null,
+                ...(carried.bond ? { bond: carried.bond, bondAsOf: carried.bondAsOf } : { bond: undefined, bondAsOf: null }),
+                source: 'ws-block-ledger'
+              };
+              touchState();
             }
             liveError = '';
+            liveExpires = now() + WS_LIVE_REFRESH_MS;
             queueLiveBond(live);
             return;
           }
+          // M3: Never accelerate Midgard fallback acquisition to 15s when WS
+          // coverage fails; keep Midgard fallback strictly on its 30s cadence.
+          if (now() < midgardLiveExpires) {
+            liveExpires = Math.min(midgardLiveExpires, now() + WS_LIVE_REFRESH_MS);
+            return;
+          }
         }
+        midgardLiveExpires = now() + LIVE_REFRESH_MS;
+        liveExpires = typeof readWsLive === 'function' ? now() + WS_LIVE_REFRESH_MS : midgardLiveExpires;
         const latest = await getJson('/health', { lane: 'live' });
         const indexed = Number(latest?.lastAggregated?.timestamp);
         if (!Number.isFinite(indexed) || indexed < dayStart) throw new Error('Today is not indexed yet');
         health = latest;
         healthExpires = now() + REFRESH_MS;
         const through = Math.min(dayStart + 86400, Math.floor(Math.min(indexed, now() / 1000) / 300) * 300);
-        if (through > dayStart && through > live.through) {
+        const carried = carryForwardSameDayBond(live, dayStart, now());
+        if (through > dayStart && (through > live.through || live.mode !== 'midgard-5m' || !live.swaps)) {
           const totals = await sharedLiveBuckets.acquire(dayStart, through, {
             getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
             retainFrom: dayStart
           });
-          live = { from: dayStart, through, ...totals };
-          liveBondError = '';
+          live = {
+            from: dayStart,
+            through,
+            throughHeight: null,
+            throughTime: new Date(through * 1000).toISOString(),
+            mode: 'midgard-5m',
+            emissionsAsOfHeight: null,
+            ...totals,
+            ...(carried.bond ? { bond: carried.bond, bondAsOf: carried.bondAsOf } : {})
+          };
+          if (carried.bond) liveBondError = '';
+          touchState();
+        } else if (live.mode !== 'midgard-5m') {
+          live = {
+            ...live,
+            mode: 'midgard-5m',
+            throughHeight: null,
+            ...(carried.bond ? { bond: carried.bond, bondAsOf: carried.bondAsOf } : { bond: undefined, bondAsOf: null })
+          };
+          touchState();
         }
         liveError = '';
         queueLiveBond(live);
-      } catch (error) { liveError = error.message; }
+      } catch (error) { liveError = error.message; touchState(); }
     };
     livePromise = work();
     try { await livePromise; } finally { livePromise = null; }
@@ -309,6 +431,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     for (const day of [...failedDays.keys()]) {
       if (isBelowArchiveFloor(day)) failedDays.delete(day);
     }
+    touchState();
   }
 
   function hasDeferredFailedBondDay() {
@@ -327,7 +450,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
       pendingDays.add(point.day);
     }
     if (!hasEligibleMissingDay && !pendingDays.size && !activeBondDays.size && !hasDeferredFailedBondDay()) {
-      bondError = '';
+      if (bondError) { bondError = ''; touchState(); }
     }
     // Every new bond day starts with a Midgard action anchor. Pause new days
     // when that source is cooling down; already-started RPC work is independent.
@@ -346,10 +469,12 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
           archiveFailures = 0;
           archiveFailureNewestDay = null;
           bondError = '';
+          touchState();
           await save();
         } catch (error) {
           if (stopped) break;
           bondError = error.message;
+          touchState();
           const abortedOrTimedOut = isAbortOrTimeoutError(error);
           failedDays.set(day, now() + (error.archiveUnavailable || abortedOrTimedOut || cooldownUntil > now() || archiveAnchorCooldownUntil > now() ? RETRY_MS : 60_000));
           if (error.archiveUnavailable) {
@@ -381,37 +506,118 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     bondPromise = Promise.all(Array.from({ length: Math.max(1, Math.min(6, rpcConcurrency)) }, worker)).finally(() => {
       bondPromise = null;
       if (!pendingDays.size && !activeBondDays.size && !hasDeferredFailedBondDay()) {
-        bondError = '';
+        if (bondError) { bondError = ''; touchState(); }
       }
     });
   }
 
+  function buildSnapshotCore(range) {
+    const window = financialsWindow(range, now());
+    const historyPoints = buildFinancialsPoints({
+      ...window,
+      swaps: Object.values(cache.swaps).map((entry) => entry.row),
+      earnings: Object.values(cache.earnings).map((entry) => entry.row), bonds: cache.bonds, rewardAccounting
+    });
+    const currentLive = live?.from === window.to
+      ? live
+      : { from: window.to, through: window.to, mode: typeof readWsLive === 'function' ? 'ws-live' : 'midgard-5m' };
+    const liveCarried = carryForwardSameDayBond(currentLive, window.to, now());
+    const liveMode = currentLive.mode === 'ws-live' ? 'ws-live' : 'midgard-5m';
+    const liveThroughHeight = liveMode === 'ws-live' && Number.isSafeInteger(currentLive.throughHeight) && currentLive.throughHeight > 0
+      ? currentLive.throughHeight : null;
+    const liveThroughTime = currentLive.throughTime
+      || (currentLive.through > currentLive.from ? new Date(currentLive.through * 1000).toISOString() : null);
+    const liveThrough = currentLive.through > currentLive.from
+      ? (currentLive.throughTime || new Date(currentLive.through * 1000).toISOString())
+      : null;
+    const liveEvidence = liveMode === 'ws-live' && currentLive.rewardAccounting
+      ? currentLive.rewardAccounting
+      : rewardAccounting[utcDay(window.to)];
+    const liveEmissionsAsOfHeight = currentLive.emissionsAsOfHeight
+      ?? liveEvidence?.emissionsAsOfHeight
+      ?? (liveEvidence?.emissionsComplete ? liveEvidence?.lastHeight : null)
+      ?? null;
+    const points = appendFinancialsLivePoint(historyPoints, buildLiveFinancialsPoint({
+      ...currentLive,
+      bond: liveCarried.bond,
+      bondAsOf: liveCarried.bondAsOf,
+      throughHeight: liveThroughHeight,
+      throughTime: liveThroughTime,
+      rewardAccounting: liveEvidence
+    }), range);
+    return {
+      window, currentLive, liveCarried, liveMode, liveThroughHeight, liveThroughTime,
+      liveThrough, liveEmissionsAsOfHeight, points
+    };
+  }
+
+  function resolveModelRevision(dayStart) {
+    if (currentModelRevision && lastDigestEpoch === stateEpoch && lastDigestDay === dayStart) {
+      return currentModelRevision;
+    }
+    const canonical = buildSnapshotCore('all');
+    const digestInput = {
+      throughDay: utcDay(canonical.window.to),
+      points: canonical.points,
+      live: {
+        day: utcDay(canonical.currentLive.from),
+        through: canonical.liveThrough,
+        throughHeight: canonical.liveThroughHeight,
+        throughTime: canonical.liveThroughTime,
+        mode: canonical.liveMode,
+        emissionsAsOfHeight: canonical.liveEmissionsAsOfHeight,
+        bondAsOf: canonical.liveCarried.bondAsOf,
+        error: liveError,
+        bondError: liveBondError
+      },
+      historyError,
+      bondError,
+      accountingError,
+      archiveFloor: archiveFloor || archiveFloorDayFromEarliestMs(liveArchiveFloorMs)
+    };
+    const digest = createHash('sha256').update(JSON.stringify(digestInput)).digest('hex').slice(0, 12);
+    lastDigestEpoch = stateEpoch;
+    lastDigestDay = dayStart;
+    if (digest !== lastRevisionDigest) {
+      revisionSeq += 1;
+      lastRevisionDigest = digest;
+      currentModelRevision = `fin:${revisionSeq}:${canonical.liveThroughHeight || 0}:${digest}`;
+    }
+    return currentModelRevision;
+  }
+
   function snapshot(range = '30d') {
-      const window = financialsWindow(range, now());
-      const historyPoints = buildFinancialsPoints({
-        ...window,
-        swaps: Object.values(cache.swaps).map((entry) => entry.row),
-        earnings: Object.values(cache.earnings).map((entry) => entry.row), bonds: cache.bonds, rewardAccounting
-      });
-      const currentLive = live?.from === window.to ? live : { from: window.to, through: window.to };
-      const points = appendFinancialsLivePoint(historyPoints, buildLiveFinancialsPoint({ ...currentLive,
-        rewardAccounting: rewardAccounting[utcDay(window.to)] }), range);
+      const {
+        window, currentLive, liveCarried, liveMode, liveThroughHeight, liveThroughTime,
+        liveThrough, liveEmissionsAsOfHeight, points
+      } = buildSnapshotCore(range);
+      const modelRevision = resolveModelRevision(window.to);
       const aprDays = points.filter((point) => point.bondingApr !== null).length;
       const pending = points.filter((point) => pendingDays.has(point.day)).length;
       const midgardAsOfSec = Number(health?.lastAggregated?.timestamp) || 0;
       const asOfSec = Math.max(midgardAsOfSec, wsHeadSec);
       const wsFresh = wsHeadSec > 0 && now() - wsHeadSec * 1000 <= 15 * 60_000;
       const midgardInSync = health?.inSync !== false || wsFresh;
+      const liveFreshRefMs = liveThroughTime ? Date.parse(liveThroughTime) : currentLive.through * 1000;
       return {
-        range, points,
+        range,
+        model_revision: modelRevision,
+        points,
         asOf: asOfSec > 0 ? new Date(asOfSec * 1000).toISOString() : null,
         throughDay: utcDay(window.to), historyStart: '2021-04-13',
         stale: Boolean(historyError) || !asOfSec || !midgardInSync || now() - asOfSec * 1000 > 15 * 60_000,
         error: historyError,
         live: {
-          day: utcDay(currentLive.from), through: currentLive.through > currentLive.from ? new Date(currentLive.through * 1000).toISOString() : null,
-          refreshMs: LIVE_REFRESH_MS, intervalSeconds: 300,
-          stale: Boolean(liveError) || !midgardInSync || now() / 1000 - currentLive.through > 600,
+          day: utcDay(currentLive.from),
+          through: liveThrough,
+          throughHeight: liveThroughHeight,
+          throughTime: liveThroughTime,
+          mode: liveMode,
+          emissionsAsOfHeight: liveEmissionsAsOfHeight,
+          bondAsOf: liveCarried.bondAsOf,
+          refreshMs: liveMode === 'ws-live' ? WS_LIVE_REFRESH_MS : LIVE_REFRESH_MS,
+          intervalSeconds: liveMode === 'ws-live' ? null : 300,
+          stale: Boolean(liveError) || !midgardInSync || now() - liveFreshRefMs > 600_000,
           error: liveError, bondError: liveBondError, bondPending: Boolean(liveBondPromise)
         },
         bonding: {
@@ -423,7 +629,8 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         rewardAccounting: { updatedAt: accountingUpdatedAt, error: accountingError,
           completeDays: points.filter(point => point.rewardAccounting.complete).length,
           observedDays: points.length },
-        sources: { volume: 'liquify-midgard:history/swaps', income: 'liquify-midgard:history/earnings',
+        sources: { volume: liveMode === 'ws-live' ? 'thorchain-ws:block-ledger' : 'liquify-midgard:history/swaps',
+          income: liveMode === 'ws-live' ? 'thorchain-ws:block-ledger' : 'liquify-midgard:history/earnings',
           bond: 'thorchain-rpc:types.Query/Nodes', revshare: 'thorchain-rpc:rev_share.payout',
           emissions: 'historical-reserve-formula-v1' }
       };
@@ -431,8 +638,8 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
 
   async function refreshHistory(range = '30d') {
     await ready;
-    try { await fillHistory(financialsWindow(range, now())); historyError = ''; }
-    catch (error) { historyError = error.message; }
+    try { await fillHistory(financialsWindow(range, now())); historyError = ''; touchState(); }
+    catch (error) { historyError = error.message; touchState(); }
     await syncArchiveFloor();
     queueBonds(snapshot(range).points.filter((point) => !point.partial));
   }
@@ -441,7 +648,8 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     if (!readRewardAccounting || stopped) return;
     if (accountingPromise) return accountingPromise;
     const window = financialsWindow('all', now());
-    const through = live?.from === window.to && live.through > window.to ? live.through : window.to;
+    const through = live?.from === window.to && live.mode !== 'ws-live' && live.through > window.to
+      ? live.through : window.to;
     accountingPromise = (async () => {
       try {
         const observed = await readRewardAccounting({ from: window.from, through });
@@ -449,8 +657,10 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         rewardAccounting = observed;
         accountingError = '';
         accountingUpdatedAt = new Date(now()).toISOString();
+        touchState();
       } catch (error) {
         accountingError = error.message;
+        touchState();
         // Last-good complete historical observations remain useful. Exact
         // cutoff validation prevents an old live total from masquerading as
         // the new interval while acquisition is unavailable.
@@ -483,8 +693,9 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     refreshHistory,
     refreshRewardAccounting,
     getCompletedEarnings,
+    getLiveMode: () => (live?.mode === 'ws-live' && !liveError ? 'ws-live' : 'midgard-5m'),
     liveBuckets: sharedLiveBuckets,
-    async refreshLive() { await ready; await refreshLive(financialsWindow('30d', now()).to); },
+    async refreshLive(options = {}) { await ready; await refreshLive(financialsWindow('30d', now()).to, options); },
     async getSnapshot(range = '30d') { await ready; return snapshot(range); },
     async getHistory(range = '30d') {
       await Promise.all([refreshHistory(range), this.refreshLive()]);

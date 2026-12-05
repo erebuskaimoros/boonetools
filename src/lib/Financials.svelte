@@ -4,6 +4,8 @@
   import ProtocolComparison from './protocol-fee-comparison/Comparison.svelte';
   import DayDetail from './financials/DayDetail.svelte';
   import { fetchFinancials } from './financials/api.js';
+  import { booneToolsApi } from './api/boonetools.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { financialDetailPicker, selectFinancialDetailDay } from './financials/day-selection.js';
   import { FINANCIALS_HOURLY_RANGES } from '../../shared/financials/hourly.js';
   import { formatLocalDateTime, formatLocalTime, formatLocalHour, localTimeZone } from './utils/datetime.js';
@@ -23,6 +25,11 @@
   let zoomWindow = null;
   let request;
   let timer;
+  let sseTimer;
+  let streamHandle;
+  let streamState = { status: 'closed', liveHintsEnabled: false, enabledModels: [] };
+  let lastRevision = null;
+  let pendingSseRevision = null;
   let sequence = 0;
   let destroyed = false;
   let ChartComponent = null;
@@ -57,22 +64,103 @@
   $: pending = !hourly && payload?.range === range ? payload.bonding?.pending || 0 : 0;
   $: livePoint = selectedPoints.find((point) => point.partial);
   $: sourceDelayed = payload?.stale || payload?.live?.stale;
+  $: wsLiveMode = payload?.live?.mode === 'ws-live';
+  $: sseHealthy = streamState.status === 'live' && streamState.liveHintsEnabled !== false;
+  $: liveThrough = payload?.live?.throughTime || payload?.live?.through || null;
+  $: liveThroughHeight = Number.isSafeInteger(payload?.live?.throughHeight) && payload.live.throughHeight > 0
+    ? payload.live.throughHeight : null;
+  $: liveEmissionsAsOfHeight = !hourly
+    && Number.isSafeInteger(payload?.live?.emissionsAsOfHeight)
+    && payload.live.emissionsAsOfHeight > 0
+    ? payload.live.emissionsAsOfHeight : null;
+  $: liveBadgeLabel = loading ? 'LOADING HISTORY'
+    : error ? 'SOURCE ERROR'
+    : sourceDelayed ? 'SOURCE DELAYED'
+    : wsLiveMode ? 'LIVE · WS' : 'LIVE · 5 MIN BUCKETS';
+  $: sseTagLabel = streamState.status === 'live'
+    ? (streamState.liveHintsEnabled !== false ? 'SSE' : 'POLL')
+    : streamState.status === 'reconnecting' ? 'RECONNECTING'
+    : streamState.status === 'connecting' ? 'CONNECTING' : 'POLL';
   $: amount = (value, compact = true) => formatFinancialAmount(value, currency, compact);
   $: observationUnit = hourly ? 'hours' : 'days';
   $: latestPrice = selectedPoints.findLast(point => point.runePriceUsd !== null)?.runePriceUsd;
 
+  /**
+   * @param {string} targetRange
+   * @param {{ signal?: AbortSignal, bucket?: string, noCache?: boolean }} [options]
+   */
+  async function fetchFinancialsSnapshot(targetRange, { signal = undefined, bucket: targetBucket = 'day', noCache = false } = {}) {
+    if (!noCache) return fetchFinancials(targetRange, { signal, bucket: targetBucket });
+    const query = { range: targetRange, ...(targetBucket === 'hour' ? { bucket: targetBucket } : {}) };
+    if (import.meta.env.DEV) {
+      const response = await fetch(`/__financials?${new URLSearchParams(query)}`, { signal, cache: 'no-cache' });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `Financials returned HTTP ${response.status}`);
+      return data;
+    }
+    return booneToolsApi.get('/financials', {
+      query,
+      signal,
+      cache: 'no-cache',
+      errorMessage: ({ response }) => `Financials snapshot failed (${response.status})`
+    });
+  }
+
+  function scheduleSseRefresh(delayMs) {
+    if (destroyed || sseTimer) return;
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      if (!destroyed && document.visibilityState === 'visible') {
+        load(true, { noCache: true });
+      }
+    }, delayMs);
+  }
+
   onMount(() => {
     loadChart();
+    // Subscribe BEFORE initial HTTP fetch so committed revisions during mount are never missed.
+    streamHandle = subscribeLiveStream({
+      models: ['financials:all:v1'],
+      onStateChange: (next) => {
+        if (!destroyed) streamState = next;
+      },
+      onModelReady: (event) => {
+        if (destroyed) return;
+        if (event?.revision && event.revision === lastRevision) return;
+        if (document.visibilityState !== 'visible') {
+          pendingSseRevision = event?.revision || 'pending';
+          return;
+        }
+        scheduleSseRefresh(150 + Math.floor(Math.random() * 351));
+      },
+      onReset: (reset) => {
+        if (destroyed) return;
+        if (document.visibilityState !== 'visible') {
+          pendingSseRevision = 'reset';
+          return;
+        }
+        const maxJitter = Math.max(500, Math.min(Number(reset?.resync_jitter_ms) || 500, 3500));
+        scheduleSseRefresh(150 + Math.floor(Math.random() * (maxJitter - 150 + 1)));
+      }
+    });
     load();
-    const onVisible = () => { if (document.visibilityState === 'visible') load(true); };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        const forceNoCache = Boolean(pendingSseRevision);
+        pendingSseRevision = null;
+        load(true, { noCache: forceNoCache });
+      }
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
   });
   onDestroy(() => {
     destroyed = true;
+    streamHandle?.close();
     historyRequest?.abort();
     sequence++;
     clearTimeout(timer);
+    clearTimeout(sseTimer);
     request?.abort();
   });
 
@@ -86,21 +174,29 @@
     }
   }
 
-  async function load(silent = false) {
+  async function load(silent = false, { noCache = false } = {}) {
     detailTimeZone = localTimeZone();
     detailPicker = financialDetailPicker({ timeZone: detailTimeZone });
     const id = ++sequence;
     request?.abort();
     request = new AbortController();
     clearTimeout(timer);
+    clearTimeout(sseTimer);
+    sseTimer = null;
     if (!silent) loading = payload?.range !== range || !payload?.points?.length;
     refreshing = true;
     error = '';
     try {
-      const data = await fetchFinancials(range, { signal: request.signal, bucket: grain === 'hour' ? 'hour' : 'day' });
+      const data = await fetchFinancialsSnapshot(range, {
+        signal: request.signal,
+        bucket: grain === 'hour' ? 'hour' : 'day',
+        noCache
+      });
       if (id !== sequence || destroyed) return;
       const sameWindow = payload?.range === data.range && payload?.bucket === data.bucket;
       payload = data;
+      if (data?.model_revision) lastRevision = data.model_revision;
+      pendingSseRevision = null;
       loading = false;
       if (!sameWindow) zoomWindow = null;
     } catch (failure) {
@@ -109,10 +205,13 @@
       if (id === sequence && !destroyed) {
         loading = false;
         refreshing = false;
+        const fallbackInterval = payload?.bonding?.pending || payload?.live?.bondPending
+          ? 5000
+          : (sseHealthy ? 60_000 : 30_000);
         timer = setTimeout(() => {
           if (document.visibilityState === 'visible') load(true);
           else scheduleVisibleRefresh();
-        }, payload?.bonding?.pending || payload?.live?.bondPending ? 5000 : 30_000);
+        }, fallbackInterval);
       }
     }
   }
@@ -164,7 +263,7 @@
     <span><span class="prompt">$</span> financials <span class="argument">--protocol thorchain</span></span>
     <div class="command-actions">
       {#if import.meta.env.DEV}<span class="dev-tag">DEV PREVIEW</span>{/if}
-      <button class="bracket-button" on:click={() => load()} disabled={refreshing}><span>[R]</span> refresh</button>
+      <button class="bracket-button" on:click={() => load(false, { noCache: true })} disabled={refreshing}><span>[R]</span> refresh</button>
     </div>
   </div>
 
@@ -174,13 +273,13 @@
       <p>THORChain volume, system income, RUNE price, and bonding returns.</p>
     </div>
     <div class="source-state" class:stale={sourceDelayed || Boolean(error)} aria-live="polite">
-      <span><i class:live={!loading && !sourceDelayed && !error}></i>{loading ? 'LOADING HISTORY' : error ? 'SOURCE ERROR' : sourceDelayed ? 'SOURCE DELAYED' : 'LIVE · 5 MIN BUCKETS'}</span>
-      <small>{payload?.live?.through ? `Updated through ${formatLocalTime(payload.live.through)}` : hourly ? 'Waiting for hourly observations' : 'Waiting for today’s first complete bucket'}</small>
+      <span><i class:live={!loading && !sourceDelayed && !error}></i>{liveBadgeLabel}{#if !loading} <span class="stream-tag" class:reconnecting={streamState.status === 'reconnecting'}>[{sseTagLabel}]</span>{/if}</span>
+      <small>{#if liveThrough}Updated through {formatLocalTime(liveThrough)}{#if liveThroughHeight} · #{liveThroughHeight.toLocaleString('en-US')}{/if}{:else}{hourly ? 'Waiting for hourly observations' : wsLiveMode ? 'Waiting for today’s first finalized block' : 'Waiting for today’s first complete bucket'}{/if}{#if liveEmissionsAsOfHeight && (!liveThroughHeight || liveEmissionsAsOfHeight < liveThroughHeight)} · Emissions #{liveEmissionsAsOfHeight.toLocaleString('en-US')}{/if}</small>
     </div>
   </header>
 
   {#if error}
-    <TerminalAlert tone="err" tag="ERR">{error} <button class="inline-action" on:click={() => load()}>retry</button></TerminalAlert>
+    <TerminalAlert tone="err" tag="ERR">{error} <button class="inline-action" on:click={() => load(false, { noCache: true })}>retry</button></TerminalAlert>
   {/if}
   {#if payload?.stale && (!hourly || payload.error || payload.asOf)}
     <TerminalAlert tone="warn" tag="DATA">The history source is delayed. Last indexed: {payload.asOf ? formatLocalDateTime(payload.asOf) : 'unknown'}. {payload.error}</TerminalAlert>
@@ -236,7 +335,7 @@
       <TerminalAlert tone="err" tag="ERR">{chartError} <button class="inline-action" on:click={loadChart}>retry chart</button></TerminalAlert>
     {:else if ChartComponent}
       {#if !hourly && (historyLoading || historyError)}<p class="muted-text">{historyError || 'Loading rolling-average lookback…'}</p>{/if}
-      <svelte:component this={ChartComponent} {points} {historyPoints} {grain} onGrainChange={selectGrain} onRollingChange={loadRollingHistory} {currency} {hidden} {zoomWindow} {loading} {hasData} onZoom={(window) => zoomWindow = window} onSelect={(day) => selectDay(day, 'chart')} />
+      <svelte:component this={ChartComponent} {points} {historyPoints} {grain} onGrainChange={selectGrain} onRollingChange={loadRollingHistory} {currency} {hidden} {zoomWindow} {loading} {hasData} liveThrottleMs={15_000} onZoom={(window) => zoomWindow = window} onSelect={(day) => selectDay(day, 'chart')} />
     {:else}
       <div class="chart-loading" role="status">Loading chart renderer…</div>
     {/if}
@@ -253,10 +352,10 @@
     {#if selectedDay}{#key `${selectedDay}:${detailTimeZone}`}<DayDetail day={selectedDay} timeZone={detailTimeZone} onClose={() => selectedDay = ''} />{/key}{/if}
     {#if livePoint}
       <div class="live-note"><span>{hourly ? 'CURRENT HOUR' : 'TODAY'} · IN PROGRESS</span>
-        {#if payload?.live?.through}
-          Through {formatLocalDateTime(payload.live.through)}{#if !hourly} · APR run rate {formatFinancialPercent(livePoint.bondingApr)}{/if}
-        {:else}Waiting for the first completed five-minute bucket.{/if}
-        <small>{hourly ? 'Hour starts are shown in your timezone. UTC-aligned buckets include the current partial hour; averages use completed hours only.' : 'Checks every 30 seconds. The current UTC day is included in totals; daily averages use completed days only.'}</small>
+        {#if liveThrough}
+          Through {formatLocalDateTime(liveThrough)}{#if liveThroughHeight} (#{liveThroughHeight.toLocaleString('en-US')}){/if}{#if !hourly} · APR run rate {formatFinancialPercent(livePoint.bondingApr)}{/if}{#if liveEmissionsAsOfHeight} · Emissions verified #{liveEmissionsAsOfHeight.toLocaleString('en-US')}{/if}
+        {:else}{wsLiveMode ? 'Waiting for the first finalized block.' : 'Waiting for the first completed five-minute bucket.'}{/if}
+        <small>{hourly ? 'Hour starts are shown in your timezone. UTC-aligned buckets include the current partial hour; averages use completed hours only.' : wsLiveMode ? 'Updates live (~15s) from finalized WebSocket blocks. The current UTC day is included in totals; daily averages use completed days only.' : 'Checks every 30 seconds. The current UTC day is included in totals; daily averages use completed days only.'}</small>
       </div>
     {/if}
     {#if pending}
@@ -320,6 +419,8 @@
   .source-state.stale > span { color: var(--term-amber); }
   .source-state i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 8px; }
   .source-state i.live { animation: live-pulse 2s infinite; }
+  .stream-tag { color: var(--term-text-4); font-size: 10px; letter-spacing: .06em; }
+  .stream-tag.reconnecting { color: var(--term-amber); }
   @keyframes live-pulse { 50% { opacity: .45; } }
   .source-state small { font-size: 11px; color: var(--term-text-3); }
   .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--term-border); background: var(--term-surface); margin-bottom: 24px; }

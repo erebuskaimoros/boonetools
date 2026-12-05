@@ -101,18 +101,17 @@ export function parseFinancialRevshareBlock(payload = {}, expectedHeight) {
 
 export async function saveFinancialRewardBlocks(client, observations = []) {
   if (!observations.length) return 0;
+  // boonetools-financials (financials-reserve-service.js) is the sole writer of
+  // derived reserve_emissions_e8, emissions_method, and emissions_evidence.
+  // Raw listener/archive observations are enforced observation-only at this boundary.
   const rows = observations.map((observation) => {
     const height = Number(observation.height);
     const timestamp = Date.parse(observation.blockTime ?? observation.block_time);
     const value = String(observation.revshareE8 ?? observation.revshare_e8 ?? '');
     const reserveObservation = observation.reserveObservation ?? observation.reserve_observation ?? null;
-    const reserveEmissions = observation.reserveEmissionsE8 ?? observation.reserve_emissions_e8 ?? null;
-    const emissionsMethod = observation.emissionsMethod ?? observation.emissions_method ?? null;
     if (!Number.isSafeInteger(height) || height < 1
       || !Number.isFinite(timestamp) || !/^\d+$/.test(value)
-      || reserveObservation !== null && (reserveObservation.schemaVersion !== 1 || reserveObservation.height !== height)
-      || reserveEmissions !== null && (!/^\d+$/.test(String(reserveEmissions))
-        || emissionsMethod !== 'historical-reserve-formula-v1')) {
+      || reserveObservation !== null && (reserveObservation.schemaVersion !== 1 || reserveObservation.height !== height)) {
       throw new Error('Invalid finalized REVSHARE observation');
     }
     const rewards = observation.rewardsBreakdown ?? null;
@@ -128,8 +127,6 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
       && (rewards?.rewardsObserved ?? observation.rewardsObserved ?? observation.rewards_observed ?? true));
     return { height, block_time: new Date(timestamp).toISOString(), revshare_e8: BigInt(value).toString(),
       reserve_observation: reserveObservation,
-      reserve_emissions_e8: reserveEmissions === null ? null : BigInt(reserveEmissions).toString(),
-      emissions_method: reserveEmissions === null ? null : emissionsMethod,
       bond_reward_e8: rewardsObserved ? bondRewardE8 : null,
       all_rewards_e8: rewardsObserved ? allRewardsE8 : null,
       dev_fund_reward_e8: rewardsObserved ? devFundRewardE8 : null,
@@ -225,24 +222,22 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
          swapped_rune_e8 = candidate.swapped_rune_e8 + excluded.swapped_rune_e8
      )
      insert into financials_reward_blocks as current (
-       height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method,
+       height, block_time, revshare_e8, source, reserve_observation,
        bond_reward_e8, all_rewards_e8, dev_fund_reward_e8, income_burn_e8, tcy_stake_reward_e8,
        marketing_fund_reward_e8, pol_reserve_reward_e8, rewards_observed
      )
-     select height, block_time, revshare_e8, source, reserve_observation, reserve_emissions_e8, emissions_method,
+     select height, block_time, revshare_e8, source, reserve_observation,
        bond_reward_e8, all_rewards_e8, dev_fund_reward_e8, income_burn_e8, tcy_stake_reward_e8,
        marketing_fund_reward_e8, pol_reserve_reward_e8, rewards_observed
      from jsonb_to_recordset($1::jsonb) as incoming (
        height bigint, block_time timestamptz, revshare_e8 numeric, source text,
-       reserve_observation jsonb, reserve_emissions_e8 numeric, emissions_method text,
+       reserve_observation jsonb,
        bond_reward_e8 numeric, all_rewards_e8 numeric, dev_fund_reward_e8 numeric, income_burn_e8 numeric,
        tcy_stake_reward_e8 numeric, marketing_fund_reward_e8 numeric, pol_reserve_reward_e8 numeric,
        rewards_observed boolean
      )
      on conflict (height) do update set
        reserve_observation = coalesce(current.reserve_observation, excluded.reserve_observation),
-       reserve_emissions_e8 = coalesce(current.reserve_emissions_e8, excluded.reserve_emissions_e8),
-       emissions_method = case when current.reserve_emissions_e8 is null then excluded.emissions_method else current.emissions_method end,
        bond_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.bond_reward_e8 else current.bond_reward_e8 end,
        all_rewards_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.all_rewards_e8 else current.all_rewards_e8 end,
        dev_fund_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.dev_fund_reward_e8 else current.dev_fund_reward_e8 end,
@@ -252,7 +247,6 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
        pol_reserve_reward_e8 = case when not current.rewards_observed and excluded.rewards_observed then excluded.pol_reserve_reward_e8 else current.pol_reserve_reward_e8 end,
        rewards_observed = current.rewards_observed or excluded.rewards_observed
      where current.reserve_observation is null and excluded.reserve_observation is not null
-        or current.reserve_emissions_e8 is null and excluded.reserve_emissions_e8 is not null
         or not current.rewards_observed and excluded.rewards_observed`,
     [JSON.stringify(rows), JSON.stringify([...swaps.values()]), JSON.stringify([...fees.values()]),
       JSON.stringify([...poolBlocks.values()]), JSON.stringify([...poolFees.values()])]

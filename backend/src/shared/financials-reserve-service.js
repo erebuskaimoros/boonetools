@@ -189,18 +189,46 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
     current.push(row);
   }
   if (current.length) chunks.push(current);
+  const checksumIntervalMs = Math.max(60_000, Number(options.checksumIntervalMs ?? RESERVE_CHECKSUM_INTERVAL_MS));
+  const checksumMaxBlocks = Math.max(1, Math.trunc(options.checksumMaxBlocks ?? RESERVE_CHECKSUM_MAX_BLOCKS));
+  const forwardReplayEnabled = options.forwardReplay !== false;
+  const checkImmediateForward = (chunk) => {
+    if (!forwardReplayEnabled || !chunk?.length) return false;
+    if (!chunk.every((row) => !row.reserve_observation.configChanges?.length)) return false;
+    const prevAnchor = previousReconstructedAnchor(chunk.at(-1));
+    if (!prevAnchor) return false;
+    const topHeight = Number(chunk[0].height);
+    const needsChecksum = !Number.isSafeInteger(prevAnchor.verifiedAnchorHeight)
+      || (topHeight - prevAnchor.verifiedAnchorHeight) >= checksumMaxBlocks
+      || !Number.isFinite(prevAnchor.verifiedAnchorAtMs)
+      || (now() - prevAnchor.verifiedAnchorAtMs) >= checksumIntervalMs;
+    return !needsChecksum;
+  };
   const liveBatchBlocks = Math.max(1, Math.trunc(options.liveBatchBlocks ?? RESERVE_LIVE_BATCH_BLOCKS));
   const liveBatchMaxWaitMs = Math.max(0, Number(options.liveBatchMaxWaitMs ?? RESERVE_LIVE_BATCH_MAX_WAIT_MS));
   const newest = chunks[0];
   const newestWaitedMs = now() - Number(newest?.at(-1)?.block_time_s) * 1000;
-  if (newest && newest[0] === rows[0] && newest.length < liveBatchBlocks && newestWaitedMs < liveBatchMaxWaitMs) {
+  const newestIsSmallFreshTail = Boolean(
+    newest && newest[0] === rows[0] && newest.length < liveBatchBlocks && newestWaitedMs < liveBatchMaxWaitMs
+  );
+  // Check prevAnchor + zero configChanges + !needsChecksum BEFORE applying
+  // RESERVE_LIVE_BATCH_BLOCKS=50 so anchored live blocks replay immediately on
+  // every 5s pass (0 RPC, pure BigInt math), while unanchored islands and due
+  // hourly ABCI checksums remain strictly on their own batch/budget gates.
+  if (newestIsSmallFreshTail && !checkImmediateForward(newest)) {
     chunks.shift();
     result.waiting = newest.length;
   }
-  // Anchors are the expensive step and one covers up to chunkSize blocks, so
-  // anchor the largest chunk first (stable sort: ties stay newest-first). Pure
-  // newest-first let a few live blocks spend the budget and starve a backlog.
-  chunks.sort((left, right) => right.length - left.length);
+  const immediateForwardChunks = new Set(chunks.filter(checkImmediateForward));
+  // Process 0-RPC immediate forward-replay chunks first (<1ms, 0 RPC budget),
+  // then anchor the largest unanchored chunk first (stable sort: ties newest-first)
+  // so a small unanchored live island never starves an older backlog.
+  chunks.sort((left, right) => {
+    const leftImmediate = immediateForwardChunks.has(left) ? 1 : 0;
+    const rightImmediate = immediateForwardChunks.has(right) ? 1 : 0;
+    if (leftImmediate !== rightImmediate) return rightImmediate - leftImmediate;
+    return right.length - left.length;
+  });
   // Persist explicit invalid-observation deferrals once, rather than letting a
   // permanent transition occupy the front of every future candidate batch.
   for (const { rows: invalidRows, error } of invalid.values()) {
@@ -213,11 +241,10 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
     if (typeof options.getJson !== 'function') throw new Error('Reserve reconstruction requires an allowlisted historical source');
     return fetchFinancialReserveAnchor(height, { getJson: options.getJson });
   });
-  const checksumIntervalMs = Math.max(60_000, Number(options.checksumIntervalMs ?? RESERVE_CHECKSUM_INTERVAL_MS));
-  const checksumMaxBlocks = Math.max(1, Math.trunc(options.checksumMaxBlocks ?? RESERVE_CHECKSUM_MAX_BLOCKS));
-  const forwardReplayEnabled = options.forwardReplay !== false;
+  let rpcChunks = 0;
   for (const chunk of chunks) {
-    if (options.signal?.aborted || now() >= deadline || result.chunks >= maxChunks) break;
+    const isZeroRpcCandidate = immediateForwardChunks.has(chunk);
+    if (options.signal?.aborted || now() >= deadline || (!isZeroRpcCandidate && rpcChunks >= maxChunks)) break;
     result.chunks++;
     const topHeight = Number(chunk[0].height);
     const bottomHeight = Number(chunk.at(-1).height);
@@ -250,6 +277,8 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
           result.forwardReplayed = (result.forwardReplayed || 0) + written;
           continue;
         }
+        if (rpcChunks >= maxChunks) break;
+        rpcChunks++;
         // Periodic hourly RPC checksum: verify forward-replayed balance and
         // parameters against height-pinned ABCI state. On any mismatch, fall
         // back immediately to exact backward replay and invalidate unverified
@@ -311,8 +340,16 @@ export async function repairFinancialReserveEmissions(client, options = {}) {
         }
         continue;
       }
+      // If forward replay unexpectedly failed on a small fresh live tail, defer
+      // to the standard live batch gate rather than triggering an unbatched RPC anchor.
+      if (chunk === newest && newestIsSmallFreshTail) {
+        result.waiting = (result.waiting || 0) + chunk.length;
+        continue;
+      }
     }
 
+    if (rpcChunks >= maxChunks) break;
+    rpcChunks++;
     let anchor;
     try { anchor = await fetchAnchor(topHeight); }
     catch (error) {

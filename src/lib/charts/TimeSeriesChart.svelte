@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { createTimeSeriesChart } from './echarts.js';
+  import { createSpecMemoizer } from './controller.js';
   import ChartTools from './ChartTools.svelte';
   import { analysisLegend, analysisRollingSeries } from './analytics.js';
 
@@ -32,15 +33,18 @@
   export let showSourceResolution = true;
   export let showRollingControls = true;
   export let interactiveLegend = true;
+  export let liveThrottleMs = 0;
   let hidden = [], rolling = [], grain = 'day', previousHidden = '', previousSource = '';
-  $: baseSpec = buildOption(points, { ...options, hidden: [] })._spec;
-  $: historySpec = historyPoints.length ? buildOption(historyPoints, { ...options, hidden: [] })._spec : baseSpec;
+  const memoBaseSpec = createSpecMemoizer();
+  const memoHistorySpec = createSpecMemoizer();
+  $: baseSpec = tools ? memoBaseSpec(buildOption, points, options) : null;
+  $: historySpec = tools ? (historyPoints.length ? memoHistorySpec(buildOption, historyPoints, options) : baseSpec) : null;
   $: sourceGrain = baseSpec?.sourceGrain || 'day';
-  $: if (sourceGrain !== previousSource) { grain = initialGrain || sourceGrain; previousSource = sourceGrain; }
+  $: if (tools && sourceGrain !== previousSource) { grain = initialGrain || sourceGrain; previousSource = sourceGrain; }
   $: if (JSON.stringify(options.hidden || []) !== previousHidden) {
     previousHidden = JSON.stringify(options.hidden || []); hidden = options.hidden || [];
   }
-  $: legend = analysisLegend(baseSpec?.series || []);
+  $: legend = tools ? analysisLegend(baseSpec?.series || []) : [];
   $: plotOptions = tools && baseSpec ? { ...options, hidden,
     analysis: { grain, hidden, rolling, baseSpec, historySpec, historyRows: historyPoints } } : options;
   function changeHidden(ids) { hidden = ids; onHiddenChange(ids); }
@@ -51,12 +55,12 @@
   let chart;
   let renderError = '';
 
-  function update(points, options, window, resetWindow) {
+  function update(points, options, window, resetWindow, liveThrottleMs) {
     if (!chart) return;
-    try { chart.update({ points, options, window, resetWindow }); renderError = ''; }
+    try { chart.update({ points, options, window, resetWindow, liveThrottleMs }); renderError = ''; }
     catch (failure) { renderError = failure.message || 'Chart could not be updated.'; }
   }
-  $: update(points, plotOptions, zoomWindow, resetWindow);
+  $: update(points, plotOptions, zoomWindow, resetWindow, liveThrottleMs);
   export function resetZoom() { chart?.resetZoom(); }
   export function zoomBy(factor) { chart?.zoomBy(factor); }
 
@@ -65,7 +69,7 @@
     let frame;
     try {
       chart = createTimeSeriesChart(container, { points, options: plotOptions, window: zoomWindow, resetWindow }, {
-        buildOption, onZoom: (window) => onZoom(window),
+        buildOption, liveThrottleMs, onZoom: (window) => onZoom(window),
         onSelect: onSelect ? (day) => onSelect?.(day) : null,
         onHover: onHover ? (day) => onHover?.(day) : null
       });
