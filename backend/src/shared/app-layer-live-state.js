@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto';
 import { withAdvisoryLock } from '../db/lock.js';
 import { query } from '../db/pool.js';
 import { config } from '../lib/config.js';
 import { toIsoString } from '../lib/utils.js';
 import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
+import { refreshAppLayerBaseLayerEarningsReadModel } from './analytics-read-models.js';
+import { notifyModelReady, notifyWorkWake } from './live-events.js';
 import { getReadModel, publishReadModel } from './read-models.js';
-import { fetchThorchain } from './thornode.js';
+import { refreshRujiraBaseLayerEarnings } from './rujira-base-layer-earnings.js';
+import { extractThorHeight, fetchThorchain } from './thornode.js';
 import {
   getThorNodeCoreSnapshot,
   isThorNodeCoreSnapshotStale
@@ -15,6 +19,9 @@ import {
 // inventory data.
 const CACHE_KEY = 'app-layer-live-state:v2';
 const LOCK_KEY = 'boonetools:app-layer-live-state';
+const WAKE_DEBOUNCE_MS = 3_000;
+const WAKE_MIN_COOLDOWN_MS = 30_000;
+const WAKE_MAX_CONSECUTIVE_FAILURES = 3;
 const BASE_LAYER_COLLECTOR =
   'thor1txum04wp8ykqudphxy9prtwsd9jpcm2kwdaxctxeeyr6g0r0we9qpfdktr';
 
@@ -40,6 +47,47 @@ const collectors = Object.freeze([
     address: BASE_LAYER_COLLECTOR
   }
 ]);
+
+const COLLECTOR_KEY_BY_ADDRESS = new Map(
+  collectors.map((collector) => [collector.address.toLowerCase(), collector.key])
+);
+const CONTRACT_EVENT_TYPE_RE = /^(sudo|migrate|instantiate|execute|wasm(?:-|$)|update_contract_)/i;
+const CONTRACT_ADDR_KEYS = new Set(['_contract_address', 'contract_address', 'contract']);
+const BANK_EVENT_TYPES = new Set(['transfer', 'coin_received', 'coin_spent']);
+const BANK_ADDR_KEYS = new Set(['sender', 'recipient', 'receiver', 'spender']);
+const PLAINTEXT_EVENT_KEYS = new Set([
+  '_contract_address',
+  'contract_address',
+  'contract',
+  'sender',
+  'recipient',
+  'receiver',
+  'spender',
+  'amount',
+  'action',
+  'module',
+  'mode'
+]);
+
+const balanceDirtyTracker = {
+  gen: 0,
+  dirtyCollectors: new Set(),
+  lastHeight: 0
+};
+
+export function getCollectorBalanceDirtyState() {
+  return {
+    balanceDirtyGen: balanceDirtyTracker.gen,
+    dirtyCollectors: [...balanceDirtyTracker.dirtyCollectors],
+    lastHeight: balanceDirtyTracker.lastHeight
+  };
+}
+
+export function resetCollectorBalanceDirtyStateForTest() {
+  balanceDirtyTracker.gen = 0;
+  balanceDirtyTracker.dirtyCollectors.clear();
+  balanceDirtyTracker.lastHeight = 0;
+}
 
 function configQuery() {
   return Buffer.from(JSON.stringify({ config: {} })).toString('base64');
@@ -105,7 +153,7 @@ function collectorCoverageHealthy(state, nowMs) {
     && blockTime > 0 && blockTime <= nowMs && nowMs - blockTime <= 45000;
 }
 
-function eventVersion(state, key) {
+function contractEventVersion(state, key) {
   return `${Number(state?.generation) || 0}:${Number(state?.dirty_heights?.[key]) || 0}`;
 }
 
@@ -120,10 +168,37 @@ function routeDue(previous, type, collectorKey, nowMs, invalidation) {
   const healthy = collectorCoverageHealthy(invalidation, nowMs);
   if (type === 'actions' && !healthy) return true;
   if (['actions', 'history'].includes(type) && healthy
-    && previousEventVersion(previous, type, collectorKey) !== eventVersion(invalidation, collectorKey)) return true;
+    && previousEventVersion(previous, type, collectorKey) !== contractEventVersion(invalidation, collectorKey)) return true;
   const ttlMs = type === 'history' && healthy ? 24 * 60 * 60 * 1000 : config.appLayerStaticStateTtlMs;
   const fetchedAt = timestampMs(previous?.route_fetched_at?.[type]?.[collectorKey]);
   return fetchedAt <= 0 || fetchedAt > nowMs || nowMs - fetchedAt >= ttlMs;
+}
+
+function decodeEventAttributeValue(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return '';
+  if (PLAINTEXT_EVENT_KEYS.has(text) || text.startsWith('thor1') || text.includes('contract')) {
+    return text;
+  }
+  if (
+    text.length >= 4
+    && text.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)
+  ) {
+    try {
+      const candidate = Buffer.from(text, 'base64').toString('utf8');
+      if (
+        candidate
+        && /^[\x20-\x7e]+$/.test(candidate)
+        && Buffer.from(candidate, 'utf8').toString('base64') === text
+      ) {
+        return candidate.trim();
+      }
+    } catch {
+      return text;
+    }
+  }
+  return text;
 }
 
 export function collectorBlockInvalidation(data = {}) {
@@ -138,33 +213,60 @@ export function collectorBlockInvalidation(data = {}) {
   for (const tx of Array.isArray(txResults) ? txResults : []) {
     if (Number(tx?.code || 0) === 0 && Array.isArray(tx.events)) events.push(...tx.events);
   }
-  const byAddress = new Map(collectors.map((collector) => [collector.address, collector.key]));
-  const dirty = new Set();
-  const decode = (value) => {
-    const text = String(value || '');
-    if (text.startsWith('thor1') || text.includes('contract')) return text;
-    try { return Buffer.from(text, 'base64').toString('utf8'); } catch { return text; }
-  };
+  const contractDirty = new Set();
+  const balanceDirty = new Set();
   for (const event of events) {
+    const eventType = String(event?.type || '').trim();
+    const normalizedType = eventType.toLowerCase();
     // wasmd emits generic sudo/migrate events even when a privileged mutation
     // returns no custom attributes. Execute/custom wasm events conservatively
-    // invalidate other deployed collector versions as well.
-    if (!/^(sudo|migrate|instantiate|execute|wasm(?:-|$)|update_contract_)/.test(String(event?.type || ''))) continue;
-    for (const attribute of event.attributes || []) {
-      if (!['_contract_address', 'contract_address', 'contract'].includes(decode(attribute.key))) continue;
-      const key = byAddress.get(decode(attribute.value));
-      if (key) dirty.add(key);
+    // invalidate other deployed collector versions as well, while plain bank
+    // transfers only mark balance dirtiness so config/actions/history stay
+    // decoupled from routine balance changes (Astra H8).
+    if (CONTRACT_EVENT_TYPE_RE.test(eventType)) {
+      for (const attribute of event.attributes || []) {
+        const attrKey = decodeEventAttributeValue(attribute?.key).toLowerCase();
+        if (!CONTRACT_ADDR_KEYS.has(attrKey)) continue;
+        const collectorKey = COLLECTOR_KEY_BY_ADDRESS.get(
+          decodeEventAttributeValue(attribute?.value).toLowerCase()
+        );
+        if (collectorKey) {
+          contractDirty.add(collectorKey);
+          balanceDirty.add(collectorKey);
+        }
+      }
+      continue;
+    }
+    if (BANK_EVENT_TYPES.has(normalizedType)) {
+      for (const attribute of event.attributes || []) {
+        const attrKey = decodeEventAttributeValue(attribute?.key).toLowerCase();
+        if (!BANK_ADDR_KEYS.has(attrKey)) continue;
+        const collectorKey = COLLECTOR_KEY_BY_ADDRESS.get(
+          decodeEventAttributeValue(attribute?.value).toLowerCase()
+        );
+        if (collectorKey) {
+          balanceDirty.add(collectorKey);
+        }
+      }
     }
   }
-  return { height: Number(data.block?.header?.height) || 0,
-    blockTime: data.block?.header?.time || null, complete, dirty: [...dirty] };
+  return {
+    height: Number(data.block?.header?.height) || 0,
+    blockTime: data.block?.header?.time || null,
+    complete,
+    dirty: [...contractDirty],
+    contractDirty: [...contractDirty],
+    balanceDirty: [...balanceDirty]
+  };
 }
 
-export async function recordCollectorEventBlock(client, data) {
+export async function recordCollectorEventBlock(client, data, options = {}) {
   const block = collectorBlockInvalidation(data);
-  if (block.height <= 0 || !timestampMs(block.blockTime)) return;
+  if (block.height <= 0 || !timestampMs(block.blockTime)) return null;
+  // Persist ONLY contract-event dirty heights so contractEventVersion strictly
+  // gates contract config/actions/history without firing on plain bank transfers.
   const dirty = Object.fromEntries(block.dirty.map((key) => [key, block.height]));
-  await client.query(
+  const result = await client.query(
     `insert into app_layer_collector_event_state as current
        (stream_key, last_height, last_block_time, generation, contiguous_blocks, dirty_heights)
      values ('thorchain-mainnet', $1, $2, 1, case when $3 then 1 else 0 end, $4::jsonb)
@@ -179,6 +281,42 @@ export async function recordCollectorEventBlock(client, data) {
      where excluded.last_height > current.last_height`,
     [block.height, block.blockTime, block.complete, JSON.stringify(dirty)]
   );
+
+  const hasContractDirty = block.contractDirty.length > 0;
+  const hasBalanceDirty = block.balanceDirty.length > 0;
+  let wakeNotified = false;
+
+  if (
+    (hasBalanceDirty || hasContractDirty)
+    && !options.inTransaction
+    && result?.rowCount !== 0
+  ) {
+    balanceDirtyTracker.gen += 1;
+    balanceDirtyTracker.lastHeight = Math.max(balanceDirtyTracker.lastHeight, block.height);
+    for (const key of block.balanceDirty) {
+      balanceDirtyTracker.dirtyCollectors.add(key);
+    }
+
+    const wakeEnabled = options.wakeEnabled ?? config.appLayerLiveWakeEnabled;
+    if (wakeEnabled) {
+      const notifyWake = options.notifyWorkWake || notifyWorkWake;
+      const wakeResult = await notifyWake(client, {
+        kind: 'app_layer',
+        height: block.height,
+        balanceDirty: hasBalanceDirty,
+        contractDirty: hasContractDirty,
+        dirtyCollectors: block.balanceDirty,
+        balanceDirtyGen: balanceDirtyTracker.gen
+      }, { log: options.log });
+      wakeNotified = Boolean(wakeResult?.notified);
+    }
+  }
+
+  return {
+    ...block,
+    balanceDirtyGen: balanceDirtyTracker.gen,
+    wakeNotified
+  };
 }
 
 export async function resetCollectorEventCoverage(client) {
@@ -352,7 +490,7 @@ export async function fetchAppLayerLiveStatePayload(options = {}) {
     route_event_versions: Object.fromEntries(['actions', 'history'].map((type) => [type,
       Object.fromEntries(collectors.map((collector) => [collector.key,
         loadedByRoute.get(`${type}:${collector.key}`)?.ok
-          ? eventVersion(invalidation, collector.key)
+          ? contractEventVersion(invalidation, collector.key)
           : previousEventVersion(previous, type, collector.key)
       ]))
     ])),
@@ -365,8 +503,37 @@ export async function fetchAppLayerLiveStatePayload(options = {}) {
   };
 }
 
-export async function refreshAppLayerLiveState() {
-  return withAdvisoryLock(LOCK_KEY, async (client) => {
+function buildAppLayerLiveStateRevision(payload, height = 0) {
+  const timestamp = toIsoString(payload?.as_of || payload?.fetched_at) || new Date().toISOString();
+  const numericHeight = Math.max(0, Math.trunc(Number(height) || 0));
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      as_of: timestamp,
+      height: numericHeight,
+      collector_balances: payload?.collector_balances || {},
+      route_event_versions: payload?.route_event_versions || {},
+      failures: payload?.route_query_failures?.length || 0
+    }))
+    .digest('base64url')
+    .slice(0, 10);
+  return numericHeight > 0
+    ? `${timestamp}#${numericHeight}#${digest}`
+    : `${timestamp}#${digest}`;
+}
+
+function buildFallbackModelRevision(timestampValue, height = 0, etag = '') {
+  const timestamp = toIsoString(timestampValue) || new Date().toISOString();
+  const numericHeight = Math.max(0, Math.trunc(Number(height) || 0));
+  const cleanEtag = String(etag || '').replaceAll('"', '').trim().slice(0, 12);
+  const parts = [timestamp];
+  if (numericHeight > 0) parts.push(String(numericHeight));
+  if (cleanEtag) parts.push(cleanEtag);
+  return parts.join('#');
+}
+
+export async function refreshAppLayerLiveState(options = {}) {
+  const lockRunner = options.lockRunner || withAdvisoryLock;
+  return lockRunner(LOCK_KEY, async (client) => {
     const cachedPrevious = await readCachedSnapshot(client);
     const previousModel = cachedPrevious ? null : await getReadModel(
       ANALYTICS_READ_MODEL_KEYS.appLayerLiveState,
@@ -379,30 +546,345 @@ export async function refreshAppLayerLiveState() {
       cache: false
     });
     if (!coreModel) throw new Error('Durable THORNode core snapshot is not available');
+    const invalidation = await loadCollectorInvalidation(client);
     const payload = await fetchAppLayerLiveStatePayload({
       previousSnapshot: previous,
       coreSnapshot: coreModel,
       cooldownClient: client,
-      collectorInvalidation: await loadCollectorInvalidation(client)
+      collectorInvalidation: invalidation
     });
-    const snapshot = await writeCachedSnapshot(client, payload);
-    await publishReadModel(ANALYTICS_READ_MODEL_KEYS.appLayerLiveState, snapshot, {
+    const observedHeight = Number(invalidation?.last_height)
+      || extractThorHeight(coreModel?.payload?.lastblock)
+      || 0;
+    const modelRevision = buildAppLayerLiveStateRevision(payload, observedHeight);
+    const payloadWithRevision = {
+      ...payload,
+      model_revision: modelRevision
+    };
+    const snapshot = await writeCachedSnapshot(client, payloadWithRevision);
+    const published = await publishReadModel(ANALYTICS_READ_MODEL_KEYS.appLayerLiveState, snapshot, {
       client,
       ttlMs: Math.max(config.appLayerLiveStateTtlMs, 5 * 60 * 1000),
       schemaVersion: 1,
-      generatedAt: payload.as_of,
-      sourceUpdatedAt: payload.as_of,
+      generatedAt: payloadWithRevision.as_of,
+      sourceUpdatedAt: payloadWithRevision.as_of,
       metadata: {
-        route_query_failures: payload.route_query_failures?.length || 0
+        route_query_failures: payloadWithRevision.route_query_failures?.length || 0,
+        height: observedHeight || null,
+        model_revision: modelRevision
       }
     });
 
     return {
       ok: true,
       refreshed: true,
-      snapshot
+      snapshot,
+      model: published,
+      revision: modelRevision,
+      height: observedHeight || null
     };
   });
+}
+
+function normalizeWakeLogger(logger) {
+  if (typeof logger === 'function') {
+    return {
+      info: logger,
+      warn: logger,
+      error: logger
+    };
+  }
+  return {
+    info: typeof logger?.info === 'function' ? (...args) => logger.info(...args) : () => {},
+    warn: typeof logger?.warn === 'function' ? (...args) => logger.warn(...args) : () => {},
+    error: typeof logger?.error === 'function'
+      ? (...args) => logger.error(...args)
+      : (message) => console.error(message)
+  };
+}
+
+function parseWakePayload(raw) {
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+}
+
+/**
+ * Coalescing out-of-listener worker handler for `kind: 'app_layer'` wake
+ * signals on `boonetools_work_wake`. Designed for wiring into
+ * `boonetools-vote-live-worker.service`.
+ */
+export function createAppLayerWakeHandler(options = {}) {
+  const pool = options.pool || { query };
+  const log = normalizeWakeLogger(options.logger);
+  const debounceMs = Math.max(0, Math.trunc(Number(options.debounceMs ?? WAKE_DEBOUNCE_MS)));
+  const minCooldownMs = Math.max(0, Math.trunc(Number(options.minCooldownMs ?? WAKE_MIN_COOLDOWN_MS)));
+  const maxConsecutiveFailures = Math.max(
+    0,
+    Math.trunc(Number(options.maxConsecutiveFailures ?? WAKE_MAX_CONSECUTIVE_FAILURES))
+  );
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const setTimeoutFn = options.setTimeoutFn || ((fn, delay) => {
+    const handle = setTimeout(fn, delay);
+    handle?.unref?.();
+    return handle;
+  });
+  const clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
+  const refreshLiveState = options.refreshAppLayerLiveState || refreshAppLayerLiveState;
+  const refreshEarnings = options.refreshRujiraBaseLayerEarnings || refreshRujiraBaseLayerEarnings;
+  const refreshEarningsReadModel = options.refreshAppLayerBaseLayerEarningsReadModel
+    || refreshAppLayerBaseLayerEarningsReadModel;
+  const notifyModelReadyFn = options.notifyModelReady || notifyModelReady;
+  const isEnabled = () => (
+    options.enabled !== undefined ? Boolean(options.enabled) : config.appLayerLiveWakeEnabled
+  );
+
+  let balanceDirtyGen = 0;
+  let acknowledgedGen = 0;
+  const pendingCollectors = new Set();
+  let pendingContractDirty = false;
+  let latestHeight = 0;
+  let lastRunAt = 0;
+  let consecutiveFailures = 0;
+  let timer = null;
+  let inFlight = null;
+  let stopped = false;
+
+  function clearScheduledTimer() {
+    if (timer != null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  }
+
+  function computeNextDelayMs() {
+    const nowMs = now();
+    const cooldownRemaining = lastRunAt > 0
+      ? Math.max(0, minCooldownMs - Math.max(0, nowMs - lastRunAt))
+      : 0;
+    return Math.max(debounceMs, cooldownRemaining);
+  }
+
+  function scheduleFlush() {
+    if (stopped || inFlight || balanceDirtyGen <= acknowledgedGen) return;
+    clearScheduledTimer();
+    const delay = computeNextDelayMs();
+    timer = setTimeoutFn(() => {
+      timer = null;
+      flush().catch((error) => {
+        log.error(`[app-layer-wake] flush failed: ${error?.message || error}`);
+      });
+    }, delay);
+  }
+
+  function restoreCaptured(capturedCollectors, capturedContractDirty, capturedHeight) {
+    for (const collectorKey of capturedCollectors) {
+      pendingCollectors.add(collectorKey);
+    }
+    pendingContractDirty = pendingContractDirty || capturedContractDirty;
+    latestHeight = Math.max(latestHeight, capturedHeight);
+  }
+
+  async function flush() {
+    if (stopped) {
+      return { ok: true, skipped: true, reason: 'stopped' };
+    }
+    if (inFlight) {
+      return inFlight;
+    }
+    if (balanceDirtyGen <= acknowledgedGen) {
+      return { ok: true, skipped: true, reason: 'not_dirty' };
+    }
+
+    clearScheduledTimer();
+    const capturedGen = balanceDirtyGen;
+    const capturedCollectors = [...pendingCollectors];
+    const capturedContractDirty = pendingContractDirty;
+    const capturedHeight = latestHeight;
+    pendingCollectors.clear();
+    pendingContractDirty = false;
+    lastRunAt = now();
+
+    inFlight = (async () => {
+      try {
+        const liveResult = await refreshLiveState();
+        const snapshot = liveResult?.snapshot || null;
+        if (!liveResult?.ok || liveResult?.skipped || !snapshot) {
+          restoreCaptured(capturedCollectors, capturedContractDirty, capturedHeight);
+          consecutiveFailures += 1;
+          return {
+            ok: Boolean(liveResult?.ok),
+            skipped: true,
+            reason: liveResult?.reason || 'missing_snapshot',
+            capturedGen,
+            acknowledgedGen
+          };
+        }
+
+        let earningsResult = null;
+        let earningsReadModelResult = null;
+        let earningsModelPublished = false;
+        let earningsWarning = '';
+        try {
+          earningsResult = await refreshEarnings(snapshot);
+          if (earningsResult?.ok && !earningsResult?.skipped && earningsResult?.refreshed !== false) {
+            earningsReadModelResult = await refreshEarningsReadModel({ force: true });
+            earningsModelPublished = Boolean(
+              earningsReadModelResult?.ok && !earningsReadModelResult?.skipped
+            );
+          }
+        } catch (error) {
+          earningsWarning = error?.message || String(error);
+          log.warn(`[app-layer-wake] earnings refresh failed: ${earningsWarning}`);
+        }
+
+        const effectiveHeight = Number(liveResult.height)
+          || Number(snapshot?.collector_invalidation?.last_height)
+          || capturedHeight
+          || null;
+        const liveRevision = String(
+          liveResult.revision
+            || snapshot?.model_revision
+            || buildFallbackModelRevision(
+              snapshot?.as_of || snapshot?.fetched_at || new Date(now()).toISOString(),
+              effectiveHeight,
+              liveResult.model?.etag
+            )
+        );
+
+        await notifyModelReadyFn(pool, {
+          model: ANALYTICS_READ_MODEL_KEYS.appLayerLiveState,
+          revision: liveRevision,
+          height: effectiveHeight,
+          meta: {
+            dirtyCollectors: capturedCollectors,
+            contractDirty: capturedContractDirty,
+            earningsUpdated: earningsModelPublished
+          }
+        }, { log: log.error });
+
+        let earningsRevision = null;
+        if (earningsModelPublished) {
+          const earningsModel = earningsReadModelResult?.model;
+          const earningsPayload = earningsModel?.payload;
+          earningsRevision = String(
+            earningsPayload?.model_revision
+              || earningsPayload?.meta?.modelRevision
+              || buildFallbackModelRevision(
+                earningsModel?.generatedAt || snapshot?.as_of || new Date(now()).toISOString(),
+                effectiveHeight,
+                earningsModel?.etag
+              )
+          );
+          await notifyModelReadyFn(pool, {
+            model: ANALYTICS_READ_MODEL_KEYS.appLayerBaseLayerEarnings,
+            revision: earningsRevision,
+            height: effectiveHeight,
+            meta: {
+              dirtyCollectors: capturedCollectors
+            }
+          }, { log: log.error });
+        }
+
+        // Generation-captured ack (Astra H8): acknowledge ONLY the generation
+        // captured before refreshLiveState(); any wake that landed mid-fetch
+        // leaves balanceDirtyGen > acknowledgedGen and triggers 1 trailing rerun.
+        acknowledgedGen = Math.max(acknowledgedGen, capturedGen);
+        consecutiveFailures = 0;
+
+        return {
+          ok: true,
+          refreshed: true,
+          capturedGen,
+          acknowledgedGen,
+          height: effectiveHeight,
+          liveRevision,
+          earningsRevision,
+          earningsUpdated: earningsModelPublished,
+          earningsWarning,
+          dirtyCollectors: capturedCollectors
+        };
+      } catch (error) {
+        restoreCaptured(capturedCollectors, capturedContractDirty, capturedHeight);
+        consecutiveFailures += 1;
+        const message = error?.message || String(error);
+        log.error(`[app-layer-wake] live-state refresh failed: ${message}`);
+        return {
+          ok: false,
+          error: message,
+          capturedGen,
+          acknowledgedGen
+        };
+      } finally {
+        inFlight = null;
+        if (
+          !stopped
+          && balanceDirtyGen > acknowledgedGen
+          && consecutiveFailures <= maxConsecutiveFailures
+        ) {
+          scheduleFlush();
+        }
+      }
+    })();
+
+    return inFlight;
+  }
+
+  function handleWake(rawPayload) {
+    if (stopped || !isEnabled()) return false;
+    const payload = parseWakePayload(rawPayload);
+    if (!payload || payload.kind !== 'app_layer') return false;
+
+    balanceDirtyGen += 1;
+    const height = Math.trunc(Number(payload.height) || 0);
+    if (height > latestHeight) latestHeight = height;
+    if (payload.contractDirty) pendingContractDirty = true;
+    if (Array.isArray(payload.dirtyCollectors)) {
+      for (const collectorKey of payload.dirtyCollectors) {
+        const normalized = String(collectorKey || '').trim();
+        if (normalized) pendingCollectors.add(normalized);
+      }
+    }
+    consecutiveFailures = 0;
+
+    if (!inFlight) {
+      scheduleFlush();
+    }
+    return true;
+  }
+
+  function getState() {
+    return {
+      balanceDirtyGen,
+      acknowledgedGen,
+      pendingCollectors: [...pendingCollectors],
+      pendingContractDirty,
+      latestHeight,
+      lastRunAt,
+      consecutiveFailures,
+      inFlight: Boolean(inFlight),
+      scheduled: timer != null,
+      stopped
+    };
+  }
+
+  function stop() {
+    stopped = true;
+    clearScheduledTimer();
+  }
+
+  return {
+    handleWake,
+    notify: handleWake,
+    flush,
+    getState,
+    stop
+  };
 }
 
 export const refreshAppLayerLiveStateReadModel = refreshAppLayerLiveState;

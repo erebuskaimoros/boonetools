@@ -12,6 +12,10 @@ import { providerLifecycleHooks } from './provider-cooldown.js';
 import { concurrentBatchWindows } from '../lib/concurrent-batches.js';
 import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-pool.js';
 import { RUJIRA_VS_CONTRACTS } from '../../../shared/rujira-contracts.js';
+import { notifyAppLayerPreview, notifyWorkWake } from './live-events.js';
+import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
+
+const APP_LAYER_PREVIEW_MAX_BYTES = 1_200;
 
 const ACTION_SYNC_KEY = RUJIRA_VS_CONTRACTS[0].syncKey;
 export const RUJIRA_BASE_FEE_WS_SYNC_KEY = 'rujira-base-fee-ws:v1';
@@ -886,6 +890,104 @@ export async function resetRujiraBaseFeeWsCoverage(client) {
   );
 }
 
+function isLiveWsBaseFeeSource(source, options = {}) {
+  if (options.liveWs === false) return false;
+  if (options.liveWs === true) return true;
+  const normalized = String(source || 'liquify-ws').trim().toLowerCase();
+  return normalized === 'ws' || normalized === 'liquify-ws' || normalized.endsWith('-ws');
+}
+
+async function readCachedSpotRunePrice(client) {
+  try {
+    const coreModel = await getThorNodeCoreSnapshot({
+      client,
+      allowStale: true,
+      cache: false
+    });
+    const rawTor = Number(coreModel?.payload?.network?.rune_price_in_tor);
+    if (!Number.isFinite(rawTor) || rawTor <= 0) {
+      return { spotRunePriceUsd: null, spotPriceAsOf: null };
+    }
+    const spotPriceAsOf = toIsoString(
+      coreModel?.payload?.field_meta?.network?.fetched_at
+        || coreModel?.payload?.updated_at
+        || coreModel?.sourceUpdatedAt
+        || coreModel?.payload?.source_updated_at
+        || coreModel?.payload?.as_of
+        || coreModel?.publishedAt
+        || coreModel?.generatedAt
+    );
+    return {
+      spotRunePriceUsd: roundNumber(rawTor / 1e8, 8),
+      spotPriceAsOf
+    };
+  } catch {
+    return { spotRunePriceUsd: null, spotPriceAsOf: null };
+  }
+}
+
+function buildBaseFeePreviewSummary(result, events) {
+  const includedEvents = (Array.isArray(events) ? events : []).filter((event) => event.included);
+  const pools = [...new Set(
+    includedEvents.map((event) => String(event.pool || '').trim()).filter(Boolean)
+  )].slice(0, 6);
+  const routes = [...new Set(
+    includedEvents
+      .map((event) => String(event.source_label || event.classification || '').trim())
+      .filter(Boolean)
+  )].slice(0, 6);
+  const baseSummary = {
+    event_count: result.includedEvents,
+    total_events: result.events,
+    liquidity_fee_rune: roundNumber(result.includedFeeRune, 8),
+    pools,
+    routes
+  };
+  const compactEvents = includedEvents.slice(0, 4).map((event) => ({
+    event_key: String(event.event_key || '').slice(0, 64),
+    swap_id: String(event.swap_id || '').slice(0, 64),
+    pool: String(event.pool || '').slice(0, 32),
+    source_label: String(event.source_label || event.classification || '').slice(0, 40),
+    liquidity_fee_rune: roundNumber(event.liquidity_fee_rune, 8)
+  }));
+  const withEvents = { ...baseSummary, events: compactEvents };
+  if (Buffer.byteLength(JSON.stringify(withEvents), 'utf8') <= 900) {
+    return withEvents;
+  }
+  return baseSummary;
+}
+
+async function emitBaseFeeLivePreview(client, result, events, options = {}) {
+  const readSpot = options.readSpotRunePrice || readCachedSpotRunePrice;
+  const notifyPreview = options.notifyAppLayerPreview || notifyAppLayerPreview;
+  const notifyWake = options.notifyWorkWake || notifyWorkWake;
+  const spot = await readSpot(client);
+  const summary = buildBaseFeePreviewSummary(result, events);
+
+  await notifyPreview(client, {
+    height: result.height,
+    kind: 'base_fee',
+    blockTime: result.blockTime,
+    spotRunePriceUsd: spot?.spotRunePriceUsd ?? null,
+    spotPriceAsOf: spot?.spotPriceAsOf ?? null,
+    summary
+  }, {
+    maxBytes: APP_LAYER_PREVIEW_MAX_BYTES,
+    log: options.log
+  });
+
+  await notifyWake(client, {
+    kind: 'app_layer',
+    height: result.height,
+    balanceDirty: true,
+    contractDirty: false,
+    dirtyCollectors: [],
+    trigger: 'base_fee'
+  }, {
+    log: options.log
+  });
+}
+
 /**
  * Transactionally persist any parsed Rujira base-fee events for a WebSocket
  * block and advance the contiguous WS-verified height watermark only on commit.
@@ -972,14 +1074,25 @@ export async function recordRujiraBaseFeeWsBlock(client, parsedBlock = {}, optio
 
   if (options.inTransaction) return runBody();
   await client.query('begin');
+  let result;
   try {
-    const result = await runBody();
+    result = await runBody();
     await client.query('commit');
-    return result;
   } catch (error) {
     await client.query('rollback').catch(() => {});
     throw error;
   }
+
+  // Strictly post-commit after live WS persistence (never during backfill/repair).
+  if (
+    result.includedEvents > 0
+    && isLiveWsBaseFeeSource(options.source, options)
+    && (options.liveWakeEnabled ?? config.appLayerLiveWakeEnabled)
+  ) {
+    await emitBaseFeeLivePreview(client, result, parsed?.events || [], options);
+  }
+
+  return result;
 }
 
 function isBaseFeeWsCoverageHealthy(wsState, nowMs) {
@@ -2051,6 +2164,8 @@ async function fetchDashboardStats(client) {
             count(*) filter (where included)::bigint as included_events,
             count(*) filter (where not included)::bigint as excluded_events,
             count(distinct height) filter (where included)::bigint as active_heights,
+            min(height) filter (where included)::bigint as min_height,
+            max(height) filter (where included)::bigint as max_height,
             coalesce(sum(liquidity_fee_rune) filter (where included), 0) as included_fee_rune,
             coalesce(sum(liquidity_fee_usd) filter (where included), 0) as included_fee_usd,
             count(*) filter (where included and ${UNPRICED_BASE_FEE})::bigint as unpriced_events,
@@ -2256,10 +2371,27 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
     };
   });
 
+  const generatedAt = new Date().toISOString();
+  const firstHeight = Number(stats.events.min_height) || 0;
+  const latestHeight = Number(stats.events.max_height) || Number(recentResult.rows[0]?.height) || 0;
+  const updatedAt = toIsoString(stats.events.updated_at || sync.updated_at);
+  const revisionHash = sha256(JSON.stringify({
+    latestHeight,
+    includedEvents: Number(stats.events.included_events) || 0,
+    totalFeeRune: roundNumber(totalFeeRune, 8),
+    totalFeeUsd: pricing.liquidity_fee_usd,
+    pricedFeeUsd: pricing.priced_fee_usd,
+    unpricedEvents: pricing.unpriced_events,
+    updatedAt
+  })).slice(0, 12);
+  const modelRevision = `${updatedAt || generatedAt}#${latestHeight}#${revisionHash}`;
+
   return {
     schema_version: 3,
+    model_revision: modelRevision,
     meta: {
-      generatedAt: new Date().toISOString(),
+      generatedAt,
+      modelRevision,
       source: sourceProvider === 'dune'
         ? 'dune-query-backed-postgres'
         : sourceProvider === 'mixed'
@@ -2309,13 +2441,15 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
       matchedSwapFeeEventCount: Number(stats.events.included_events) || 0,
       excludedSwapFeeEventCount: Number(stats.events.excluded_events) || 0,
       activeHeightCount: Number(stats.events.active_heights) || 0,
+      firstHeight,
+      latestHeight,
       totalLiquidityFeeRune: roundNumber(totalFeeRune, 8),
       totalLiquidityFeeUsd: pricing.liquidity_fee_usd,
       pricedLiquidityFeeUsd: pricing.priced_fee_usd,
       unpricedEventCount: pricing.unpriced_events,
       unpricedFeeRune: pricing.unpriced_fee_rune,
       pricingComplete: pricing.pricing_complete,
-      updatedAt: toIsoString(stats.events.updated_at || sync.updated_at),
+      updatedAt,
       wsListener: stats.listener
         ? {
             status: stats.listener.status || '',

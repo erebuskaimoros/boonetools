@@ -134,3 +134,298 @@ test('App Layer refresh reuses slow config/history routes and bounds volatile ro
   assert.deepEqual(payload.configs, previous.configs);
   assert.deepEqual(payload.histories, previous.histories);
 });
+
+function createFakeClock(startMs = Date.parse('2026-12-05T17:00:00.000Z')) {
+  let currentMs = startMs;
+  let nextId = 1;
+  const timers = new Map();
+
+  return {
+    now: () => currentMs,
+    setTimeoutFn: (fn, delay) => {
+      const id = nextId++;
+      timers.set(id, { id, fn, runAt: currentMs + Math.max(0, Number(delay) || 0) });
+      return id;
+    },
+    clearTimeoutFn: (id) => {
+      timers.delete(id);
+    },
+    pendingTimers: () => [...timers.values()].sort((a, b) => a.runAt - b.runAt),
+    async advance(ms) {
+      const target = currentMs + ms;
+      while (true) {
+        const due = [...timers.values()]
+          .filter((entry) => entry.runAt <= target)
+          .sort((a, b) => a.runAt - b.runAt);
+        if (!due.length) break;
+        const next = due[0];
+        timers.delete(next.id);
+        currentMs = next.runAt;
+        next.fn();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      currentMs = target;
+    }
+  };
+}
+
+test('createAppLayerWakeHandler coalesces wakes, unwraps { snapshot }, and acks captured generation with trailing rerun on mid-fetch dirtying (H3, H8)', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { createAppLayerWakeHandler } = await import('../src/shared/app-layer-live-state.js');
+  const { ANALYTICS_READ_MODEL_KEYS } = await import('../src/shared/analytics-read-model-keys.js');
+
+  const clock = createFakeClock();
+  const earningsReceivedSnapshots = [];
+  const earningsReadModelOpts = [];
+  const notifications = [];
+  let releaseFirstRefresh = null;
+  let refreshCount = 0;
+
+  const handler = createAppLayerWakeHandler({
+    pool: { query: async () => ({ rows: [] }) },
+    logger: () => {},
+    enabled: true,
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    refreshAppLayerLiveState: async () => {
+      refreshCount += 1;
+      const runIndex = refreshCount;
+      if (runIndex === 1) {
+        await new Promise((resolve) => {
+          releaseFirstRefresh = resolve;
+        });
+      }
+      const snapshot = {
+        as_of: new Date(clock.now()).toISOString(),
+        model_revision: `rev-live-${runIndex}`,
+        collector_balances: { base: [{ denom: 'rune', amount: String(runIndex * 100000000) }] },
+        collector_invalidation: { last_height: 28965500 + runIndex }
+      };
+      return {
+        ok: true,
+        refreshed: true,
+        snapshot,
+        revision: snapshot.model_revision,
+        height: 28965500 + runIndex
+      };
+    },
+    refreshRujiraBaseLayerEarnings: async (snapshot) => {
+      earningsReceivedSnapshots.push(snapshot);
+      return { ok: true, refreshed: true, day_start: '2026-12-05' };
+    },
+    refreshAppLayerBaseLayerEarningsReadModel: async (opts) => {
+      earningsReadModelOpts.push(opts);
+      return {
+        ok: true,
+        model: {
+          generatedAt: new Date(clock.now()).toISOString(),
+          payload: { model_revision: `rev-earn-${refreshCount}` }
+        }
+      };
+    },
+    notifyModelReady: async (_pool, payload) => {
+      notifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  // Non-app_layer wakes are ignored.
+  assert.equal(handler.handleWake({ kind: 'vote', height: 28965500 }), false);
+  assert.equal(clock.pendingTimers().length, 0);
+
+  // Two wakes within 3s coalesce into a single flush.
+  assert.equal(handler.handleWake({
+    kind: 'app_layer',
+    height: 28965501,
+    balanceDirty: true,
+    contractDirty: false,
+    dirtyCollectors: ['trade']
+  }), true);
+  await clock.advance(1_500);
+  assert.equal(refreshCount, 0);
+
+  // Also accepts JSON string payloads directly from PG LISTEN.
+  assert.equal(handler.handleWake(JSON.stringify({
+    kind: 'app_layer',
+    height: 28965502,
+    balanceDirty: true,
+    contractDirty: false,
+    dirtyCollectors: ['base']
+  })), true);
+
+  // Advancing 2_999ms after second wake has not fired yet; +1ms fires the 3s debounce.
+  await clock.advance(2_999);
+  assert.equal(refreshCount, 0);
+  await clock.advance(1);
+  assert.equal(refreshCount, 1);
+  assert.equal(handler.getState().inFlight, true);
+
+  // Mid-fetch wake arrives BEFORE refresh #1 completes!
+  assert.equal(handler.handleWake({
+    kind: 'app_layer',
+    height: 28965503,
+    balanceDirty: true,
+    contractDirty: false,
+    dirtyCollectors: ['core']
+  }), true);
+  assert.equal(handler.getState().balanceDirtyGen, 3);
+  assert.equal(handler.getState().acknowledgedGen, 0);
+
+  // Release refresh #1 and allow all async steps in flush() to settle.
+  releaseFirstRefresh();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Verify { snapshot } was unwrapped (NOT wrapper object) and force: true was passed.
+  assert.equal(earningsReceivedSnapshots.length, 1);
+  assert.equal(earningsReceivedSnapshots[0].model_revision, 'rev-live-1');
+  assert.equal('snapshot' in earningsReceivedSnapshots[0], false);
+  assert.deepEqual(earningsReadModelOpts, [{ force: true }]);
+
+  // Verify canonical read-model keys on model_ready notifications (H3).
+  assert.equal(notifications.length, 2);
+  assert.equal(notifications[0].model, ANALYTICS_READ_MODEL_KEYS.appLayerLiveState);
+  assert.equal(notifications[0].model, 'app-layer-live-state:v3');
+  assert.equal(notifications[0].revision, 'rev-live-1');
+  assert.deepEqual([...notifications[0].meta.dirtyCollectors].sort(), ['base', 'trade']);
+  assert.equal(notifications[0].meta.earningsUpdated, true);
+  assert.equal(notifications[1].model, ANALYTICS_READ_MODEL_KEYS.appLayerBaseLayerEarnings);
+  assert.equal(notifications[1].model, 'app-layer-base-layer-earnings:v1');
+  assert.equal(notifications[1].revision, 'rev-earn-1');
+
+  // Generation-captured ack (H8): only capturedGen=2 was acknowledged; gen=3 stays pending
+  // and schedules 1 trailing rerun respecting the 30s min cooldown!
+  assert.equal(handler.getState().acknowledgedGen, 2);
+  assert.equal(handler.getState().balanceDirtyGen, 3);
+  assert.equal(handler.getState().scheduled, true);
+  assert.deepEqual(handler.getState().pendingCollectors, ['core']);
+
+  // Must NOT rerun before 30s cooldown expires.
+  await clock.advance(29_999);
+  assert.equal(refreshCount, 1);
+  await clock.advance(1);
+  assert.equal(refreshCount, 2);
+  assert.equal(handler.getState().acknowledgedGen, 3);
+  assert.equal(handler.getState().scheduled, false);
+  assert.equal(notifications.length, 4);
+  assert.deepEqual(notifications[2].meta.dirtyCollectors, ['core']);
+
+  handler.stop();
+});
+
+test('createAppLayerWakeHandler retains dirty generation on advisory-lock skip without emitting model_ready', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { createAppLayerWakeHandler } = await import('../src/shared/app-layer-live-state.js');
+
+  const clock = createFakeClock();
+  const notifications = [];
+  let calls = 0;
+
+  const handler = createAppLayerWakeHandler({
+    pool: { query: async () => ({ rows: [] }) },
+    logger: () => {},
+    enabled: true,
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    refreshAppLayerLiveState: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { ok: true, skipped: true, reason: 'lock_not_acquired' };
+      }
+      return {
+        ok: true,
+        refreshed: true,
+        snapshot: { as_of: new Date(clock.now()).toISOString(), model_revision: 'rev-recovered' },
+        revision: 'rev-recovered',
+        height: 28965510
+      };
+    },
+    refreshRujiraBaseLayerEarnings: async () => ({ ok: true, skipped: true }),
+    refreshAppLayerBaseLayerEarningsReadModel: async () => ({ ok: true }),
+    notifyModelReady: async (_pool, payload) => {
+      notifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  handler.handleWake({
+    kind: 'app_layer',
+    height: 28965510,
+    balanceDirty: true,
+    dirtyCollectors: ['base']
+  });
+
+  await clock.advance(3_000);
+  assert.equal(calls, 1);
+  assert.equal(handler.getState().acknowledgedGen, 0);
+  assert.deepEqual(handler.getState().pendingCollectors, ['base']);
+  assert.equal(notifications.length, 0);
+  assert.equal(handler.getState().scheduled, true);
+
+  await clock.advance(30_000);
+  assert.equal(calls, 2);
+  assert.equal(handler.getState().acknowledgedGen, 1);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].model, 'app-layer-live-state:v3');
+  assert.equal(notifications[0].revision, 'rev-recovered');
+
+  handler.stop();
+});
+
+test('handleAppLayerLiveState serves app-layer-live-state:v3 with max-age=10, must-revalidate and model_revision (H3)', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { handleAppLayerLiveState } = await import('../src/handlers/app-layer-live-state.js');
+  const { ANALYTICS_READ_MODEL_KEYS } = await import('../src/shared/analytics-read-model-keys.js');
+
+  const requestedKeys = [];
+  const freshResult = await handleAppLayerLiveState(
+    { headers: {} },
+    null,
+    {
+      getReadModel: async (key) => {
+        requestedKeys.push(key);
+        return {
+          key,
+          stale: false,
+          etag: '"abc1234567890"',
+          ageSeconds: 4,
+          generatedAt: '2026-12-05T17:10:00.000Z',
+          payload: {
+            schema_version: 2,
+            as_of: '2026-12-05T17:10:00.000Z',
+            model_revision: '2026-12-05T17:10:00.000Z#28965500#deadbeef',
+            balances: []
+          }
+        };
+      }
+    }
+  );
+
+  assert.deepEqual(requestedKeys, [ANALYTICS_READ_MODEL_KEYS.appLayerLiveState]);
+  assert.equal(requestedKeys[0], 'app-layer-live-state:v3');
+  assert.equal(freshResult.status, 200);
+  assert.equal(freshResult.headers['Cache-Control'], 'public, max-age=10, must-revalidate');
+  assert.equal(freshResult.body.model_revision, '2026-12-05T17:10:00.000Z#28965500#deadbeef');
+
+  // Legacy DB row without payload.model_revision derives a deterministic fallback.
+  const legacyResult = await handleAppLayerLiveState(
+    { headers: {} },
+    null,
+    {
+      getReadModel: async () => ({
+        key: 'app-layer-live-state:v3',
+        stale: true,
+        etag: '"legacyetag9999"',
+        ageSeconds: 400,
+        generatedAt: '2026-12-05T17:00:00.000Z',
+        payload: { schema_version: 2, as_of: '2026-12-05T17:00:00.000Z', balances: [] }
+      })
+    }
+  );
+
+  assert.equal(legacyResult.status, 200);
+  assert.equal(legacyResult.headers['Cache-Control'], 'public, max-age=10, must-revalidate');
+  assert.equal(legacyResult.body.stale, true);
+  assert.equal(legacyResult.body.model_revision, '2026-12-05T17:00:00.000Z#legacyetag99');
+});

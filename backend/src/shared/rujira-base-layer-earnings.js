@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 import { withAdvisoryLock } from '../db/lock.js';
@@ -642,11 +643,27 @@ export function buildRujiraBaseLayerEarningsPayload(seed, databaseRows, now = ne
   const stale = !Number.isFinite(latestSnapshotMs) || now.getTime() - latestSnapshotMs > 5 * 60 * 1000;
   const totalInflowUsd = daily.at(-1)?.cumulative_usd || baselineInventoryUsd;
   const unpricedDenoms = [...unpricedDenomSet].sort();
+  const generatedAt = latestDatabaseRow?.snapshot_time || seed?.meta?.generatedAt || null;
+  const revisionStamp = generatedAt || now.toISOString();
+  const revisionHash = createHash('sha256')
+    .update(JSON.stringify({
+      dayCount: daily.length,
+      lastDay: daily.at(-1)?.day_start || null,
+      baselineHeight: latestDatabaseRow?.baseline_height || 0,
+      totalInflowUsd: Math.round(totalInflowUsd * 1e6),
+      latestReserveRune: Math.round(safeNumber(latestDatabaseRow?.reserve_payout_rune) * 1e8),
+      latestReserveUsd: Math.round(safeNumber(latestDatabaseRow?.reserve_payout_usd) * 1e6)
+    }))
+    .digest('base64url')
+    .slice(0, 10);
+  const modelRevision = `${revisionStamp}#${revisionHash}`;
 
   return {
+    model_revision: modelRevision,
     meta: {
       ...(seed?.meta || {}),
-      generatedAt: latestDatabaseRow?.snapshot_time || seed?.meta?.generatedAt || null,
+      generatedAt,
+      modelRevision,
       source: latestDatabaseRow ? 'backend-chain-state' : 'static-bootstrap',
       method: 'weighted-routable-balance-delta-live',
       live: Boolean(latestDatabaseRow),

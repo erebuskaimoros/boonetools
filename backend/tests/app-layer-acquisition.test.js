@@ -79,3 +79,132 @@ test('failed metadata refresh retains its invalidation token for another attempt
   const { requests } = await refresh(first, changed);
   assert.equal(requests.filter((value) => value.endsWith('/history')).length, 1);
 });
+
+test('plain bank transfers normalize sender/recipient/receiver/spender and decouple balance dirtiness from contract routes (H8)', async () => {
+  const {
+    collectorBlockInvalidation,
+    recordCollectorEventBlock,
+    resetCollectorBalanceDirtyStateForTest
+  } = await import('../src/shared/app-layer-live-state.js');
+  resetCollectorBalanceDirtyStateForTest();
+
+  const b64 = (value) => Buffer.from(value, 'utf8').toString('base64');
+  const tradeAddr = 'thor1gm8q2gr25nzzsxzdp2mpja4hyvyhjlr4s6krcsgv2y953uu0js3qhwpus7';
+  const coreAddr = 'thor1jduxxzpyyvrgzx7zcnl7e5cdj34tnq5jxy00a4wp86szye25dndq575c0y';
+  const swapAddr = 'thor1mcy9jtp4kzl8q2lvdgfgsl8jvqrf504uphkf0pz2p9wud8tsntesjvccew';
+  const indexAddr = 'thor132u9qpm9gfdqtgwxwl8ty409s6zmewfrum2k6wvtvtyphdn5urzsej764l';
+  const baseAddr = 'thor1txum04wp8ykqudphxy9prtwsd9jpcm2kwdaxctxeeyr6g0r0we9qpfdktr';
+
+  const blockData = {
+    block: { header: { height: '125', time: NOW }, data: { txs: ['tx1', 'tx2'] } },
+    result_finalize_block: {
+      events: [
+        // Plaintext transfer sender + base64 recipient
+        {
+          type: 'transfer',
+          attributes: [
+            { key: 'sender', value: tradeAddr },
+            { key: b64('recipient'), value: b64(baseAddr) }
+          ]
+        },
+        // Plaintext coin_received with receiver
+        {
+          type: 'coin_received',
+          attributes: [{ key: 'receiver', value: coreAddr }]
+        },
+        // Base64 coin_spent with spender
+        {
+          type: 'coin_spent',
+          attributes: [{ key: b64('spender'), value: b64(swapAddr) }]
+        }
+      ],
+      tx_results: [
+        {
+          code: 0,
+          events: [
+            {
+              type: 'transfer',
+              attributes: [{ key: 'recipient', value: indexAddr }]
+            }
+          ]
+        },
+        // Failed transaction must not trigger dirtiness
+        {
+          code: 5,
+          events: [
+            {
+              type: 'execute',
+              attributes: [{ key: '_contract_address', value: tradeAddr }]
+            }
+          ]
+        }
+      ]
+    }
+  };
+
+  const parsed = collectorBlockInvalidation(blockData);
+  assert.equal(parsed.complete, true);
+  // Contract dirty list MUST stay empty for plain bank transfers!
+  assert.deepEqual(parsed.dirty, []);
+  assert.deepEqual(parsed.contractDirty, []);
+  assert.deepEqual(
+    [...parsed.balanceDirty].sort(),
+    ['base', 'core', 'index', 'swap', 'trade']
+  );
+
+  // Verify recordCollectorEventBlock persists empty contract dirty_heights, bumps
+  // balanceDirtyGen, and emits post-commit work_wake for app_layer.
+  const queryLog = [];
+  const wakeCalls = [];
+  const client = {
+    async query(sql, params) {
+      queryLog.push({ sql, params });
+      return { rows: [], rowCount: 1 };
+    }
+  };
+
+  const recorded = await recordCollectorEventBlock(client, blockData, {
+    wakeEnabled: true,
+    notifyWorkWake: async (dbClient, payload) => {
+      assert.equal(dbClient, client);
+      assert.equal(queryLog.length, 1, 'notifyWorkWake must fire strictly after DB upsert');
+      wakeCalls.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(queryLog.length, 1);
+  assert.equal(queryLog[0].params[3], '{}', 'bank transfer must not write contract dirty_heights');
+  assert.equal(recorded.balanceDirtyGen, 1);
+  assert.equal(recorded.wakeNotified, true);
+  assert.equal(wakeCalls.length, 1);
+  assert.equal(wakeCalls[0].kind, 'app_layer');
+  assert.equal(wakeCalls[0].height, 125);
+  assert.equal(wakeCalls[0].balanceDirty, true);
+  assert.equal(wakeCalls[0].contractDirty, false);
+  assert.deepEqual([...wakeCalls[0].dirtyCollectors].sort(), ['base', 'core', 'index', 'swap', 'trade']);
+
+  // Verify subsequent live-state refresh fetches ONLY the 5 bank balance endpoints.
+  const prior = previous();
+  prior.route_fetched_at.history = Object.fromEntries(keys.map((key) => [key, '2026-09-02T10:00:00Z']));
+  const { requests } = await refresh(prior, state({ last_height: 125, dirty_heights: {} }));
+  assert.equal(requests.length, 5);
+  assert.equal(requests.every((requestPath) => requestPath.includes('/cosmos/bank/v1beta1/balances/')), true);
+  assert.equal(requests.some((requestPath) => requestPath.includes('/smart/')), false);
+  assert.equal(requests.some((requestPath) => requestPath.endsWith('/history')), false);
+
+  // Duplicate/older height (rowCount: 0) or wakeEnabled: false suppresses wake emission.
+  const dupWakeCalls = [];
+  await recordCollectorEventBlock(
+    { async query() { return { rows: [], rowCount: 0 }; } },
+    blockData,
+    {
+      wakeEnabled: true,
+      notifyWorkWake: async (_db, payload) => {
+        dupWakeCalls.push(payload);
+        return { ok: true, notified: true };
+      }
+    }
+  );
+  assert.equal(dupWakeCalls.length, 0);
+});

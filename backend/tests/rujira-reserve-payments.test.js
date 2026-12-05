@@ -684,3 +684,165 @@ test('Midgard candidate polling skips when WS coverage is contiguous and runs on
   assert.equal(reconciled.pages, 1);
   assert.equal(fetchCount, 2);
 });
+
+test('saveParsedRujiraReservePaymentBlock keeps DB rune_price_usd=0 and emits post-commit spot preview + wake ONLY on live WS (H8)', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const {
+    BASE_LAYER_REVENUE_COLLECTOR,
+    TC_RESERVE_MODULE,
+    THORCHAIN_POL_FUND,
+    saveParsedRujiraReservePaymentBlock
+  } = await import('../src/shared/rujira-reserve-payments.js');
+
+  const blockHeight = 28965600;
+  const blockTime = '2026-12-05T17:20:06.000Z';
+  const liveBlockPayload = {
+    block: { header: { height: String(blockHeight), time: blockTime } },
+    result_finalize_block: {
+      events: [],
+      tx_results: [
+        {
+          code: 0,
+          events: [
+            {
+              type: 'transfer',
+              attributes: [
+                { key: 'sender', value: BASE_LAYER_REVENUE_COLLECTOR },
+                { key: 'recipient', value: TC_RESERVE_MODULE },
+                { key: 'amount', value: '10000000000rune' }
+              ]
+            },
+            {
+              type: 'reserve',
+              attributes: [
+                { key: 'contributor_address', value: BASE_LAYER_REVENUE_COLLECTOR },
+                { key: 'to', value: TC_RESERVE_MODULE },
+                { key: 'amount', value: '10000000000rune' },
+                { key: 'memo', value: 'RESERVE' }
+              ]
+            },
+            {
+              type: 'transfer',
+              attributes: [
+                { key: 'sender', value: BASE_LAYER_REVENUE_COLLECTOR },
+                { key: 'recipient', value: THORCHAIN_POL_FUND },
+                { key: 'amount', value: '5000000000rune' }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  };
+
+  function createTrackingClient({ coreRow = null } = {}) {
+    const log = [];
+    const notifications = [];
+    return {
+      log,
+      notifications,
+      async query(sql, params = []) {
+        const normalized = sql.trim().toLowerCase();
+        if (normalized.startsWith('select pg_notify')) {
+          log.push(`notify:${params[0]}`);
+          notifications.push({ channel: params[0], payload: JSON.parse(params[1]), raw: params[1] });
+          return { rows: [] };
+        }
+        if (normalized.includes('from api_read_models')) {
+          log.push('read_thornode_core');
+          return { rows: coreRow ? [coreRow] : [] };
+        }
+        if (normalized === 'begin' || normalized === 'commit' || normalized === 'rollback') {
+          log.push(normalized);
+          return { rows: [] };
+        }
+        if (normalized.includes('insert into "rujira_reserve_payment_events"')) {
+          log.push('upsert_events');
+          return { rows: [], rowCount: 2 };
+        }
+        if (normalized.includes('insert into "rujira_reserve_payment_blocks"')) {
+          log.push('mark_block_fetched');
+          return { rows: [], rowCount: 1 };
+        }
+        if (normalized.includes('select count(*)::bigint as deleted_count')) {
+          return { rows: [{ deleted_count: '0' }] };
+        }
+        return { rows: [], rowCount: 1 };
+      }
+    };
+  }
+
+  // 1. Live WS persistence reads cached thornode-core:v1 spot price and notifies strictly post-commit.
+  const liveClient = createTrackingClient({
+    coreRow: {
+      model_key: 'thornode-core:v1',
+      schema_version: 4,
+      etag: '"core-etag"',
+      generated_at: '2026-12-05T17:19:55.000Z',
+      source_updated_at: '2026-12-05T17:19:50.000Z',
+      fresh_until: '2026-12-05T17:25:00.000Z',
+      published_at: '2026-12-05T17:19:55.000Z',
+      payload_json: {
+        network: { rune_price_in_tor: '185000000' },
+        field_meta: { network: { fetched_at: '2026-12-05T17:19:45.000Z' } }
+      }
+    }
+  });
+
+  const parsed = await saveParsedRujiraReservePaymentBlock(
+    liveClient,
+    blockHeight,
+    liveBlockPayload,
+    { blockTime, source: 'liquify-ws', liveWakeEnabled: true }
+  );
+
+  // DB rows MUST keep rune_price_usd = 0 untouched for canonical pricing sweeps.
+  assert.equal(parsed.events.length, 2);
+  assert.equal(parsed.events.every((event) => event.rune_price_usd === 0 && event.amount_usd === 0), true);
+
+  // Notifications must happen strictly AFTER commit and block-fetched persistence.
+  const commitIdx = liveClient.log.indexOf('commit');
+  const markIdx = liveClient.log.indexOf('mark_block_fetched');
+  const notifyIdx = liveClient.log.findIndex((entry) => entry.startsWith('notify:'));
+  assert.ok(commitIdx >= 0 && markIdx > commitIdx && notifyIdx > markIdx);
+
+  assert.equal(liveClient.notifications.length, 2);
+  const [previewNotif, wakeNotif] = liveClient.notifications;
+  assert.equal(previewNotif.channel, 'boonetools_model_revisions');
+  assert.ok(Buffer.byteLength(previewNotif.raw, 'utf8') <= 1_200);
+  assert.equal(previewNotif.payload.event, 'app_layer_preview');
+  assert.equal(previewNotif.payload.kind, 'reserve_payment');
+  assert.equal(previewNotif.payload.height, blockHeight);
+  assert.equal(previewNotif.payload.spot_rune_price_usd, 1.85);
+  assert.equal(previewNotif.payload.spot_price_as_of, '2026-12-05T17:19:45.000Z');
+  assert.equal(previewNotif.payload.summary.amount_rune, 150);
+  assert.equal(previewNotif.payload.summary.reserve_rune, 100);
+  assert.equal(previewNotif.payload.summary.pol_rune, 50);
+
+  assert.equal(wakeNotif.channel, 'boonetools_work_wake');
+  assert.equal(wakeNotif.payload.kind, 'app_layer');
+  assert.equal(wakeNotif.payload.height, blockHeight);
+  assert.equal(wakeNotif.payload.balanceDirty, true);
+  assert.deepEqual(wakeNotif.payload.dirtyCollectors, ['base']);
+
+  // 2. Backfill/repair MUST NOT emit previews or wakes.
+  const backfillClient = createTrackingClient();
+  await saveParsedRujiraReservePaymentBlock(
+    backfillClient,
+    blockHeight,
+    liveBlockPayload,
+    { blockTime, source: 'backfill', liveWakeEnabled: true }
+  );
+  assert.equal(backfillClient.notifications.length, 0);
+
+  // 3. Missing thornode-core:v1 leaves spot_rune_price_usd null (USD PENDING).
+  const unpricedClient = createTrackingClient({ coreRow: null });
+  await saveParsedRujiraReservePaymentBlock(
+    unpricedClient,
+    blockHeight,
+    liveBlockPayload,
+    { blockTime, source: 'liquify-ws', liveWakeEnabled: true }
+  );
+  assert.equal(unpricedClient.notifications[0].payload.spot_rune_price_usd, null);
+  assert.equal(unpricedClient.notifications[0].payload.spot_price_as_of, null);
+});

@@ -1,12 +1,22 @@
 <script>
   import { onMount } from 'svelte';
   import { createVisiblePoll } from './utils/visible-poll.js';
+  import { formatLocalTime } from './utils/datetime.js';
   import {
     fetchAppLayerBaseFees,
     fetchAppLayerBaseLayerEarnings,
     fetchAppLayerLiveState,
     fetchAppLayerReservePayments
   } from './app-layer/api.js';
+  import {
+    APP_LAYER_BASE_FEES_MODEL,
+    APP_LAYER_EARNINGS_MODEL,
+    APP_LAYER_LIVE_STATE_MODEL,
+    APP_LAYER_RESERVE_PAYMENTS_MODEL,
+    createAppLayerLiveCoordinator,
+    formatSpotPreviewBannerLabel,
+    formatStreamStatusBadge
+  } from './app-layer/live.js';
   import { TerminalAlert } from '$lib/components/terminal';
   import {
     EMPTY_INVENTORY,
@@ -226,8 +236,19 @@
   let inflowsWarning = '';
   let liveError = '';
   let liveRouteWarning = '';
+  let liveStateStale = false;
   let lastLiveRefresh = null;
   let dashboardRefreshRunning = false;
+  let liveCoordinator = null;
+  let streamState = {
+    status: 'closed',
+    generationId: null,
+    headHeight: null,
+    enabledModels: [],
+    liveHintsEnabled: false,
+    lastEventAt: null
+  };
+  let spotPreviews = [];
 
   let collectedChart;
   let accruedValueChart;
@@ -465,21 +486,33 @@
     .slice(0, 8);
   $: baseRuneRatePerSecond = targetRatePerSecond(configs.base, 'rune');
 
+  $: streamBadge = formatStreamStatusBadge(streamState);
+  $: spotPreviewHeading = formatSpotPreviewBannerLabel(spotPreviews);
+  $: modelFreshnessLabel = liveError
+    ? 'MODEL DEGRADED'
+    : liveStateStale && lastLiveRefresh
+      ? `MODEL STALE · ${formatLocalTime(lastLiveRefresh)}`
+      : lastLiveRefresh
+        ? `AS OF ${formatLocalTime(lastLiveRefresh)}`
+        : liveLoading
+          ? 'MODEL SYNCING'
+          : 'MODEL PENDING';
+
   $: accruedValuePick = pickAccruedValueRows(tcInflows, valuedGeneratedFees, granularity.accrued);
   $: collectedPick = pickAggRows(tcInflows, granularity.collected);
   $: paidPick = pickPaidRows(reserveEvents, weeklyRows, granularity.paid, reserveDailyRows);
   $: polPick = pickAggRows(tcInflows, granularity.pol);
   $: generatedPick = pickAggRows(valuedGeneratedFees, granularity.generated);
 
-  async function refreshDashboard() {
+  async function refreshDashboard(options = {}) {
     if (dashboardRefreshRunning) return;
     dashboardRefreshRunning = true;
     try {
       const results = await Promise.all([
-        refreshLiveState(),
-        refreshBaseLayerEarnings(),
-        refreshReservePayments(),
-        refreshGeneratedFees()
+        refreshLiveState(options),
+        refreshBaseLayerEarnings(options),
+        refreshReservePayments(options),
+        refreshGeneratedFees(options)
       ]);
       return results.every(Boolean);
     } finally {
@@ -491,18 +524,38 @@
     let refreshTimer;
     let mounted = true;
 
+    liveCoordinator = createAppLayerLiveCoordinator({
+      refreshLiveState: (opts) => refreshLiveState(opts),
+      refreshEarnings: (opts) => refreshBaseLayerEarnings(opts),
+      refreshReservePayments: (opts) => refreshReservePayments(opts),
+      refreshBaseFees: (opts) => refreshGeneratedFees(opts),
+      onStateChange: (snapshot) => {
+        if (!mounted) return;
+        streamState = snapshot.streamState;
+        spotPreviews = snapshot.spotPreviews;
+      }
+    });
+    liveCoordinator.start();
+
     refreshDashboard().then(async (complete) => {
       if (!mounted) return;
       if (!complete) {
         await loadArtifacts();
-        if (mounted) await refreshDashboard();
+        if (mounted) await refreshDashboard({ silent: true });
       }
-      if (mounted) refreshTimer = createVisiblePoll(refreshDashboard, { intervalMs: 120_000, immediate: false });
+      if (mounted) {
+        refreshTimer = createVisiblePoll(
+          () => refreshDashboard({ silent: true }),
+          { intervalMs: 120_000, immediate: false }
+        );
+      }
     });
 
     return () => {
       mounted = false;
       refreshTimer?.stop();
+      liveCoordinator?.stop();
+      liveCoordinator = null;
     };
   });
 
@@ -555,21 +608,29 @@
     }
   }
 
-  async function refreshBaseLayerEarnings() {
+  async function refreshBaseLayerEarnings(options = {}) {
+    const generation = liveCoordinator?.beginLaneRequest('earnings');
     try {
-      inflowsLoading = true;
+      if (!options.silent || !inflows) inflowsLoading = true;
       inflowsError = '';
       inflowsWarning = '';
-      const payload = await fetchAppLayerBaseLayerEarnings();
+      const payload = await fetchAppLayerBaseLayerEarnings({ forceRefresh: Boolean(options.forceRefresh) });
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('earnings', generation)) {
+        return true;
+      }
       if (!Array.isArray(payload?.daily) || !Array.isArray(payload?.weekly)) {
         throw new Error('invalid Base Layer earnings payload');
       }
       inflows = payload;
+      liveCoordinator?.commitAuthoritative(APP_LAYER_EARNINGS_MODEL, payload, { generation });
       if (payload?.meta?.stale) {
         inflowsWarning = `Base Layer earnings backend is stale as of ${formatDateTime(payload.meta.generatedAt)}`;
       }
       return true;
     } catch (error) {
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('earnings', generation)) {
+        return true;
+      }
       if (inflows?.meta?.live) {
         inflowsWarning = `Base Layer earnings backend — ${error.message}; using last successful backend payload from ${formatDateTime(inflows.meta.generatedAt)}`;
       } else if (inflows) {
@@ -579,16 +640,22 @@
       }
       return false;
     } finally {
-      inflowsLoading = false;
+      if (!liveCoordinator || generation == null || liveCoordinator.isCurrentLaneRequest('earnings', generation)) {
+        inflowsLoading = false;
+      }
     }
   }
 
-  async function refreshReservePayments() {
+  async function refreshReservePayments(options = {}) {
+    const generation = liveCoordinator?.beginLaneRequest('reservePayments');
     try {
-      reservePaymentsLoading = true;
+      if (!options.silent || !weeklyRows.length) reservePaymentsLoading = true;
       reservePaymentsError = '';
       reservePaymentsWarning = '';
-      const payload = await fetchAppLayerReservePayments();
+      const payload = await fetchAppLayerReservePayments({ forceRefresh: Boolean(options.forceRefresh) });
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('reservePayments', generation)) {
+        return true;
+      }
       if (!Array.isArray(payload?.weekly) || !Array.isArray(payload?.events)) {
         throw new Error('invalid reserve-payment payload');
       }
@@ -617,8 +684,12 @@
         : payload.events.slice().reverse())
         .map((event) => normalizeReserveEvent(event, payload.weekly));
       meta = payload.meta || {};
+      liveCoordinator?.commitAuthoritative(APP_LAYER_RESERVE_PAYMENTS_MODEL, payload, { generation });
       return true;
     } catch (error) {
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('reservePayments', generation)) {
+        return true;
+      }
       if (weeklyRows.length) {
         reservePaymentsWarning = `reserve-payment DB — ${error.message}; using last successful payload`;
       } else if (staticWeeklyRows.length) {
@@ -633,22 +704,32 @@
       }
       return false;
     } finally {
-      reservePaymentsLoading = false;
+      if (!liveCoordinator || generation == null || liveCoordinator.isCurrentLaneRequest('reservePayments', generation)) {
+        reservePaymentsLoading = false;
+      }
     }
   }
 
-  async function refreshGeneratedFees() {
+  async function refreshGeneratedFees(options = {}) {
+    const generation = liveCoordinator?.beginLaneRequest('baseFees');
     try {
-      generatedFeesLoading = true;
+      if (!options.silent || !generatedFees) generatedFeesLoading = true;
       generatedFeesError = '';
       generatedFeesWarning = '';
-      const payload = await fetchAppLayerBaseFees();
+      const payload = await fetchAppLayerBaseFees({ forceRefresh: Boolean(options.forceRefresh) });
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('baseFees', generation)) {
+        return true;
+      }
       if (!Array.isArray(payload?.weekly)) {
         throw new Error('invalid generated-fee payload');
       }
       generatedFees = payload;
+      liveCoordinator?.commitAuthoritative(APP_LAYER_BASE_FEES_MODEL, payload, { generation });
       return true;
     } catch (error) {
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('baseFees', generation)) {
+        return true;
+      }
       if (generatedFees) {
         generatedFeesWarning = `generated-fee DB — ${error.message}; using last successful payload`;
       } else if (staticGeneratedFees) {
@@ -659,16 +740,22 @@
       }
       return false;
     } finally {
-      generatedFeesLoading = false;
+      if (!liveCoordinator || generation == null || liveCoordinator.isCurrentLaneRequest('baseFees', generation)) {
+        generatedFeesLoading = false;
+      }
     }
   }
 
-  async function refreshLiveState() {
+  async function refreshLiveState(options = {}) {
+    const generation = liveCoordinator?.beginLaneRequest('liveState');
     try {
-      liveLoading = true;
+      if (!options.silent || !lastLiveRefresh) liveLoading = true;
       liveError = '';
       liveRouteWarning = '';
-      const liveState = await fetchAppLayerLiveState();
+      const liveState = await fetchAppLayerLiveState({ forceRefresh: Boolean(options.forceRefresh) });
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('liveState', generation)) {
+        return true;
+      }
 
       runePriceUsd = amountFromBase(liveState.network?.rune_price_in_tor);
       poolPrices = buildPoolPrices(liveState.pools || []);
@@ -678,13 +765,20 @@
       configs = liveState.configs || {};
       histories = liveState.histories || {};
       liveRouteWarning = liveState.warning || '';
+      liveStateStale = Boolean(liveState.stale);
       lastLiveRefresh = new Date(liveState.as_of || liveState.fetched_at || Date.now());
+      liveCoordinator?.commitAuthoritative(APP_LAYER_LIVE_STATE_MODEL, liveState, { generation });
       return true;
     } catch (error) {
+      if (liveCoordinator && generation != null && !liveCoordinator.isCurrentLaneRequest('liveState', generation)) {
+        return true;
+      }
       liveError = error.message;
       return false;
     } finally {
-      liveLoading = false;
+      if (!liveCoordinator || generation == null || liveCoordinator.isCurrentLaneRequest('liveState', generation)) {
+        liveLoading = false;
+      }
     }
   }
 
@@ -727,12 +821,28 @@
         <span class="arg">--app-layer → --base-layer</span>
       </div>
       <div class="head-right">
-        <span class="status">
-          <span class="dot" class:warn={liveError} class:ok={!liveError && !liveLoading}></span>
-          {liveError ? 'DEGRADED' : liveLoading ? 'SYNCING' : 'LIVE'}
+        <span
+          class="status status-pill"
+          title={streamState.generationId ? `Shared SSE stream (${streamState.generationId})` : 'Live event stream status'}
+        >
+          <span class="dot" class:ok={streamBadge.tone === 'ok'} class:warn={streamBadge.tone === 'warn'}></span>
+          {streamBadge.label}
         </span>
         <span class="sep">│</span>
-        <button class="refresh" on:click={refreshDashboard} disabled={dashboardRefreshRunning}>
+        <span
+          class="status model-asof"
+          class:warn={liveError || liveStateStale}
+          title={lastLiveRefresh ? `Authoritative live-state model as of ${formatDateTime(lastLiveRefresh)}` : 'Authoritative live-state model freshness'}
+        >
+          <span
+            class="dot static-dot"
+            class:ok={!liveError && !liveStateStale && !liveLoading && Boolean(lastLiveRefresh)}
+            class:warn={liveError || liveStateStale}
+          ></span>
+          {modelFreshnessLabel}
+        </span>
+        <span class="sep">│</span>
+        <button class="refresh" on:click={() => refreshDashboard({ forceRefresh: true })} disabled={dashboardRefreshRunning}>
           <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
           {dashboardRefreshRunning ? 'refreshing' : 'refresh'}
         </button>
@@ -780,6 +890,50 @@
         <TerminalAlert tone="warn">{liveRouteWarning}</TerminalAlert>
       {/if}
     </div>
+  {/if}
+
+  {#if spotPreviews.length}
+    <section class="spot-preview-banner" aria-live="polite" aria-label="Recent spot-estimated App Layer events">
+      <div class="spot-preview-head">
+        <div class="spot-preview-title">
+          <span class="title-marker amber">▌</span>
+          <span class="spot-preview-label">{spotPreviewHeading}</span>
+        </div>
+        <span class="spot-preview-meta">[unconfirmed · excluded from authoritative totals]</span>
+      </div>
+      <ul class="spot-preview-list">
+        {#each spotPreviews as item (item.id)}
+          <li class="spot-preview-row">
+            <span class="spot-kind" class:fee={item.kind === 'base_fee'}>
+              {item.kind === 'base_fee' ? 'BASE FEE' : 'SETTLEMENT'}
+            </span>
+            <span class="spot-detail">
+              {#if item.height}#{number2.format(item.height)}{/if}
+              {#if item.blockTime} · {formatLocalTime(item.blockTime)}{/if}
+              {#if item.kind === 'reserve_payment'}
+                {#if item.reserveEventCount || item.polEventCount}
+                  · {item.reserveEventCount ? `${item.reserveEventCount} Reserve` : ''}{item.reserveEventCount && item.polEventCount ? ' + ' : ''}{item.polEventCount ? `${item.polEventCount} POL` : ''}
+                {:else}
+                  · {item.eventCount} event{item.eventCount === 1 ? '' : 's'}
+                {/if}
+              {:else}
+                · {item.eventCount} swap{item.eventCount === 1 ? '' : 's'}{item.pools.length ? ` · ${item.pools.slice(0, 2).join(', ')}` : ''}
+              {/if}
+            </span>
+            <span class="spot-rune">{number4.format(item.amountRune)} RUNE</span>
+            <span
+              class="spot-usd"
+              class:pending={item.usdPending}
+              title={item.usdPending
+                ? 'Cached RUNE spot price unavailable; authoritative weekly/daily pricing pending'
+                : `Spot estimate at $${number4.format(item.spotRunePriceUsd)}/RUNE${item.spotPriceAsOf ? ` (${formatDateTime(item.spotPriceAsOf)})` : ''}`}
+            >
+              {item.usdPending ? 'USD PENDING' : `~${usd2.format(item.spotUsdEstimate)}`}
+            </span>
+          </li>
+        {/each}
+      </ul>
+    </section>
   {/if}
 
   <!-- ============ FLOW OF FUNDS ============ -->
@@ -1649,6 +1803,7 @@
   .head-right {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
   }
 
@@ -1659,6 +1814,17 @@
     text-transform: uppercase;
     letter-spacing: 0.1em;
     color: var(--term-text-3, #a3a3a3);
+  }
+
+  .status-pill {
+    border: 1px solid #1a1a1a;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+  }
+
+  .model-asof.warn {
+    color: #d4a017;
   }
 
   .dot {
@@ -1672,6 +1838,11 @@
     background: #00cc66;
     box-shadow: 0 0 6px rgba(0, 204, 102, 0.4);
     animation: pulse-dot 2s infinite;
+  }
+
+  .dot.static-dot.ok {
+    animation: none;
+    box-shadow: none;
   }
 
   .dot.warn {
@@ -1800,6 +1971,108 @@
     flex-direction: column;
     gap: 6px;
     margin-bottom: 16px;
+  }
+
+  /* ========== SPOT ESTIMATE LIVE PREVIEW ========== */
+
+  .spot-preview-banner {
+    background: #0a0a0a;
+    border: 1px solid rgba(212, 160, 23, 0.45);
+    border-left: 2px solid #d4a017;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    font-family: 'JetBrains Mono', monospace;
+  }
+
+  .spot-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .spot-preview-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .spot-preview-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: #d4a017;
+  }
+
+  .spot-preview-meta {
+    font-size: 11px;
+    color: var(--term-text-3, #a3a3a3);
+    letter-spacing: 0.04em;
+  }
+
+  .spot-preview-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .spot-preview-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 8px;
+    background: #060606;
+    border: 1px solid #1a1a1a;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .spot-kind {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid rgba(212, 160, 23, 0.45);
+    color: #d4a017;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .spot-kind.fee {
+    border-color: rgba(68, 160, 255, 0.5);
+    color: #44a0ff;
+  }
+
+  .spot-detail {
+    color: var(--term-text-body, #d2d2d2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .spot-rune {
+    color: var(--term-text, #f5f5f5);
+    font-weight: 600;
+    text-align: right;
+  }
+
+  .spot-usd {
+    color: #d4a017;
+    font-weight: 700;
+    text-align: right;
+    min-width: 96px;
+  }
+
+  .spot-usd.pending {
+    color: var(--term-text-3, #a3a3a3);
+    letter-spacing: 0.06em;
   }
 
   /* ========== FLOW MAP ========== */
@@ -3048,6 +3321,17 @@
 
     .side-layout .chart-frame {
       --app-plot-height: 250px;
+    }
+
+    .spot-preview-row {
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 6px 10px;
+    }
+
+    .spot-rune,
+    .spot-usd {
+      text-align: left;
+      min-width: 0;
     }
   }
 </style>

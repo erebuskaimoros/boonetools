@@ -2,8 +2,25 @@ import { json } from '../lib/http.js';
 import { ANALYTICS_READ_MODEL_KEYS } from '../shared/analytics-read-model-keys.js';
 import { getReadModel } from '../shared/read-models.js';
 
-export async function handleAppLayerLiveState(request) {
-  const model = await getReadModel(ANALYTICS_READ_MODEL_KEYS.appLayerLiveState);
+function resolveLiveStateModelRevision(model) {
+  const fromPayload = String(model?.payload?.model_revision || '').trim();
+  if (fromPayload) return fromPayload;
+  const fromMeta = String(model?.metadata?.model_revision || '').trim();
+  if (fromMeta) return fromMeta;
+  const timestamp = String(
+    model?.payload?.as_of
+      || model?.generatedAt
+      || model?.publishedAt
+      || ''
+  ).trim();
+  const cleanEtag = String(model?.etag || '').replaceAll('"', '').trim().slice(0, 12);
+  if (timestamp && cleanEtag) return `${timestamp}#${cleanEtag}`;
+  return timestamp || cleanEtag || null;
+}
+
+export async function handleAppLayerLiveState(request, _url, deps = {}) {
+  const loadReadModel = deps.getReadModel || getReadModel;
+  const model = await loadReadModel(ANALYTICS_READ_MODEL_KEYS.appLayerLiveState);
   if (!model) {
     return json({
       error: 'App Layer live-state snapshot is warming',
@@ -14,8 +31,9 @@ export async function handleAppLayerLiveState(request) {
       'Retry-After': '30'
     });
   }
+  const modelRevision = resolveLiveStateModelRevision(model);
   const headers = {
-    'Cache-Control': model.stale ? 'public, max-age=15' : 'public, max-age=30',
+    'Cache-Control': 'public, max-age=10, must-revalidate',
     ...(!model.stale ? { ETag: model.etag } : {}),
     'X-Boone-Cache': model.stale ? 'read-model-stale' : 'read-model',
     'X-Boone-Age': String(model.ageSeconds ?? 0)
@@ -23,9 +41,14 @@ export async function handleAppLayerLiveState(request) {
   if (!model.stale && String(request?.headers?.['if-none-match'] || '') === model.etag) {
     return json({}, 304, headers);
   }
+  const basePayload = model.payload && typeof model.payload === 'object' ? model.payload : {};
   return json(model.stale ? {
-    ...model.payload,
+    ...basePayload,
+    ...(modelRevision ? { model_revision: modelRevision } : {}),
     stale: true,
-    warning: model.payload?.warning || 'Serving the last successful App Layer live-state snapshot'
-  } : model.payload, 200, headers);
+    warning: basePayload.warning || 'Serving the last successful App Layer live-state snapshot'
+  } : {
+    ...basePayload,
+    ...(modelRevision ? { model_revision: modelRevision } : {})
+  }, 200, headers);
 }

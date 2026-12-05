@@ -1105,4 +1105,199 @@ test('getRujiraBaseFeesDashboardPayload executes queries sequentially on one cli
   const payload = await getRujiraBaseFeesDashboardPayload(client);
   assert.equal(maxActive, 1, 'single advisory-lock client must never receive concurrent client.query calls');
   assert.equal(payload.schema_version, 3);
+  assert.equal(typeof payload.model_revision, 'string');
+  assert.equal(payload.meta.latestHeight, 0);
+});
+
+test('getRujiraBaseFeesDashboardPayload exposes meta.latestHeight and advances model_revision when pricing completes at same height (H8)', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { getRujiraBaseFeesDashboardPayload } = await import('../src/shared/rujira-base-fees.js');
+
+  function makeDashboardClient({ unpricedEvents, includedFeeUsd, pricedFeeUsd, updatedAt }) {
+    return {
+      async query(sql) {
+        if (sql.includes('from rujira_base_fee_actions') && sql.includes('min(height)')) {
+          return { rows: [{ count: 10, min_height: 28000000, max_height: 28965700 }] };
+        }
+        if (sql.includes('from rujira_base_fee_events') && sql.includes('total_events')) {
+          return {
+            rows: [{
+              total_events: 12,
+              included_events: 10,
+              excluded_events: 2,
+              active_heights: 8,
+              min_height: 28000010,
+              max_height: 28965700,
+              included_fee_rune: 42.5,
+              included_fee_usd: includedFeeUsd,
+              unpriced_events: unpricedEvents,
+              unpriced_fee_rune: unpricedEvents ? 2.5 : 0,
+              priced_fee_usd: pricedFeeUsd,
+              source_providers: ['liquify-ws'],
+              source_coverage: [],
+              updated_at: updatedAt
+            }]
+          };
+        }
+        return { rows: [] };
+      }
+    };
+  }
+
+  const unpricedPayload = await getRujiraBaseFeesDashboardPayload(
+    makeDashboardClient({
+      unpricedEvents: 1,
+      includedFeeUsd: 70,
+      pricedFeeUsd: 70,
+      updatedAt: '2026-12-05T17:20:00.000Z'
+    })
+  );
+  const pricedPayload = await getRujiraBaseFeesDashboardPayload(
+    makeDashboardClient({
+      unpricedEvents: 0,
+      includedFeeUsd: 74.625,
+      pricedFeeUsd: 74.625,
+      updatedAt: '2026-12-05T17:25:00.000Z'
+    })
+  );
+
+  assert.equal(unpricedPayload.meta.firstHeight, 28000010);
+  assert.equal(unpricedPayload.meta.latestHeight, 28965700);
+  assert.equal(pricedPayload.meta.latestHeight, 28965700);
+  assert.equal(unpricedPayload.meta.totalLiquidityFeeUsd, null);
+  assert.equal(pricedPayload.meta.totalLiquidityFeeUsd, 74.625);
+  assert.ok(unpricedPayload.model_revision);
+  assert.ok(pricedPayload.model_revision);
+  assert.equal(unpricedPayload.meta.modelRevision, unpricedPayload.model_revision);
+  assert.notEqual(
+    unpricedPayload.model_revision,
+    pricedPayload.model_revision,
+    'model_revision must advance when weekly pricing finishes even at the same latestHeight'
+  );
+});
+
+test('recordRujiraBaseFeeWsBlock emits post-commit spot preview + wake only after commit for included live WS events (H8)', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { recordRujiraBaseFeeWsBlock } = await import('../src/shared/rujira-base-fees.js');
+
+  const includedEvent = {
+    event_key: 'vs-swap-28965710-1',
+    height: 28965710,
+    block_time: '2026-12-05T17:22:00.000Z',
+    swap_id: 'ABCDEF123456',
+    pool: 'BTC.BTC',
+    chain: 'BTC',
+    from_address: 'thor1n5a08r0zvmqca39ka2tgwlkjy9ugalutk7fjpzptfppqcccnat2ska5t4g',
+    to_address: 'thor1user',
+    coin: '1000000 BTC.BTC',
+    memo: '=:THOR.RUNE:thor1user',
+    liquidity_fee_base: '125000000',
+    liquidity_fee_rune: 1.25,
+    rune_price_usd: 0,
+    liquidity_fee_usd: 0,
+    classification: 'rujira-fin',
+    included: true,
+    source_contract: 'thor1n5a08r0zvmqca39ka2tgwlkjy9ugalutk7fjpzptfppqcccnat2ska5t4g',
+    source_label: 'RUJI Trade',
+    source_denom: 'btc-btc',
+    source: 'liquify-ws'
+  };
+
+  const log = [];
+  const notifications = [];
+  const client = {
+    async query(sql, params = []) {
+      const normalized = sql.trim().toLowerCase();
+      if (normalized === 'begin' || normalized === 'commit' || normalized === 'rollback') {
+        log.push(normalized);
+        return { rows: [] };
+      }
+      if (normalized.startsWith('select pg_notify')) {
+        log.push(`notify:${params[0]}`);
+        notifications.push({ channel: params[0], payload: JSON.parse(params[1]), raw: params[1] });
+        return { rows: [] };
+      }
+      if (normalized.includes('from api_read_models')) {
+        log.push('read_thornode_core');
+        return {
+          rows: [{
+            model_key: 'thornode-core:v1',
+            schema_version: 4,
+            etag: '"core-etag"',
+            generated_at: '2026-12-05T17:21:55.000Z',
+            source_updated_at: '2026-12-05T17:21:50.000Z',
+            fresh_until: '2026-12-05T17:26:00.000Z',
+            published_at: '2026-12-05T17:21:55.000Z',
+            payload_json: {
+              network: { rune_price_in_tor: '200000000' },
+              field_meta: { network: { fetched_at: '2026-12-05T17:21:40.000Z' } }
+            }
+          }]
+        };
+      }
+      if (normalized.includes('insert into rujira_base_fee_sync_state')) {
+        return {
+          rows: [{
+            ws_verified_height: String(params[1]),
+            stats_json: { generation: 1, contiguous_blocks: 3 }
+          }]
+        };
+      }
+      return { rows: [], rowCount: 1 };
+    }
+  };
+
+  const result = await recordRujiraBaseFeeWsBlock(
+    client,
+    {
+      header: { height: 28965710, blockTime: '2026-12-05T17:22:00.000Z' },
+      baseFees: { events: [includedEvent], scan: {} },
+      data: { block: { data: { txs: [] } }, result_finalize_block: { events: [], tx_results: [] } }
+    },
+    { source: 'liquify-ws', liveWakeEnabled: true }
+  );
+
+  assert.equal(result.includedEvents, 1);
+  assert.equal(result.includedFeeRune, 1.25);
+  assert.equal(includedEvent.rune_price_usd, 0);
+
+  const commitIdx = log.indexOf('commit');
+  const firstNotifyIdx = log.findIndex((entry) => entry.startsWith('notify:'));
+  assert.ok(commitIdx >= 0 && firstNotifyIdx > commitIdx, 'notifications must run strictly post-commit');
+
+  assert.equal(notifications.length, 2);
+  assert.equal(notifications[0].channel, 'boonetools_model_revisions');
+  assert.ok(Buffer.byteLength(notifications[0].raw, 'utf8') <= 1_200);
+  assert.equal(notifications[0].payload.event, 'app_layer_preview');
+  assert.equal(notifications[0].payload.kind, 'base_fee');
+  assert.equal(notifications[0].payload.height, 28965710);
+  assert.equal(notifications[0].payload.spot_rune_price_usd, 2);
+  assert.equal(notifications[0].payload.spot_price_as_of, '2026-12-05T17:21:40.000Z');
+  assert.equal(notifications[0].payload.summary.liquidity_fee_rune, 1.25);
+  assert.deepEqual(notifications[0].payload.summary.pools, ['BTC.BTC']);
+
+  assert.equal(notifications[1].channel, 'boonetools_work_wake');
+  assert.equal(notifications[1].payload.kind, 'app_layer');
+  assert.equal(notifications[1].payload.height, 28965710);
+  assert.equal(notifications[1].payload.balanceDirty, true);
+
+  // Excluded-only events or backfill sources must NOT emit previews.
+  const quietNotifications = [];
+  await recordRujiraBaseFeeWsBlock(
+    {
+      async query(sql, params = []) {
+        if (sql.trim().toLowerCase().startsWith('select pg_notify')) {
+          quietNotifications.push(params);
+        }
+        return { rows: [{ ws_verified_height: '28965711', stats_json: { generation: 1, contiguous_blocks: 4 } }], rowCount: 1 };
+      }
+    },
+    {
+      header: { height: 28965711, blockTime: '2026-12-05T17:22:06.000Z' },
+      baseFees: { events: [{ ...includedEvent, included: false }], scan: {} },
+      data: { block: { data: { txs: [] } }, result_finalize_block: { events: [], tx_results: [] } }
+    },
+    { source: 'liquify-ws', liveWakeEnabled: true }
+  );
+  assert.equal(quietNotifications.length, 0);
 });

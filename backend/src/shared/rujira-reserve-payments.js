@@ -18,6 +18,10 @@ import { loadRujiraRunePrices } from './rujira-rune-prices.js';
 import { fetchThorchainRpc } from './rpc.js';
 import { concurrentBatchWindows } from '../lib/concurrent-batches.js';
 import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-pool.js';
+import { notifyAppLayerPreview, notifyWorkWake } from './live-events.js';
+import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
+
+const APP_LAYER_PREVIEW_MAX_BYTES = 1_200;
 
 const ACTION_SYNC_KEY = 'rujira-reserve-payment-actions:v1';
 const SCHEDULE_SYNC_KEY = 'rujira-reserve-payment-schedule:v1';
@@ -567,6 +571,107 @@ export async function markRujiraReservePaymentBlockFetched(client, height, paylo
   });
 }
 
+function isLiveWsReservePaymentSource(source, options = {}) {
+  if (options.liveWs === false) return false;
+  if (options.liveWs === true) return true;
+  const normalized = String(source || '').trim().toLowerCase();
+  return normalized === 'ws' || normalized === 'liquify-ws' || normalized.endsWith('-ws');
+}
+
+async function readCachedSpotRunePrice(client) {
+  try {
+    const coreModel = await getThorNodeCoreSnapshot({
+      client,
+      allowStale: true,
+      cache: false
+    });
+    const rawTor = Number(coreModel?.payload?.network?.rune_price_in_tor);
+    if (!Number.isFinite(rawTor) || rawTor <= 0) {
+      return { spotRunePriceUsd: null, spotPriceAsOf: null };
+    }
+    const spotPriceAsOf = toIsoString(
+      coreModel?.payload?.field_meta?.network?.fetched_at
+        || coreModel?.payload?.updated_at
+        || coreModel?.sourceUpdatedAt
+        || coreModel?.payload?.source_updated_at
+        || coreModel?.payload?.as_of
+        || coreModel?.publishedAt
+        || coreModel?.generatedAt
+    );
+    return {
+      spotRunePriceUsd: roundNumber(rawTor / 1e8, 8),
+      spotPriceAsOf
+    };
+  } catch {
+    return { spotRunePriceUsd: null, spotPriceAsOf: null };
+  }
+}
+
+function buildReservePaymentPreviewSummary(events) {
+  const reserveEvents = events.filter((event) => event.payment_type !== 'pol');
+  const polEvents = events.filter((event) => event.payment_type === 'pol');
+  const baseSummary = {
+    event_count: events.length,
+    reserve_event_count: reserveEvents.length,
+    pol_event_count: polEvents.length,
+    amount_rune: roundNumber(
+      events.reduce((sum, event) => sum + (Number(event.amount_rune) || 0), 0),
+      8
+    ),
+    reserve_rune: roundNumber(
+      reserveEvents.reduce((sum, event) => sum + (Number(event.amount_rune) || 0), 0),
+      8
+    ),
+    pol_rune: roundNumber(
+      polEvents.reduce((sum, event) => sum + (Number(event.amount_rune) || 0), 0),
+      8
+    )
+  };
+  const compactEvents = events.slice(0, 4).map((event) => ({
+    event_key: String(event.event_key || '').slice(0, 64),
+    tx_id: String(event.tx_id || '').slice(0, 64),
+    payment_type: String(event.payment_type || 'reserve'),
+    amount_rune: roundNumber(event.amount_rune, 8)
+  }));
+  const withEvents = { ...baseSummary, events: compactEvents };
+  if (Buffer.byteLength(JSON.stringify(withEvents), 'utf8') <= 900) {
+    return withEvents;
+  }
+  return baseSummary;
+}
+
+async function emitReservePaymentLivePreview(client, height, events, options = {}) {
+  const readSpot = options.readSpotRunePrice || readCachedSpotRunePrice;
+  const notifyPreview = options.notifyAppLayerPreview || notifyAppLayerPreview;
+  const notifyWake = options.notifyWorkWake || notifyWorkWake;
+  const spot = await readSpot(client);
+  const blockTime = events[0]?.block_time || options.blockTime || null;
+  const summary = buildReservePaymentPreviewSummary(events);
+
+  await notifyPreview(client, {
+    height,
+    kind: 'reserve_payment',
+    blockTime,
+    spotRunePriceUsd: spot?.spotRunePriceUsd ?? null,
+    spotPriceAsOf: spot?.spotPriceAsOf ?? null,
+    summary
+  }, {
+    maxBytes: APP_LAYER_PREVIEW_MAX_BYTES,
+    log: options.log
+  });
+
+  await notifyWake(client, {
+    kind: 'app_layer',
+    height,
+    balanceDirty: true,
+    contractDirty: false,
+    dirtyCollectors: ['base'],
+    trigger: 'reserve_payment'
+  }, {
+    log: options.log
+  });
+}
+
 export async function saveParsedRujiraReservePaymentBlock(client, height, blockPayload, options = {}) {
   const parsed = parseRujiraReservePaymentBlock(height, blockPayload, options);
   await saveRujiraReservePaymentEvents(client, parsed.events);
@@ -576,6 +681,15 @@ export async function saveParsedRujiraReservePaymentBlock(client, height, blockP
     attempts: options.attempts || 0,
     scan_json: parsed.scan
   });
+  // Strictly post-commit after live WS persistence (never during backfill/repair).
+  if (
+    parsed.events.length > 0
+    && !options.inTransaction
+    && isLiveWsReservePaymentSource(options.source, options)
+    && (options.liveWakeEnabled ?? config.appLayerLiveWakeEnabled)
+  ) {
+    await emitReservePaymentLivePreview(client, Number(height), parsed.events, options);
+  }
   return parsed;
 }
 
@@ -1618,10 +1732,28 @@ export async function getRujiraReservePaymentsDashboardPayload(client = { query 
     ? fetchedEvents.slice(-DEFAULT_DASHBOARD_EVENT_LIMIT).reverse()
     : fetchedEvents;
 
+  const generatedAt = new Date().toISOString();
+  const latestHeight = Number(eventStats.max_height) || 0;
+  const updatedAt = toIsoString(
+    eventStats.updated_at || stats.scheduleSync?.updated_at || stats.actionSync?.updated_at
+  );
+  const revisionHash = sha256(JSON.stringify({
+    latestHeight,
+    eventCount: Number(eventStats.event_count) || 0,
+    totalPaymentRune: roundNumber(eventStats.payment_rune, 8),
+    totalPaymentUsd: roundNumber(eventStats.payment_usd, 8),
+    totalPolRune: roundNumber(eventStats.pol_rune, 8),
+    totalPolUsd: roundNumber(eventStats.pol_usd, 8),
+    updatedAt
+  })).slice(0, 12);
+  const modelRevision = `${updatedAt || generatedAt}#${latestHeight}#${revisionHash}`;
+
   return {
     schema_version: 4,
+    model_revision: modelRevision,
     meta: {
-      generatedAt: new Date().toISOString(),
+      generatedAt,
+      modelRevision,
       source: sourceProvider === 'dune' ? 'dune-and-rpc-backed-postgres' : 'boonetools-postgres',
       scope: 'DB-backed explicit Rujira Base Layer collector settlements into the TC Reserve and THORChain POL fund.',
       method: sourceProvider === 'dune'
@@ -1662,12 +1794,12 @@ export async function getRujiraReservePaymentsDashboardPayload(client = { query 
       totalSettlementRune: roundNumber(eventStats.settlement_rune ?? eventStats.payment_rune, 8),
       totalSettlementUsd: roundNumber(eventStats.settlement_usd ?? eventStats.payment_usd, 8),
       firstHeight: Number(eventStats.min_height) || 0,
-      latestHeight: Number(eventStats.max_height) || 0,
+      latestHeight,
       firstPaymentAt: toIsoString(eventStats.first_payment_at),
       latestPaymentAt: toIsoString(eventStats.latest_payment_at),
       firstSettlementAt: toIsoString(eventStats.first_settlement_at || eventStats.first_payment_at),
       latestSettlementAt: toIsoString(eventStats.latest_settlement_at || eventStats.latest_payment_at),
-      updatedAt: toIsoString(eventStats.updated_at || stats.scheduleSync?.updated_at || stats.actionSync?.updated_at),
+      updatedAt,
       wsListener: stats.listener
         ? {
             status: stats.listener.status || '',
