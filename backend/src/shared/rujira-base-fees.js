@@ -22,7 +22,13 @@ const PARSER_VERSION = 3;
 const ACTION_PAGE_LIMIT = 50;
 const RPC_REQUEST_TIMEOUT_MS = 10000;
 const HISTORICAL_ACTION_RETRY_MS = 60 * 60 * 1000;
+const HISTORICAL_ACTION_MAX_RETRY_MS = 24 * 60 * 60 * 1000;
 const MIDGARD_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function historicalBackfillRetryDelayMs(consecutiveErrors) {
+  const step = Math.max(0, Math.min(5, Math.trunc(Number(consecutiveErrors) || 1) - 1));
+  return Math.min(HISTORICAL_ACTION_MAX_RETRY_MS, HISTORICAL_ACTION_RETRY_MS * (2 ** step));
+}
 const WS_COVERAGE_FRESH_MS = 45_000;
 // Midgard scans every block from the forward floor to its tip, so a contract
 // idle for weeks answers slowly (about 20 s for 600,000 blocks) until its
@@ -695,6 +701,7 @@ async function fetchRujiraSwapActionPage(nextPageToken = '', contract = RUJIRA_V
 
   return fetchMidgard(`/actions?${params.toString()}`, {
     bases: config.rujiraBaseFeesMidgardUrls,
+    timeoutMs: FORWARD_ACTION_TIMEOUT_MS,
     validateResponse: (_path, data) => !Array.isArray(data?.actions)
   });
 }
@@ -1111,17 +1118,38 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   const withinReconcileWindow = Number.isFinite(lastReconcileMs)
     && nowMs >= lastReconcileMs
     && nowMs - lastReconcileMs < reconcileIntervalMs;
+  const previousBackfill = syncState?.stats_json?.backfill || {};
+  const previousBackfillRetryAt = Date.parse(String(previousBackfill.retry_after || ''));
+  const previousBackfillErrors = Math.max(0, Math.trunc(Number(previousBackfill.consecutive_errors) || 0));
+  const historicalRetryActive = Number.isFinite(previousBackfillRetryAt)
+    && previousBackfillRetryAt > nowMs;
+  const maxPages = alreadyComplete || forwardOnly
+    ? 0
+    : Math.max(0, Number(options.maxPages ?? config.rujiraBaseFeesMidgardMaxPages) || 0);
+  const headWsGated = hasForwardState
+    && previousHeadCatchup.complete === true
+    && !previousHeadCatchupToken
+    && !options.force
+    && wsContiguous
+    && withinReconcileWindow;
 
-  if (alreadyComplete && hasForwardState && previousHeadCatchup.complete === true
-    && !previousHeadCatchupToken && !options.force && wsContiguous && withinReconcileWindow) {
+  if (headWsGated && (alreadyComplete || maxPages === 0 || historicalRetryActive)) {
     const verifiedHeight = Math.max(contractWsHeight, wsHeight);
+    const preservedToken = alreadyComplete ? '' : String(syncState?.next_page_token || '');
+    const preservedBackfill = alreadyComplete
+      ? previousBackfill
+      : {
+          ...previousBackfill,
+          skipped: historicalRetryActive ? 'provider_retry_cooldown' : ''
+        };
     await saveState({
-      next_page_token: '',
-      complete: true,
+      next_page_token: preservedToken,
+      complete: alreadyComplete,
       rate_limited_until: null,
       ws_verified_height: verifiedHeight,
       stats_json: {
         ...(syncState?.stats_json || {}),
+        ...(alreadyComplete ? {} : { backfill: preservedBackfill }),
         ws_generation: wsGeneration,
         ws_verified_height: verifiedHeight
       }
@@ -1135,8 +1163,9 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
       actions: 0,
       heights: 0,
       head_catchup: { ...previousHeadCatchup, complete: true },
-      next_page_token: '',
-      complete: true,
+      ...(alreadyComplete ? {} : { backfill: preservedBackfill }),
+      next_page_token: preservedToken,
+      complete: alreadyComplete,
       mode: 'ws_gated',
       ws_verified_height: verifiedHeight,
       ws_generation: wsGeneration
@@ -1145,9 +1174,6 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
 
   let nextPageToken = alreadyComplete ? '' : String(syncState?.next_page_token || '');
   let complete = alreadyComplete;
-  const maxPages = alreadyComplete || forwardOnly
-    ? 0
-    : Math.max(0, Number(options.maxPages ?? config.rujiraBaseFeesMidgardMaxPages) || 0);
   const headMaxPages = Math.max(
     0,
     Number(options.headMaxPages ?? config.rujiraBaseFeesMidgardHeadMaxPages) || 0
@@ -1195,8 +1221,6 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
         ? previousHeadWatermark + 1
         : previousHeadWatermark)
       : previousHeadCatchupFloor;
-  const previousBackfill = syncState?.stats_json?.backfill || {};
-  const previousBackfillRetryAt = Date.parse(String(previousBackfill.retry_after || ''));
   const stats = {
     contract: contract.key,
     request_attempts: 0,
@@ -1230,6 +1254,7 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
       min_height: 0,
       max_height: 0,
       reused_head_page: false,
+      consecutive_errors: previousBackfillErrors,
       retry_after: Number.isFinite(previousBackfillRetryAt)
         ? new Date(previousBackfillRetryAt).toISOString()
         : '',
@@ -1272,73 +1297,89 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
   }
 
   let headCatchupToken = previousHeadCatchupToken;
-  let headCatchupComplete = false;
+  let headCatchupComplete = headWsGated;
   let headError = null;
-  for (let page = 0; page < headMaxPages && !headCatchupComplete; page += 1) {
-    try {
-      const request = headCatchupToken
-        ? { prevPageToken: headCatchupToken }
-        : { fromHeight: stats.head_catchup.floor_height };
-      const catchupPage = await ingestPage(request, stats.head_catchup, fetchForwardPage);
-      if (page === 0) {
-        stats.head_refresh = {
-          pages: 1,
-          actions: catchupPage.inserted.actions,
-          heights: catchupPage.inserted.heights,
-          min_height: catchupPage.range.min,
-          max_height: catchupPage.range.max
-        };
+  if (headWsGated) {
+    // Contiguous WS already covers the head within the reconcile window; carry
+    // forward existing head state and run only the pending historical backfill.
+    stats.head_catchup = {
+      ...previousHeadCatchup,
+      direction: 'forward',
+      next_page_token: '',
+      complete: true,
+      error: ''
+    };
+  } else {
+    for (let page = 0; page < headMaxPages && !headCatchupComplete; page += 1) {
+      try {
+        const request = headCatchupToken
+          ? { prevPageToken: headCatchupToken }
+          : { fromHeight: stats.head_catchup.floor_height };
+        const catchupPage = await ingestPage(request, stats.head_catchup, fetchForwardPage);
+        if (page === 0) {
+          stats.head_refresh = {
+            pages: 1,
+            actions: catchupPage.inserted.actions,
+            heights: catchupPage.inserted.heights,
+            min_height: catchupPage.range.min,
+            max_height: catchupPage.range.max
+          };
+        }
+        headCatchupToken = String(catchupPage.payload?.meta?.prevPageToken || '');
+        headCatchupComplete = !catchupPage.payload?.actions?.length || !headCatchupToken;
+        if (headCatchupComplete) headCatchupToken = '';
+      } catch (error) {
+        headError = error;
+        stats.head_catchup.error = String(error?.message || error).slice(0, 500);
+        break;
       }
-      headCatchupToken = String(catchupPage.payload?.meta?.prevPageToken || '');
-      headCatchupComplete = !catchupPage.payload?.actions?.length || !headCatchupToken;
-      if (headCatchupComplete) headCatchupToken = '';
-    } catch (error) {
-      headError = error;
-      stats.head_catchup.error = String(error?.message || error).slice(0, 500);
-      break;
     }
-  }
 
-  stats.head_catchup.next_page_token = headCatchupToken;
-  stats.head_catchup.complete = headCatchupComplete;
-  if (headCatchupComplete) {
-    stats.head_catchup.watermark_height = Math.max(
-      previousHeadWatermark,
-      stats.head_catchup.max_height
-    );
-    // Nothing newer than the watermark: the gap up to Midgard's own height is
-    // verified empty, so the next scan need not cover it again.
-    if (stats.head_catchup.max_height <= previousHeadWatermark) {
-      const midgardHeight = Number(await fetchMidgardHeight().catch(() => 0)) || 0;
+    stats.head_catchup.next_page_token = headCatchupToken;
+    stats.head_catchup.complete = headCatchupComplete;
+    if (headCatchupComplete) {
       stats.head_catchup.watermark_height = Math.max(
-        stats.head_catchup.watermark_height,
-        Math.trunc(midgardHeight) - FORWARD_WATERMARK_LAG_BLOCKS
+        previousHeadWatermark,
+        stats.head_catchup.max_height
       );
+      // Nothing newer than the watermark: the gap up to Midgard's own height is
+      // verified empty, so the next scan need not cover it again.
+      if (stats.head_catchup.max_height <= previousHeadWatermark) {
+        const midgardHeight = Number(await fetchMidgardHeight().catch(() => 0)) || 0;
+        stats.head_catchup.watermark_height = Math.max(
+          stats.head_catchup.watermark_height,
+          Math.trunc(midgardHeight) - FORWARD_WATERMARK_LAG_BLOCKS
+        );
+      }
     }
   }
 
   if (forwardOnly && headCatchupComplete) complete = true;
 
-  const reconciledAt = headCatchupComplete ? new Date(nowMs).toISOString() : (syncState?.stats_json?.last_midgard_reconciled_at || '');
+  const reconciledAt = !headWsGated && headCatchupComplete
+    ? new Date(nowMs).toISOString()
+    : (syncState?.stats_json?.last_midgard_reconciled_at || '');
   const savedWsHeight = headCatchupComplete && wsHealthy ? Math.max(contractWsHeight, wsHeight) : contractWsHeight;
   const savedWsGeneration = headCatchupComplete && wsHealthy ? wsGeneration : contractWsGeneration;
 
   // Persist head progress before touching the unrelated historical cursor. A slow
   // old Midgard page must not discard recent outage recovery or starve RPC blocks.
-  await saveState({
-    next_page_token: alreadyComplete ? '' : nextPageToken,
-    complete,
-    rate_limited_until: null,
-    ...(wsState ? { ws_verified_height: savedWsHeight } : {}),
-    stats_json: {
-      ...stats,
+  if (!headWsGated) {
+    await saveState({
       next_page_token: alreadyComplete ? '' : nextPageToken,
       complete,
-      mode: alreadyComplete ? 'head_refresh' : 'backfill',
-      ...(reconciledAt ? { last_midgard_reconciled_at: reconciledAt } : {}),
-      ...(savedWsGeneration > 0 ? { ws_generation: savedWsGeneration, ws_verified_height: savedWsHeight } : {})
-    }
-  });
+      rate_limited_until: null,
+      ...(wsState ? { ws_verified_height: savedWsHeight } : {}),
+      stats_json: {
+        ...stats,
+        next_page_token: alreadyComplete ? '' : nextPageToken,
+        complete,
+        mode: alreadyComplete ? 'head_refresh' : 'backfill',
+        ...(reconciledAt ? { last_midgard_reconciled_at: reconciledAt } : {}),
+        ...(savedWsGeneration > 0 ? { ws_generation: savedWsGeneration, ws_verified_height: savedWsHeight } : {})
+      }
+    });
+  }
 
   if (headError) {
     if (isRujiraBaseFeeProviderRateLimit(headError)) throw Object.assign(headError, { rujiraSyncKey: contract.syncKey });
@@ -1360,22 +1401,26 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
     };
   }
 
-  const historicalRetryActive = Number.isFinite(previousBackfillRetryAt)
-    && previousBackfillRetryAt > Date.now();
   if (!alreadyComplete && maxPages > 0 && historicalRetryActive) {
     stats.backfill.skipped = 'provider_retry_cooldown';
   }
 
   let backfillPage = 0;
+  let backfillErrors = previousBackfillErrors;
   if (!alreadyComplete && maxPages > 0 && !historicalRetryActive && !nextPageToken) {
     try {
       const firstBackfillPage = await ingestPage('', stats.backfill);
       nextPageToken = firstBackfillPage.nextPageToken;
       complete = !nextPageToken;
       backfillPage = 1;
+      backfillErrors = 0;
+      stats.backfill.consecutive_errors = 0;
+      stats.backfill.retry_after = '';
     } catch (error) {
+      backfillErrors += 1;
+      stats.backfill.consecutive_errors = backfillErrors;
       stats.backfill.error = String(error?.message || error).slice(0, 500);
-      stats.backfill.retry_after = new Date(Date.now() + HISTORICAL_ACTION_RETRY_MS).toISOString();
+      stats.backfill.retry_after = new Date(nowMs + historicalBackfillRetryDelayMs(backfillErrors)).toISOString();
       if (isRujiraBaseFeeProviderRateLimit(error)) throw Object.assign(error, { rujiraSyncKey: contract.syncKey });
     }
   }
@@ -1385,14 +1430,19 @@ export async function ingestRujiraBaseFeeActionPages(client, options = {}) {
       try {
         const backfillResult = await ingestPage(nextPageToken, stats.backfill);
         nextPageToken = backfillResult.nextPageToken;
+        backfillErrors = 0;
+        stats.backfill.consecutive_errors = 0;
+        stats.backfill.retry_after = '';
 
         if (!nextPageToken) {
           complete = true;
           break;
         }
       } catch (error) {
+        backfillErrors += 1;
+        stats.backfill.consecutive_errors = backfillErrors;
         stats.backfill.error = String(error?.message || error).slice(0, 500);
-        stats.backfill.retry_after = new Date(Date.now() + HISTORICAL_ACTION_RETRY_MS).toISOString();
+        stats.backfill.retry_after = new Date(nowMs + historicalBackfillRetryDelayMs(backfillErrors)).toISOString();
         if (isRujiraBaseFeeProviderRateLimit(error)) throw Object.assign(error, { rujiraSyncKey: contract.syncKey });
         break;
       }
@@ -1983,80 +2033,100 @@ function resolveBaseFeeSourceProvider(eventSources, syncStats = {}) {
 }
 
 async function fetchDashboardStats(client) {
-  const [actions, blocks, events, sync, listener, coverage] = await Promise.all([
-    client.query(
-      `select count(*)::bigint as count,
-              min(height)::bigint as min_height,
-              max(height)::bigint as max_height
-       from rujira_base_fee_actions`
-    ),
-    client.query(
-      `select status, count(*)::bigint as count
-       from rujira_base_fee_blocks
-       group by status`
-    ),
-    client.query(
-      `select count(*)::bigint as total_events,
-              count(*) filter (where included)::bigint as included_events,
-              count(*) filter (where not included)::bigint as excluded_events,
-              count(distinct height) filter (where included)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune) filter (where included), 0) as included_fee_rune,
-              coalesce(sum(liquidity_fee_usd) filter (where included), 0) as included_fee_usd,
-              count(*) filter (where included and ${UNPRICED_BASE_FEE})::bigint as unpriced_events,
-              coalesce(sum(liquidity_fee_rune) filter (where included and ${UNPRICED_BASE_FEE}), 0) as unpriced_fee_rune,
-              coalesce(sum(liquidity_fee_usd) filter (where included and not (${UNPRICED_BASE_FEE})), 0) as priced_fee_usd,
-              coalesce(array_agg(distinct source) filter (where source is not null), array[]::text[]) as source_providers,
-              jsonb_build_array(${RUJIRA_VS_CONTRACTS.map((_, index) => `jsonb_build_object(
-                'address', $${index + 1}::text,
-                'included_events', count(*) filter (where included and from_address = $${index + 1}),
-                'unpriced_events', count(*) filter (where included and ${UNPRICED_BASE_FEE} and from_address = $${index + 1})
-              )`).join(',')}) as source_coverage,
-              max(updated_at) as updated_at
-       from rujira_base_fee_events`,
-      RUJIRA_VS_CONTRACTS.map(row => row.address)
-    ),
-    client.query(
-      `select sync_key, next_page_token, complete, rate_limited_until, updated_at, stats_json
-       from rujira_base_fee_sync_state
-       where sync_key = any($1::text[])`,
-      [RUJIRA_VS_CONTRACTS.map(row => row.syncKey)]
-    ),
-    client.query(
-      `select finished_at, status, stats_json
-       from rujira_base_fee_job_runs
-       where job_name = 'rujira-base-fees-ws-listener'
-       order by finished_at desc nulls last, started_at desc
-       limit 1`
-    ),
-    client.query(
-      `with action_heights as (
-         -- Before v2 all acquired candidates came from the legacy address feed.
-         -- Group only indexed heights; do not expand historical action payloads.
-         select $3::text as address, height
-         from rujira_base_fee_actions where height < $4
-         group by height
-         union all
-         select distinct input->>'address' as address, a.height
-         from rujira_base_fee_actions a
-         cross join lateral jsonb_array_elements(case when jsonb_typeof(a.raw_action->'in') = 'array'
-           then a.raw_action->'in' else '[]'::jsonb end) input
-         where a.height >= $4 and input->>'address' = any($1::text[])
-       ), action_coverage as (
-         select a.address, count(*)::bigint as candidate_blocks,
-           count(*) filter (where b.status is null or b.status = 'pending'
-             or (b.status = 'fetched' and coalesce((b.scan_json->>'parser_version')::integer, 0) < $2
-                 and a.address <> $3))::bigint as pending_blocks,
-           count(*) filter (where b.status = 'error')::bigint as error_blocks,
-           count(*) filter (where b.status = 'fetched')::bigint as fetched_blocks
-         from action_heights a left join rujira_base_fee_blocks b on b.height = a.height
-         group by a.address
-       )
-       select address, candidate_blocks, pending_blocks, error_blocks, fetched_blocks
-       from action_coverage`,
-      [RUJIRA_VS_CONTRACTS.map(row => row.address), PARSER_VERSION, RUJIRA_THORCHAIN_SWAP_CONTRACT,
-        Math.min(...RUJIRA_VS_CONTRACTS.slice(1).map(row => row.deployedHeight))]
-    )
-  ]);
+  // Run sequentially on the advisory-locked pg.Client to avoid concurrent
+  // single-client query queueing (deprecated in pg@9).
+  const actions = await client.query(
+    `select count(*)::bigint as count,
+            min(height)::bigint as min_height,
+            max(height)::bigint as max_height
+     from rujira_base_fee_actions`
+  );
+  const blocks = await client.query(
+    `select status, count(*)::bigint as count
+     from rujira_base_fee_blocks
+     group by status`
+  );
+  const events = await client.query(
+    `select count(*)::bigint as total_events,
+            count(*) filter (where included)::bigint as included_events,
+            count(*) filter (where not included)::bigint as excluded_events,
+            count(distinct height) filter (where included)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune) filter (where included), 0) as included_fee_rune,
+            coalesce(sum(liquidity_fee_usd) filter (where included), 0) as included_fee_usd,
+            count(*) filter (where included and ${UNPRICED_BASE_FEE})::bigint as unpriced_events,
+            coalesce(sum(liquidity_fee_rune) filter (where included and ${UNPRICED_BASE_FEE}), 0) as unpriced_fee_rune,
+            coalesce(sum(liquidity_fee_usd) filter (where included and not (${UNPRICED_BASE_FEE})), 0) as priced_fee_usd,
+            coalesce(array_agg(distinct source) filter (where source is not null), array[]::text[]) as source_providers,
+            jsonb_build_array(${RUJIRA_VS_CONTRACTS.map((_, index) => `jsonb_build_object(
+              'address', $${index + 1}::text,
+              'included_events', count(*) filter (where included and from_address = $${index + 1}),
+              'unpriced_events', count(*) filter (where included and ${UNPRICED_BASE_FEE} and from_address = $${index + 1})
+            )`).join(',')}) as source_coverage,
+            max(updated_at) as updated_at
+     from rujira_base_fee_events`,
+    RUJIRA_VS_CONTRACTS.map(row => row.address)
+  );
+  const sync = await client.query(
+    `select sync_key, next_page_token, complete, rate_limited_until, updated_at, stats_json
+     from rujira_base_fee_sync_state
+     where sync_key = any($1::text[])`,
+    [RUJIRA_VS_CONTRACTS.map(row => row.syncKey)]
+  );
+  const listener = await client.query(
+    `select finished_at, status, stats_json
+     from rujira_base_fee_job_runs
+     where job_name = 'rujira-base-fees-ws-listener'
+     order by finished_at desc nulls last, started_at desc
+     limit 1`
+  );
+  // Keep pre-v2 block joins free of wide scan_json reads; only post-v2 heights
+  // need parser_version checks on non-legacy contracts.
+  const coverage = await client.query(
+    `with pre_v2_heights as (
+       select distinct height
+       from rujira_base_fee_actions
+       where height < $4
+     ), pre_v2_coverage as (
+       select $3::text as address,
+         count(*)::bigint as candidate_blocks,
+         count(*) filter (where b.status is null or b.status = 'pending')::bigint as pending_blocks,
+         count(*) filter (where b.status = 'error')::bigint as error_blocks,
+         count(*) filter (where b.status = 'fetched')::bigint as fetched_blocks
+       from pre_v2_heights a
+       left join rujira_base_fee_blocks b on b.height = a.height and b.height < $4
+       having count(*) > 0
+     ), post_v2_heights as (
+       select distinct input->>'address' as address, a.height
+       from rujira_base_fee_actions a
+       cross join lateral jsonb_array_elements(case when jsonb_typeof(a.raw_action->'in') = 'array'
+         then a.raw_action->'in' else '[]'::jsonb end) input
+       where a.height >= $4 and input->>'address' = any($1::text[])
+     ), post_v2_coverage as (
+       select a.address,
+         count(*)::bigint as candidate_blocks,
+         count(*) filter (where b.status is null or b.status = 'pending'
+           or (b.status = 'fetched' and coalesce((b.scan_json->>'parser_version')::integer, 0) < $2
+               and a.address <> $3))::bigint as pending_blocks,
+         count(*) filter (where b.status = 'error')::bigint as error_blocks,
+         count(*) filter (where b.status = 'fetched')::bigint as fetched_blocks
+       from post_v2_heights a
+       left join rujira_base_fee_blocks b on b.height = a.height and b.height >= $4
+       group by a.address
+     )
+     select address,
+       sum(candidate_blocks)::bigint as candidate_blocks,
+       sum(pending_blocks)::bigint as pending_blocks,
+       sum(error_blocks)::bigint as error_blocks,
+       sum(fetched_blocks)::bigint as fetched_blocks
+     from (
+       select * from pre_v2_coverage
+       union all
+       select * from post_v2_coverage
+     ) combined
+     group by address`,
+    [RUJIRA_VS_CONTRACTS.map(row => row.address), PARSER_VERSION, RUJIRA_THORCHAIN_SWAP_CONTRACT,
+      Math.min(...RUJIRA_VS_CONTRACTS.slice(1).map(row => row.deployedHeight))]
+  );
 
   return {
     sourceSync: sync.rows,
@@ -2074,85 +2144,84 @@ async function fetchDashboardStats(client) {
 }
 
 export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
-  const [weeklyResult, dailyResult, routesResult, poolsResult, excludedResult, recentResult, stats] = await Promise.all([
-    client.query(
-      `select date_trunc('week', block_time at time zone 'UTC')::date as week_start,
-              count(*)::bigint as swap_events,
-              count(distinct height)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
-              coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
-              ${PRICING_AGGREGATES},
-              coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
-       from rujira_base_fee_events
-       where included = true
-         and block_time is not null
-       group by 1
-       order by 1 asc`
-    ),
-    client.query(
-      `select date_trunc('day', block_time at time zone 'UTC')::date as day_start,
-              count(*)::bigint as swap_events,
-              count(distinct height)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
-              coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
-              ${PRICING_AGGREGATES},
-              coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
-       from rujira_base_fee_events
-       where included = true
-         and block_time is not null
-       group by 1
-       order by 1 asc`
-    ),
-    client.query(
-      `select classification, included, source_denom, source_contract, source_label,
-              count(*)::bigint as swap_events,
-              count(distinct height)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
-              coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
-              ${PRICING_AGGREGATES}
-       from rujira_base_fee_events
-       where included = true
-       group by classification, included, source_denom, source_contract, source_label
-       order by liquidity_fee_usd desc`
-    ),
-    client.query(
-      `select pool,
-              count(*)::bigint as swap_events,
-              count(distinct height)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
-              coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
-              ${PRICING_AGGREGATES}
-       from rujira_base_fee_events
-       where included = true
-       group by pool
-       order by liquidity_fee_usd desc`
-    ),
-    client.query(
-      `select classification, included, source_denom, source_contract, source_label,
-              count(*)::bigint as swap_events,
-              count(distinct height)::bigint as active_heights,
-              coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
-              coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
-              ${PRICING_AGGREGATES}
-       from rujira_base_fee_events
-       where included = false
-       group by classification, included, source_denom, source_contract, source_label
-       order by liquidity_fee_usd desc`
-    ),
-    client.query(
-      `select event_key, height, block_time, swap_id, pool, coin, memo,
-              liquidity_fee_rune, liquidity_fee_usd, rune_price_usd, classification,
-              case when ${UNPRICED_BASE_FEE} then 1 else 0 end as unpriced_events,
-              case when ${UNPRICED_BASE_FEE} then liquidity_fee_rune else 0 end as unpriced_fee_rune,
-              case when ${UNPRICED_BASE_FEE} then 0 else liquidity_fee_usd end as priced_fee_usd,
-              source_contract, source_label, source_denom, source
-       from rujira_base_fee_events
-       where included = true
-       order by block_time desc nulls last, height desc
-       limit 50`
-    ),
-    fetchDashboardStats(client)
-  ]);
+  const weeklyResult = await client.query(
+    `select date_trunc('week', block_time at time zone 'UTC')::date as week_start,
+            count(*)::bigint as swap_events,
+            count(distinct height)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
+            coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
+            ${PRICING_AGGREGATES},
+            coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
+     from rujira_base_fee_events
+     where included = true
+       and block_time is not null
+     group by 1
+     order by 1 asc`
+  );
+  const dailyResult = await client.query(
+    `select date_trunc('day', block_time at time zone 'UTC')::date as day_start,
+            count(*)::bigint as swap_events,
+            count(distinct height)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
+            coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
+            ${PRICING_AGGREGATES},
+            coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
+     from rujira_base_fee_events
+     where included = true
+       and block_time is not null
+     group by 1
+     order by 1 asc`
+  );
+  const routesResult = await client.query(
+    `select classification, included, source_denom, source_contract, source_label,
+            count(*)::bigint as swap_events,
+            count(distinct height)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
+            coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
+            ${PRICING_AGGREGATES}
+     from rujira_base_fee_events
+     where included = true
+     group by classification, included, source_denom, source_contract, source_label
+     order by liquidity_fee_usd desc`
+  );
+  const poolsResult = await client.query(
+    `select pool,
+            count(*)::bigint as swap_events,
+            count(distinct height)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
+            coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
+            ${PRICING_AGGREGATES}
+     from rujira_base_fee_events
+     where included = true
+     group by pool
+     order by liquidity_fee_usd desc`
+  );
+  const excludedResult = await client.query(
+    `select classification, included, source_denom, source_contract, source_label,
+            count(*)::bigint as swap_events,
+            count(distinct height)::bigint as active_heights,
+            coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
+            coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
+            ${PRICING_AGGREGATES}
+     from rujira_base_fee_events
+     where included = false
+     group by classification, included, source_denom, source_contract, source_label
+     order by liquidity_fee_usd desc`
+  );
+  const recentResult = await client.query(
+    `select event_key, height, block_time, swap_id, pool, coin, memo,
+            liquidity_fee_rune, liquidity_fee_usd, rune_price_usd, classification,
+            case when ${UNPRICED_BASE_FEE} then 1 else 0 end as unpriced_events,
+            case when ${UNPRICED_BASE_FEE} then liquidity_fee_rune else 0 end as unpriced_fee_rune,
+            case when ${UNPRICED_BASE_FEE} then 0 else liquidity_fee_usd end as priced_fee_usd,
+            source_contract, source_label, source_denom, source
+     from rujira_base_fee_events
+     where included = true
+       and block_time is not null
+     order by block_time desc, height desc, event_key desc
+     limit 50`
+  );
+  const stats = await fetchDashboardStats(client);
 
   const weekly = normalizePeriodRows(weeklyResult.rows, 'week');
   const daily = normalizePeriodRows(dailyResult.rows, 'day');

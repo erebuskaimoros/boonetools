@@ -696,7 +696,7 @@ integration('v2 discovery durably resumes, reparses cached blocks once, deduplic
   } });
   let coverageQuery;
   const reportingClient = { query: async (sql, values) => {
-    if (sql.includes('with action_heights')) coverageQuery = { sql, values };
+    if (sql.includes('candidate_blocks')) coverageQuery = { sql, values };
     return db.query(sql, values);
   } };
   const coverage = async () => (await getRujiraBaseFeesDashboardPayload(reportingClient)).meta.trackedContracts.find(row => row.key === source.key);
@@ -980,4 +980,129 @@ test('generated-fee action polling gates Midgard on contiguous WS coverage, adva
     }
   });
   assert.equal(sharedHealthCalls, 1, 'all 3 VS contracts must share one /health lookup per run');
+});
+
+test('incomplete backfill contract skips 5m head_refresh when WS is contiguous and escalates backfill abort backoff', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { ingestRujiraBaseFeeActionPages } = await import('../src/shared/rujira-base-fees.js');
+
+  const nowMs = Date.parse('2026-12-05T01:30:00Z');
+  const reconciledAt = '2026-12-05T00:00:01.000Z';
+  const healthyWsState = {
+    ws_verified_height: 28957049,
+    stats_json: {
+      generation: 6,
+      contiguous_blocks: 1300,
+      contiguous_since_height: 28955462,
+      last_block_time: '2026-12-05T01:29:54Z'
+    }
+  };
+  const incompleteInCooldown = {
+    next_page_token: '229594509000000016',
+    complete: false,
+    rate_limited_until: null,
+    ws_verified_height: 28957000,
+    updated_at: '2026-12-05T01:25:00Z',
+    stats_json: {
+      ws_generation: 6,
+      last_midgard_reconciled_at: reconciledAt,
+      head_catchup: {
+        direction: 'forward',
+        next_page_token: '',
+        floor_height: 28956000,
+        watermark_height: 28956049,
+        max_height: 28956000,
+        complete: true
+      },
+      backfill: {
+        consecutive_errors: 1,
+        retry_after: '2026-12-05T02:05:11.000Z',
+        error: ''
+      }
+    }
+  };
+
+  // Case 1: backfill in retry cooldown + WS contiguous -> 0 Midgard calls (ws_gated) while preserving token & reconcile timestamp.
+  let forwardCalls = 0;
+  let healthCalls = 0;
+  let backfillCalls = 0;
+  const cooldownClient = createActionIngestClient({ syncState: incompleteInCooldown, maxHeight: 28957049 });
+  const gated = await ingestRujiraBaseFeeActionPages(cooldownClient, {
+    contractKey: RUJIRA_VS_CONTRACTS[0].key,
+    now: nowMs,
+    maxPages: 2,
+    headMaxPages: 2,
+    wsState: healthyWsState,
+    requestDelayMs: 0,
+    fetchForwardPage: async () => { forwardCalls += 1; return { actions: [], meta: {} }; },
+    fetchPage: async () => { backfillCalls += 1; return { actions: [], meta: {} }; },
+    fetchMidgardHealth: async () => { healthCalls += 1; return { database: true, inSync: true, lastAggregated: { height: 28957049 } }; }
+  });
+  assert.equal(gated.skipped, true);
+  assert.equal(gated.mode, 'ws_gated');
+  assert.equal(gated.reason, 'ws_contiguous');
+  assert.equal(gated.complete, false);
+  assert.equal(gated.next_page_token, '229594509000000016');
+  assert.equal(forwardCalls, 0);
+  assert.equal(healthCalls, 0);
+  assert.equal(backfillCalls, 0);
+  assert.equal(cooldownClient.savedStates.at(-1).next_page_token, '229594509000000016');
+  assert.equal(cooldownClient.savedStates.at(-1).stats_json.last_midgard_reconciled_at, reconciledAt);
+
+  // Case 2: backfill retry window elapsed while WS is still contiguous -> skip head_refresh, run ONLY backfill,
+  // and escalate retry_after from 1h -> 2h on consecutive error (2nd consecutive error = 2h).
+  const retryDueNow = Date.parse('2026-12-05T02:10:00Z');
+  const backfillDueClient = createActionIngestClient({ syncState: incompleteInCooldown, maxHeight: 28957500 });
+  const retried = await ingestRujiraBaseFeeActionPages(backfillDueClient, {
+    contractKey: RUJIRA_VS_CONTRACTS[0].key,
+    now: retryDueNow,
+    maxPages: 2,
+    headMaxPages: 2,
+    wsState: {
+      ...healthyWsState,
+      ws_verified_height: 28957500,
+      stats_json: { ...healthyWsState.stats_json, last_block_time: '2026-12-05T02:09:55Z' }
+    },
+    requestDelayMs: 0,
+    fetchForwardPage: async () => { forwardCalls += 1; return { actions: [], meta: {} }; },
+    fetchPage: async (token) => {
+      backfillCalls += 1;
+      assert.equal(token, '229594509000000016');
+      throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    },
+    fetchMidgardHealth: async () => { healthCalls += 1; return { database: true, inSync: true, lastAggregated: { height: 28957500 } }; }
+  });
+  assert.equal(forwardCalls, 0, 'head_refresh must stay skipped while WS is contiguous');
+  assert.equal(healthCalls, 0, '/health must stay skipped when head_refresh is skipped');
+  assert.equal(backfillCalls, 1, 'backfill should run when retry_after has elapsed');
+  assert.equal(retried.backfill.consecutive_errors, 2);
+  assert.equal(retried.backfill.retry_after, new Date(retryDueNow + 2 * 60 * 60 * 1000).toISOString());
+  assert.equal(backfillDueClient.savedStates.at(-1).stats_json.last_midgard_reconciled_at, reconciledAt);
+});
+
+test('getRujiraBaseFeesDashboardPayload executes queries sequentially on one client without overlapping queries', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { getRujiraBaseFeesDashboardPayload } = await import('../src/shared/rujira-base-fees.js');
+
+  let active = 0;
+  let maxActive = 0;
+  const client = {
+    async query(sql) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      if (sql.includes('from rujira_base_fee_actions') && sql.includes('min(height)')) {
+        return { rows: [{ count: 0, min_height: 0, max_height: 0 }] };
+      }
+      if (sql.includes('from rujira_base_fee_events') && sql.includes('total_events')) {
+        return { rows: [{ total_events: 0, included_events: 0, excluded_events: 0, active_heights: 0, included_fee_rune: 0, included_fee_usd: 0, unpriced_events: 0, unpriced_fee_rune: 0, priced_fee_usd: 0, source_providers: [], source_coverage: [], updated_at: null }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const payload = await getRujiraBaseFeesDashboardPayload(client);
+  assert.equal(maxActive, 1, 'single advisory-lock client must never receive concurrent client.query calls');
+  assert.equal(payload.schema_version, 3);
 });

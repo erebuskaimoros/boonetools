@@ -527,3 +527,146 @@ test('Financials service uses readLiveBond for today and persists archiveFloor a
     await rm(cacheDir, { recursive: true, force: true });
   }
 });
+
+test('fetchFinancialBondDay skips Midgard /actions when day cutoff precedes readArchiveFloor', async () => {
+  let midgardCalls = 0;
+  let rpcCalls = 0;
+  const encodedNodes = nodeResponse([{ status: 'Active', bond: '50000000000', since: 100 }]);
+  const getJson = async (route, opts) => {
+    if (opts?.service === 'rpc') {
+      rpcCalls++;
+      const height = new URL(route, 'https://rpc.invalid').searchParams.get('height');
+      return { result: { response: { code: 0, height, value: encodedNodes } } };
+    }
+    midgardCalls++;
+    return { actions: [{ height: '2000', date: String((from + DAY - 1) * 1e9) }] };
+  };
+
+  await assert.rejects(
+    () => fetchFinancialBondDay(from, {
+      getJson,
+      readClosingBlock: async () => null,
+      readArchiveFloor: async () => ({ earliestBlockTimeMs: (from + DAY) * 1000 })
+    }),
+    (error) => Boolean(error?.archiveUnavailable)
+  );
+  assert.equal(midgardCalls, 0, 'pre-archive day must not call Midgard /actions');
+  assert.equal(rpcCalls, 0);
+
+  // Cutoff newer than earliestBlockTimeMs proceeds normally.
+  const bond = await fetchFinancialBondDay(from, {
+    getJson,
+    readClosingBlock: async () => null,
+    readArchiveFloor: async () => ({ earliestBlockTimeMs: (from + DAY - 1) * 1000 })
+  });
+  assert.equal(bond.height, 2000);
+  assert.equal(midgardCalls, 1);
+  assert.equal(rpcCalls, 1);
+});
+
+test('Financials bond backfill respects RPC archive floor, preserves cached bonds, and serializes aborting Midgard anchors', async () => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'financial-archive-floor-'));
+  let clock = Date.parse('2026-09-10T12:00:00Z');
+  const cachedDay = '2026-08-12';
+  const floorCutoffMs = Date.parse('2026-09-09T02:00:00Z');
+  let archiveFloorMs = floorCutoffMs;
+  let actionCalls = 0;
+  let inFlightActions = 0;
+  let maxInFlightActions = 0;
+  let abortActions = false;
+
+  const requestJson = async (route, { service = 'midgard' } = {}) => {
+    if (route === '/health') return { inSync: true, lastAggregated: { timestamp: clock / 1000, height: 28000000 } };
+    if (route.startsWith('/actions?')) {
+      actionCalls++;
+      inFlightActions++;
+      maxInFlightActions = Math.max(maxInFlightActions, inFlightActions);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlightActions--;
+      if (abortActions) {
+        const error = new Error('This operation was aborted');
+        error.name = 'AbortError';
+        throw error;
+      }
+      const cutoff = Number(new URL(route, 'https://provider.invalid').searchParams.get('timestamp'));
+      return { actions: [{ height: '27000000', date: String(BigInt(cutoff - 2) * 1_000_000_000n) }] };
+    }
+    if (service === 'rpc') {
+      const height = new URL(route, 'https://rpc.invalid').searchParams.get('height');
+      return { result: { response: { code: 0, height, value: nodeResponse([{ status: 'Active', bond: '50000000000', since: 100 }]) } } };
+    }
+    const params = new URL(route, 'https://provider.invalid').searchParams;
+    const start = Number(params.get('from'));
+    return {
+      intervals: Array.from({ length: Number(params.get('count')) }, (_, i) => ({
+        startTime: String(start + i * DAY),
+        endTime: String(start + (i + 1) * DAY),
+        totalVolume: '100000000',
+        totalVolumeUSD: '200',
+        earnings: '100000000',
+        bondingEarnings: '50000000',
+        runePriceUSD: '2'
+      }))
+    };
+  };
+
+  // Pre-seed one cached bond day older than the live RPC floor to verify it is preserved.
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(path.join(cacheDir, 'history-v1.json'), JSON.stringify({
+    version: 1,
+    swaps: {},
+    earnings: {},
+    bonds: {
+      [cachedDay]: {
+        activeBondE8: '90000000000',
+        activeNodes: 95,
+        height: 25000000,
+        timestamp: daySeconds(cachedDay) + DAY - 5,
+        source: 'liquify-rpc:types.Query/Nodes',
+        fetchedAt: '2026-08-13T00:05:00Z'
+      }
+    }
+  }));
+
+  const service = createFinancialsService({
+    cacheDir,
+    now: () => clock,
+    requestSpacingMs: 0,
+    rpcConcurrency: 6,
+    requestJson,
+    readArchiveFloor: async () => (archiveFloorMs ? { earliestBlockTimeMs: archiveFloorMs } : null)
+  });
+
+  try {
+    // Only 2026-09-09 has cutoff (2026-09-10T00:00Z) > floor (2026-09-09T02:00Z).
+    // All older missing days must be skipped with 0 Midgard calls while cachedDay stays intact.
+    await service.refreshHistory('30d');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const snap = await service.getSnapshot('30d');
+    assert.equal(actionCalls, 1, 'only the single post-floor day should request a Midgard anchor');
+    assert.equal(snap.bonding.pending, 0, 'pre-floor days must not stay pending');
+    assert.equal(snap.bonding.archiveFloor, '2026-09-08');
+    assert.ok(snap.points.find((p) => p.day === cachedDay)?.bondingApr > 0, 'cached older bond day must remain intact');
+
+    // Now simulate RPC archive floor unavailable + Midgard anchor aborting:
+    // Midgard anchor calls must stay serialized (concurrency 1) and back off 1h after 1 abort.
+    actionCalls = 0;
+    archiveFloorMs = null;
+    abortActions = true;
+    // Trigger re-evaluation on older days by clearing floor via an earlier floor first, then aborting.
+    archiveFloorMs = Date.parse('2026-08-01T00:00:00Z');
+    await service.refreshHistory('30d');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(maxInFlightActions, 1, 'Midgard archive anchor calls must never overlap');
+    assert.equal(actionCalls, 1, 'first abort must pause further Midgard anchor calls instead of fanning out 6 aborts');
+
+    // 5 minutes later (within 1h abort backoff), no additional Midgard anchor should fire.
+    clock += 5 * 60_000;
+    await service.refreshHistory('30d');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(actionCalls, 1, 'abort backoff must hold across 5m refreshes for 1h');
+  } finally {
+    await service.stop();
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});

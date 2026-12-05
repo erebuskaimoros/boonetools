@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { appendFinancialsLivePoint, buildFinancialsPoints, buildLiveFinancialsPoint, daySeconds, financialsWindow, utcDay } from '../../../shared/financials/model.js';
+import { DAY_SECONDS, appendFinancialsLivePoint, buildFinancialsPoints, buildLiveFinancialsPoint, daySeconds, financialsWindow, utcDay } from '../../../shared/financials/model.js';
 import { createFinancialLiveBucketStore, fetchFinancialBondDay, fetchFinancialHistory } from './financials-history.js';
 import { createProviderServices } from '../../../shared/provider-services.js';
 import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
@@ -32,8 +32,22 @@ export function shouldRefreshCompletedFinancialDay(seconds, entry, windowTo, now
   return false;
 }
 
+function isAbortOrTimeoutError(error) {
+  return Boolean(error) && (
+    error.name === 'AbortError'
+    || error.code === 'ABORT_ERR'
+    || /aborted|timed out|timeout/i.test(String(error.message || ''))
+  );
+}
+
+function archiveFloorDayFromEarliestMs(earliestMs) {
+  if (!Number.isFinite(earliestMs) || earliestMs <= 0) return null;
+  const floorDaySec = Math.floor(earliestMs / 1000 / DAY_SECONDS) * DAY_SECONDS - DAY_SECONDS;
+  return floorDaySec > 0 ? utcDay(floorDaySec) : null;
+}
+
 export function createFinancialsService({ cacheDir, fetchImpl, requestJson, readRewardAccounting,
-  readClosingBlock, readLiveBond, readWsLive, liveBuckets,
+  readClosingBlock, readLiveBond, readArchiveFloor, readWsLive, liveBuckets,
   now = Date.now, requestSpacingMs = 650, rpcConcurrency = 3 } = {}) {
   const sharedLiveBuckets = liveBuckets || createFinancialLiveBucketStore();
   const publicRequest = createProviderServices({ defaults: { fetchImpl, timeoutMs: 60_000,
@@ -41,8 +55,10 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   const request = requestJson || ((path, { service = 'midgard' } = {}) => publicRequest(service, path));
   let cache = { version: CACHE_VERSION, swaps: {}, earnings: {}, bonds: {} };
   let providerQueue = Promise.resolve();
+  let archiveAnchorQueue = Promise.resolve();
   let lastRequestAt = 0;
   let cooldownUntil = 0;
+  let archiveAnchorCooldownUntil = 0;
   let health = null;
   let healthExpires = 0;
   let wsHeadSec = 0;
@@ -62,7 +78,9 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   const activeBondDays = new Set();
   let stopped = false;
   let archiveFloor = null;
+  let liveArchiveFloorMs = null;
   let archiveFailures = 0;
+  let archiveFailureNewestDay = null;
   let bondError = '';
   const pendingDays = new Set();
   const failedDays = new Map();
@@ -101,24 +119,42 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
         throw error;
       });
     }
-    const start = providerQueue.catch(() => {}).then(async () => {
-      if (stopped) throw new Error('Financials collector stopped');
-      if (now() < cooldownUntil) throw new Error('History provider is cooling down; retry later');
-      const delay = Math.max(0, lastRequestAt + requestSpacingMs - now());
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-      lastRequestAt = now();
-    });
-    providerQueue = start;
-    return start.then(async () => {
-      try { return await request(path, { service, lane }); }
-      catch (error) {
-        if (isProviderRateLimitError(error) || String(error.providerKey || '').startsWith('global:')) {
-          cooldownUntil = Math.max(now() + RETRY_MS, Date.parse(error.blockedUntil) || 0);
+    const runMidgard = () => {
+      const start = providerQueue.catch(() => {}).then(async () => {
+        if (stopped) throw new Error('Financials collector stopped');
+        if (now() < cooldownUntil) throw new Error('History provider is cooling down; retry later');
+        if (lane === 'archive' && now() < archiveAnchorCooldownUntil) {
+          throw Object.assign(new Error('Archive anchor provider is cooling down; retry later'), {
+            skipProvider: true,
+            retryAt: new Date(archiveAnchorCooldownUntil).toISOString()
+          });
         }
-        error.archiveUnavailable ||= /no archive|version does not exist|height.*not available/i.test(`${error.message} ${error.body || ''}`);
-        throw error;
-      }
-    });
+        const delay = Math.max(0, lastRequestAt + requestSpacingMs - now());
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        lastRequestAt = now();
+      });
+      providerQueue = start;
+      return start.then(async () => {
+        try { return await request(path, { service, lane }); }
+        catch (error) {
+          if (isProviderRateLimitError(error) || String(error.providerKey || '').startsWith('global:')) {
+            cooldownUntil = Math.max(now() + RETRY_MS, Date.parse(error.blockedUntil) || 0);
+          } else if (lane === 'archive' && isAbortOrTimeoutError(error)) {
+            archiveAnchorCooldownUntil = Math.max(archiveAnchorCooldownUntil, now() + RETRY_MS);
+          }
+          error.archiveUnavailable ||= /no archive|version does not exist|height.*not available/i.test(`${error.message} ${error.body || ''}`);
+          throw error;
+        }
+      });
+    };
+    if (lane === 'archive') {
+      // Serialize Midgard /actions anchor lookups (concurrency 1) so a slow or
+      // timing-out historical scan cannot fan out into parallel bulk aborts.
+      const serialized = archiveAnchorQueue.catch(() => {}).then(runMidgard);
+      archiveAnchorQueue = serialized;
+      return serialized;
+    }
+    return runMidgard();
   }
 
   function historyIsFresh(window) {
@@ -248,44 +284,74 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     try { await livePromise; } finally { livePromise = null; }
   }
 
+  function isBelowArchiveFloor(day) {
+    if (archiveFloor && day <= archiveFloor) return true;
+    if (liveArchiveFloorMs !== null && (daySeconds(day) + DAY_SECONDS) * 1000 <= liveArchiveFloorMs) return true;
+    return false;
+  }
+
+  async function syncArchiveFloor() {
+    if (typeof readArchiveFloor !== 'function' || stopped) return;
+    const floor = await readArchiveFloor().catch(() => null);
+    const earliestMs = Number(floor?.earliestBlockTimeMs ?? floor);
+    if (!Number.isFinite(earliestMs) || earliestMs <= 0) return;
+    liveArchiveFloorMs = earliestMs;
+    // If a deeper archive RPC is added later, clear any older persisted floor so
+    // backfill resumes automatically without manual cache edits.
+    if (archiveFloor && (daySeconds(archiveFloor) + DAY_SECONDS) * 1000 > earliestMs) {
+      archiveFloor = null;
+      delete cache.archiveFloor;
+      await save();
+    }
+    for (const day of [...pendingDays]) {
+      if (isBelowArchiveFloor(day)) pendingDays.delete(day);
+    }
+  }
+
   function queueBonds(points) {
     for (const point of [...points].reverse()) {
-      if (point.incomeRune === null || cache.bonds[point.day] || activeBondDays.has(point.day) || archiveFloor && point.day <= archiveFloor
+      if (point.incomeRune === null || cache.bonds[point.day] || activeBondDays.has(point.day) || isBelowArchiveFloor(point.day)
         || (failedDays.get(point.day) || 0) > now()) continue;
       pendingDays.add(point.day);
     }
     // Every new bond day starts with a Midgard action anchor. Pause new days
     // when that source is cooling down; already-started RPC work is independent.
-    if (bondPromise || !pendingDays.size || stopped || cooldownUntil > now()) return;
+    if (bondPromise || !pendingDays.size || stopped || cooldownUntil > now() || archiveAnchorCooldownUntil > now()) return;
     const worker = async () => {
-      while (pendingDays.size && !stopped && now() >= cooldownUntil) {
+      while (pendingDays.size && !stopped && now() >= cooldownUntil && now() >= archiveAnchorCooldownUntil) {
         const day = [...pendingDays].sort().at(-1);
         pendingDays.delete(day);
-        if (cache.bonds[day] || archiveFloor && day <= archiveFloor) continue;
+        if (cache.bonds[day] || isBelowArchiveFloor(day)) continue;
         activeBondDays.add(day);
         try {
           cache.bonds[day] = await fetchFinancialBondDay(daySeconds(day), {
             getJson: (path, options) => getJson(path, { ...options, lane: 'archive' }),
-            head: health?.lastAggregated, readClosingBlock
+            head: health?.lastAggregated, readClosingBlock, readArchiveFloor
           });
           archiveFailures = 0;
+          archiveFailureNewestDay = null;
           bondError = '';
           await save();
         } catch (error) {
           if (stopped) break;
           bondError = error.message;
-          failedDays.set(day, now() + (error.archiveUnavailable || cooldownUntil > now() ? RETRY_MS : 60_000));
+          const abortedOrTimedOut = isAbortOrTimeoutError(error);
+          failedDays.set(day, now() + (error.archiveUnavailable || abortedOrTimedOut || cooldownUntil > now() || archiveAnchorCooldownUntil > now() ? RETRY_MS : 60_000));
           if (error.archiveUnavailable) {
             archiveFailures++;
+            if (!archiveFailureNewestDay || day > archiveFailureNewestDay) archiveFailureNewestDay = day;
             if (archiveFailures >= 3) {
-              archiveFloor = day;
-              cache.archiveFloor = day;
+              archiveFloor = archiveFailureNewestDay || day;
+              cache.archiveFloor = archiveFloor;
               await save();
             }
-          } else archiveFailures = 0;
-          // A shared breaker should pause acquisition, not drain thousands of
-          // dates through database-only cooldown failures.
-          if (error.skipProvider) break;
+          } else {
+            archiveFailures = 0;
+            archiveFailureNewestDay = null;
+          }
+          // A shared breaker or anchor timeout should pause acquisition, not
+          // drain thousands of dates through cooldown or repeated aborts.
+          if (error.skipProvider || abortedOrTimedOut) break;
         } finally { activeBondDays.delete(day); }
       }
     };
@@ -322,7 +388,12 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
           stale: Boolean(liveError) || !midgardInSync || now() / 1000 - currentLive.through > 600,
           error: liveError, bondError: liveBondError, bondPending: Boolean(liveBondPromise)
         },
-        bonding: { days: aprDays, pending: pending + points.filter((point) => activeBondDays.has(point.day)).length, error: bondError, archiveFloor },
+        bonding: {
+          days: aprDays,
+          pending: pending + points.filter((point) => activeBondDays.has(point.day)).length,
+          error: bondError,
+          archiveFloor: archiveFloor || archiveFloorDayFromEarliestMs(liveArchiveFloorMs)
+        },
         rewardAccounting: { updatedAt: accountingUpdatedAt, error: accountingError,
           completeDays: points.filter(point => point.rewardAccounting.complete).length,
           observedDays: points.length },
@@ -336,6 +407,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     await ready;
     try { await fillHistory(financialsWindow(range, now())); historyError = ''; }
     catch (error) { historyError = error.message; }
+    await syncArchiveFloor();
     queueBonds(snapshot(range).points.filter((point) => !point.partial));
   }
 

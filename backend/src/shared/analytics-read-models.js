@@ -162,13 +162,15 @@ export async function refreshWasmArbEconomicsReadModel(options = {}) {
 // Keep this list limited to database-backed builders. Provider-backed models
 // run in independent processes so a slow THORNode or market-history provider
 // cannot hold the shared analytics advisory lock or delay these snapshots.
+// Keep appLayerBaseFees last so a heavy App Layer rebuild can never starve
+// compact models (tcFeeDash, wasmArbEconomics).
 export const ANALYTICS_DATABASE_READ_MODEL_REFRESHERS = Object.freeze([
   ['rapidSwaps', refreshRapidSwapsReadModel],
   ['appLayerReservePayments', refreshAppLayerReservePaymentsReadModel],
   ['appLayerBaseLayerEarnings', refreshAppLayerBaseLayerEarningsReadModel],
-  ['appLayerBaseFees', refreshAppLayerBaseFeesReadModel],
   ['tcFeeDash', refreshTcFeeDashReadModel],
-  ['wasmArbEconomics', refreshWasmArbEconomicsReadModel]
+  ['wasmArbEconomics', refreshWasmArbEconomicsReadModel],
+  ['appLayerBaseFees', refreshAppLayerBaseFeesReadModel]
 ]);
 
 export async function refreshAnalyticsReadModels(options = {}) {

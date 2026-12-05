@@ -46,9 +46,9 @@ test('generic analytics loop contains only database-backed refresh lanes', () =>
       'rapidSwaps',
       'appLayerReservePayments',
       'appLayerBaseLayerEarnings',
-      'appLayerBaseFees',
       'tcFeeDash',
-      'wasmArbEconomics'
+      'wasmArbEconomics',
+      'appLayerBaseFees'
     ]
   );
 });

@@ -28,6 +28,9 @@ const REWARD_HISTORY_FROM = Date.parse('2026-10-07T00:00:00Z') / 1000;
 const HEALTH_PHASE_OFFSET_MS = 25_000;
 const HISTORY_PHASE_OFFSET_MS = 30_000;
 const LIVE_BOND_CORE_MAX_AGE_MS = 15 * 60_000;
+const ARCHIVE_FLOOR_TTL_MS = 6 * 60 * 60_000;
+const ARCHIVE_FLOOR_RETRY_MS = 5 * 60_000;
+const ARCHIVE_FLOOR_TIMEOUT_MS = 10_000;
 export const FINANCIALS_DAILY_EARNINGS_NAMESPACE = 'financials-daily-earnings:v1';
 
 /** Next wait until a wall-clock-aligned tick at `(k * intervalMs + phaseMs)`.
@@ -103,6 +106,78 @@ export async function readFinancialLiveBondFromCore(client, { now = Date.now, ma
       source: 'thornode-core:nodes', fetchedAt: new Date(fetchedAtMs).toISOString()
     };
   } catch { return null; }
+}
+
+/** Probe earliest_block_time across every configured RPC endpoint and cache the
+ * minimum retained timestamp for 6h so pre-archive bond days never burn Midgard
+ * /v2/actions calls. Fails closed (returns null) if any RPC /status fails. */
+export function createFinancialRpcArchiveFloorReader(client, {
+  rpcUrls = config.rpcRestUrls,
+  transport = requestFromProviders,
+  now = Date.now,
+  ttlMs = ARCHIVE_FLOOR_TTL_MS,
+  retryMs = ARCHIVE_FLOOR_RETRY_MS,
+  signal
+} = {}) {
+  const bases = [...new Set((Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls])
+    .map(base => String(base || '').replace(/\/+$/, '')).filter(Boolean))];
+  let cached = null;
+  let expiresAt = 0;
+  let inflight = null;
+  const hooks = providerLifecycleHooks({ client, scope: 'financials-archive' });
+  return async () => {
+    if (!bases.length || signal?.aborted) return null;
+    const at = Number(now());
+    if (at < expiresAt) return cached;
+    if (inflight) return inflight;
+    inflight = (async () => {
+      try {
+        const statuses = await Promise.all(bases.map(base => transport({
+          bases: [base],
+          path: '/status',
+          timeoutMs: ARCHIVE_FLOOR_TIMEOUT_MS,
+          providerPool: false,
+          request: { signal },
+          headers: { Accept: 'application/json', 'x-client-id': 'BooneTools-Financials' },
+          ...hooks
+        })));
+        let earliestMs = Infinity;
+        let earliestHeight = null;
+        for (const payload of statuses) {
+          const sync = payload?.result?.sync_info;
+          const timeMs = Date.parse(String(sync?.earliest_block_time || ''));
+          const height = Number(sync?.earliest_block_height);
+          if (payload?.result?.node_info?.network !== 'thorchain-1'
+            || sync?.catching_up !== false
+            || !Number.isFinite(timeMs) || timeMs <= 0
+            || !Number.isSafeInteger(height) || height <= 0) {
+            cached = null;
+            expiresAt = Number(now()) + retryMs;
+            return null;
+          }
+          if (timeMs < earliestMs) {
+            earliestMs = timeMs;
+            earliestHeight = height;
+          }
+        }
+        if (!Number.isFinite(earliestMs) || earliestMs === Infinity) {
+          cached = null;
+          expiresAt = Number(now()) + retryMs;
+          return null;
+        }
+        cached = { earliestBlockTimeMs: earliestMs, earliestBlockHeight: earliestHeight };
+        expiresAt = Number(now()) + ttlMs;
+        return cached;
+      } catch {
+        cached = null;
+        expiresAt = Number(now()) + retryMs;
+        return null;
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
+  };
 }
 
 export function createFinancialsProviderRequest(client, { transport = requestFromProviders, midgardBases = config.midgardUrls,
@@ -183,6 +258,8 @@ export async function runFinancialsCollector(options = {}) {
     const liveBuckets = createFinancialLiveBucketStore();
     const wsIntradayEnabled = options.wsIntraday ?? config.financialsWsIntradayEnabled;
     const wsSwapPricingEnabled = options.wsSwapPricing ?? config.financialsWsSwapPricingEnabled;
+    const readArchiveFloor = options.readArchiveFloor
+      || createFinancialRpcArchiveFloorReader(client, { transport: options.providerTransport, signal });
     const service = options.service || createFinancialsService({
       cacheDir: options.cacheDir || process.env.FINANCIALS_CACHE_DIR || '/var/lib/boonetools-financials',
       requestJson: providerRequest,
@@ -191,6 +268,7 @@ export async function runFinancialsCollector(options = {}) {
       readRewardAccounting: window => readFinancialRewardAccountingDays(client, window),
       readClosingBlock: window => readFinancialClosingBlockFromLedger(client, window),
       readLiveBond: () => readFinancialLiveBondFromCore(client),
+      readArchiveFloor,
       ...(wsIntradayEnabled ? { readWsLive: args => readFinancialsWsLiveDay(client, args) } : {})
     });
     const published = new Map();

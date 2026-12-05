@@ -85,7 +85,7 @@ export async function findFinancialClosingBlock(to, anchor, { getJson, head }) {
   throw new Error('Closing-day block-time search did not converge');
 }
 
-export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayStart + DAY_SECONDS, readClosingBlock } = {}) {
+export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayStart + DAY_SECONDS, readClosingBlock, readArchiveFloor } = {}) {
   if (!(to > dayStart && to <= dayStart + DAY_SECONDS)) throw new Error('Invalid bond snapshot cutoff');
   let height = NaN;
   let timestamp = NaN;
@@ -102,6 +102,15 @@ export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayS
     }
   }
   if (!Number.isSafeInteger(height) || height <= 0) {
+    if (typeof readArchiveFloor === 'function') {
+      const floor = await readArchiveFloor().catch(() => null);
+      const earliestMs = Number(floor?.earliestBlockTimeMs ?? floor);
+      if (Number.isFinite(earliestMs) && earliestMs > 0 && to * 1000 <= earliestMs) {
+        const error = new Error(`Historical validator archive starts at ${new Date(earliestMs).toISOString()}`);
+        error.archiveUnavailable = true;
+        throw error;
+      }
+    }
     const params = new URLSearchParams({ limit: '1', timestamp: String(to) });
     const actions = await getJson(`/actions?${params}`);
     const action = actions?.actions?.[0];

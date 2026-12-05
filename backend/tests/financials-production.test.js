@@ -7,7 +7,7 @@ import { handleFinancials } from '../src/handlers/financials.js';
 import { ageFinancialsPayload } from '../src/shared/financials-read-model.js';
 import { createFinancialsService } from '../src/shared/financials-service.js';
 import {
-  createFinancialsProviderRequest, FINANCIALS_DAILY_EARNINGS_NAMESPACE, nextPhaseAlignedDelayMs,
+  createFinancialRpcArchiveFloorReader, createFinancialsProviderRequest, FINANCIALS_DAILY_EARNINGS_NAMESPACE, nextPhaseAlignedDelayMs,
   publishFinancialsSnapshots, readFinancialClosingBlockFromLedger, readFinancialLiveBondFromCore, runFinancialsCollector
 } from '../src/jobs/financials.js';
 
@@ -349,4 +349,69 @@ test('publishFinancialsSnapshots persists and coalesces financials-daily-earning
   await publishFinancialsSnapshots(service, {}, options);
   assert.equal(earningsWrites.length, 1, 'identical completed daily earnings snapshot coalesces');
   assert.deepEqual(earningsWrites[0], earnings);
+});
+
+test('createFinancialRpcArchiveFloorReader probes all RPCs, returns earliest retention, caches 6h, and fails closed on partial errors', async () => {
+  let clock = Date.parse('2026-12-05T02:00:00Z');
+  let calls = 0;
+  let failSecond = false;
+  const reader = createFinancialRpcArchiveFloorReader({}, {
+    rpcUrls: ['https://rpc-a.invalid', 'https://rpc-b.invalid'],
+    now: () => clock,
+    transport: async ({ bases, path: route }) => {
+      calls++;
+      assert.equal(route, '/status');
+      if (bases[0] === 'https://rpc-a.invalid') {
+        return {
+          result: {
+            node_info: { network: 'thorchain-1' },
+            sync_info: {
+              catching_up: false,
+              earliest_block_height: '28616001',
+              earliest_block_time: '2026-11-10T17:10:05Z'
+            }
+          }
+        };
+      }
+      if (failSecond) throw new Error('rpc-b unreachable');
+      return {
+        result: {
+          node_info: { network: 'thorchain-1' },
+          sync_info: {
+            catching_up: false,
+            earliest_block_height: '27984001',
+            earliest_block_time: '2026-09-26T02:01:06Z'
+          }
+        }
+      };
+    }
+  });
+
+  // Concurrent callers coalesce into one probe pass and pick the minimum earliest_block_time.
+  const [first, second] = await Promise.all([reader(), reader()]);
+  assert.equal(calls, 2);
+  assert.equal(first.earliestBlockHeight, 27984001);
+  assert.equal(first.earliestBlockTimeMs, Date.parse('2026-09-26T02:01:06Z'));
+  assert.deepEqual(second, first);
+
+  // Cached within 6h.
+  clock += 5 * 60 * 60_000;
+  await reader();
+  assert.equal(calls, 2);
+
+  // Expires after 6h; partial RPC error fails closed (returns null) and retries after 5m.
+  clock += 2 * 60 * 60_000;
+  failSecond = true;
+  assert.equal(await reader(), null);
+  assert.equal(calls, 4);
+
+  clock += 2 * 60_000;
+  assert.equal(await reader(), null);
+  assert.equal(calls, 4, 'short 5m retry window prevents status spam during RPC outage');
+
+  clock += 4 * 60_000;
+  failSecond = false;
+  const recovered = await reader();
+  assert.equal(recovered.earliestBlockHeight, 27984001);
+  assert.equal(calls, 6);
 });

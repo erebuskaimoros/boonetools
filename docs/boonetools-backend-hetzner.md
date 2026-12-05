@@ -53,7 +53,11 @@ rows). Rollout is zero-touch from Day 0 to Day 1: any missing boundary, block
 gap, or unpopulated pre-082/084 block fails closed to Midgard (via a shared
 delta 5m bucket store and bounded verification) and switches to zero-Midgard WS
 intraday/recent-hourly reads once contiguous coverage is present, while keeping
-closed-day Midgard reconciliation. Reserve-emission tracking uses forward replay
+closed-day Midgard reconciliation. Historical bond-day backfill probes
+`earliest_block_time` across configured RPC `/status` endpoints (cached 6 hours)
+before calling Midgard `/v2/actions` so pre-archive dates never waste Midgard
+quota, serializes Midgard anchor lookups, and preserves already cached bond
+days. Reserve-emission tracking uses forward replay
 with hourly height-pinned RPC checksums and automatic backward-replay rollback
 on mismatch. Deploy backend first and verify `/financials?range=30d` before
 publishing the frontend. Source gaps remain explicit, and today's annualized APR
@@ -369,13 +373,21 @@ Generated App Layer liquidity fees use the independent
 `boonetools-rujira-base-fees.timer` (five minutes) and
 `/functions/v1/app-layer-base-fees`. Expand-only migration
 `083_burn_rujira_ws_tracking.sql` adds `ws_verified_height` to
-`rujira_base_fee_sync_state`. When backfill and head catch-up are complete and
-WebSocket block coverage is contiguous (`rujira-base-fee-ws:v1` for base fees,
+`rujira_base_fee_sync_state`, and expand-only migration
+`085_rujira_base_fee_read_model_index.sql` adds covering indexes on
+`rujira_base_fee_events` (`rujira_base_fee_events_agg_idx`) and
+`rujira_base_fee_blocks` (`rujira_base_fee_blocks_height_status_idx`) so
+`app-layer-base-fees:v1` read-model builds use Index-Only Scans instead of
+multi-gigabyte heap scans. When head catch-up is complete and WebSocket block
+coverage is contiguous (`rujira-base-fee-ws:v1` for base fees,
 `app_layer_collector_event_state` for Reserve payments), both 5-minute jobs skip
-Midgard `/actions` and `/health` completely, triggering Midgard reconciliation
-only after a WebSocket reconnect/generation bump or once per 24 hours (advancing
-`fromHeight` to `max_height + 1` and sharing one `/health` lookup across all
-three VS contracts). Shared daily and weekly open RUNE price buckets use a
+Midgard forward `head_refresh` and `/health` completely (including while an
+older contract's historical backfill cursor is in retry backoff), triggering
+Midgard reconciliation only after a WebSocket reconnect/generation bump or once
+per 24 hours (advancing `fromHeight` to `max_height + 1` and sharing one
+`/health` lookup across all three VS contracts). Historical backfill retries
+use a 30-second timeout with exponential backoff (1h up to 24h) on repeated
+failures. Shared daily and weekly open RUNE price buckets use a
 60-minute TTL and route `/health` through `midgard-health:v1`. Saved RUNE fees
 remain usable while USD valuation is pending. `unpriced_events`,
 `unpriced_fee_rune`, and `priced_fee_usd` describe each aggregate;
