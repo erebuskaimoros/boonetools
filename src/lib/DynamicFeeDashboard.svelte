@@ -7,6 +7,7 @@
   import Chart from 'chart.js/auto';
   import zoomPlugin from 'chartjs-plugin-zoom';
   import { INTERACTIVE_CHART_LEGEND } from '$lib/charts/terminal.js';
+  import { createChartJsLiveAdapter } from '$lib/charts/chartjs-live.js';
   import { fetchSharedVisitorData } from '$lib/api/visitor-data.js';
   import { createVisiblePoll } from '$lib/utils/visible-poll.js';
   import { booneToolsApi } from '$lib/api/boonetools.js';
@@ -47,6 +48,8 @@
     legend: '#e8e8e8'
   };
   const EPOCH_REFRESH_DEBOUNCE_MS = 2_500;
+  const LIVE_EPOCH_POLL_MS = 60_000;
+  const WARMING_POLL_MS = 15_000;
   const AFFILIATE_TIMEFRAMES = [
     { id: '7d', label: '1W', count: 7 },
     { id: '30d', label: '1M', count: 30 },
@@ -95,6 +98,17 @@
   let affiliateChartZoomed = false;
   let affiliateSummaryRange = null;
   let renderedAffiliateChartKey = '';
+  let lastRenderedAffiliateSelectedBucketKey = '';
+  const pairChartAdapter = createChartJsLiveAdapter({ ChartCtor: Chart });
+  const affiliateChartAdapter = createChartJsLiveAdapter({
+    ChartCtor: Chart,
+    onZoomStateChange: ({ zoomed, bounds }) => {
+      affiliateChartZoomed = Boolean(zoomed);
+      affiliateSummaryRange = zoomed && bounds?.x
+        ? { start: bounds.x.min, end: bounds.x.max }
+        : null;
+    }
+  });
   let affiliateHistoryCache = {};
   let whitelistHistoryCache = {};
   let requestedWhitelistId = '';
@@ -111,6 +125,8 @@
   let activeAffiliateTransactionRequestKey = '';
   let requestController = new AbortController();
   let warmingPoll;
+  let liveEpochPoll;
+  let lastLiveSnapshotFetchAt = 0;
   let dynamicSnapshotStale = false;
   let dynamicSnapshotWarning = '';
   let affiliateVolumePartial = false;
@@ -211,7 +227,7 @@
         ? `BooneTools chain stream reconnecting; countdown is using the last known block${socketBlockHeight ? `; latest block ${formatNumber(socketBlockHeight, 0)}` : ''}`
         : `BooneTools chain stream not connected${socketBlockHeight ? `; latest block ${formatNumber(socketBlockHeight, 0)}` : ''}`;
   $: chartKey = selectedRecord
-    ? `${selectedRecord.id}:${selectedRecord.history.length}:${selectedRecord.dynamicBps}:${selectedRecord.currentFeesUsd}`
+    ? `${selectedRecord.id}:${selectedRecord.history.length}:${selectedRecord.dynamicBps}:${selectedRecord.currentVolumeUsd}:${selectedRecord.currentFeesUsd}`
     : 'empty';
   $: affiliateChartKey = affiliateHistory
     ? `${affiliateHistoryKey}:${affiliateTimeframeOption.id}:${affiliateBucket}:${affiliateHistory.points.length}:${affiliateHistory.totalVolumeUsd}:${affiliateHistory.totalFeesUsd}:${affiliateHistory.totalRateBps}:volume-${affiliateRollingAverages.volume.join(',')}:fees-${affiliateRollingAverages.fees.join(',')}:${selectedAffiliateBucket?.key || ''}`
@@ -245,26 +261,36 @@
         await loadAffiliateHistory(selectedAffiliate, affiliateHistoryKey);
       }
       if (selectedAffiliate) await loadWhitelistHistory(selectedAffiliate);
-    }, { intervalMs: 15_000, immediate: false });
+    }, { intervalMs: WARMING_POLL_MS, immediate: false });
+    liveEpochPoll = createVisiblePoll(async () => {
+      if (loading || refreshing) return;
+      if (Date.now() - lastLiveSnapshotFetchAt < LIVE_EPOCH_POLL_MS - 5_000) return;
+      await loadData();
+    }, { intervalMs: LIVE_EPOCH_POLL_MS, immediate: false });
   });
 
   onDestroy(() => {
-    chartInstance?.destroy();
-    affiliateChartInstance?.destroy();
+    pairChartAdapter.destroy();
+    affiliateChartAdapter.destroy();
+    chartInstance = null;
+    affiliateChartInstance = null;
     disconnectChainHeadStream();
     clearTimeout(epochRefreshTimer);
     warmingPoll?.stop();
+    liveEpochPoll?.stop();
     requestController.abort();
   });
 
   async function loadData() {
+    if (refreshing) return;
     const hasModel = Boolean(model);
     loading = !hasModel;
-    refreshing = hasModel;
+    refreshing = true;
     error = null;
 
     try {
       const snapshot = await fetchSharedVisitorData('/dynamic-fee-snapshot', { signal: requestController.signal });
+      lastLiveSnapshotFetchAt = Date.now();
       dynamicSnapshotStale = snapshot.stale;
       dynamicSnapshotWarning = snapshot.pending_details > 0
         ? `Loading shared history for ${snapshot.pending_details} remaining affiliates.`
@@ -368,7 +394,13 @@
     }
   }
 
-  function redrawWhitelistMarkers(chart, _markers) {
+  function redrawWhitelistMarkers(chart, markers) {
+    if (affiliateChartAdapter.stateRef.current) {
+      affiliateChartAdapter.stateRef.current = {
+        ...affiliateChartAdapter.stateRef.current,
+        whitelistMarkers: markers
+      };
+    }
     chart?.draw();
   }
 
@@ -384,6 +416,11 @@
         rpcConnected = true;
         rpcStatus = 'open';
         applyLiveBlockHeight(head.height);
+      },
+      onReset: () => {
+        if (!loading && !refreshing && document.visibilityState !== 'hidden') {
+          void loadData();
+        }
       },
       onError: () => {
         rpcConnected = false;
@@ -501,15 +538,26 @@
 
   function selectDashboardTab(tab) {
     activeDashboardTab = tab;
+    if (tab !== 'pair') {
+      pairChartAdapter.sync({ canvas: null });
+      chartInstance = null;
+      renderedChartKey = '';
+    }
+    if (tab !== 'affiliate') {
+      affiliateChartAdapter.sync({ canvas: null });
+      affiliateChartInstance = null;
+      renderedAffiliateChartKey = '';
+    }
     if (tab === 'pair') tick().then(renderChart);
     if (tab === 'affiliate') tick().then(renderAffiliateChart);
   }
 
   function renderChart() {
-    chartInstance?.destroy();
-    chartInstance = null;
-
-    if (!chartCanvas || !selectedRecord || selectedRecord.history.length === 0) return;
+    if (activeDashboardTab !== 'pair' || !chartCanvas || !selectedRecord || selectedRecord.history.length === 0) {
+      pairChartAdapter.sync({ canvas: null });
+      chartInstance = null;
+      return;
+    }
 
     const { labels, volume, fees, bps } = buildEpochChartSeries(
       selectedRecord,
@@ -529,133 +577,154 @@
       });
     }
 
-    chartInstance = new Chart(chartCanvas, {
-      type: 'bar',
-      data: {
-        labels,
-        datasets: [
-          {
-            type: 'bar',
-            label: 'volume',
-            data: volume,
-            backgroundColor: CHART.blueSoft,
-            borderColor: CHART.blue,
-            borderWidth: 1,
-            yAxisID: 'yVolume'
-          },
-          {
-            type: 'bar',
-            label: 'fees',
-            data: fees,
-            backgroundColor: CHART.greenSoft,
-            borderColor: CHART.green,
-            borderWidth: 1,
-            yAxisID: 'yFees'
-          },
-          {
-            type: 'line',
-            label: 'bps',
-            data: bps,
-            borderColor: CHART.amber,
-            backgroundColor: CHART.amberSoft,
-            pointBackgroundColor: CHART.amber,
-            pointRadius: 3,
-            borderWidth: 2,
-            tension: 0.2,
-            yAxisID: 'yBps'
-          }
-        ]
+    const pointIds = epochPoints.map((row) => `E${row.epoch}`);
+    const structuralKey = `${activeDashboardTab}:${selectedRecord.id}`;
+
+    const result = pairChartAdapter.sync({
+      canvas: chartCanvas,
+      structuralKey,
+      pointIds,
+      state: {
+        selectedRecord,
+        volume,
+        fees,
+        epochPoints
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: { duration: 220 },
-        interaction: {
-          mode: 'index',
-          intersect: false
+      buildConfig: (stateRef) => ({
+        type: 'bar',
+        data: {
+          labels,
+          datasets: [
+            {
+              id: 'volume',
+              type: 'bar',
+              label: 'volume',
+              data: volume,
+              backgroundColor: CHART.blueSoft,
+              borderColor: CHART.blue,
+              borderWidth: 1,
+              yAxisID: 'yVolume'
+            },
+            {
+              id: 'fees',
+              type: 'bar',
+              label: 'fees',
+              data: fees,
+              backgroundColor: CHART.greenSoft,
+              borderColor: CHART.green,
+              borderWidth: 1,
+              yAxisID: 'yFees'
+            },
+            {
+              id: 'bps',
+              type: 'line',
+              label: 'bps',
+              data: bps,
+              borderColor: CHART.amber,
+              backgroundColor: CHART.amberSoft,
+              pointBackgroundColor: CHART.amber,
+              pointRadius: 3,
+              borderWidth: 2,
+              tension: 0.2,
+              yAxisID: 'yBps'
+            }
+          ]
         },
-        onClick: (_event, elements) => {
-          const dataIndex = elements[0]?.index;
-          const point = dataIndex === undefined ? null : epochPoints[dataIndex];
-          if (point) loadEpochTransactions(selectedRecord, point);
-        },
-        onHover: (_event, elements) => {
-          if (chartCanvas) chartCanvas.style.cursor = elements.length ? 'pointer' : 'default';
-        },
-        plugins: {
-          legend: {
-            ...INTERACTIVE_CHART_LEGEND,
-            display: true,
-            labels: {
-              color: CHART.legend,
-              boxWidth: 12,
-              font: { family: 'JetBrains Mono', size: 11, weight: 600 }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 220 },
+          interaction: {
+            mode: 'index',
+            intersect: false
+          },
+          onClick: (_event, elements) => {
+            const dataIndex = elements[0]?.index;
+            const liveState = stateRef.current;
+            const point = dataIndex === undefined ? null : liveState?.epochPoints?.[dataIndex];
+            if (point && liveState?.selectedRecord) loadEpochTransactions(liveState.selectedRecord, point);
+          },
+          onHover: (_event, elements) => {
+            if (chartCanvas) chartCanvas.style.cursor = elements.length ? 'pointer' : 'default';
+          },
+          plugins: {
+            legend: {
+              ...INTERACTIVE_CHART_LEGEND,
+              display: true,
+              labels: {
+                color: CHART.legend,
+                boxWidth: 12,
+                font: { family: 'JetBrains Mono', size: 11, weight: 600 }
+              }
+            },
+            tooltip: {
+              backgroundColor: '#1a1a1a',
+              titleColor: '#fff',
+              bodyColor: '#f5f5f5',
+              borderColor: '#333',
+              borderWidth: 1,
+              titleFont: { family: 'JetBrains Mono', size: 12, weight: 700 },
+              bodyFont: { family: 'JetBrains Mono', size: 12, weight: 500 },
+              callbacks: {
+                label: (ctx) => {
+                  if (ctx.dataset.label === 'bps') return `bps: ${formatBps(ctx.parsed.y)}`;
+                  if (ctx.dataset.label === 'volume') return `volume: ${formatUsd(ctx.parsed.y)}`;
+                  return `fees: ${formatUsd(ctx.parsed.y)}`;
+                },
+                afterBody: (items) => {
+                  const dataIndex = items[0]?.dataIndex;
+                  if (dataIndex === undefined) return '';
+                  const liveState = stateRef.current;
+                  const epochVolume = Number(liveState?.volume?.[dataIndex]) || 0;
+                  const epochFees = Number(liveState?.fees?.[dataIndex]) || 0;
+                  const rateBps = epochVolume > 0 ? (epochFees / epochVolume) * 10000 : null;
+                  return `fees / volume: ${formatRateBps(rateBps)}`;
+                }
+              }
             }
           },
-          tooltip: {
-            backgroundColor: '#1a1a1a',
-            titleColor: '#fff',
-            bodyColor: '#f5f5f5',
-            borderColor: '#333',
-            borderWidth: 1,
-            titleFont: { family: 'JetBrains Mono', size: 12, weight: 700 },
-            bodyFont: { family: 'JetBrains Mono', size: 12, weight: 500 },
-            callbacks: {
-              label: (ctx) => {
-                if (ctx.dataset.label === 'bps') return `bps: ${formatBps(ctx.parsed.y)}`;
-                if (ctx.dataset.label === 'volume') return `volume: ${formatUsd(ctx.parsed.y)}`;
-                return `fees: ${formatUsd(ctx.parsed.y)}`;
-              },
-              afterBody: (items) => {
-                const dataIndex = items[0]?.dataIndex;
-                if (dataIndex === undefined) return '';
-                const epochVolume = Number(volume[dataIndex]) || 0;
-                const epochFees = Number(fees[dataIndex]) || 0;
-                const rateBps = epochVolume > 0 ? (epochFees / epochVolume) * 10000 : null;
-                return `fees / volume: ${formatRateBps(rateBps)}`;
+          scales: {
+            x: {
+              grid: { color: CHART.grid },
+              ticks: { color: CHART.text, font: { family: 'JetBrains Mono', size: 11 } }
+            },
+            yVolume: {
+              beginAtZero: true,
+              position: 'left',
+              grid: { color: CHART.grid },
+              ticks: {
+                color: CHART.blue,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => formatUsdCompact(value)
+              }
+            },
+            yFees: {
+              beginAtZero: true,
+              position: 'right',
+              grid: { drawOnChartArea: false, color: CHART.grid },
+              ticks: {
+                color: CHART.green,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => formatUsdCompact(value)
+              }
+            },
+            yBps: {
+              beginAtZero: true,
+              position: 'right',
+              offset: true,
+              grid: { drawOnChartArea: false, color: CHART.grid },
+              ticks: {
+                color: CHART.amber,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => `${value} bps`
               }
             }
           }
-        },
-        scales: {
-          x: {
-            grid: { color: CHART.grid },
-            ticks: { color: CHART.text, font: { family: 'JetBrains Mono', size: 11 } }
-          },
-          yVolume: {
-            beginAtZero: true,
-            position: 'left',
-            grid: { color: CHART.grid },
-            ticks: {
-              color: CHART.blue,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => formatUsdCompact(value)
-            }
-          },
-          yFees: {
-            beginAtZero: true,
-            position: 'right',
-            grid: { drawOnChartArea: false, color: CHART.grid },
-            ticks: {
-              color: CHART.green,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => formatUsdCompact(value)
-            }
-          },
-          yBps: {
-            beginAtZero: true,
-            position: 'right',
-            offset: true,
-            grid: { drawOnChartArea: false, color: CHART.grid },
-            ticks: {
-              color: CHART.amber,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => `${value} bps`
-            }
-          }
         }
-      }
+      })
     });
+
+    chartInstance = result.chart;
   }
 
   function closeEpochTransactions() {
@@ -744,15 +813,21 @@
   }
 
   function renderAffiliateChart() {
-    affiliateChartInstance?.destroy();
-    affiliateChartInstance = null;
-    affiliateChartZoomed = false;
-    affiliateSummaryRange = null;
+    if (activeDashboardTab !== 'affiliate' || !affiliateChartCanvas || !affiliateHistory?.points?.length) {
+      affiliateChartAdapter.sync({ canvas: null });
+      affiliateChartInstance = null;
+      affiliateChartZoomed = false;
+      affiliateSummaryRange = null;
+      lastRenderedAffiliateSelectedBucketKey = '';
+      return;
+    }
 
-    if (!affiliateChartCanvas || !affiliateHistory?.points?.length) return;
+    const selectedBucketKey = selectedAffiliateBucket?.key || '';
+    const selectedBucketChanged = selectedBucketKey !== lastRenderedAffiliateSelectedBucketKey;
+    lastRenderedAffiliateSelectedBucketKey = selectedBucketKey;
 
     const selectedIndex = affiliateHistory.points.findIndex(
-      (point) => point.key === selectedAffiliateBucket?.key
+      (point) => point.key === selectedBucketKey
     );
     const selectedBarColor = (index, normal, selected) => (
       index === selectedIndex ? selected : normal
@@ -761,6 +836,7 @@
       AFFILIATE_ROLLING_AVERAGES
         .filter((option) => affiliateRollingAverages[metric.id].includes(option.days))
         .map((option) => ({
+          id: `rolling:${metric.id}:${option.days}d`,
           type: /** @type {'line'} */ ('line'),
           label: `${option.label.toLowerCase()} ${metric.label} avg`,
           data: affiliateHistory[metric.seriesKey]?.[option.days] || [],
@@ -776,166 +852,187 @@
         }))
     ));
 
-    affiliateChartInstance = new Chart(affiliateChartCanvas, {
-      type: 'bar',
-      plugins: [createWhitelistMarkerPlugin(() => affiliateWhitelistMarkers)],
-      data: {
-        labels: affiliateHistory.labels,
-        datasets: [
-          {
-            type: 'bar',
-            label: 'volume',
-            data: affiliateHistory.volume,
-            backgroundColor: affiliateHistory.points.map((_, index) => (
-              selectedBarColor(index, CHART.greenSoft, 'rgba(0, 204, 102, 0.42)')
-            )),
-            borderColor: CHART.green,
-            borderWidth: affiliateHistory.points.map((_, index) => index === selectedIndex ? 2 : 1),
-            yAxisID: 'yVolume'
-          },
-          {
-            type: 'bar',
-            label: 'fees',
-            data: affiliateHistory.fees,
-            borderColor: CHART.amber,
-            backgroundColor: affiliateHistory.points.map((_, index) => (
-              selectedBarColor(index, CHART.amberSoft, 'rgba(212, 160, 23, 0.42)')
-            )),
-            borderWidth: affiliateHistory.points.map((_, index) => index === selectedIndex ? 2 : 1),
-            yAxisID: 'yFees'
-          },
-          {
-            type: 'line',
-            label: 'fees / volume',
-            data: affiliateHistory.rateBps,
-            borderColor: CHART.blue,
-            backgroundColor: 'rgba(85, 136, 204, 0.12)',
-            pointBackgroundColor: CHART.blue,
-            pointRadius: 2,
-            borderWidth: 2,
-            tension: 0.25,
-            spanGaps: true,
-            yAxisID: 'yRate'
-          },
-          ...rollingDatasets
-        ]
+    const pointIds = affiliateHistory.points.map((point) => point.key || String(point.startTime));
+    const structuralKey = [
+      activeDashboardTab,
+      affiliateHistoryKey,
+      affiliateTimeframeOption.id,
+      affiliateBucket,
+      `volume-${affiliateRollingAverages.volume.join(',')}`,
+      `fees-${affiliateRollingAverages.fees.join(',')}`
+    ].join(':');
+
+    const result = affiliateChartAdapter.sync({
+      canvas: affiliateChartCanvas,
+      structuralKey,
+      pointIds,
+      force: selectedBucketChanged,
+      state: {
+        affiliate: selectedAffiliate,
+        points: affiliateHistory.points,
+        whitelistMarkers: affiliateWhitelistMarkers
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: { duration: 220 },
-        interaction: { mode: 'index', intersect: false },
-        onClick: (_event, elements) => {
-          const dataIndex = elements[0]?.index;
-          const point = dataIndex === undefined ? null : affiliateHistory.points[dataIndex];
-          if (point) loadAffiliateTransactions(selectedAffiliate, point);
+      buildConfig: (stateRef) => ({
+        type: 'bar',
+        plugins: [createWhitelistMarkerPlugin(() => stateRef.current?.whitelistMarkers || [])],
+        data: {
+          labels: affiliateHistory.labels,
+          datasets: [
+            {
+              id: 'volume',
+              type: 'bar',
+              label: 'volume',
+              data: affiliateHistory.volume,
+              backgroundColor: affiliateHistory.points.map((_, index) => (
+                selectedBarColor(index, CHART.greenSoft, 'rgba(0, 204, 102, 0.42)')
+              )),
+              borderColor: CHART.green,
+              borderWidth: affiliateHistory.points.map((_, index) => index === selectedIndex ? 2 : 1),
+              yAxisID: 'yVolume'
+            },
+            {
+              id: 'fees',
+              type: 'bar',
+              label: 'fees',
+              data: affiliateHistory.fees,
+              borderColor: CHART.amber,
+              backgroundColor: affiliateHistory.points.map((_, index) => (
+                selectedBarColor(index, CHART.amberSoft, 'rgba(212, 160, 23, 0.42)')
+              )),
+              borderWidth: affiliateHistory.points.map((_, index) => index === selectedIndex ? 2 : 1),
+              yAxisID: 'yFees'
+            },
+            {
+              id: 'rateBps',
+              type: 'line',
+              label: 'fees / volume',
+              data: affiliateHistory.rateBps,
+              borderColor: CHART.blue,
+              backgroundColor: 'rgba(85, 136, 204, 0.12)',
+              pointBackgroundColor: CHART.blue,
+              pointRadius: 2,
+              borderWidth: 2,
+              tension: 0.25,
+              spanGaps: true,
+              yAxisID: 'yRate'
+            },
+            ...rollingDatasets
+          ]
         },
-        onHover: (_event, elements) => {
-          if (affiliateChartCanvas) {
-            affiliateChartCanvas.style.cursor = elements.length ? 'pointer' : 'default';
-          }
-        },
-        plugins: {
-          legend: {
-            ...INTERACTIVE_CHART_LEGEND,
-            display: true,
-            labels: {
-              color: CHART.legend,
-              boxWidth: 12,
-              font: { family: 'JetBrains Mono', size: 11, weight: 600 }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 220 },
+          interaction: { mode: 'index', intersect: false },
+          onClick: (_event, elements) => {
+            const dataIndex = elements[0]?.index;
+            const liveState = stateRef.current;
+            const point = dataIndex === undefined ? null : liveState?.points?.[dataIndex];
+            if (point && liveState?.affiliate) loadAffiliateTransactions(liveState.affiliate, point);
+          },
+          onHover: (_event, elements) => {
+            if (affiliateChartCanvas) {
+              affiliateChartCanvas.style.cursor = elements.length ? 'pointer' : 'default';
             }
           },
-          tooltip: {
-            backgroundColor: '#1a1a1a',
-            titleColor: '#fff',
-            bodyColor: '#f5f5f5',
-            borderColor: '#333',
-            borderWidth: 1,
-            titleFont: { family: 'JetBrains Mono', size: 12, weight: 700 },
-            bodyFont: { family: 'JetBrains Mono', size: 12, weight: 500 },
-            callbacks: {
-              afterBody: (items) => affiliateWhitelistMarkers
-                .filter(marker => marker.bucketIndex === items[0]?.dataIndex)
-                .map(whitelistEventText),
-              label: (ctx) => {
-                if (ctx.dataset.label === 'fees / volume') {
-                  return `fees / volume: ${formatRateBps(ctx.parsed.y)}`;
+          plugins: {
+            legend: {
+              ...INTERACTIVE_CHART_LEGEND,
+              display: true,
+              labels: {
+                color: CHART.legend,
+                boxWidth: 12,
+                font: { family: 'JetBrains Mono', size: 11, weight: 600 }
+              }
+            },
+            tooltip: {
+              backgroundColor: '#1a1a1a',
+              titleColor: '#fff',
+              bodyColor: '#f5f5f5',
+              borderColor: '#333',
+              borderWidth: 1,
+              titleFont: { family: 'JetBrains Mono', size: 12, weight: 700 },
+              bodyFont: { family: 'JetBrains Mono', size: 12, weight: 500 },
+              callbacks: {
+                afterBody: (items) => (stateRef.current?.whitelistMarkers || [])
+                  .filter(marker => marker.bucketIndex === items[0]?.dataIndex)
+                  .map(whitelistEventText),
+                label: (ctx) => {
+                  if (ctx.dataset.label === 'fees / volume') {
+                    return `fees / volume: ${formatRateBps(ctx.parsed.y)}`;
+                  }
+                  const suffix = String(ctx.dataset.label || '').endsWith('avg')
+                    ? ' · halt days excluded'
+                    : '';
+                  return `${ctx.dataset.label}: ${formatUsd(ctx.parsed.y)}${suffix}`;
                 }
-                const suffix = String(ctx.dataset.label || '').endsWith('avg')
-                  ? ' · halt days excluded'
-                  : '';
-                return `${ctx.dataset.label}: ${formatUsd(ctx.parsed.y)}${suffix}`;
               }
-            }
-          },
-          zoom: {
-            limits: { x: { minRange: 1 } },
+            },
             zoom: {
-              mode: 'x',
-              wheel: { enabled: false },
-              pinch: { enabled: true },
-              drag: {
-                enabled: true,
-                backgroundColor: 'rgba(0, 204, 102, 0.1)',
-                borderColor: 'rgba(0, 204, 102, 0.55)',
-                borderWidth: 1
-              },
-              onZoomComplete: ({ chart }) => {
-                affiliateSummaryRange = { start: chart.scales.x.min, end: chart.scales.x.max };
-                affiliateChartZoomed = true;
+              limits: { x: { minRange: 1 } },
+              zoom: {
+                mode: 'x',
+                wheel: { enabled: false },
+                pinch: { enabled: true },
+                drag: {
+                  enabled: true,
+                  backgroundColor: 'rgba(0, 204, 102, 0.1)',
+                  borderColor: 'rgba(0, 204, 102, 0.55)',
+                  borderWidth: 1
+                }
               }
             }
-          }
-        },
-        scales: {
-          x: {
-            grid: { color: CHART.grid },
-            ticks: {
-              color: CHART.text,
-              maxRotation: 0,
-              autoSkip: true,
-              font: { family: 'JetBrains Mono', size: 11 }
-            }
           },
-          yVolume: {
-            beginAtZero: true,
-            position: 'left',
-            grid: { color: CHART.grid },
-            ticks: {
-              color: CHART.text,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => formatUsdCompact(value)
-            }
-          },
-          yFees: {
-            beginAtZero: true,
-            position: 'right',
-            grid: { drawOnChartArea: false },
-            ticks: {
-              color: CHART.amber,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => formatUsdCompact(value)
-            }
-          },
-          yRate: {
-            beginAtZero: true,
-            position: 'right',
-            grid: { drawOnChartArea: false },
-            ticks: {
-              color: CHART.blue,
-              font: { family: 'JetBrains Mono', size: 11 },
-              callback: (value) => `${formatNumber(value, Number(value) < 10 && Number(value) !== 0 ? 2 : 0)} bps`
+          scales: {
+            x: {
+              grid: { color: CHART.grid },
+              ticks: {
+                color: CHART.text,
+                maxRotation: 0,
+                autoSkip: true,
+                font: { family: 'JetBrains Mono', size: 11 }
+              }
+            },
+            yVolume: {
+              beginAtZero: true,
+              position: 'left',
+              grid: { color: CHART.grid },
+              ticks: {
+                color: CHART.text,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => formatUsdCompact(value)
+              }
+            },
+            yFees: {
+              beginAtZero: true,
+              position: 'right',
+              grid: { drawOnChartArea: false },
+              ticks: {
+                color: CHART.amber,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => formatUsdCompact(value)
+              }
+            },
+            yRate: {
+              beginAtZero: true,
+              position: 'right',
+              grid: { drawOnChartArea: false },
+              ticks: {
+                color: CHART.blue,
+                font: { family: 'JetBrains Mono', size: 11 },
+                callback: (value) => `${formatNumber(value, Number(value) < 10 && Number(value) !== 0 ? 2 : 0)} bps`
+              }
             }
           }
         }
-      }
+      })
     });
+
+    affiliateChartInstance = result.chart;
   }
 
   function resetAffiliateChartZoom() {
-    affiliateChartInstance?.resetZoom();
-    affiliateChartZoomed = false;
-    affiliateSummaryRange = null;
+    affiliateChartAdapter.resetZoom('none');
   }
 
   function closeAffiliateTransactions() {

@@ -1,8 +1,9 @@
 import { withAdvisoryLock } from '../db/lock.js';
 import { config } from '../lib/config.js';
 import { requestFromProviders } from '../lib/provider-client.js';
+import { notifyModelReady } from '../shared/live-events.js';
 import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
-import { buildAndPublishReadModel } from '../shared/read-models.js';
+import { buildAndPublishReadModel, getReadModel } from '../shared/read-models.js';
 import { fetchThorchain } from '../shared/thornode.js';
 import {
   coreSnapshotValue,
@@ -16,8 +17,11 @@ import {
   POOL_DISLOCATION_SCHEMA_VERSION,
   POOL_DISLOCATION_TTL_MS,
   POOL_REFERENCE_MAPPINGS,
+  applyPoolDislocationLiveSpot,
   binanceSymbolsForPools,
   buildObservationRows,
+  buildPoolDislocationLiveSpot,
+  buildPoolDislocationRevision,
   buildPoolDislocationSummary,
   floorToFiveMinuteBucket,
   normalizeBinanceBookTickers,
@@ -256,6 +260,29 @@ export async function collectPoolDislocationSnapshot(options = {}) {
       provider: 'thornode-core-snapshot'
     }
   };
+  const sourceObservations = {
+    pools_observed_at: poolResult.status === 'fulfilled' && !poolResult.fallback
+      ? poolResult.observedAt
+      : null,
+    oracle_observed_at: oracleResult.status === 'fulfilled'
+      ? oracleResult.observedAt
+      : null,
+    binance_observed_at: binanceResult.status === 'fulfilled'
+      ? binanceResult.observedAt
+      : null
+  };
+  const liveSpot = buildPoolDislocationLiveSpot({
+    pools,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: sourceObservations.pools_observed_at,
+    oracleObservedAt: sourceObservations.oracle_observed_at,
+    binanceObservedAt: sourceObservations.binance_observed_at,
+    sources,
+    maxSkewMs: options.maxSourceSkewMs,
+    maxSourceAgeMs: options.maxSourceAgeMs,
+    poolPriceMethod: poolResult.poolPriceMethod
+  });
   const warnings = Object.entries(sources)
     .filter(([, source]) => source.status !== 'fresh' && source.error)
     .map(([name, source]) => `${name}: ${source.error}`);
@@ -276,7 +303,73 @@ export async function collectPoolDislocationSnapshot(options = {}) {
     ? normalizeChainTradingStatus(inboundResult.value)
     : normalizeChainTradingStatus();
 
-  return { observedAt, rows, sources, warnings, chainTrading };
+  return { observedAt, rows, sources, sourceObservations, liveSpot, warnings, chainTrading };
+}
+
+export async function collectPoolDislocationLiveSpot(options = {}) {
+  const now = options.now || (() => new Date());
+  const fetchPools = options.fetchPools || ((context = {}) => fetchThorchain('/thorchain/pools', {
+    bases: config.poolDislocationThornodeUrls,
+    sharedCooldown: !context.bypassSharedCooldown,
+    validateResponse: (payload) => Array.isArray(payload) ? null : 'Invalid THORNode pools response'
+  }));
+  const fetchOracle = options.fetchOracle || ((context = {}) => fetchThorchain('/thorchain/oracle/prices', {
+    bases: config.poolDislocationThornodeUrls,
+    sharedCooldown: !context.bypassSharedCooldown,
+    validateResponse: (payload) => Array.isArray(payload?.prices) ? null : 'Invalid THORChain oracle response'
+  }));
+  const fetchBinance = options.fetchBinance || ((context = {}) => fetchBinanceBookTickers(
+    allConfiguredBinanceSymbols(),
+    { sharedCooldown: !context.bypassSharedCooldown }
+  ));
+
+  const [poolResult, oracleResult, binanceResult] = await Promise.all([
+    retriedTimedResult(fetchPools, options, now),
+    retriedTimedResult(fetchOracle, options, now),
+    retriedTimedResult(fetchBinance, options, now)
+  ]);
+
+  const sources = {
+    pool: sourceResult(poolResult),
+    oracle: sourceResult(oracleResult),
+    binance: sourceResult(binanceResult)
+  };
+  const sourceObservations = {
+    pools_observed_at: poolResult.status === 'fulfilled' ? poolResult.observedAt : null,
+    oracle_observed_at: oracleResult.status === 'fulfilled' ? oracleResult.observedAt : null,
+    binance_observed_at: binanceResult.status === 'fulfilled' ? binanceResult.observedAt : null
+  };
+  const warnings = Object.entries(sources)
+    .filter(([, source]) => source.status !== 'fresh' && source.error)
+    .map(([name, source]) => `${name}: ${source.error}`);
+
+  const pools = poolResult.status === 'fulfilled' && Array.isArray(poolResult.value)
+    ? poolResult.value
+    : [];
+  const relevantBinanceSymbols = new Set(binanceSymbolsForPools(pools));
+  const binanceTickers = binanceResult.status === 'fulfilled'
+    ? new Map([...normalizeBinanceBookTickers(binanceResult.value)]
+      .filter(([symbol]) => relevantBinanceSymbols.has(symbol)))
+    : new Map();
+  const oraclePrices = oracleResult.status === 'fulfilled'
+    ? normalizeOraclePrices(oracleResult.value)
+    : new Map();
+
+  const liveSpot = buildPoolDislocationLiveSpot({
+    pools,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: sourceObservations.pools_observed_at,
+    oracleObservedAt: sourceObservations.oracle_observed_at,
+    binanceObservedAt: sourceObservations.binance_observed_at,
+    sources,
+    asOf: options.asOf ?? null,
+    maxSkewMs: options.maxSourceSkewMs,
+    maxSourceAgeMs: options.maxSourceAgeMs,
+    poolPriceMethod: 'thornode-asset-tor'
+  });
+
+  return { liveSpot, sources, sourceObservations, warnings };
 }
 
 export async function persistPoolDislocationSnapshot(client, snapshot, options = {}) {
@@ -290,6 +383,42 @@ export async function loadPoolDislocationWindow(client, asOf) {
   return loadStoredPoolDislocationWindow(client, asOf);
 }
 
+async function emitPoolDislocationModelReady({
+  result,
+  revision,
+  sampleOrigin,
+  asOf,
+  liveSpot = null,
+  options = {},
+  lockedClient = null
+}) {
+  if (!result?.ok || result?.skipped || !revision) return null;
+  let dbClient = options.notifyClient || null;
+  if (!dbClient) {
+    if (options.lockRunner) {
+      if (typeof lockedClient?.query === 'function' || typeof options.notify === 'function') {
+        dbClient = lockedClient;
+      } else {
+        return null;
+      }
+    } else {
+      const { pool } = await import('../db/pool.js');
+      dbClient = pool;
+    }
+  }
+  const notify = options.notify || notifyModelReady;
+  return notify(dbClient, {
+    model: POOL_DISLOCATION_MODEL_KEY,
+    revision,
+    committedAt: result.model?.publishedAt || result.model?.generatedAt,
+    meta: {
+      sampleOrigin,
+      asOf,
+      ...(liveSpot ? { liveSpotAsOf: liveSpot.as_of, maxSkewMs: liveSpot.max_skew_ms } : {})
+    }
+  });
+}
+
 function compactRunResult(result) {
   if (!result?.model) return result;
   return {
@@ -300,45 +429,171 @@ function compactRunResult(result) {
       generatedAt: result.model.generatedAt,
       sourceUpdatedAt: result.model.sourceUpdatedAt,
       freshUntil: result.model.freshUntil,
-      pools: result.model.payload?.coverage?.total_pools || 0
+      pools: result.model.payload?.coverage?.total_pools || 0,
+      liveSpotAsOf: result.model.payload?.live_spot?.as_of || null,
+      revision: result.model.payload?.model_revision || null
     }
   };
 }
 
-export async function runPoolDislocationScheduler(options = {}) {
+export async function runPoolDislocationLiveSpot(options = {}) {
+  const collected = await (options.collectLiveSpot || collectPoolDislocationLiveSpot)(options);
+  if (!collected?.liveSpot) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'live_spot_unavailable_or_unaligned',
+      sources: collected?.sources || {},
+      warnings: collected?.warnings || []
+    };
+  }
+
   const lockRunner = options.lockRunner || withAdvisoryLock;
   const publish = options.publish || buildAndPublishReadModel;
-  const result = await lockRunner(LOCK_KEY, (client) => publish({
-    modelKey: POOL_DISLOCATION_MODEL_KEY,
-    schemaVersion: POOL_DISLOCATION_SCHEMA_VERSION,
-    ttlMs: options.ttlMs || POOL_DISLOCATION_TTL_MS,
-    client,
-    now: options.now,
-    build: async () => {
-      const snapshot = await (options.collect || collectPoolDislocationSnapshot)({ ...options, client });
-      await (options.persist || persistPoolDislocationSnapshot)(client, snapshot, options);
-      const rows = await (options.loadWindow || loadPoolDislocationWindow)(client, snapshot.observedAt);
-      const payload = buildPoolDislocationSummary(rows, {
-        asOf: snapshot.observedAt,
-        sources: snapshot.sources,
-        warnings: snapshot.warnings,
-        chainTrading: snapshot.chainTrading,
-        currentAssets: snapshot.rows.map((row) => row.asset)
-      });
-      return {
-        payload,
-        generatedAt: snapshot.observedAt,
-        sourceUpdatedAt: snapshot.observedAt,
-        metadata: { sources: snapshot.sources, warnings: snapshot.warnings },
-        stats: {
-          observations_written: snapshot.rows.length,
-          history_rows: rows.length,
-          pools: payload.coverage.total_pools,
-          fully_observed: payload.coverage.fully_observed,
-          warnings: snapshot.warnings.length
-        }
-      };
+  const loadModel = options.getReadModel || getReadModel;
+  let lockedClient = null;
+  let publishedRevision = null;
+
+  const result = await lockRunner(LOCK_KEY, async (client) => {
+    lockedClient = client;
+    const existing = await loadModel(POOL_DISLOCATION_MODEL_KEY, {
+      client,
+      cache: false,
+      allowStale: true
+    });
+    if (!existing?.payload || !Array.isArray(existing.payload.pools)) {
+      return { ok: true, skipped: true, reason: 'missing_grid_summary' };
     }
-  }));
+
+    const revision = buildPoolDislocationRevision({
+      asOf: existing.payload.as_of,
+      liveSpot: collected.liveSpot,
+      sampleOrigin: 'live_spot'
+    });
+    publishedRevision = revision;
+
+    return publish({
+      modelKey: POOL_DISLOCATION_MODEL_KEY,
+      schemaVersion: POOL_DISLOCATION_SCHEMA_VERSION,
+      ttlMs: options.ttlMs || POOL_DISLOCATION_TTL_MS,
+      client,
+      now: options.now,
+      build: async () => {
+        const payload = applyPoolDislocationLiveSpot(existing.payload, collected.liveSpot, {
+          sampleOrigin: 'live_spot',
+          modelRevision: revision
+        });
+        return {
+          payload,
+          generatedAt: existing.generatedAt || existing.payload.as_of,
+          sourceUpdatedAt: existing.sourceUpdatedAt || existing.payload.as_of,
+          metadata: {
+            ...(existing.metadata || {}),
+            live_spot_as_of: collected.liveSpot.as_of,
+            live_spot_max_skew_ms: collected.liveSpot.max_skew_ms,
+            live_spot_sources: collected.sources
+          },
+          stats: {
+            sample_origin: 'live_spot',
+            pools: payload.coverage.total_pools,
+            fully_observed: payload.coverage.fully_observed,
+            live_spot_pools: collected.liveSpot.pools.length,
+            live_spot_max_skew_ms: collected.liveSpot.max_skew_ms
+          }
+        };
+      }
+    });
+  });
+
+  // Strictly post-commit and after advisory lock release.
+  await emitPoolDislocationModelReady({
+    result,
+    revision: publishedRevision,
+    sampleOrigin: 'live_spot',
+    asOf: collected.liveSpot.as_of,
+    liveSpot: collected.liveSpot,
+    options,
+    lockedClient
+  });
+
+  return compactRunResult(result);
+}
+
+export async function runPoolDislocationScheduler(options = {}) {
+  if (options.mode === 'live_spot') {
+    return runPoolDislocationLiveSpot(options);
+  }
+  const lockRunner = options.lockRunner || withAdvisoryLock;
+  const publish = options.publish || buildAndPublishReadModel;
+  let lockedClient = null;
+  let publishedMeta = null;
+
+  const result = await lockRunner(LOCK_KEY, (client) => {
+    lockedClient = client;
+    return publish({
+      modelKey: POOL_DISLOCATION_MODEL_KEY,
+      schemaVersion: POOL_DISLOCATION_SCHEMA_VERSION,
+      ttlMs: options.ttlMs || POOL_DISLOCATION_TTL_MS,
+      client,
+      now: options.now,
+      build: async () => {
+        const snapshot = await (options.collect || collectPoolDislocationSnapshot)({ ...options, client });
+        await (options.persist || persistPoolDislocationSnapshot)(client, snapshot, options);
+        const rows = await (options.loadWindow || loadPoolDislocationWindow)(client, snapshot.observedAt);
+        const liveSpot = snapshot.liveSpot ?? null;
+        const revision = buildPoolDislocationRevision({
+          asOf: snapshot.observedAt,
+          liveSpot,
+          sampleOrigin: 'grid_5m'
+        });
+        const payload = buildPoolDislocationSummary(rows, {
+          asOf: snapshot.observedAt,
+          sources: snapshot.sources,
+          warnings: snapshot.warnings,
+          chainTrading: snapshot.chainTrading,
+          currentAssets: snapshot.rows.map((row) => row.asset),
+          liveSpot,
+          sampleOrigin: 'grid_5m',
+          modelRevision: revision
+        });
+        publishedMeta = {
+          revision,
+          asOf: payload.as_of,
+          liveSpot: payload.live_spot
+        };
+        return {
+          payload,
+          generatedAt: snapshot.observedAt,
+          sourceUpdatedAt: snapshot.observedAt,
+          metadata: {
+            sources: snapshot.sources,
+            warnings: snapshot.warnings,
+            live_spot_as_of: payload.live_spot?.as_of || null,
+            live_spot_max_skew_ms: payload.live_spot?.max_skew_ms ?? null
+          },
+          stats: {
+            observations_written: snapshot.rows.length,
+            history_rows: rows.length,
+            pools: payload.coverage.total_pools,
+            fully_observed: payload.coverage.fully_observed,
+            live_spot_pools: payload.live_spot?.pools?.length || 0,
+            warnings: snapshot.warnings.length
+          }
+        };
+      }
+    });
+  });
+
+  // Strictly post-commit and after advisory lock release.
+  await emitPoolDislocationModelReady({
+    result,
+    revision: publishedMeta?.revision,
+    sampleOrigin: 'grid_5m',
+    asOf: publishedMeta?.asOf,
+    liveSpot: publishedMeta?.liveSpot || null,
+    options,
+    lockedClient
+  });
+
   return compactRunResult(result);
 }

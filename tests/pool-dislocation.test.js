@@ -489,3 +489,63 @@ test('production selected series retains null source gaps and exact timestamps',
   assert.equal(series.points[0].binancePriceMethod, 'kline-close');
   assert.equal(series.provenance.backfilledSamples, 1);
 });
+
+test('summary normalization preserves ephemeral live_spot metadata and latest reading without mutating 5m stats', () => {
+  const normalized = normalizePoolDislocationSummary({
+    as_of: '2026-07-29T12:05:00.000Z',
+    model_revision: '2026-07-29T12:06:04.000Z#live_spot',
+    live_spot: {
+      as_of: '2026-07-29T12:06:04.000Z',
+      pools_observed_at: '2026-07-29T12:06:01.000Z',
+      oracle_observed_at: '2026-07-29T12:06:02.000Z',
+      binance_observed_at: '2026-07-29T12:06:04.000Z',
+      max_skew_ms: 3000,
+      pools: [{
+        asset: 'BTC.BTC',
+        observed_at: '2026-07-29T12:06:04.000Z',
+        pool_price_usd: 103,
+        oracle_price_usd: 100,
+        binance_price_usd: 100,
+        oracle_dislocation: 3,
+        binance_dislocation: 3,
+        sample_origin: 'live_spot'
+      }]
+    },
+    coverage: { total_pools: 1, fully_mapped: 1, fully_observed: 1 },
+    pools: [{
+      asset: 'BTC.BTC',
+      symbol: 'BTC',
+      chain: 'BTC',
+      oracle_symbol: 'BTC',
+      binance_symbol: 'BTCUSDT',
+      latest: {
+        observed_at: '2026-07-29T12:06:04.000Z',
+        pool_price_usd: 103,
+        oracle_price_usd: 100,
+        binance_price_usd: 100,
+        oracle_dislocation: 3,
+        binance_dislocation: 3,
+        sample_origin: 'live_spot'
+      },
+      average_abs: { '1h': 0.5, '4h': 0.5, '1d': 0.5, '3d': 0.5, '7d': 0.5 },
+      peak_abs_7d: 1.2,
+      time_outside_hours: { '0.5': 1, '1': 0.25, '2': 0 },
+      sparkline: [{ observed_at: '2026-07-29T12:00:00.000Z', max_abs: 0.5, oracle_dislocation: 0.5 }]
+    }]
+  });
+
+  assert.equal(normalized.as_of, '2026-07-29T12:05:00.000Z');
+  assert.equal(normalized.model_revision, '2026-07-29T12:06:04.000Z#live_spot');
+  assert.equal(normalized.live_spot.max_skew_ms, 3000);
+  assert.equal(normalized.pools[0].current.sampleOrigin, 'live_spot');
+  assert.equal(normalized.pools[0].current.observedAt, '2026-07-29T12:06:04.000Z');
+  assert.equal(normalized.pools[0].currentAbsolute, 3);
+  assert.equal(normalized.pools[0].averageAbsoluteByWindow['1h'], 0.5);
+  assert.equal(normalized.pools[0].peakAbsolute, 1.2);
+  assert.equal(normalized.pools[0].hoursOutsideByThreshold['1'], 0.25);
+
+  const dashboard = buildPoolDislocationDashboard(normalized, 1);
+  assert.equal(dashboard.currentLeader.asset, 'BTC.BTC');
+  assert.equal(dashboard.currentLeader.currentAbsolute, 3);
+  assert.equal(dashboard.currentLeader.hoursOutsideThreshold, 0.25);
+});

@@ -188,6 +188,92 @@ export function normalizeBinanceBookTickers(payload) {
   }));
 }
 
+function computePoolReferenceObservation(pool, {
+  oraclePrices = new Map(),
+  binanceTickers = new Map(),
+  poolTime = null,
+  oracleTime = null,
+  binanceTime = null,
+  maxSkewMs = POOL_DISLOCATION_MAX_SOURCE_SKEW_MS,
+  poolPriceMethod = 'thornode-asset-tor',
+  oraclePriceMethod = 'thornode-oracle',
+  binancePriceMethod = 'book-ticker-mid'
+} = {}) {
+  const identity = assetParts(pool.asset);
+  const mapping = referenceMappingForAsset(identity.asset);
+  const poolPrice = finiteNumber(pool.asset_tor_price);
+  const normalizedPoolPrice = poolPrice !== null && poolPrice > 0 ? poolPrice / 1e8 : null;
+  const oraclePrice = mapping.oracle && oracleTime
+    ? positiveFiniteNumber(oraclePrices.get(mapping.oracle))
+    : null;
+  const binance = mapping.binance && binanceTime ? binanceTickers.get(mapping.binance) ?? null : null;
+  const binanceMid = positiveFiniteNumber(binance?.mid);
+  const binanceBid = positiveFiniteNumber(binance?.bid);
+  const binanceAsk = positiveFiniteNumber(binance?.ask);
+  const needsUsdtToUsd = isBinanceUsdtQuote(mapping.binance);
+  const usdtUsdRate = needsUsdtToUsd
+    ? positiveFiniteNumber(oraclePrices.get('USDT'))
+    : null;
+  const sourceTimes = [
+    poolTime,
+    oraclePrice !== null || usdtUsdRate !== null ? oracleTime : null,
+    binanceMid !== null ? binanceTime : null
+  ]
+    .filter(Boolean)
+    .map(Date.parse)
+    .filter(Number.isFinite);
+  const sourceSkewMs = sourceTimes.length > 1 ? Math.max(...sourceTimes) - Math.min(...sourceTimes) : null;
+  const poolTimestamp = Date.parse(poolTime || '');
+  const oracleTimestamp = Date.parse(oracleTime || '');
+  const binanceTimestamp = Date.parse(binanceTime || '');
+  const oracleSourceAligned = Number.isFinite(poolTimestamp)
+    && Number.isFinite(oracleTimestamp)
+    && Math.abs(oracleTimestamp - poolTimestamp) <= maxSkewMs;
+  const oracleAligned = oraclePrice !== null && oracleSourceAligned;
+  const binanceAligned = binanceMid !== null
+    && Number.isFinite(poolTimestamp)
+    && Number.isFinite(binanceTimestamp)
+    && Math.abs(binanceTimestamp - poolTimestamp) <= maxSkewMs;
+  const usdtToUsdAligned = usdtUsdRate !== null
+    && oracleSourceAligned
+    && binanceAligned
+    && sourceSkewMs !== null
+    && sourceSkewMs <= maxSkewMs;
+  const binanceUsdMultiplier = needsUsdtToUsd
+    ? (usdtToUsdAligned ? usdtUsdRate : null)
+    : 1;
+  const binanceMethod = !binanceAligned
+    ? null
+    : !needsUsdtToUsd
+      ? binancePriceMethod
+      : usdtUsdRate === null
+        ? binanceUsdtToUsdMethod(binancePriceMethod, 'unavailable')
+        : !usdtToUsdAligned
+          ? binanceUsdtToUsdMethod(binancePriceMethod, 'unaligned')
+          : binanceUsdtToUsdMethod(binancePriceMethod);
+  const binanceUsdPrice = (price) => binanceAligned
+    && binanceUsdMultiplier !== null
+    && price !== null
+    ? price * binanceUsdMultiplier
+    : null;
+
+  return {
+    identity,
+    mapping,
+    normalizedPoolPrice,
+    oraclePrice,
+    oracleAligned,
+    binanceAligned,
+    binanceBidUsd: binanceUsdPrice(binanceBid),
+    binanceAskUsd: binanceUsdPrice(binanceAsk),
+    binancePriceUsd: binanceUsdPrice(binanceMid),
+    sourceSkewMs,
+    poolPriceMethod,
+    oraclePriceMethod: oracleAligned ? oraclePriceMethod : null,
+    binancePriceMethod: binanceMethod
+  };
+}
+
 export function buildObservationRows({
   pools = [],
   oraclePrices = new Map(),
@@ -210,90 +296,274 @@ export function buildObservationRows({
   return pools
     .filter((pool) => String(pool?.status || '').toLowerCase() === 'available')
     .map((pool) => {
-      const identity = assetParts(pool.asset);
-      const mapping = referenceMappingForAsset(identity.asset);
-      const poolPrice = finiteNumber(pool.asset_tor_price);
-      const normalizedPoolPrice = poolPrice !== null && poolPrice > 0 ? poolPrice / 1e8 : null;
-      const oraclePrice = mapping.oracle && oracleTime
-        ? positiveFiniteNumber(oraclePrices.get(mapping.oracle))
-        : null;
-      const binance = mapping.binance && binanceTime ? binanceTickers.get(mapping.binance) ?? null : null;
-      const binanceMid = positiveFiniteNumber(binance?.mid);
-      const binanceBid = positiveFiniteNumber(binance?.bid);
-      const binanceAsk = positiveFiniteNumber(binance?.ask);
-      const needsUsdtToUsd = isBinanceUsdtQuote(mapping.binance);
-      const usdtUsdRate = needsUsdtToUsd
-        ? positiveFiniteNumber(oraclePrices.get('USDT'))
-        : null;
-      const sourceTimes = [
+      const obs = computePoolReferenceObservation(pool, {
+        oraclePrices,
+        binanceTickers,
         poolTime,
-        oraclePrice !== null || usdtUsdRate !== null ? oracleTime : null,
-        binanceMid !== null ? binanceTime : null
-      ]
-        .filter(Boolean)
-        .map(Date.parse)
-        .filter(Number.isFinite);
-      const sourceSkewMs = sourceTimes.length > 1 ? Math.max(...sourceTimes) - Math.min(...sourceTimes) : null;
-      const poolTimestamp = Date.parse(poolTime || '');
-      const oracleTimestamp = Date.parse(oracleTime || '');
-      const binanceTimestamp = Date.parse(binanceTime || '');
-      const oracleSourceAligned = Number.isFinite(poolTimestamp)
-        && Number.isFinite(oracleTimestamp)
-        && Math.abs(oracleTimestamp - poolTimestamp) <= POOL_DISLOCATION_MAX_SOURCE_SKEW_MS;
-      const oracleAligned = oraclePrice !== null && oracleSourceAligned;
-      const binanceAligned = binanceMid !== null
-        && Number.isFinite(poolTimestamp)
-        && Number.isFinite(binanceTimestamp)
-        && Math.abs(binanceTimestamp - poolTimestamp) <= POOL_DISLOCATION_MAX_SOURCE_SKEW_MS;
-      const usdtToUsdAligned = usdtUsdRate !== null
-        && oracleSourceAligned
-        && binanceAligned
-        && sourceSkewMs !== null
-        && sourceSkewMs <= POOL_DISLOCATION_MAX_SOURCE_SKEW_MS;
-      const binanceUsdMultiplier = needsUsdtToUsd
-        ? (usdtToUsdAligned ? usdtUsdRate : null)
-        : 1;
-      const binanceMethod = !binanceAligned
-        ? null
-        : !needsUsdtToUsd
-          ? binancePriceMethod
-          : usdtUsdRate === null
-            ? binanceUsdtToUsdMethod(binancePriceMethod, 'unavailable')
-            : !usdtToUsdAligned
-              ? binanceUsdtToUsdMethod(binancePriceMethod, 'unaligned')
-              : binanceUsdtToUsdMethod(binancePriceMethod);
-      const binanceUsdPrice = (price) => binanceAligned
-        && binanceUsdMultiplier !== null
-        && price !== null
-        ? price * binanceUsdMultiplier
-        : null;
+        oracleTime,
+        binanceTime,
+        poolPriceMethod,
+        oraclePriceMethod,
+        binancePriceMethod
+      });
 
       return {
         observedAt: bucket,
-        asset: identity.asset,
-        symbol: identity.symbol,
-        chain: identity.chain,
+        asset: obs.identity.asset,
+        symbol: obs.identity.symbol,
+        chain: obs.identity.chain,
         poolStatus: String(pool.status),
-        poolPriceUsd: normalizedPoolPrice,
+        poolPriceUsd: obs.normalizedPoolPrice,
         poolBalanceAsset: String(pool.balance_asset ?? ''),
         poolBalanceRune: String(pool.balance_rune ?? ''),
-        oracleSymbol: mapping.oracle,
-        oraclePriceUsd: oracleAligned ? oraclePrice : null,
-        oracleObservedAt: oracleAligned ? oracleTime : null,
-        binanceSymbol: mapping.binance,
-        binanceBidUsd: binanceUsdPrice(binanceBid),
-        binanceAskUsd: binanceUsdPrice(binanceAsk),
-        binancePriceUsd: binanceUsdPrice(binanceMid),
-        binanceObservedAt: binanceAligned ? binanceTime : null,
-        sourceSkewMs,
+        oracleSymbol: obs.mapping.oracle,
+        oraclePriceUsd: obs.oracleAligned ? obs.oraclePrice : null,
+        oracleObservedAt: obs.oracleAligned ? oracleTime : null,
+        binanceSymbol: obs.mapping.binance,
+        binanceBidUsd: obs.binanceBidUsd,
+        binanceAskUsd: obs.binanceAskUsd,
+        binancePriceUsd: obs.binancePriceUsd,
+        binanceObservedAt: obs.binanceAligned ? binanceTime : null,
+        sourceSkewMs: obs.sourceSkewMs,
         sampleOrigin,
         thorchainHeight,
-        poolPriceMethod,
-        oraclePriceMethod: oracleAligned ? oraclePriceMethod : null,
-        binancePriceMethod: binanceMethod
+        poolPriceMethod: obs.poolPriceMethod,
+        oraclePriceMethod: obs.oraclePriceMethod,
+        binancePriceMethod: obs.binancePriceMethod
       };
     })
     .sort((left, right) => left.asset.localeCompare(right.asset));
+}
+
+export function buildPoolDislocationLiveSpot({
+  pools = [],
+  oraclePrices = new Map(),
+  binanceTickers = new Map(),
+  poolsObservedAt = null,
+  oracleObservedAt = null,
+  binanceObservedAt = null,
+  sources = null,
+  asOf = null,
+  maxSkewMs = POOL_DISLOCATION_MAX_SOURCE_SKEW_MS,
+  maxSourceAgeMs = POOL_DISLOCATION_MAX_SOURCE_SKEW_MS,
+  poolPriceMethod = 'thornode-asset-tor',
+  oraclePriceMethod = 'thornode-oracle',
+  binancePriceMethod = 'book-ticker-mid'
+} = {}) {
+  // Reject cached/fallback/reused or errored inputs: thornode-core aggregate
+  // build timestamps cannot prove individual source alignment (M5).
+  if (poolPriceMethod === 'thornode-core-snapshot') return null;
+  if (sources && typeof sources === 'object') {
+    if (sources.pool && sources.pool.status !== 'fresh') return null;
+    if (sources.oracle && sources.oracle.status !== 'fresh') return null;
+    if (sources.binance && sources.binance.status !== 'fresh') return null;
+  }
+
+  const poolsIso = isoTimestamp(poolsObservedAt ?? sources?.pool?.observed_at);
+  const oracleIso = isoTimestamp(oracleObservedAt ?? sources?.oracle?.observed_at);
+  const binanceIso = isoTimestamp(binanceObservedAt ?? sources?.binance?.observed_at);
+  if (!poolsIso || !oracleIso || !binanceIso) return null;
+
+  const poolsMs = Date.parse(poolsIso);
+  const oracleMs = Date.parse(oracleIso);
+  const binanceMs = Date.parse(binanceIso);
+  if (!Number.isFinite(poolsMs) || !Number.isFinite(oracleMs) || !Number.isFinite(binanceMs)) {
+    return null;
+  }
+
+  const skewLimit = Math.max(0, finiteNumber(maxSkewMs) ?? POOL_DISLOCATION_MAX_SOURCE_SKEW_MS);
+  const ageLimit = Math.max(0, finiteNumber(maxSourceAgeMs) ?? POOL_DISLOCATION_MAX_SOURCE_SKEW_MS);
+  const minSourceMs = Math.min(poolsMs, oracleMs, binanceMs);
+  const maxSourceMs = Math.max(poolsMs, oracleMs, binanceMs);
+  const actualSkewMs = maxSourceMs - minSourceMs;
+  if (actualSkewMs > skewLimit) return null;
+
+  const explicitAsOf = asOf != null ? isoTimestamp(asOf) : null;
+  if (asOf != null && !explicitAsOf) return null;
+  const resolvedAsOfMs = explicitAsOf ? Date.parse(explicitAsOf) : maxSourceMs;
+  const resolvedAsOfIso = new Date(resolvedAsOfMs).toISOString();
+
+  for (const sourceMs of [poolsMs, oracleMs, binanceMs]) {
+    if (Math.abs(resolvedAsOfMs - sourceMs) > ageLimit) return null;
+  }
+
+  const availablePools = (Array.isArray(pools) ? pools : [])
+    .filter((pool) => String(pool?.status || '').toLowerCase() === 'available');
+  const oracleMap = oraclePrices instanceof Map ? oraclePrices : normalizeOraclePrices(oraclePrices);
+  const binanceMap = binanceTickers instanceof Map ? binanceTickers : normalizeBinanceBookTickers(binanceTickers);
+  if (availablePools.length === 0 || oracleMap.size === 0 || binanceMap.size === 0) return null;
+
+  const spotPools = availablePools
+    .map((pool) => {
+      const obs = computePoolReferenceObservation(pool, {
+        oraclePrices: oracleMap,
+        binanceTickers: binanceMap,
+        poolTime: poolsIso,
+        oracleTime: oracleIso,
+        binanceTime: binanceIso,
+        maxSkewMs: skewLimit,
+        poolPriceMethod,
+        oraclePriceMethod,
+        binancePriceMethod
+      });
+      const oraclePriceUsd = obs.oracleAligned ? obs.oraclePrice : null;
+      const binancePriceUsd = obs.binancePriceUsd;
+
+      return {
+        asset: obs.identity.asset,
+        symbol: obs.identity.symbol,
+        chain: obs.identity.chain,
+        observed_at: resolvedAsOfIso,
+        pool_price_usd: obs.normalizedPoolPrice,
+        oracle_symbol: obs.mapping.oracle,
+        oracle_price_usd: oraclePriceUsd,
+        oracle_dislocation: computeDislocationPercent(obs.normalizedPoolPrice, oraclePriceUsd),
+        binance_symbol: obs.mapping.binance,
+        binance_price_usd: binancePriceUsd,
+        binance_dislocation: computeDislocationPercent(obs.normalizedPoolPrice, binancePriceUsd),
+        sample_origin: 'live_spot',
+        thorchain_height: null,
+        pool_price_method: obs.poolPriceMethod,
+        oracle_price_method: obs.oraclePriceMethod,
+        binance_price_method: obs.binancePriceMethod
+      };
+    })
+    .sort((left, right) => left.asset.localeCompare(right.asset));
+
+  const hasUsablePoolPrice = spotPools.some((pool) => positiveFiniteNumber(pool.pool_price_usd) !== null);
+  const hasOracleMapped = spotPools.some((pool) => Boolean(pool.oracle_symbol));
+  const hasBinanceMapped = spotPools.some((pool) => Boolean(pool.binance_symbol));
+  const hasUsableOracle = spotPools.some((pool) => finiteNumber(pool.oracle_dislocation) !== null);
+  const hasUsableBinance = spotPools.some((pool) => finiteNumber(pool.binance_dislocation) !== null);
+
+  if (!hasUsablePoolPrice) return null;
+  if (hasOracleMapped && !hasUsableOracle) return null;
+  if (hasBinanceMapped && !hasUsableBinance) return null;
+  if (!hasUsableOracle && !hasUsableBinance) return null;
+
+  return {
+    as_of: resolvedAsOfIso,
+    pools_observed_at: poolsIso,
+    oracle_observed_at: oracleIso,
+    binance_observed_at: binanceIso,
+    max_skew_ms: actualSkewMs,
+    pools: spotPools
+  };
+}
+
+export function buildPoolDislocationRevision({
+  asOf = null,
+  liveSpot = null,
+  sampleOrigin = 'grid_5m'
+} = {}) {
+  const origin = sampleOrigin === 'live_spot' ? 'live_spot' : 'grid_5m';
+  const spotAsOf = isoTimestamp(liveSpot?.as_of);
+  const gridAsOf = isoTimestamp(asOf);
+  const stamp = origin === 'live_spot'
+    ? (spotAsOf || gridAsOf || new Date().toISOString())
+    : (spotAsOf || gridAsOf || new Date().toISOString());
+  return `${stamp}#${origin}`;
+}
+
+function normalizeValidatedLiveSpot(liveSpot, maxSkewMs = POOL_DISLOCATION_MAX_SOURCE_SKEW_MS) {
+  if (!liveSpot || typeof liveSpot !== 'object' || Array.isArray(liveSpot)) return null;
+  const asOf = isoTimestamp(liveSpot.as_of);
+  const poolsObservedAt = isoTimestamp(liveSpot.pools_observed_at);
+  const oracleObservedAt = isoTimestamp(liveSpot.oracle_observed_at);
+  const binanceObservedAt = isoTimestamp(liveSpot.binance_observed_at);
+  if (!asOf || !poolsObservedAt || !oracleObservedAt || !binanceObservedAt) return null;
+
+  const times = [Date.parse(poolsObservedAt), Date.parse(oracleObservedAt), Date.parse(binanceObservedAt)];
+  if (times.some((value) => !Number.isFinite(value))) return null;
+  const actualSkewMs = Math.max(...times) - Math.min(...times);
+  const skewLimit = Math.max(0, finiteNumber(maxSkewMs) ?? POOL_DISLOCATION_MAX_SOURCE_SKEW_MS);
+  if (actualSkewMs > skewLimit) return null;
+
+  const pools = Array.isArray(liveSpot.pools) ? liveSpot.pools : [];
+  if (pools.length === 0) return null;
+  const normalizedPools = pools
+    .map((pool) => {
+      const asset = String(pool?.asset || '').trim().toUpperCase();
+      if (!asset) return null;
+      const point = rowPoint({
+        ...pool,
+        observed_at: pool?.observed_at ?? asOf,
+        sample_origin: 'live_spot'
+      });
+      return {
+        asset,
+        symbol: String(pool?.symbol || assetParts(asset).symbol),
+        chain: String(pool?.chain || assetParts(asset).chain),
+        oracle_symbol: pool?.oracle_symbol ?? referenceMappingForAsset(asset).oracle,
+        binance_symbol: pool?.binance_symbol ?? referenceMappingForAsset(asset).binance,
+        ...point
+      };
+    })
+    .filter(Boolean)
+    .sort((left, right) => left.asset.localeCompare(right.asset));
+
+  if (normalizedPools.length === 0) return null;
+  return {
+    as_of: asOf,
+    pools_observed_at: poolsObservedAt,
+    oracle_observed_at: oracleObservedAt,
+    binance_observed_at: binanceObservedAt,
+    max_skew_ms: actualSkewMs,
+    pools: normalizedPools
+  };
+}
+
+export function applyPoolDislocationLiveSpot(summary = {}, liveSpot = null, options = {}) {
+  const validLiveSpot = normalizeValidatedLiveSpot(liveSpot, options.maxSkewMs);
+  const spotByAsset = new Map((validLiveSpot?.pools || []).map((pool) => [pool.asset, pool]));
+  const existingPools = Array.isArray(summary?.pools) ? summary.pools : [];
+  const pools = existingPools.map((pool) => {
+    const asset = String(pool?.asset || '').trim().toUpperCase();
+    const gridLatest = pool?.grid_latest
+      || (String(pool?.latest?.sample_origin || '') === 'live_spot' ? null : pool?.latest)
+      || null;
+    const spotPool = validLiveSpot ? spotByAsset.get(asset) : null;
+    const spotMs = Date.parse(spotPool?.observed_at || '');
+    const gridMs = Date.parse(gridLatest?.observed_at || '');
+    const useSpot = Boolean(
+      spotPool
+      && Number.isFinite(spotMs)
+      && (!Number.isFinite(gridMs) || spotMs >= gridMs)
+    );
+    const latest = useSpot
+      ? rowPoint({ ...spotPool, sample_origin: 'live_spot' })
+      : (gridLatest || pool?.latest || null);
+
+    return {
+      ...pool,
+      ...(gridLatest ? { grid_latest: gridLatest } : {}),
+      latest
+    };
+  });
+
+  const sampleOrigin = options.sampleOrigin || (validLiveSpot ? 'live_spot' : 'grid_5m');
+  const modelRevision = options.modelRevision || buildPoolDislocationRevision({
+    asOf: summary?.as_of,
+    liveSpot: validLiveSpot,
+    sampleOrigin
+  });
+
+  return {
+    ...summary,
+    model_revision: modelRevision,
+    live_spot: validLiveSpot,
+    coverage: {
+      ...(summary?.coverage || {}),
+      total_pools: pools.length,
+      oracle_mapped: pools.filter((pool) => pool.oracle_symbol).length,
+      binance_mapped: pools.filter((pool) => pool.binance_symbol).length,
+      fully_mapped: pools.filter((pool) => pool.oracle_symbol && pool.binance_symbol).length,
+      fully_observed: pools.filter((pool) => (
+        pool.latest?.oracle_dislocation !== null && pool.latest?.binance_dislocation !== null
+      )).length
+    },
+    pools
+  };
 }
 
 function rowPoint(row) {
@@ -384,6 +654,7 @@ function summarizeRows(rows, asOf) {
     oracle_symbol: newest.oracle_symbol || null,
     binance_symbol: newest.binance_symbol || null,
     latest,
+    grid_latest: latest,
     average_abs: averages,
     peak_abs_7d: validMagnitudes.length ? Math.max(...validMagnitudes) : null,
     time_outside_hours: thresholdHours,
@@ -406,6 +677,7 @@ export function buildPoolDislocationSummary(rows = [], options = {}) {
   const grouped = new Map();
   const includedRows = [];
   for (const row of rows) {
+    if (String(row?.sample_origin ?? row?.sampleOrigin ?? '') === 'live_spot') continue;
     const asset = String(row?.asset || '').toUpperCase();
     if (!asset) continue;
     if (currentAssets && !currentAssets.has(asset)) continue;
@@ -430,7 +702,7 @@ export function buildPoolDislocationSummary(rows = [], options = {}) {
     .map((group) => summarizeRows(group, asOf))
     .sort((left, right) => left.asset.localeCompare(right.asset));
 
-  return applyPoolDislocationTradingStatus({
+  const baseSummary = applyPoolDislocationTradingStatus({
     schema_version: POOL_DISLOCATION_SCHEMA_VERSION,
     as_of: asOf,
     window: '7d',
@@ -459,14 +731,21 @@ export function buildPoolDislocationSummary(rows = [], options = {}) {
     pools,
     warnings: options.warnings || []
   }, chainTrading);
+
+  return applyPoolDislocationLiveSpot(baseSummary, options.liveSpot ?? null, {
+    sampleOrigin: options.sampleOrigin || 'grid_5m',
+    modelRevision: options.modelRevision
+  });
 }
 
 export function buildPoolDislocationSeries(rows = [], options = {}) {
-  const first = rows[0] || {};
-  const points = rows.map(rowPoint);
+  const gridRows = (Array.isArray(rows) ? rows : [])
+    .filter((row) => String(row?.sample_origin ?? row?.sampleOrigin ?? '') !== 'live_spot');
+  const first = gridRows[0] || {};
+  const points = gridRows.map(rowPoint);
   return {
     schema_version: POOL_DISLOCATION_SCHEMA_VERSION,
-    as_of: isoTimestamp(options.asOf) || isoTimestamp(rows.at(-1)?.observed_at) || new Date().toISOString(),
+    as_of: isoTimestamp(options.asOf) || isoTimestamp(gridRows.at(-1)?.observed_at) || new Date().toISOString(),
     window: '7d',
     interval: '5m',
     interval_minutes: POOL_DISLOCATION_SAMPLE_MINUTES,

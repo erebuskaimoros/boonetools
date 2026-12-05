@@ -4,8 +4,8 @@ import { readStableSwapDays } from '../shared/dynamic-fee-stable-swaps.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_DAYS = 400;
-// The candidate table is large; one aggregate per minute serves every visitor.
-const CACHE_TTL_MS = 60_000;
+// The candidate table is large; one 30s Postgres WS aggregate serves every visitor.
+const CACHE_TTL_MS = 30_000;
 const requestCache = new TtlSingleFlightCache({ ttlMs: CACHE_TTL_MS });
 
 export function buildDynamicFeeStableSwapsParams(url, nowMs = Date.now()) {
@@ -35,7 +35,7 @@ export async function handleDynamicFeeStableSwaps(_request, url) {
   });
 
   return json(resolved.payload, 200, {
-    'Cache-Control': 'public, max-age=60',
+    'Cache-Control': 'public, max-age=30',
     'X-Boone-Cache': memoryCached ? 'memory' : 'database'
   });
 }

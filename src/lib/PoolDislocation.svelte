@@ -7,6 +7,7 @@
     isChartTrendVisible,
     toggleHiddenChartTrend
   } from './charts/terminal.js';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchPoolDislocation, fetchPoolDislocationSeries } from './pool-dislocation/api.js';
   import {
     POOL_DISLOCATION_CHART_WINDOWS,
@@ -36,7 +37,9 @@
   const Y_AXIS_LABEL_CLEARANCE = 18;
   const MIN_BAND_LABEL_SEPARATION = Y_AXIS_LABEL_CLEARANCE * 2;
   const MAX_CONTIGUOUS_GAP_MS = 7.5 * 60 * 1000;
+  const MAX_LIVE_SPOT_SKEW_MS = 30_000;
   const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+  const POOL_DISLOCATION_LIVE_MODEL = 'pool-dislocation-summary:v1';
   const thresholds = [0.5, 1, 2];
   const sourceModes = [
     { id: 'both', label: 'B', text: 'both' },
@@ -75,9 +78,72 @@
   let summaryError = '';
   let seriesError = '';
   let refreshTimer;
+  let resetTimer;
   let visibilityHandler;
+  let liveStreamSubscription = null;
+  let streamStatus = 'closed';
+  let summaryRequestGeneration = 0;
+  let lastAppliedRevision = '';
+  let pendingSummaryRefresh = false;
+  let pendingSummaryIncludeSeries = false;
+  let destroyed = false;
   let requestSequence = 0;
   let seriesController;
+
+  function parseRevisionTimeMs(revision) {
+    const raw = String(revision || '').trim();
+    if (!raw) return NaN;
+    const prefix = raw.split('#')[0];
+    return Date.parse(prefix);
+  }
+
+  function isNewerRevision(incomingRevision, currentRevision) {
+    const incoming = String(incomingRevision || '').trim();
+    const current = String(currentRevision || '').trim();
+    if (!incoming) return true;
+    if (!current) return true;
+    if (incoming === current) return false;
+    const incomingMs = parseRevisionTimeMs(incoming);
+    const currentMs = parseRevisionTimeMs(current);
+    if (Number.isFinite(incomingMs) && Number.isFinite(currentMs)) {
+      if (incomingMs < currentMs) return false;
+    }
+    return true;
+  }
+
+  function normalizeLiveSpotPoolPoint(rawSpot, fallbackAsOf) {
+    if (!rawSpot || typeof rawSpot !== 'object') return null;
+    const observedAt = rawSpot.observed_at || rawSpot.observedAt || fallbackAsOf || null;
+    if (!Number.isFinite(Date.parse(String(observedAt || '')))) return null;
+    const toNum = (v) => (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+    return {
+      observedAt,
+      poolPrice: toNum(rawSpot.pool_price_usd ?? rawSpot.poolPrice),
+      oraclePrice: toNum(rawSpot.oracle_price_usd ?? rawSpot.oraclePrice),
+      binancePrice: toNum(rawSpot.binance_price_usd ?? rawSpot.binancePrice),
+      oracleDislocation: toNum(rawSpot.oracle_dislocation ?? rawSpot.oracleDislocation),
+      binanceDislocation: toNum(rawSpot.binance_dislocation ?? rawSpot.binanceDislocation),
+      sampleOrigin: 'live_spot',
+      isLiveSpot: true
+    };
+  }
+
+  function formatSkewMs(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value < 0) return '—';
+    if (value < 1000) return `${Math.round(value)}MS`;
+    return `${(value / 1000).toFixed(1)}S`;
+  }
+
+  function liveSpotAlignmentTitle(meta) {
+    if (!meta) return '';
+    return [
+      `Pools: ${formatTimestamp(meta.pools_observed_at)}`,
+      `Oracle: ${formatTimestamp(meta.oracle_observed_at)}`,
+      `Binance: ${formatTimestamp(meta.binance_observed_at)}`,
+      `Max skew: ${formatSkewMs(meta.max_skew_ms)}`
+    ].join(' · ');
+  }
 
   $: dashboard = filterPoolDislocationDashboardByTrading(
     buildPoolDislocationDashboard(summary, threshold),
@@ -115,6 +181,49 @@
   $: chartStartMs = chartViewport.startMs;
   $: chartEndMs = chartViewport.endMs;
   $: chartDurationMs = chartViewport.durationMs;
+  $: liveSpotMeta = (() => {
+    const raw = summary?.live_spot;
+    if (!raw || typeof raw !== 'object') return null;
+    const asOfMs = Date.parse(String(raw.as_of || ''));
+    const skewMs = Number(raw.max_skew_ms);
+    if (!Number.isFinite(asOfMs) || !Number.isFinite(skewMs) || skewMs < 0 || skewMs > MAX_LIVE_SPOT_SKEW_MS) {
+      return null;
+    }
+    return raw;
+  })();
+  $: selectedLiveSpotPoint = (() => {
+    if (!liveSpotMeta || !selectedPool?.asset) return null;
+    const match = (Array.isArray(liveSpotMeta.pools) ? liveSpotMeta.pools : [])
+      .find((pool) => String(pool?.asset || '').toUpperCase() === selectedPool.asset);
+    return normalizeLiveSpotPoolPoint(match, liveSpotMeta.as_of);
+  })();
+  $: visibleLiveSpotPoint = (() => {
+    if (!selectedLiveSpotPoint) return null;
+    const spotMs = Date.parse(selectedLiveSpotPoint.observedAt);
+    if (!Number.isFinite(spotMs) || spotMs < chartStartMs) return null;
+    if (chartViewport.zoomed) {
+      return spotMs <= chartEndMs ? selectedLiveSpotPoint : null;
+    }
+    if (spotMs > chartEndMs + MAX_CONTIGUOUS_GAP_MS) return null;
+    const lastGridMs = Date.parse(chartPoints.at(-1)?.observedAt || '');
+    if (Number.isFinite(lastGridMs) && spotMs < lastGridMs) return null;
+    return selectedLiveSpotPoint;
+  })();
+  $: svgEndMs = (() => {
+    if (!visibleLiveSpotPoint || chartViewport.zoomed) return chartEndMs;
+    const spotMs = Date.parse(visibleLiveSpotPoint.observedAt);
+    return Number.isFinite(spotMs) && spotMs > chartEndMs ? spotMs : chartEndMs;
+  })();
+  $: svgDurationMs = Math.max(1, svgEndMs - chartStartMs);
+  $: lastGridChartPoint = chartPoints.at(-1) || null;
+  $: liveSpotConnectorEligible = (() => {
+    if (!visibleLiveSpotPoint || !lastGridChartPoint) return false;
+    const spotMs = Date.parse(visibleLiveSpotPoint.observedAt);
+    const lastMs = Date.parse(lastGridChartPoint.observedAt);
+    return Number.isFinite(spotMs) && Number.isFinite(lastMs)
+      && spotMs >= lastMs
+      && (spotMs - lastMs) <= MAX_CONTIGUOUS_GAP_MS;
+  })();
   $: chartRangeLabel = chartViewport.zoomed ? `${formatChartDuration(chartDurationMs)} ZOOM` : chartWindowConfig.label;
   $: oracleTrendVisible = isChartTrendVisible(hiddenChartTrendIds, 'oracle');
   $: binanceTrendVisible = isChartTrendVisible(hiddenChartTrendIds, 'binance');
@@ -149,7 +258,10 @@
       binanceDislocation: selectedPool?.binanceSymbol ? point.rollingAverage : null
     }))
   ]);
-  $: visibleChartPoints = chartPoints.map((point) => ({
+  $: visibleChartPoints = [
+    ...chartPoints,
+    ...(visibleLiveSpotPoint ? [visibleLiveSpotPoint] : [])
+  ].map((point) => ({
     ...point,
     oracleDislocation: oracleTrendVisible ? point.oracleDislocation : null,
     binanceDislocation: binanceTrendVisible ? point.binanceDislocation : null
@@ -186,20 +298,26 @@
     oraclePath: makeLinePath(series.oraclePoints, 'rollingAverage', yMin, yMax),
     binancePath: makeLinePath(series.binancePoints, 'rollingAverage', yMin, yMax)
   }));
-  $: hoverPoint = chartPoints.find((point) => point.observedAt === chartHoverPoint?.observedAt) || null;
-  $: hoverRollingAverages = activeRollingAverageSeries.map((series) => {
-    const oraclePoint = series.oraclePoints.find((point) => point.observedAt === hoverPoint?.observedAt) || null;
-    const binancePoint = series.binancePoints.find((point) => point.observedAt === hoverPoint?.observedAt) || null;
-    return {
-      ...series,
-      oraclePoint,
-      binancePoint,
-      oracleAverage: oraclePoint?.rollingAverage ?? null,
-      binanceAverage: binancePoint?.rollingAverage ?? null
-    };
-  });
+  $: hoverCandidates = visibleLiveSpotPoint ? [...chartPoints, visibleLiveSpotPoint] : chartPoints;
+  $: hoverPoint = hoverCandidates.find((point) => (
+    point.observedAt === chartHoverPoint?.observedAt
+    && Boolean(point.isLiveSpot) === Boolean(chartHoverPoint?.isLiveSpot)
+  )) || null;
+  $: hoverRollingAverages = hoverPoint?.isLiveSpot
+    ? []
+    : activeRollingAverageSeries.map((series) => {
+      const oraclePoint = series.oraclePoints.find((point) => point.observedAt === hoverPoint?.observedAt) || null;
+      const binancePoint = series.binancePoints.find((point) => point.observedAt === hoverPoint?.observedAt) || null;
+      return {
+        ...series,
+        oraclePoint,
+        binancePoint,
+        oracleAverage: oraclePoint?.rollingAverage ?? null,
+        binanceAverage: binancePoint?.rollingAverage ?? null
+      };
+    });
   $: xTicks = Array.from({ length: 5 }, (_, index) => ({
-    observedAt: new Date(chartStartMs + ((index / 4) * chartDurationMs)).toISOString(),
+    observedAt: new Date(chartStartMs + ((index / 4) * svgDurationMs)).toISOString(),
     index
   }));
   $: pointMarkerStep = Math.max(1, Math.floor(chartPoints.length / 8));
@@ -213,17 +331,66 @@
     { ...tableSort, threshold }
   );
   $: liveState = summary?.stale ? 'STALE' : summaryError || (summary?.warnings || []).length ? 'DEGRADED' : loading ? 'SYNCING' : 'LIVE';
+  $: streamLabel = streamStatus === 'live'
+    ? 'STREAM LIVE'
+    : streamStatus === 'reconnecting' || streamStatus === 'connecting'
+      ? 'STREAM SYNC'
+      : streamStatus === 'paused'
+        ? 'STREAM PAUSED'
+        : 'POLL ONLY';
+  $: selectedShowingLiveSpot = Boolean(
+    liveSpotMeta && selectedPool?.current?.sampleOrigin === 'live_spot'
+  );
+
+  function scheduleSummaryRefresh({ includeSeries = true } = {}) {
+    if (destroyed) return;
+    if (refreshing) {
+      pendingSummaryRefresh = true;
+      pendingSummaryIncludeSeries = pendingSummaryIncludeSeries || includeSeries;
+      return;
+    }
+    void loadSummary({ forceRefresh: true, silent: true, includeSeries });
+  }
 
   onMount(() => {
+    liveStreamSubscription = subscribeLiveStream({
+      models: [POOL_DISLOCATION_LIVE_MODEL],
+      onModelReady: (event) => {
+        if (destroyed || document.visibilityState === 'hidden') return;
+        if (!isNewerRevision(event?.revision, lastAppliedRevision)) return;
+        const includeSeries = event?.meta?.sampleOrigin !== 'live_spot';
+        scheduleSummaryRefresh({ includeSeries });
+      },
+      onReset: (event) => {
+        if (destroyed || document.visibilityState === 'hidden') return;
+        clearTimeout(resetTimer);
+        const jitterMs = Math.min(5_000, Math.max(0, Math.trunc(Number(event?.resync_jitter_ms) || 0)));
+        const delayMs = jitterMs > 0 ? Math.round(Math.random() * jitterMs) : 0;
+        resetTimer = window.setTimeout(() => {
+          resetTimer = null;
+          if (!destroyed && document.visibilityState !== 'hidden') {
+            scheduleSummaryRefresh({ includeSeries: true });
+          }
+        }, delayMs);
+      },
+      onStateChange: (state) => {
+        if (!destroyed && state?.status) streamStatus = state.status;
+      }
+    });
+    streamStatus = liveStreamSubscription?.getState?.()?.status || streamStatus;
+
     loadSummary({ forceRefresh: true });
     refreshTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') loadSummary({ forceRefresh: true, silent: true });
+      if (document.visibilityState === 'visible') {
+        scheduleSummaryRefresh({ includeSeries: true });
+      }
     }, REFRESH_INTERVAL_MS);
     visibilityHandler = () => {
       if (document.visibilityState !== 'visible') return;
-      const age = Date.now() - Date.parse(summary?.as_of || '');
-      if (!Number.isFinite(age) || age >= REFRESH_INTERVAL_MS) {
-        loadSummary({ forceRefresh: true, silent: true });
+      const latestStamp = summary?.live_spot?.as_of || summary?.as_of || '';
+      const age = Date.now() - Date.parse(latestStamp);
+      if (!Number.isFinite(age) || age >= 60_000) {
+        scheduleSummaryRefresh({ includeSeries: true });
       }
     };
     document.addEventListener('visibilitychange', visibilityHandler);
@@ -231,21 +398,37 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     clearInterval(refreshTimer);
+    clearTimeout(resetTimer);
+    liveStreamSubscription?.close();
+    liveStreamSubscription = null;
     seriesController?.abort();
     document.removeEventListener('visibilitychange', visibilityHandler);
     window.removeEventListener('focus', visibilityHandler);
   });
 
   async function loadSummary(options = {}) {
-    if (refreshing) return;
+    if (refreshing) {
+      pendingSummaryRefresh = true;
+      pendingSummaryIncludeSeries = pendingSummaryIncludeSeries || options.includeSeries !== false;
+      return;
+    }
     refreshing = true;
+    const generation = ++summaryRequestGeneration;
     if (!options.silent) loading = !summary;
     summaryError = '';
+    const previousAsOf = summary?.as_of || '';
     try {
-      const payload = await fetchPoolDislocation({ forceRefresh: options.forceRefresh });
+      const payload = await fetchPoolDislocation({ forceRefresh: options.forceRefresh !== false });
+      if (destroyed || generation !== summaryRequestGeneration) return;
       const nextSummary = normalizePoolDislocationSummary(payload);
       summary = nextSummary;
+      const appliedRevision = payload?.model_revision
+        || payload?.live_spot?.as_of
+        || payload?.as_of
+        || '';
+      if (appliedRevision) lastAppliedRevision = appliedRevision;
       const nextDashboard = filterPoolDislocationDashboardByTrading(
         buildPoolDislocationDashboard(nextSummary, threshold),
         excludeHaltedChains
@@ -253,12 +436,30 @@
       const nextAsset = nextDashboard.pools.some((pool) => pool.asset === selectedAsset)
         ? selectedAsset
         : nextDashboard.currentLeader?.asset || nextDashboard.pools[0]?.asset || '';
-      if (nextAsset) await selectPool(nextAsset, { forceRefresh: options.forceRefresh });
+      const nextAsOf = payload?.as_of || '';
+      const gridAdvanced = Boolean(nextAsOf && nextAsOf !== previousAsOf);
+      const assetChanged = nextAsset !== selectedAsset;
+      const shouldFetchSeries = Boolean(
+        nextAsset && (options.includeSeries !== false || gridAdvanced || assetChanged || !selectedSeries)
+      );
+      if (shouldFetchSeries) {
+        await selectPool(nextAsset, { forceRefresh: options.forceRefresh !== false, silent: options.silent && !assetChanged });
+      }
     } catch (error) {
-      summaryError = error?.message || 'Pool dislocation history is unavailable.';
+      if (!destroyed && generation === summaryRequestGeneration) {
+        summaryError = error?.message || 'Pool dislocation history is unavailable.';
+      }
     } finally {
-      loading = false;
-      refreshing = false;
+      if (generation === summaryRequestGeneration) {
+        loading = false;
+        refreshing = false;
+        if (!destroyed && pendingSummaryRefresh) {
+          const includeSeries = pendingSummaryIncludeSeries;
+          pendingSummaryRefresh = false;
+          pendingSummaryIncludeSeries = false;
+          void loadSummary({ forceRefresh: true, silent: true, includeSeries });
+        }
+      }
     }
   }
 
@@ -268,7 +469,7 @@
     if (nextAsset !== selectedAsset) resetChartZoom();
     selectedAsset = nextAsset;
     seriesError = '';
-    seriesLoading = true;
+    if (!options.silent || selectedSeries?.asset !== nextAsset) seriesLoading = true;
     const sequence = ++requestSequence;
     seriesController?.abort();
     seriesController = new AbortController();
@@ -277,9 +478,9 @@
         forceRefresh: options.forceRefresh,
         signal: seriesController.signal
       });
-      if (sequence === requestSequence) selectedSeries = normalizePoolDislocationSeries(payload);
+      if (!destroyed && sequence === requestSequence) selectedSeries = normalizePoolDislocationSeries(payload);
     } catch (error) {
-      if (error?.name !== 'AbortError' && sequence === requestSequence) {
+      if (!destroyed && error?.name !== 'AbortError' && sequence === requestSequence) {
         selectedSeries = null;
         seriesError = error?.message || 'Exact five-minute series is unavailable.';
       }
@@ -292,7 +493,7 @@
     const plotWidth = CHART.width - CHART.left - CHART.right;
     const timestamp = Date.parse(point?.observedAt || point || '');
     const ratio = Number.isFinite(timestamp)
-      ? Math.min(1, Math.max(0, (timestamp - chartStartMs) / chartDurationMs))
+      ? Math.min(1, Math.max(0, (timestamp - chartStartMs) / svgDurationMs))
       : 0;
     return CHART.left + (ratio * plotWidth);
   }
@@ -429,8 +630,8 @@
       return;
     }
     const pointerTime = chartStartMs
-      + (((pointerX - CHART.left) / (CHART.width - CHART.left - CHART.right)) * chartDurationMs);
-    chartHoverPoint = chartPoints.reduce((nearest, point) => {
+      + (((pointerX - CHART.left) / (CHART.width - CHART.left - CHART.right)) * svgDurationMs);
+    chartHoverPoint = hoverCandidates.reduce((nearest, point) => {
       if (!nearest) return point;
       return Math.abs(Date.parse(point.observedAt) - pointerTime)
         < Math.abs(Date.parse(nearest.observedAt) - pointerTime) ? point : nearest;
@@ -447,7 +648,7 @@
       startX: chartSelectionStartX,
       endX: chartSelectionCurrentX,
       viewportStartMs: chartStartMs,
-      viewportEndMs: chartEndMs
+      viewportEndMs: svgEndMs
     });
     chartSelectionStartX = null;
     chartSelectionCurrentX = null;
@@ -534,7 +735,14 @@
 <div class="dashboard-shell">
   <header class="command-head">
     <div class="command"><span>$</span> monitor pool-dislocation <em>--history 7d --chart {chartRangeLabel.toLowerCase()} --refs oracle,binance</em></div>
-    <div class:degraded={liveState !== 'LIVE'} class="command-state"><span class="preview-dot"></span> {liveState}</div>
+    <div class="command-pills">
+      <div class:live={streamStatus === 'live'} class:warn={streamStatus === 'reconnecting' || streamStatus === 'connecting'} class="stream-state" title={`SSE stream: ${streamStatus}`}>
+        <span class="preview-dot"></span> {streamLabel}
+      </div>
+      <div class:degraded={liveState !== 'LIVE'} class="command-state" title={`5m grid as of ${formatTimestamp(summary?.as_of)}`}>
+        <span class="preview-dot"></span> {liveState}
+      </div>
+    </div>
   </header>
 
   <div class="title-row">
@@ -580,7 +788,12 @@
     <div class="preview-alert" role="note"><span>WRN</span> {[...(summary?.warnings || []), ...(summary?.stale ? ['Snapshot is stale.'] : [])].join(' ')}</div>
   {:else}
     <div class="source-line" role="status">
-      <span>AS OF {formatTimestamp(summary?.as_of)}</span>
+      <span>5M GRID {formatTimestamp(summary?.as_of)}</span>
+      {#if liveSpotMeta}
+        <span class="live-spot-meta" title={liveSpotAlignmentTitle(liveSpotMeta)}>
+          LIVE SPOT {formatTimestamp(liveSpotMeta.as_of)} · SKEW {formatSkewMs(liveSpotMeta.max_skew_ms)}
+        </span>
+      {/if}
       <span>TC {summary?.sources?.pool?.status || '—'}</span>
       <span>ORACLE {summary?.sources?.oracle?.status || '—'}</span>
       <span>BINANCE {summary?.sources?.binance?.status || '—'}</span>
@@ -666,6 +879,9 @@
               on:click={() => toggleChartTrend(`average:${window.id}`)}
             ><i aria-hidden="true"></i>{window.label} SIGNED AVG · ≥{Math.round(POOL_DISLOCATION_ROLLING_MIN_COVERAGE * 100)}%</button>
           {/each}
+          {#if visibleLiveSpotPoint}
+            <span class="spot-key" title={liveSpotAlignmentTitle(liveSpotMeta)}><i aria-hidden="true"></i>LIVE SPOT · EPHEMERAL</span>
+          {/if}
           {#if l1SlipMinBandVisible}<span class="minbps-key"><i></i>±{formatBasisPoints(l1SlipMinPercent, { signed: false })} L1 MIN</span>{/if}
         </div>
         <svg
@@ -719,6 +935,54 @@
               {#if sourceMode !== 'oracle' && binanceTrendVisible && Number.isFinite(point.binanceDislocation)}<circle class="point binance" cx={chartX(point)} cy={chartY(point.binanceDislocation)} r={index === chartPoints.length - 1 ? 4 : 2.25} />{/if}
             {/if}
           {/each}
+          {#if visibleLiveSpotPoint}
+            {#if sourceMode !== 'binance' && oracleTrendVisible && Number.isFinite(visibleLiveSpotPoint.oracleDislocation)}
+              {#if liveSpotConnectorEligible && Number.isFinite(lastGridChartPoint?.oracleDislocation)}
+                <line
+                  class="live-spot-connector oracle"
+                  x1={chartX(lastGridChartPoint)}
+                  y1={chartY(lastGridChartPoint.oracleDislocation)}
+                  x2={chartX(visibleLiveSpotPoint)}
+                  y2={chartY(visibleLiveSpotPoint.oracleDislocation)}
+                />
+              {/if}
+              <circle
+                class="live-spot-ring oracle"
+                cx={chartX(visibleLiveSpotPoint)}
+                cy={chartY(visibleLiveSpotPoint.oracleDislocation)}
+                r="7"
+              />
+              <circle
+                class="live-spot-tip oracle"
+                cx={chartX(visibleLiveSpotPoint)}
+                cy={chartY(visibleLiveSpotPoint.oracleDislocation)}
+                r="3.25"
+              />
+            {/if}
+            {#if sourceMode !== 'oracle' && binanceTrendVisible && Number.isFinite(visibleLiveSpotPoint.binanceDislocation)}
+              {#if liveSpotConnectorEligible && Number.isFinite(lastGridChartPoint?.binanceDislocation)}
+                <line
+                  class="live-spot-connector binance"
+                  x1={chartX(lastGridChartPoint)}
+                  y1={chartY(lastGridChartPoint.binanceDislocation)}
+                  x2={chartX(visibleLiveSpotPoint)}
+                  y2={chartY(visibleLiveSpotPoint.binanceDislocation)}
+                />
+              {/if}
+              <circle
+                class="live-spot-ring binance"
+                cx={chartX(visibleLiveSpotPoint)}
+                cy={chartY(visibleLiveSpotPoint.binanceDislocation)}
+                r="7"
+              />
+              <circle
+                class="live-spot-tip binance"
+                cx={chartX(visibleLiveSpotPoint)}
+                cy={chartY(visibleLiveSpotPoint.binanceDislocation)}
+                r="3.25"
+              />
+            {/if}
+          {/if}
           {#if hoverPoint && !Number.isFinite(chartSelectionStartX)}
             <line class="hover-crosshair" x1={chartX(hoverPoint)} x2={chartX(hoverPoint)} y1={CHART.top} y2={CHART.bottom} />
             {#if sourceMode !== 'binance' && oracleTrendVisible && Number.isFinite(hoverPoint.oracleDislocation)}
@@ -759,7 +1023,16 @@
             role="tooltip"
             style={`left: ${((chartX(hoverPoint) / CHART.width) * 100).toFixed(2)}%`}
           >
-            <strong>{formatTimestamp(hoverPoint.observedAt)}</strong>
+            <strong>
+              {#if hoverPoint.isLiveSpot}
+                <span class="tooltip-spot-tag">LIVE SPOT</span> {formatTimestamp(hoverPoint.observedAt)}
+              {:else}
+                {formatTimestamp(hoverPoint.observedAt)}
+              {/if}
+            </strong>
+            {#if hoverPoint.isLiveSpot && liveSpotMeta}
+              <div><span>ALIGNMENT SKEW</span><b>{formatSkewMs(liveSpotMeta.max_skew_ms)}</b></div>
+            {/if}
             <div><span>TC POOL</span><b>{formatPrice(hoverPoint.poolPrice)}</b></div>
             {#if sourceMode !== 'binance' && oracleTrendVisible}
               <div><span>TC ORACLE</span><b>{formatPrice(hoverPoint.oraclePrice)}</b></div>
@@ -797,6 +1070,12 @@
 
       <aside class="reading-panel" aria-label={`${selectedPool?.symbol} latest reading`}>
         <div class="reading-head"><span>VISIBLE 5M POINTS</span><strong>{chartPoints.length}/{chartViewport.expectedSamples}</strong></div>
+        {#if selectedShowingLiveSpot}
+          <div class="reading-spot-banner" title={liveSpotAlignmentTitle(liveSpotMeta)}>
+            <span>LIVE SPOT · EPHEMERAL</span>
+            <strong>SKEW {formatSkewMs(liveSpotMeta?.max_skew_ms)}</strong>
+          </div>
+        {/if}
         <div class="price-stack">
           <div><span>TC POOL</span><strong>{formatPrice(selectedPool?.current?.poolPrice)}</strong></div>
           <div><span>TC ORACLE</span><strong>{formatPrice(selectedPool?.current?.oraclePrice)}</strong></div>
@@ -818,7 +1097,13 @@
           {/each}
           <div><span>7D PEAK ABS</span><strong>{formatBasisPoints(selectedPool?.peakAbsolute, { signed: false })}</strong></div>
           <div><span>TIME OUTSIDE</span><strong>{formatHours(selectedPool?.hoursOutsideThreshold)}</strong></div>
-          <div><span>OBSERVED</span><strong>{formatTimestamp(selectedPool?.current?.observedAt)}</strong></div>
+          <div>
+            <span>{selectedShowingLiveSpot ? 'SPOT OBSERVED' : 'OBSERVED'}</span>
+            <strong>{formatTimestamp(selectedPool?.current?.observedAt)}</strong>
+          </div>
+          {#if selectedShowingLiveSpot}
+            <div><span>5M GRID AS OF</span><strong>{formatTimestamp(summary?.as_of)}</strong></div>
+          {/if}
         </div>
       </aside>
     </div>
@@ -951,6 +1236,22 @@
   .command span { color: var(--term-accent, #00cc66); font-weight: 800; margin-right: 7px; }
   .command em { color: var(--term-text-5, #444); font-style: normal; }
 
+  .command-pills { display: inline-flex; align-items: center; gap: 8px; }
+  .stream-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border: 1px solid var(--term-border, #1a1a1a);
+    border-radius: 999px;
+    color: var(--term-text-4, #bcbcbc);
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+  .stream-state.live { border-color: rgba(0, 204, 102, 0.35); color: var(--term-accent, #00cc66); }
+  .stream-state.warn { border-color: var(--term-amber-edge, rgba(212, 160, 23, 0.4)); color: var(--term-amber, #d4a017); }
   .command-state {
     display: inline-flex;
     align-items: center;
@@ -997,6 +1298,7 @@
   .preview-alert.info span { color: var(--term-info, #5588cc); }
   .source-line { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 0 18px; padding: 7px 10px; border-left: 2px solid var(--term-accent, #00cc66); background: var(--term-surface-deep, #050505); color: var(--term-text-5, #444); font-family: var(--term-font-mono, 'JetBrains Mono', monospace); font-size: 11px; line-height: 1.4; letter-spacing: 0.06em; }
   .source-line span:first-child { margin-right: auto; color: var(--term-text-3, #666); }
+  .source-line .live-spot-meta { color: var(--term-accent, #00cc66); }
 
   .block { margin-top: 16px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
   .block-head { justify-content: space-between; gap: 20px; min-height: 48px; padding: 10px 14px 10px 18px; border-bottom: 1px solid var(--term-border-faint, #111); }
@@ -1032,6 +1334,8 @@
   .chart-legend .average-key.avg-6h i { background: repeating-linear-gradient(90deg, var(--term-text-3, #666) 0 4px, transparent 4px 8px); }
   .chart-legend .average-key.avg-1d i { background: repeating-linear-gradient(90deg, var(--term-text-3, #666) 0 2px, transparent 2px 6px); }
   .chart-legend .minbps-key i { height: 5px; border: 1px solid rgba(232, 232, 232, 0.42); background: rgba(232, 232, 232, 0.07); }
+  .chart-legend .spot-key { color: var(--term-accent, #00cc66); }
+  .chart-legend .spot-key i { width: 8px; height: 8px; border: 1.5px solid var(--term-accent, #00cc66); border-radius: 50%; background: var(--term-bg, #080808); }
   .chart-wrap svg { display: block; width: 100%; height: auto; min-height: 450px; }
   .minbps-zone { fill: rgba(232, 232, 232, 0.035); pointer-events: none; }
   .grid-line { stroke: var(--term-border-faint, #111); stroke-width: 1; }
@@ -1052,6 +1356,18 @@
   .point { stroke: var(--term-bg, #080808); stroke-width: 1.5; }
   .point.oracle { fill: var(--term-accent, #00cc66); }
   .point.binance { fill: var(--term-info, #5588cc); }
+  .live-spot-connector { stroke-width: 1.75; stroke-dasharray: 4 3; opacity: 0.9; pointer-events: none; }
+  .live-spot-connector.oracle { stroke: var(--term-accent, #00cc66); }
+  .live-spot-connector.binance { stroke: var(--term-info, #5588cc); }
+  .live-spot-ring { fill: var(--term-bg, #080808); stroke-width: 1.75; stroke-dasharray: 2 2; pointer-events: none; }
+  .live-spot-ring.oracle { stroke: var(--term-accent, #00cc66); }
+  .live-spot-ring.binance { stroke: var(--term-info, #5588cc); }
+  .live-spot-tip { stroke: var(--term-bg, #080808); stroke-width: 1; pointer-events: none; }
+  .live-spot-tip.oracle { fill: var(--term-accent, #00cc66); }
+  .live-spot-tip.binance { fill: var(--term-info, #5588cc); }
+  .tooltip-spot-tag { margin-right: 6px; padding: 1px 4px; border: 1px solid rgba(0, 204, 102, 0.45); color: var(--term-accent, #00cc66); font-size: 10px; letter-spacing: 0.08em; }
+  .reading-spot-banner { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; padding: 5px 8px; border: 1px solid rgba(0, 204, 102, 0.35); background: rgba(0, 204, 102, 0.06); color: var(--term-accent, #00cc66); font-size: 10px; letter-spacing: 0.08em; }
+  .reading-spot-banner strong { color: var(--term-text, #f5f5f5); font-size: 10px; }
   .hover-crosshair { stroke: rgba(232, 232, 232, 0.4); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
   .hover-point { stroke: var(--term-bg, #080808); stroke-width: 2; pointer-events: none; }
   .hover-point.oracle { fill: var(--term-accent, #00cc66); }

@@ -1,6 +1,7 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { getAssetLogo, getChainLogo, getAssetDisplayName } from '$lib/constants/assets';
+  import { formatLocalDateTime } from '$lib/utils/datetime';
   import {
     formatCryptoAmount,
     formatUSD,
@@ -9,18 +10,27 @@
     shortenAddress
   } from '$lib/utils/formatting';
   import { getExplorerUrl } from '$lib/utils/network';
+  import { createVisiblePoll } from '$lib/utils/visible-poll';
   import { fetchTreasurySnapshot } from '$lib/treasury/api';
 
+  const REFRESH_INTERVAL_MS = 5 * 60_000;
   const NOTE_TEXT =
     'The Original section shows the live treasury module address, including module balances, LP positions, and any node bonds. Active THOR addresses include THOR balances, TCY staking positions, LP positions, and node bonds. External-chain addresses show native balances, and the New ETH Treasury also lists Ethereum ERC-20 holdings plus supported BSC, Avalanche, and Base balances for the same EVM address.';
 
   let loading = true;
+  let refreshing = false;
   let error = null;
   let runePrice = 0;
   let sections = [];
   let consolidatedSection = null;
   let snapshotWarning = '';
+  let observedAt = null;
+  let snapshotStale = false;
+  let snapshotPartial = false;
   let viewportWidth = 1440;
+  let poll = null;
+  let activeController = null;
+  let destroyed = false;
 
   function formatUsdValue(value) {
     if (!value) return '$0';
@@ -328,13 +338,26 @@
     };
   }
 
-  async function loadTracker() {
-    loading = true;
-    error = null;
-    snapshotWarning = '';
+  function formatObservedAt(value) {
+    return formatLocalDateTime(value, { year: undefined, second: undefined });
+  }
+
+  async function loadTracker({ silent = false, forceRefresh = false } = {}) {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+
+    const hasExisting = sections.length > 0;
+    if (!hasExisting && !silent) loading = true;
+    else refreshing = true;
+    if (!hasExisting) error = null;
 
     try {
-      const payload = await fetchTreasurySnapshot();
+      const payload = await fetchTreasurySnapshot({
+        forceRefresh,
+        signal: controller.signal
+      });
+      if (destroyed || controller.signal.aborted) return;
       if (!Array.isArray(payload?.sections)) {
         throw new Error('Treasury snapshot returned an invalid payload');
       }
@@ -345,26 +368,53 @@
         entries: (section.entries || []).map(hydrateSnapshotEntry)
       }));
       consolidatedSection = payload.consolidatedSection || buildConsolidatedSection(sections);
+      observedAt = payload.observed_at
+        || payload.source_updated_at
+        || payload.as_of
+        || payload.read_model?.generated_at
+        || null;
+      snapshotStale = Boolean(payload.stale);
+      snapshotPartial = Boolean(payload.partial);
+      error = null;
       snapshotWarning = payload.stale
         ? 'Showing the last successful Treasury snapshot while providers recover.'
         : payload.partial
           ? `${payload.warnings?.length || 1} provider segment${payload.warnings?.length === 1 ? '' : 's'} reused last successful data.`
           : '';
     } catch (err) {
+      if (destroyed || controller.signal.aborted || err?.name === 'AbortError') return;
       console.error('Failed to load Treasury snapshot:', err);
-      error = 'Failed to load Treasury Tracker.';
-      sections = [];
-      consolidatedSection = null;
+      if (hasExisting) {
+        snapshotWarning = 'Refresh unavailable; showing the last loaded Treasury snapshot.';
+      } else {
+        error = 'Failed to load Treasury Tracker.';
+        sections = [];
+        consolidatedSection = null;
+      }
     } finally {
-      loading = false;
+      if (activeController === controller) {
+        loading = false;
+        refreshing = false;
+        activeController = null;
+      }
     }
   }
 
   $: totalSummary = summarizeSection(sections.flatMap((section) => section.entries));
   $: unpricedBalanceCount = countUnpricedBalances(sections);
+  $: freshnessState = snapshotStale ? 'STALE' : snapshotPartial ? 'PARTIAL' : 'SNAPSHOT';
 
   onMount(() => {
-    loadTracker();
+    poll = createVisiblePoll(
+      () => loadTracker({ silent: sections.length > 0, forceRefresh: sections.length > 0 }),
+      { intervalMs: REFRESH_INTERVAL_MS }
+    );
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    poll?.stop();
+    activeController?.abort();
   });
 </script>
 
@@ -377,6 +427,27 @@
     <div class="loading-wrap err-text">{error}</div>
   {:else}
     <div class="dashboard-header">
+      <div class="freshness-bar">
+        <div class="freshness-left">
+          <span class="status-pill" class:warn={snapshotStale || snapshotPartial}>
+            <span class="status-dot" class:ok={!snapshotStale && !snapshotPartial} class:warn={snapshotStale || snapshotPartial}></span>
+            {freshnessState}
+          </span>
+          <span class="observed-stamp">
+            OBSERVED <strong>{observedAt ? formatObservedAt(observedAt) : '—'}</strong>
+          </span>
+          <span class="cadence-meta">5M CADENCE</span>
+        </div>
+        <button
+          type="button"
+          class="refresh-btn"
+          on:click={() => loadTracker({ silent: true, forceRefresh: true })}
+          disabled={loading || refreshing}
+        >
+          <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
+          {refreshing ? 'refreshing' : 'refresh'}
+        </button>
+      </div>
       <div class="metrics">
         <div class="metric">
           <div class="metric-val accent">{formatUSD(totalSummary.totalValue)}</div>
@@ -702,6 +773,105 @@
 
   .dashboard-header {
     background: #0d0d0d;
+  }
+
+  .freshness-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 16px;
+    background: #0a0a0a;
+    border-bottom: 1px solid #1a1a1a;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--term-text-4);
+  }
+
+  .freshness-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 7px;
+    border: 1px solid rgba(0, 204, 102, 0.35);
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #00cc66;
+    text-transform: uppercase;
+  }
+
+  .status-pill.warn {
+    border-color: rgba(212, 160, 23, 0.4);
+    color: #d4a017;
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #666;
+  }
+
+  .status-dot.ok {
+    background: #00cc66;
+    box-shadow: 0 0 6px rgba(0, 204, 102, 0.4);
+  }
+
+  .status-dot.warn {
+    background: #d4a017;
+  }
+
+  .observed-stamp strong {
+    color: var(--term-text-2, #d8d8d8);
+    font-weight: 600;
+  }
+
+  .cadence-meta {
+    color: var(--term-text-5);
+  }
+
+  .refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    background: transparent;
+    border: 1px solid #1a1a1a;
+    color: var(--term-text-2, #d8d8d8);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .refresh-btn .bracket {
+    color: var(--term-text-5);
+  }
+
+  .refresh-btn .key {
+    color: #00cc66;
+    font-weight: 700;
+  }
+
+  .refresh-btn:hover:not(:disabled) {
+    border-color: #00cc66;
+    color: #00cc66;
+  }
+
+  .refresh-btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
   }
 
   .metrics {

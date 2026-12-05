@@ -14,7 +14,7 @@ export const VISITOR_SNAPSHOT_KINDS = ['dynamic-fees', 'vault', 'affiliate-histo
 const SNAPSHOT_TTL_MS = Object.freeze({
   'affiliate-history': 15 * 60_000,
   vault: 180_000,
-  'dynamic-fees': 120_000
+  'dynamic-fees': 60_000
 });
 const VAULT_L1_BALANCE_TTL_MS = 90_000;
 const ttl = (kind) => SNAPSHOT_TTL_MS[kind] || 120_000;

@@ -29,16 +29,28 @@ test('shared vault observations are fetched once and preserve their source age',
 
 test('dynamic fee snapshots keep sealed and live responses distinct and share thorname detail', async () => {
   const calls = [];
-  const options = { coreSnapshot: core, acquire: cachedAcquisition(), fetchThorchain: async (path) => {
-    calls.push(path);
-    if (path.endsWith('/dynamic_l1_fees')) return { entries: [{ thorname: 'SS' }, { thorname: 'ss' }] };
-    if (path.endsWith('_current')) return { epoch: 10, entries: [] };
-    return { entries: [{ epoch: 9 }] };
-  } };
+  const ttlsByPath = {};
+  const baseAcquire = cachedAcquisition();
+  const options = {
+    coreSnapshot: core,
+    acquire: async (client, cfg) => {
+      ttlsByPath[cfg.identity] = cfg.ttlMs;
+      return baseAcquire(client, cfg);
+    },
+    fetchThorchain: async (path) => {
+      calls.push(path);
+      if (path.endsWith('/dynamic_l1_fees')) return { entries: [{ thorname: 'SS' }, { thorname: 'ss' }] };
+      if (path.endsWith('_current')) return { epoch: 10, entries: [] };
+      return { entries: [{ epoch: 9 }] };
+    }
+  };
   const result = await buildVisitorSnapshot('dynamic-fees', {}, options);
   await buildVisitorSnapshot('dynamic-fees', {}, options);
   assert.equal(calls.length, 3); assert.equal(result.currentResponse.epoch, 10);
   assert.equal(result.detailsByThorname.ss.entries[0].epoch, 9);
+  assert.equal(ttlsByPath['/thorchain/dynamic_l1_fees'], 60_000);
+  assert.equal(ttlsByPath['/thorchain/dynamic_l1_fees_current'], 60_000);
+  assert.equal(ttlsByPath['/thorchain/dynamic_l1_fees/ss:epoch:10'], 15 * 60_000);
 });
 
 test('cold thorname fanout preserves progress across a bounded provider-call budget', async () => {
@@ -151,7 +163,10 @@ test('refreshVisitorSnapshots ignores fast-ticking lastblock and open-day rune_p
     }
   });
 
-  assert.ok(storedExpiries['dynamic-fees'] >= now + 110_000, 'lastblock 10s expiry must not clamp dynamic-fees snapshot');
+  assert.ok(
+    storedExpiries['dynamic-fees'] >= now + 50_000 && storedExpiries['dynamic-fees'] <= now + 65_000,
+    'lastblock 10s expiry must not clamp dynamic-fees 60s snapshot'
+  );
   assert.ok(storedExpiries['affiliate-history:ss:2026-10-20'] >= now + 14 * 60_000, 'rune_prices expiry must not clamp affiliate-history snapshot');
 });
 

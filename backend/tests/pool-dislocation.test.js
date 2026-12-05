@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  POOL_DISLOCATION_MAX_SOURCE_SKEW_MS,
   POOL_DISLOCATION_MODEL_KEY,
+  applyPoolDislocationLiveSpot,
   applyPoolDislocationTradingStatus,
   binanceSymbolsForPools,
   buildObservationRows,
+  buildPoolDislocationLiveSpot,
   buildPoolDislocationSeries,
   buildPoolDislocationSummary,
   floorToFiveMinuteBucket,
@@ -15,10 +18,12 @@ import {
   referenceMappingForAsset
 } from '../src/shared/pool-dislocation.js';
 import {
+  collectPoolDislocationLiveSpot,
   collectPoolDislocationSnapshot,
   loadPoolTradingStatus,
   resolvePoolDislocationCorePoolFallback,
   retryPoolDislocationSnapshotOperation,
+  runPoolDislocationLiveSpot,
   runPoolDislocationScheduler
 } from '../src/jobs/pool-dislocation-scheduler.js';
 import {
@@ -644,4 +649,285 @@ test('summary retains recent trading state through a failed refresh and expires 
   assert.equal(expired.body.pools[0].trading_status_known, false);
   assert.equal(expired.body.sources.trading.status, 'error');
   assert.match(expired.body.warnings[0], /unavailable or stale/);
+});
+
+test('live_spot publishes only when all three individual sources are fresh, usable, and aligned within 30s', () => {
+  const oraclePrices = new Map([
+    ['BTC', 100],
+    ['USDT', 1]
+  ]);
+  const binanceTickers = new Map([
+    ['BTCUSDT', { bid: 99, ask: 101, mid: 100 }]
+  ]);
+
+  const aligned = buildPoolDislocationLiveSpot({
+    pools: AVAILABLE_POOLS,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: '2026-07-29T12:07:01.000Z',
+    oracleObservedAt: '2026-07-29T12:07:04.000Z',
+    binanceObservedAt: '2026-07-29T12:07:06.000Z',
+    sources: {
+      pool: { status: 'fresh', observed_at: '2026-07-29T12:07:01.000Z' },
+      oracle: { status: 'fresh', observed_at: '2026-07-29T12:07:04.000Z' },
+      binance: { status: 'fresh', observed_at: '2026-07-29T12:07:06.000Z' }
+    }
+  });
+  assert.ok(aligned);
+  assert.equal(aligned.as_of, '2026-07-29T12:07:06.000Z');
+  assert.equal(aligned.pools_observed_at, '2026-07-29T12:07:01.000Z');
+  assert.equal(aligned.oracle_observed_at, '2026-07-29T12:07:04.000Z');
+  assert.equal(aligned.binance_observed_at, '2026-07-29T12:07:06.000Z');
+  assert.equal(aligned.max_skew_ms, 5_000);
+  assert.equal(aligned.pools.length, 2);
+  assert.equal(aligned.pools[0].asset, 'BTC.BTC');
+  assert.equal(aligned.pools[0].sample_origin, 'live_spot');
+  assert.ok(Math.abs(aligned.pools[0].oracle_dislocation - 1) < 1e-9);
+  assert.ok(Math.abs(aligned.pools[0].binance_dislocation - 1) < 1e-9);
+
+  // Exceeds 30_000 ms skew ceiling.
+  assert.equal(buildPoolDislocationLiveSpot({
+    pools: AVAILABLE_POOLS,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: '2026-07-29T12:07:00.000Z',
+    oracleObservedAt: '2026-07-29T12:07:10.000Z',
+    binanceObservedAt: new Date(Date.parse('2026-07-29T12:07:00.000Z') + POOL_DISLOCATION_MAX_SOURCE_SKEW_MS + 1).toISOString()
+  }), null);
+
+  // Individually stale relative to explicit asOf even with 0ms skew between sources.
+  assert.equal(buildPoolDislocationLiveSpot({
+    pools: AVAILABLE_POOLS,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: '2026-07-29T12:05:00.000Z',
+    oracleObservedAt: '2026-07-29T12:05:00.000Z',
+    binanceObservedAt: '2026-07-29T12:05:00.000Z',
+    asOf: '2026-07-29T12:06:00.000Z'
+  }), null);
+
+  // Rejects thornode-core cached fallback (M5).
+  assert.equal(buildPoolDislocationLiveSpot({
+    pools: AVAILABLE_POOLS,
+    oraclePrices,
+    binanceTickers,
+    poolsObservedAt: '2026-07-29T12:07:01.000Z',
+    oracleObservedAt: '2026-07-29T12:07:02.000Z',
+    binanceObservedAt: '2026-07-29T12:07:03.000Z',
+    poolPriceMethod: 'thornode-core-snapshot',
+    sources: {
+      pool: { status: 'cached', observed_at: '2026-07-29T12:07:01.000Z' },
+      oracle: { status: 'fresh', observed_at: '2026-07-29T12:07:02.000Z' },
+      binance: { status: 'fresh', observed_at: '2026-07-29T12:07:03.000Z' }
+    }
+  }), null);
+
+  // Fails closed when USDT rate is missing so Binance USDT conversion is unusable.
+  assert.equal(buildPoolDislocationLiveSpot({
+    pools: AVAILABLE_POOLS,
+    oraclePrices: new Map([['BTC', 100]]),
+    binanceTickers,
+    poolsObservedAt: '2026-07-29T12:07:01.000Z',
+    oracleObservedAt: '2026-07-29T12:07:02.000Z',
+    binanceObservedAt: '2026-07-29T12:07:03.000Z'
+  }), null);
+});
+
+test('live_spot updates pools[].latest without altering 5m grid averages, peaks, or time_outside_hours', () => {
+  const gridRows = [
+    ['2026-07-29T08:00:00Z', 100],
+    ['2026-07-29T11:05:00Z', 101],
+    ['2026-07-29T11:55:00Z', 104],
+    ['2026-07-29T12:00:00Z', 102]
+  ].map(([observed_at, pool_price_usd]) => ({
+    observed_at,
+    asset: 'BTC.BTC',
+    symbol: 'BTC',
+    chain: 'BTC',
+    pool_status: 'Available',
+    pool_price_usd,
+    oracle_symbol: 'BTC',
+    oracle_price_usd: 100,
+    binance_symbol: 'BTCUSDT',
+    binance_price_usd: 100
+  }));
+
+  // Inject an extreme ephemeral +50% live_spot spike + a stray live_spot row in rows.
+  const spikeSpot = buildPoolDislocationLiveSpot({
+    pools: [{ asset: 'BTC.BTC', status: 'Available', asset_tor_price: '15000000000' }],
+    oraclePrices: new Map([['BTC', 100], ['USDT', 1]]),
+    binanceTickers: new Map([['BTCUSDT', { bid: 99, ask: 101, mid: 100 }]]),
+    poolsObservedAt: '2026-07-29T12:02:01.000Z',
+    oracleObservedAt: '2026-07-29T12:02:02.000Z',
+    binanceObservedAt: '2026-07-29T12:02:03.000Z'
+  });
+
+  const baseline = buildPoolDislocationSummary(gridRows, { asOf: '2026-07-29T12:00:00Z' });
+  const withSpot = buildPoolDislocationSummary(
+    [
+      ...gridRows,
+      {
+        ...gridRows[3],
+        observed_at: '2026-07-29T12:02:03Z',
+        pool_price_usd: 150,
+        sample_origin: 'live_spot'
+      }
+    ],
+    { asOf: '2026-07-29T12:00:00Z', liveSpot: spikeSpot }
+  );
+
+  assert.equal(withSpot.as_of, baseline.as_of);
+  assert.equal(withSpot.live_spot.as_of, '2026-07-29T12:02:03.000Z');
+  assert.deepEqual(withSpot.pools[0].average_abs, baseline.pools[0].average_abs);
+  assert.equal(withSpot.pools[0].peak_abs_7d, baseline.pools[0].peak_abs_7d);
+  assert.deepEqual(withSpot.pools[0].time_outside_hours, baseline.pools[0].time_outside_hours);
+  assert.deepEqual(withSpot.pools[0].samples, baseline.pools[0].samples);
+  assert.deepEqual(withSpot.pools[0].sparkline, baseline.pools[0].sparkline);
+  assert.equal(withSpot.pools[0].grid_latest.pool_price_usd, 102);
+  assert.equal(withSpot.pools[0].latest.pool_price_usd, 150);
+  assert.equal(withSpot.pools[0].latest.sample_origin, 'live_spot');
+
+  // Clearing live_spot cleanly restores the 5m grid latest reading.
+  const cleared = applyPoolDislocationLiveSpot(withSpot, null);
+  assert.equal(cleared.live_spot, null);
+  assert.equal(cleared.pools[0].latest.pool_price_usd, 102);
+  assert.equal(cleared.pools[0].latest.sample_origin, 'scheduled');
+
+  // Series builder also excludes any stray live_spot row.
+  const series = buildPoolDislocationSeries([
+    ...gridRows,
+    { ...gridRows[3], observed_at: '2026-07-29T12:02:03Z', pool_price_usd: 150, sample_origin: 'live_spot' }
+  ], { asset: 'BTC.BTC' });
+  assert.equal(series.points.length, 4);
+});
+
+test('scheduler and live_spot runner record individual source timestamps and emit post-commit model_ready', async () => {
+  const events = [];
+  const notifications = [];
+  const baseSummary = buildPoolDislocationSummary([{
+    observed_at: '2026-07-29T12:05:00.000Z',
+    asset: 'BTC.BTC',
+    symbol: 'BTC',
+    chain: 'BTC',
+    pool_status: 'Available',
+    pool_price_usd: 101,
+    oracle_symbol: 'BTC',
+    oracle_price_usd: 100,
+    binance_symbol: 'BTCUSDT',
+    binance_price_usd: 100
+  }], { asOf: '2026-07-29T12:05:00.000Z' });
+
+  const gridResult = await runPoolDislocationScheduler({
+    lockRunner: async (_key, callback) => {
+      events.push('lock_enter');
+      const out = await callback({ name: 'lock-client' });
+      events.push('lock_exit');
+      return out;
+    },
+    publish: async (options) => {
+      const built = await options.build();
+      events.push('publish_commit');
+      return { ok: true, runId: '10', model: { key: options.modelKey, publishedAt: '2026-07-29T12:05:04.000Z', ...built } };
+    },
+    collect: async () => ({
+      observedAt: '2026-07-29T12:05:00.000Z',
+      rows: [{ asset: 'BTC.BTC' }],
+      sources: {},
+      liveSpot: null,
+      warnings: []
+    }),
+    persist: async () => { events.push('persist_5m'); },
+    loadWindow: async () => [{
+      observed_at: '2026-07-29T12:05:00.000Z',
+      asset: 'BTC.BTC',
+      symbol: 'BTC',
+      chain: 'BTC',
+      pool_status: 'Available',
+      pool_price_usd: 101,
+      oracle_symbol: 'BTC',
+      oracle_price_usd: 100,
+      binance_symbol: 'BTCUSDT',
+      binance_price_usd: 100
+    }],
+    notify: async (_client, payload) => {
+      events.push('notify_post_commit');
+      notifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(gridResult.ok, true);
+  assert.deepEqual(events, ['lock_enter', 'persist_5m', 'publish_commit', 'lock_exit', 'notify_post_commit']);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].model, POOL_DISLOCATION_MODEL_KEY);
+  assert.equal(notifications[0].meta.sampleOrigin, 'grid_5m');
+  assert.equal(notifications[0].meta.asOf, '2026-07-29T12:05:00.000Z');
+
+  // Now run ephemeral live_spot mode: must NOT persist to pool_dislocation_observations.
+  let persistedInLiveSpot = false;
+  let publishedLiveModel = null;
+  const spotTimes = [
+    new Date('2026-07-29T12:06:01.000Z'),
+    new Date('2026-07-29T12:06:02.000Z'),
+    new Date('2026-07-29T12:06:04.000Z')
+  ];
+  const liveNotifications = [];
+  const spotResult = await runPoolDislocationLiveSpot({
+    now: () => spotTimes.shift() || new Date('2026-07-29T12:06:04.000Z'),
+    fetchPools: async () => [{ asset: 'BTC.BTC', status: 'Available', asset_tor_price: '10300000000' }],
+    fetchOracle: async () => ({ prices: [{ symbol: 'BTC', price: '100' }, { symbol: 'USDT', price: '1' }] }),
+    fetchBinance: async () => [{ symbol: 'BTCUSDT', bidPrice: '99', askPrice: '101' }],
+    persist: async () => { persistedInLiveSpot = true; },
+    lockRunner: async (_key, callback) => callback({ name: 'lock-client' }),
+    getReadModel: async () => ({
+      key: POOL_DISLOCATION_MODEL_KEY,
+      generatedAt: '2026-07-29T12:05:00.000Z',
+      sourceUpdatedAt: '2026-07-29T12:05:00.000Z',
+      payload: baseSummary,
+      metadata: {}
+    }),
+    publish: async (options) => {
+      publishedLiveModel = await options.build();
+      return { ok: true, runId: '11', model: { key: options.modelKey, publishedAt: '2026-07-29T12:06:05.000Z', ...publishedLiveModel } };
+    },
+    notify: async (_client, payload) => {
+      liveNotifications.push(payload);
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(spotResult.ok, true);
+  assert.equal(persistedInLiveSpot, false);
+  assert.equal(publishedLiveModel.generatedAt, '2026-07-29T12:05:00.000Z');
+  assert.equal(publishedLiveModel.payload.as_of, '2026-07-29T12:05:00.000Z');
+  assert.equal(publishedLiveModel.payload.live_spot.as_of, '2026-07-29T12:06:04.000Z');
+  assert.equal(publishedLiveModel.payload.live_spot.pools_observed_at, '2026-07-29T12:06:01.000Z');
+  assert.equal(publishedLiveModel.payload.live_spot.oracle_observed_at, '2026-07-29T12:06:02.000Z');
+  assert.equal(publishedLiveModel.payload.live_spot.binance_observed_at, '2026-07-29T12:06:04.000Z');
+  assert.equal(publishedLiveModel.payload.live_spot.max_skew_ms, 3_000);
+  assert.equal(publishedLiveModel.payload.pools[0].latest.pool_price_usd, 103);
+  assert.deepEqual(publishedLiveModel.payload.pools[0].average_abs, baseSummary.pools[0].average_abs);
+  assert.equal(liveNotifications.length, 1);
+  assert.equal(liveNotifications[0].model, POOL_DISLOCATION_MODEL_KEY);
+  assert.equal(liveNotifications[0].meta.sampleOrigin, 'live_spot');
+  assert.equal(liveNotifications[0].meta.asOf, '2026-07-29T12:06:04.000Z');
+
+  // Unaligned sources skip live_spot publish cleanly.
+  const skewedCollected = await collectPoolDislocationLiveSpot({
+    now: (() => {
+      const seq = [
+        new Date('2026-07-29T12:06:00.000Z'),
+        new Date('2026-07-29T12:06:05.000Z'),
+        new Date('2026-07-29T12:06:40.000Z')
+      ];
+      return () => seq.shift() || new Date('2026-07-29T12:06:40.000Z');
+    })(),
+    fetchPools: async () => [{ asset: 'BTC.BTC', status: 'Available', asset_tor_price: '10300000000' }],
+    fetchOracle: async () => ({ prices: [{ symbol: 'BTC', price: '100' }, { symbol: 'USDT', price: '1' }] }),
+    fetchBinance: async () => [{ symbol: 'BTCUSDT', bidPrice: '99', askPrice: '101' }]
+  });
+  assert.equal(skewedCollected.liveSpot, null);
+  assert.equal(skewedCollected.sourceObservations.pools_observed_at, '2026-07-29T12:06:00.000Z');
+  assert.equal(skewedCollected.sourceObservations.oracle_observed_at, '2026-07-29T12:06:05.000Z');
+  assert.equal(skewedCollected.sourceObservations.binance_observed_at, '2026-07-29T12:06:40.000Z');
 });

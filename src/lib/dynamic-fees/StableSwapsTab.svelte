@@ -20,7 +20,7 @@
   } from './stable-swaps.js';
   import { STABLE_SWAP_DEFAULT_HIDDEN, buildStableSwapsOption } from './stable-swaps-chart.js';
 
-  const REFRESH_MS = 5 * 60_000;
+  const REFRESH_MS = 60_000;
 
   let payload = cachedPayload;
   let loading = !cachedPayload;
