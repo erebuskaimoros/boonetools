@@ -75,6 +75,8 @@ function pathDescriptor(path) {
  *
  * Accepts a single field name, an array/iterable of field names, or empty/null
  * to invalidate all fields.
+ *
+ * @param {string | Iterable<string> | null} [fields]
  */
 export function invalidateCoreSnapshotFields(fields) {
   if (fields === undefined || fields === null || fields === '') {
@@ -108,10 +110,17 @@ export function invalidateCoreSnapshotFields(fields) {
   }
 }
 
-/** One snapshot field, optionally narrowed (for example `{ fields: 'status,total_bond' }` on nodes). */
+/**
+ * One snapshot field, optionally narrowed (for example `{ fields: 'status,total_bond' }` on nodes).
+ *
+ * @param {string} field
+ * @param {Record<string, any>} [query]
+ * @param {{ forceRefresh?: boolean, revision?: string | number | null, now?: () => number }} [options]
+ */
 export async function loadCoreSnapshotField(field, query = {}, options = {}) {
   const normalizedField = String(field || '').trim();
   const safeQuery = query && typeof query === 'object' ? query : {};
+  /** @type {{ forceRefresh?: boolean, revision?: string | number | null, now?: () => number }} */
   const safeOptions = options && typeof options === 'object' ? options : {};
   const forceRefresh = Boolean(safeOptions.forceRefresh);
   const revision = normalizeRevision(safeOptions.revision);
@@ -187,6 +196,10 @@ export async function loadCoreSnapshotField(field, query = {}, options = {}) {
   return pending;
 }
 
+/**
+ * @param {string} path
+ * @param {{ blockHeight?: number | string | null, forceRefresh?: boolean, revision?: string | number | null }} [options]
+ */
 export async function resolveCoreSnapshotPath(path, options = {}) {
   if (options.blockHeight || String(path || '').includes('?height=')) {
     return { handled: false, value: null };

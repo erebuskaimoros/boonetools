@@ -799,3 +799,42 @@ or manual full-history rebuild is needed. Until enrichment completes the fronten
 shows a dash for unverified fees; zero is shown only after a verified churn scan.
 Current node operators and addresses with historical operator payouts receive the
 column (and matching CSV/XLS field); provider-only views omit it.
+
+### Live SSE backbone and `boonetools-vote-live-worker.service`
+
+Deploy backend before frontend. Introducing `ops/systemd/boonetools-vote-live-worker.service`
+runs the coordinated activation path, which copies the unit to `/etc/systemd/system/`,
+enables it, starts it alongside `boonetools-api.service`, `boonetools-chain-stream-listener.service`,
+and `boonetools-financials.service`, and verifies it is active. Routine releases restart it
+automatically whenever a dependency reachable from `backend/src/vote-live-worker.js` changes.
+
+`boonetools-vote-live-worker.service` holds one dedicated PostgreSQL `LISTEN` client on
+`boonetools_work_wake` (outside `pg.Pool`, adding +1 connection above `PG_POOL_MAX`) and owns:
+
+- `vote` wakes: coalesced targeted THORNode core refreshes, `node-votes-summary:v1`, and
+  halt/churn-triggered `status-live:v1` notifications.
+- `app_layer` wakes: coalesced App Layer collector balance / earnings refreshes and
+  `app-layer-live-state:v3` + `app-layer-base-layer-earnings:v1` notifications.
+- Non-overlapping background live refresh ticks: 30-second DB-only `pool-analysis:v2`
+  rebuilds (`refreshPoolAnalysisReadModelOnly`, 0 external calls) and 60-second Liquify-first
+  `pool-dislocation-summary:v1` live-spot updates (`runPoolDislocationLiveSpot`, skipping cleanly
+  whenever the 5-minute grid job owns the `boonetools:pool-dislocation` advisory lock).
+
+Live environment flags (configured in `/opt/boonetools-backend/config/backend.env`; restart
+affected persistent services to apply edits; defaults documented in `backend/.env.example`):
+
+- `LIVE_MODEL_HINTS_ENABLED=true`: master switch for SSE `?v=2` `model_ready` hints and
+  the worker's periodic live refresh loops.
+- `SSE_MAX_CLIENTS=100` and `PG_POOL_MAX=10`: API SSE client ceiling and per-process query pool ceiling.
+- `THORNODE_CORE_PROVIDER_MODE=fallback`: Liquify-first ordering for coherent THORNode core snapshots.
+- `VOTE_LIVE_WAKE_ENABLED=true` and `NODE_VOTES_LIVE_MAX_FLUSHES_PER_HOUR=120`: vote wake toggle and hourly flush budget.
+- `RAPID_SWAPS_LIVE_PREVIEW_ENABLED=true`: live SSE rapid-swap preview frames.
+- `APP_LAYER_LIVE_WAKE_ENABLED=true`: App Layer collector wake handler and SSE spot previews.
+- `POOL_DISLOCATION_LIVE_SPOT_ENABLED=true`: 60-second ephemeral `live_spot` refresh tick inside `boonetools-vote-live-worker.service`.
+
+Verify after deployment:
+
+```bash
+ssh root@boone.tools 'systemctl is-active boonetools-api boonetools-chain-stream-listener boonetools-financials boonetools-vote-live-worker'
+ssh root@boone.tools 'journalctl -u boonetools-vote-live-worker --since "5 min ago"'
+```

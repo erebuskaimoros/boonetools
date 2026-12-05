@@ -481,6 +481,8 @@ test('vote-live-worker listens on boonetools_work_wake, supports extensible hand
         stop: async () => {}
       }
     },
+    poolAnalysisRefreshEnabled: false,
+    poolDislocationLiveSpotEnabled: false,
     log: () => {}
   });
 
@@ -514,4 +516,168 @@ test('vote-live-worker listens on boonetools_work_wake, supports extensible hand
   await worker.stop();
   assert.ok(clients[1].queries.includes(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`));
   assert.equal(clients[1].isEnded(), true);
+});
+
+test('vote-live-worker registers app_layer wake handler by default and runs non-overlapping 30s pool-analysis + 60s pool-dislocation periodic tasks', async () => {
+  const clock = createFakeClock();
+  const client = createMockPgClient();
+  const logs = [];
+  const appLayerRefreshes = [];
+  const poolAnalysisCalls = [];
+  const poolDislocationCalls = [];
+  let releasePoolAnalysis = null;
+  let releasePoolDislocation = null;
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => client,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: {
+      handleWake: () => true,
+      stop: async () => {}
+    },
+    appLayerPool: { query: async () => ({ rows: [] }) },
+    appLayerHandlerOptions: {
+      now: clock.now,
+      refreshAppLayerLiveState: async () => {
+        appLayerRefreshes.push(clock.now());
+        return {
+          ok: true,
+          refreshed: true,
+          snapshot: { as_of: new Date(clock.now()).toISOString(), model_revision: 'app-rev-1' },
+          revision: 'app-rev-1',
+          height: 28965800
+        };
+      },
+      refreshRujiraBaseLayerEarnings: async () => ({ ok: true, skipped: true }),
+      refreshAppLayerBaseLayerEarningsReadModel: async () => ({ ok: true }),
+      notifyModelReady: async () => ({ ok: true, notified: true })
+    },
+    refreshPoolAnalysisReadModelOnly: async () => {
+      const idx = poolAnalysisCalls.length + 1;
+      poolAnalysisCalls.push({ idx, at: clock.now() });
+      if (idx === 1) {
+        return new Promise((resolve) => {
+          releasePoolAnalysis = () => resolve({ ok: true, mode: 'read-model-only' });
+        });
+      }
+      if (idx === 2) {
+        throw new Error('transient pool-analysis failure');
+      }
+      return { ok: true, mode: 'read-model-only' };
+    },
+    runPoolDislocationLiveSpot: async () => {
+      const idx = poolDislocationCalls.length + 1;
+      poolDislocationCalls.push({ idx, at: clock.now() });
+      if (idx === 1) {
+        return new Promise((resolve) => {
+          releasePoolDislocation = () => resolve({ ok: true });
+        });
+      }
+      return { ok: true };
+    },
+    log: (message) => logs.push(message)
+  });
+
+  // Built-in handlersByKind includes both vote and app_layer out of the box.
+  assert.equal(worker.handlersByKind.has('vote'), true);
+  assert.equal(worker.handlersByKind.has('app_layer'), true);
+
+  await worker.start();
+
+  // Dispatching app_layer wake flows through the wired createAppLayerWakeHandler.
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({
+      kind: 'app_layer',
+      height: 28965800,
+      balanceDirty: true,
+      dirtyCollectors: ['base']
+    })
+  });
+  await clock.advanceBy(3_000);
+  assert.equal(appLayerRefreshes.length, 1);
+
+  // At t=30s (remaining 27s): pool-analysis fires once and hangs in flight.
+  await clock.advanceBy(27_000);
+  assert.equal(poolAnalysisCalls.length, 1);
+  assert.equal(poolDislocationCalls.length, 0);
+
+  // Advance another 30s (to t=60s): pool-analysis MUST NOT overlap while #1 is in flight,
+  // and pool-dislocation fires its 60s tick!
+  await clock.advanceBy(30_000);
+  assert.equal(poolAnalysisCalls.length, 1, 'pool-analysis must not overlap while in-flight');
+  assert.equal(poolDislocationCalls.length, 1);
+
+  // LISTEN wake dispatch remains completely non-blocked while periodic tasks are in flight.
+  assert.equal(worker.dispatchWakePayload({ kind: 'vote', height: 28965801 }), true);
+
+  // Advance another 60s (to t=120s): pool-dislocation MUST NOT overlap while #1 is in flight.
+  await clock.advanceBy(60_000);
+  assert.equal(poolDislocationCalls.length, 1, 'pool-dislocation must not overlap while in-flight');
+
+  // Release both in-flight tasks; next runs reschedule cleanly after completion.
+  releasePoolAnalysis();
+  releasePoolDislocation();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Pool-analysis run #2 throws an error -> caught, logged, and reschedules run #3!
+  await clock.advanceBy(30_000);
+  assert.equal(poolAnalysisCalls.length, 2);
+  assert.equal(worker.getPeriodicState()['pool-analysis-read-model'].errors, 1);
+  assert.ok(logs.some((msg) => msg.includes('transient pool-analysis failure')));
+
+  // Advance another 30s -> pool-analysis run #3 and pool-dislocation run #2 succeed.
+  await clock.advanceBy(30_000);
+  assert.equal(poolAnalysisCalls.length, 3);
+  assert.equal(poolDislocationCalls.length, 2);
+
+  // Stop clears all timers so advancing clock fires nothing further.
+  await worker.stop();
+  await clock.advanceBy(180_000);
+  assert.equal(poolAnalysisCalls.length, 3);
+  assert.equal(poolDislocationCalls.length, 2);
+});
+
+test('vote-live-worker gates periodic timers on liveModelHintsEnabled and poolDislocationLiveSpotEnabled', async () => {
+  const clock = createFakeClock();
+  let poolAnalysisRuns = 0;
+  let poolDislocationRuns = 0;
+
+  const hintsDisabledWorker = createVoteLiveWorker({
+    createClient: async () => createMockPgClient(),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    liveModelHintsEnabled: false,
+    refreshPoolAnalysisReadModelOnly: async () => { poolAnalysisRuns += 1; },
+    runPoolDislocationLiveSpot: async () => { poolDislocationRuns += 1; },
+    log: () => {}
+  });
+  await hintsDisabledWorker.start();
+  await clock.advanceBy(120_000);
+  assert.equal(poolAnalysisRuns, 0);
+  assert.equal(poolDislocationRuns, 0);
+  await hintsDisabledWorker.stop();
+
+  const spotDisabledWorker = createVoteLiveWorker({
+    createClient: async () => createMockPgClient(),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    liveModelHintsEnabled: true,
+    poolDislocationLiveSpotEnabled: false,
+    refreshPoolAnalysisReadModelOnly: async () => { poolAnalysisRuns += 1; },
+    runPoolDislocationLiveSpot: async () => { poolDislocationRuns += 1; },
+    log: () => {}
+  });
+  await spotDisabledWorker.start();
+  await clock.advanceBy(60_000);
+  assert.equal(poolAnalysisRuns, 2);
+  assert.equal(poolDislocationRuns, 0);
+  await spotDisabledWorker.stop();
 });

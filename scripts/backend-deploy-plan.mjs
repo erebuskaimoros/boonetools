@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 const persistent = {
   'boonetools-api.service': 'backend/src/server.js',
   'boonetools-chain-stream-listener.service': 'backend/src/chain-stream-listener.js',
-  'boonetools-financials.service': 'backend/src/financials-collector.js'
+  'boonetools-financials.service': 'backend/src/financials-collector.js',
+  'boonetools-vote-live-worker.service': 'backend/src/vote-live-worker.js'
 };
 const endpointGroups = [
   [/protocol-fee-comparison/, ['protocol-fee-comparison']],

@@ -441,5 +441,10 @@ export function getEnabledLiveModels(cfg = {}) {
       ANALYTICS_READ_MODEL_KEYS.appLayerBaseLayerEarnings
     );
   }
+  models.push(
+    'financials:all:v1',
+    'pool-analysis:v2',
+    'pool-dislocation-summary:v1'
+  );
   return [...new Set(models)];
 }

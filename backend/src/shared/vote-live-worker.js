@@ -1,8 +1,11 @@
 import { config } from '../lib/config.js';
 import { createDedicatedPgClient, pool } from '../db/pool.js';
 import { runNodeVotesSummary } from '../jobs/node-votes-summary.js';
+import { refreshPoolAnalysisReadModelOnly } from '../jobs/pool-analysis.js';
+import { runPoolDislocationLiveSpot } from '../jobs/pool-dislocation-scheduler.js';
 import { runStatusLiveScheduler } from '../jobs/status-live-scheduler.js';
 import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
+import { createAppLayerWakeHandler } from './app-layer-live-state.js';
 import {
   WORK_WAKE_NOTIFY_CHANNEL,
   notifyModelReady
@@ -28,6 +31,9 @@ export const WORK_WAKE_PROBE_INTERVAL_MS = 30_000;
 export const WORK_WAKE_PROBE_TIMEOUT_MS = 5_000;
 export const WORK_WAKE_RECONNECT_MS = 3_000;
 export const WORK_WAKE_UNLISTEN_TIMEOUT_MS = 1_500;
+export const POOL_ANALYSIS_REFRESH_INTERVAL_MS = 30_000;
+export const POOL_DISLOCATION_LIVE_SPOT_INTERVAL_MS = 60_000;
+export const PERIODIC_STOP_TIMEOUT_MS = 5_000;
 
 const HOUR_MS = 60 * 60 * 1000;
 const ALLOWED_TARGET_FIELDS = new Set(TARGETED_THORNODE_CORE_FIELDS);
@@ -783,8 +789,9 @@ export function createVoteLiveHandler(options = {}) {
 }
 
 /**
- * Standalone PG LISTEN worker for `boonetools_work_wake` with an extensible
- * `handlersByKind` registry (`vote` built in; ready for `app_layer` later).
+ * Standalone PG LISTEN worker for `boonetools_work_wake` with built-in
+ * `vote` and `app_layer` handlers plus non-overlapping periodic refresh loops
+ * for Pool Analysis (30s DB-only) and Pool Dislocation live_spot (60s).
  */
 export function createVoteLiveWorker(options = {}) {
   const createClient = options.createClient
@@ -799,6 +806,27 @@ export function createVoteLiveWorker(options = {}) {
   const probeTimeoutMs = positiveInt(options.probeTimeoutMs, WORK_WAKE_PROBE_TIMEOUT_MS);
   const reconnectMs = positiveInt(options.reconnectMs, WORK_WAKE_RECONNECT_MS);
   const unlistenTimeoutMs = positiveInt(options.unlistenTimeoutMs, WORK_WAKE_UNLISTEN_TIMEOUT_MS);
+  const periodicStopTimeoutMs = positiveInt(options.periodicStopTimeoutMs, PERIODIC_STOP_TIMEOUT_MS);
+
+  const liveModelHintsEnabled = options.liveModelHintsEnabled ?? config.liveModelHintsEnabled;
+  const poolAnalysisRefreshIntervalMs = nonNegativeInt(
+    options.poolAnalysisRefreshIntervalMs,
+    POOL_ANALYSIS_REFRESH_INTERVAL_MS
+  );
+  const poolAnalysisRefreshEnabled = Boolean(
+    options.poolAnalysisRefreshEnabled ?? liveModelHintsEnabled
+  ) && poolAnalysisRefreshIntervalMs > 0;
+  const refreshPoolAnalysisFn = options.refreshPoolAnalysisReadModelOnly || refreshPoolAnalysisReadModelOnly;
+
+  const poolDislocationLiveSpotIntervalMs = nonNegativeInt(
+    options.poolDislocationLiveSpotIntervalMs,
+    POOL_DISLOCATION_LIVE_SPOT_INTERVAL_MS
+  );
+  const poolDislocationLiveSpotEnabled = Boolean(
+    options.poolDislocationLiveSpotEnabled
+      ?? (liveModelHintsEnabled && config.poolDislocationLiveSpotEnabled)
+  ) && poolDislocationLiveSpotIntervalMs > 0;
+  const runPoolDislocationLiveSpotFn = options.runPoolDislocationLiveSpot || runPoolDislocationLiveSpot;
 
   const handlersByKind = new Map();
   const voteHandler = options.voteHandler || createVoteLiveHandler({
@@ -806,6 +834,16 @@ export function createVoteLiveWorker(options = {}) {
     log
   });
   handlersByKind.set('vote', voteHandler);
+
+  const appLayerHandler = options.appLayerHandler || createAppLayerWakeHandler({
+    pool: options.appLayerPool || pool,
+    logger: log,
+    enabled: options.appLayerLiveWakeEnabled ?? config.appLayerLiveWakeEnabled,
+    ...(options.setTimeoutFn ? { setTimeoutFn: options.setTimeoutFn } : {}),
+    ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+    ...(options.appLayerHandlerOptions || {})
+  });
+  handlersByKind.set('app_layer', appLayerHandler);
 
   if (options.handlersByKind) {
     const entries = options.handlersByKind instanceof Map
@@ -815,6 +853,102 @@ export function createVoteLiveWorker(options = {}) {
       if (kind && handler) handlersByKind.set(String(kind), handler);
     }
   }
+
+  function createPeriodicTask({ name, intervalMs, enabled, run }) {
+    let timer = null;
+    let inFlight = null;
+    let taskStopped = true;
+    const stats = {
+      name,
+      enabled,
+      intervalMs,
+      runs: 0,
+      errors: 0,
+      lastError: null
+    };
+
+    function clearTaskTimer() {
+      if (timer != null) {
+        clearTimeoutFn(timer);
+        timer = null;
+      }
+    }
+
+    function scheduleNext() {
+      if (taskStopped || !enabled || intervalMs <= 0 || timer != null || inFlight) return;
+      timer = setTimeoutFn(() => {
+        timer = null;
+        runTick();
+      }, intervalMs);
+      timer?.unref?.();
+    }
+
+    function runTick() {
+      if (taskStopped || !enabled || inFlight) return inFlight;
+      stats.runs += 1;
+      const promise = Promise.resolve()
+        .then(() => run())
+        .catch((error) => {
+          stats.errors += 1;
+          stats.lastError = error?.message || String(error);
+          log(`Periodic task "${name}" failed: ${stats.lastError}`);
+          return null;
+        })
+        .finally(() => {
+          inFlight = null;
+          if (!taskStopped) {
+            scheduleNext();
+          }
+        });
+      inFlight = promise;
+      return promise;
+    }
+
+    function startTask() {
+      if (!enabled || intervalMs <= 0) return;
+      taskStopped = false;
+      scheduleNext();
+    }
+
+    function stopTask() {
+      taskStopped = true;
+      clearTaskTimer();
+      return inFlight;
+    }
+
+    function getState() {
+      return {
+        ...stats,
+        running: Boolean(inFlight),
+        scheduled: timer != null,
+        stopped: taskStopped
+      };
+    }
+
+    return {
+      name,
+      enabled,
+      intervalMs,
+      start: startTask,
+      stop: stopTask,
+      getState
+    };
+  }
+
+  const periodicTasks = [
+    createPeriodicTask({
+      name: 'pool-analysis-read-model',
+      intervalMs: poolAnalysisRefreshIntervalMs,
+      enabled: poolAnalysisRefreshEnabled,
+      run: () => refreshPoolAnalysisFn()
+    }),
+    createPeriodicTask({
+      name: 'pool-dislocation-live-spot',
+      intervalMs: poolDislocationLiveSpotIntervalMs,
+      enabled: poolDislocationLiveSpotEnabled,
+      run: () => runPoolDislocationLiveSpotFn()
+    })
+  ];
 
   let sessionSeq = 0;
   let activeSession = null;
@@ -1035,6 +1169,16 @@ export function createVoteLiveWorker(options = {}) {
       probeSession().catch(() => {});
     }, probeIntervalMs);
     probeTimer?.unref?.();
+    const activePeriodic = [];
+    for (const task of periodicTasks) {
+      task.start();
+      if (task.enabled && task.intervalMs > 0) {
+        activePeriodic.push(`${task.name}@${Math.round(task.intervalMs / 1000)}s`);
+      }
+    }
+    if (activePeriodic.length > 0) {
+      log(`Started periodic live tasks: ${activePeriodic.join(', ')}`);
+    }
   }
 
   async function stop() {
@@ -1042,6 +1186,12 @@ export function createVoteLiveWorker(options = {}) {
     clearTimers();
     const session = activeSession;
     activeSession = null;
+
+    const periodicInFlight = [];
+    for (const task of periodicTasks) {
+      const pending = task.stop();
+      if (pending) periodicInFlight.push(pending);
+    }
 
     const handlerStops = [];
     for (const handler of handlersByKind.values()) {
@@ -1071,6 +1221,21 @@ export function createVoteLiveWorker(options = {}) {
     }
 
     await Promise.allSettled(handlerStops);
+
+    if (periodicInFlight.length > 0) {
+      let periodicTimeoutHandle = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(periodicInFlight),
+          new Promise((resolve) => {
+            periodicTimeoutHandle = setTimeoutFn(resolve, periodicStopTimeoutMs);
+            periodicTimeoutHandle?.unref?.();
+          })
+        ]);
+      } finally {
+        if (periodicTimeoutHandle != null) clearTimeoutFn(periodicTimeoutHandle);
+      }
+    }
   }
 
   function registerHandler(kind, handler) {
@@ -1081,6 +1246,10 @@ export function createVoteLiveWorker(options = {}) {
     handlersByKind.set(normalized, handler);
   }
 
+  function getPeriodicState() {
+    return Object.fromEntries(periodicTasks.map((task) => [task.name, task.getState()]));
+  }
+
   return {
     start,
     stop,
@@ -1089,6 +1258,8 @@ export function createVoteLiveWorker(options = {}) {
     registerHandler,
     handlersByKind,
     voteHandler,
+    appLayerHandler,
+    getPeriodicState,
     isConnected: () => Boolean(activeSession && !activeSession.closed)
   };
 }

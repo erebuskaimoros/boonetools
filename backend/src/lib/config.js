@@ -88,6 +88,7 @@ export const config = Object.freeze({
   nodeVotesLiveMaxFlushesPerHour: readNonNegativeInt('NODE_VOTES_LIVE_MAX_FLUSHES_PER_HOUR', 120),
   rapidSwapsLivePreviewEnabled: readBool('RAPID_SWAPS_LIVE_PREVIEW_ENABLED', true),
   appLayerLiveWakeEnabled: readBool('APP_LAYER_LIVE_WAKE_ENABLED', true),
+  poolDislocationLiveSpotEnabled: readBool('POOL_DISLOCATION_LIVE_SPOT_ENABLED', true),
   publicApiKey: optional(
     process.env.PUBLIC_API_KEY
       || process.env.VITE_NODEOP_API_KEY

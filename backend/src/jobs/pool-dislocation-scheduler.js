@@ -308,13 +308,16 @@ export async function collectPoolDislocationSnapshot(options = {}) {
 
 export async function collectPoolDislocationLiveSpot(options = {}) {
   const now = options.now || (() => new Date());
+  const providerMode = options.providerMode ?? 'fallback';
   const fetchPools = options.fetchPools || ((context = {}) => fetchThorchain('/thorchain/pools', {
     bases: config.poolDislocationThornodeUrls,
+    providerMode,
     sharedCooldown: !context.bypassSharedCooldown,
     validateResponse: (payload) => Array.isArray(payload) ? null : 'Invalid THORNode pools response'
   }));
   const fetchOracle = options.fetchOracle || ((context = {}) => fetchThorchain('/thorchain/oracle/prices', {
     bases: config.poolDislocationThornodeUrls,
+    providerMode,
     sharedCooldown: !context.bypassSharedCooldown,
     validateResponse: (payload) => Array.isArray(payload?.prices) ? null : 'Invalid THORChain oracle response'
   }));
@@ -437,22 +440,11 @@ function compactRunResult(result) {
 }
 
 export async function runPoolDislocationLiveSpot(options = {}) {
-  const collected = await (options.collectLiveSpot || collectPoolDislocationLiveSpot)(options);
-  if (!collected?.liveSpot) {
-    return {
-      ok: true,
-      skipped: true,
-      reason: 'live_spot_unavailable_or_unaligned',
-      sources: collected?.sources || {},
-      warnings: collected?.warnings || []
-    };
-  }
-
   const lockRunner = options.lockRunner || withAdvisoryLock;
   const publish = options.publish || buildAndPublishReadModel;
   const loadModel = options.getReadModel || getReadModel;
   let lockedClient = null;
-  let publishedRevision = null;
+  let publishedMeta = null;
 
   const result = await lockRunner(LOCK_KEY, async (client) => {
     lockedClient = client;
@@ -465,12 +457,27 @@ export async function runPoolDislocationLiveSpot(options = {}) {
       return { ok: true, skipped: true, reason: 'missing_grid_summary' };
     }
 
+    const collected = await (options.collectLiveSpot || collectPoolDislocationLiveSpot)(options);
+    if (!collected?.liveSpot) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'live_spot_unavailable_or_unaligned',
+        sources: collected?.sources || {},
+        warnings: collected?.warnings || []
+      };
+    }
+
     const revision = buildPoolDislocationRevision({
       asOf: existing.payload.as_of,
       liveSpot: collected.liveSpot,
       sampleOrigin: 'live_spot'
     });
-    publishedRevision = revision;
+    publishedMeta = {
+      revision,
+      asOf: collected.liveSpot.as_of,
+      liveSpot: collected.liveSpot
+    };
 
     return publish({
       modelKey: POOL_DISLOCATION_MODEL_KEY,
@@ -508,10 +515,10 @@ export async function runPoolDislocationLiveSpot(options = {}) {
   // Strictly post-commit and after advisory lock release.
   await emitPoolDislocationModelReady({
     result,
-    revision: publishedRevision,
+    revision: publishedMeta?.revision,
     sampleOrigin: 'live_spot',
-    asOf: collected.liveSpot.as_of,
-    liveSpot: collected.liveSpot,
+    asOf: publishedMeta?.asOf,
+    liveSpot: publishedMeta?.liveSpot || null,
     options,
     lockedClient
   });

@@ -931,3 +931,29 @@ test('scheduler and live_spot runner record individual source timestamps and emi
   assert.equal(skewedCollected.sourceObservations.oracle_observed_at, '2026-07-29T12:06:05.000Z');
   assert.equal(skewedCollected.sourceObservations.binance_observed_at, '2026-07-29T12:06:40.000Z');
 });
+
+test('live_spot skips with zero upstream collection or notifications when 5m grid owns the advisory lock', async () => {
+  let collectedCount = 0;
+  let notifiedCount = 0;
+
+  const skipped = await runPoolDislocationLiveSpot({
+    lockRunner: async (lockKey) => {
+      assert.equal(lockKey, 'boonetools:pool-dislocation');
+      return { ok: true, skipped: true, reason: 'lock_not_acquired' };
+    },
+    collectLiveSpot: async () => {
+      collectedCount += 1;
+      return { liveSpot: { as_of: '2026-07-29T12:06:00.000Z', pools: [] } };
+    },
+    notify: async () => {
+      notifiedCount += 1;
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'lock_not_acquired');
+  assert.equal(collectedCount, 0);
+  assert.equal(notifiedCount, 0);
+});

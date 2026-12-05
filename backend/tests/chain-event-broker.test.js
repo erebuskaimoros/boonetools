@@ -162,6 +162,7 @@ test('Phase 0 config, dedicated PG client, CORS headers, and route limits match 
   assert.equal(config.nodeVotesLiveMaxFlushesPerHour, 120);
   assert.equal(config.rapidSwapsLivePreviewEnabled, true);
   assert.equal(config.appLayerLiveWakeEnabled, true);
+  assert.equal(config.poolDislocationLiveSpotEnabled, true);
   assert.equal(pool.options.max, config.pgPoolMax);
 
   const dedicated = createDedicatedPgClient({ applicationName: 'boonetools-api-sse' });
@@ -218,7 +219,10 @@ test('broker separates ?v=2 and legacy subscribers, pre-serializes Buffers, and 
       'status-live:v1',
       'rapid-swaps-summary:v1',
       'app-layer-live-state:v3',
-      'app-layer-base-layer-earnings:v1'
+      'app-layer-base-layer-earnings:v1',
+      'financials:all:v1',
+      'pool-analysis:v2',
+      'pool-dislocation-summary:v1'
     ],
     server_time: '2026-12-05T16:00:00.000Z'
   });
