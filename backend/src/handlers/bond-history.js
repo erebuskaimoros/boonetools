@@ -755,9 +755,10 @@ export async function handleBondHistory(request, url, options = {}) {
     timestampSec: Math.floor(Number(churn.date) / 1e9)
   }));
 
+  const feeBackfillTransientError = !feeBackfill.complete && !feeBackfill.continuing && !feeBackfill.archiveUnavailable;
   const uncached = churns.filter((churn) => !freshHeights.has(churn.height));
   if (uncached.length === 0 && staleCached.length === 0) {
-    return cachedHistoryResponse({
+    const response = cachedHistoryResponse({
       bondAddress,
       cachedRows: cached,
       hasHistorical: effectiveHasHistorical,
@@ -765,10 +766,12 @@ export async function handleBondHistory(request, url, options = {}) {
       bondTxEvents,
       includeBondTxs,
       operatorFeeBackfillPending: feeBackfill.continuing,
-      stale: !discoveryComplete || (!feeBackfill.complete && !feeBackfill.continuing),
+      stale: !discoveryComplete || feeBackfillTransientError,
       warning: !discoveryComplete ? `Bond action discovery remains incomplete: ${discoveryError}`
-        : feeBackfill.complete || feeBackfill.continuing ? '' : 'Operator-fee history backfill is incomplete'
+        : !feeBackfillTransientError ? '' : 'Operator-fee history backfill is incomplete'
     });
+    if (feeBackfill.archiveUnavailable) response.body.archive_unavailable = true;
+    return response;
   }
 
   uncached.sort((left, right) => right.height - left.height);
@@ -778,8 +781,10 @@ export async function handleBondHistory(request, url, options = {}) {
   const emptyStaleHeights = new Set();
   let scanIncomplete = false;
   let churnBackfillContinuing = false;
+  let churnArchiveUnavailable = false;
+  let feeArchiveUnavailable = Boolean(feeBackfill.archiveUnavailable);
   let processedChurns = 0;
-  let refreshPartial = !discoveryComplete || (!feeBackfill.complete && !feeBackfill.continuing);
+  let refreshPartial = !discoveryComplete || feeBackfillTransientError;
   let consecutiveZero = 0;
   const ratesJson = await fetchRatesJsonImpl();
 
@@ -790,19 +795,29 @@ export async function handleBondHistory(request, url, options = {}) {
     }
     processedChurns += 1;
     const existingRatesJson = cachedByHeight.get(churn.height)?.rates_json ?? ratesJson;
+    let hitArchiveFloor = false;
+    let feeHitArchiveFloor = false;
     const result = await processChurnImpl(
       bondAddress,
       nodeAddresses,
       churn.height,
       churn.timestampSec,
-      existingRatesJson
+      existingRatesJson,
+      {
+        onArchiveUnavailable: () => { hitArchiveFloor = true; },
+        onOperatorFeeArchiveUnavailable: () => { feeHitArchiveFloor = true; }
+      }
     );
     if (!result) {
-      console.warn(
-        `[bond-history] stopping historical backfill after transient fetch failure for ${bondAddress} at churn ${churn.height}`
-      );
       scanIncomplete = true;
-      refreshPartial = true;
+      if (hitArchiveFloor) {
+        churnArchiveUnavailable = true;
+      } else {
+        console.warn(
+          `[bond-history] stopping historical backfill after transient fetch failure for ${bondAddress} at churn ${churn.height}`
+        );
+        refreshPartial = true;
+      }
       break;
     }
 
@@ -819,7 +834,10 @@ export async function handleBondHistory(request, url, options = {}) {
       consecutiveZero = 0;
     }
 
-    if (result.operator_fee == null) refreshPartial = true;
+    if (result.operator_fee == null) {
+      if (feeHitArchiveFloor) feeArchiveUnavailable = true;
+      else refreshPartial = true;
+    }
     recomputedHeights.add(churn.height);
     newRows.push({
       bond_address: bondAddress,
@@ -911,6 +929,10 @@ export async function handleBondHistory(request, url, options = {}) {
     operator_fee_backfill_pending: feeBackfill.continuing,
     churn_backfill_pending: churnBackfillContinuing
   };
+
+  if (churnArchiveUnavailable || feeArchiveUnavailable) {
+    payload.archive_unavailable = true;
+  }
 
   if (refreshPartial) {
     payload.stale = true;

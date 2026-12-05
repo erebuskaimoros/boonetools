@@ -306,13 +306,28 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     for (const day of [...pendingDays]) {
       if (isBelowArchiveFloor(day)) pendingDays.delete(day);
     }
+    for (const day of [...failedDays.keys()]) {
+      if (isBelowArchiveFloor(day)) failedDays.delete(day);
+    }
+  }
+
+  function hasDeferredFailedBondDay() {
+    for (const [day, retryAt] of failedDays.entries()) {
+      if (retryAt > now() && !cache.bonds[day] && !isBelowArchiveFloor(day)) return true;
+    }
+    return false;
   }
 
   function queueBonds(points) {
+    let hasEligibleMissingDay = false;
     for (const point of [...points].reverse()) {
-      if (point.incomeRune === null || cache.bonds[point.day] || activeBondDays.has(point.day) || isBelowArchiveFloor(point.day)
-        || (failedDays.get(point.day) || 0) > now()) continue;
+      if (point.incomeRune === null || cache.bonds[point.day] || isBelowArchiveFloor(point.day)) continue;
+      hasEligibleMissingDay = true;
+      if (activeBondDays.has(point.day) || (failedDays.get(point.day) || 0) > now()) continue;
       pendingDays.add(point.day);
+    }
+    if (!hasEligibleMissingDay && !pendingDays.size && !activeBondDays.size && !hasDeferredFailedBondDay()) {
+      bondError = '';
     }
     // Every new bond day starts with a Midgard action anchor. Pause new days
     // when that source is cooling down; already-started RPC work is independent.
@@ -343,6 +358,12 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
             if (archiveFailures >= 3) {
               archiveFloor = archiveFailureNewestDay || day;
               cache.archiveFloor = archiveFloor;
+              for (const pendingDay of [...pendingDays]) {
+                if (isBelowArchiveFloor(pendingDay)) pendingDays.delete(pendingDay);
+              }
+              for (const failedDay of [...failedDays.keys()]) {
+                if (isBelowArchiveFloor(failedDay)) failedDays.delete(failedDay);
+              }
               await save();
             }
           } else {
@@ -357,7 +378,12 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     };
     // Historical validators are large: three workers per configured partner,
     // still bounded by the transport's retention checks and per-provider pace.
-    bondPromise = Promise.all(Array.from({ length: Math.max(1, Math.min(6, rpcConcurrency)) }, worker)).finally(() => { bondPromise = null; });
+    bondPromise = Promise.all(Array.from({ length: Math.max(1, Math.min(6, rpcConcurrency)) }, worker)).finally(() => {
+      bondPromise = null;
+      if (!pendingDays.size && !activeBondDays.size && !hasDeferredFailedBondDay()) {
+        bondError = '';
+      }
+    });
   }
 
   function snapshot(range = '30d') {

@@ -1,6 +1,6 @@
 import { LIQUIFY_THORNODE, LIQUIFY_RPC, NATIVESWAP_THORNODE, NATIVESWAP_RPC } from './thorchain-providers.js';
 import { ProviderCooldownError, providerCooldownKeys, isProviderRateLimitError,
-  isProviderGatewayRateLimitError, shouldRecordServiceFailure } from './provider-policy.js';
+  isProviderGatewayRateLimitError, isProviderPrunedStateError, shouldRecordServiceFailure } from './provider-policy.js';
 
 const RPC_READS = new Set(['status', 'block', 'block_results', 'blockchain', 'abci_query', 'tx', 'tx_search', 'block_search']);
 const normalize = (base) => String(base || '').replace(/\/+$/, '');
@@ -104,13 +104,25 @@ function validatedRange(payload, now) {
 // A process/browser-local queue controls concurrent requests; backend hooks
 // additionally enforce durable, cross-process cooldowns. Work is distributed,
 // never duplicated/hedged. Each HTTP JSON-RPC batch is one queue item.
-export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256,
+export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcurrent = 0,
+  nativeMinIntervalMs = 0, maxQueued = 256,
   failureCooldownMs = 60_000, rateLimitCooldownMs = 3_600_000,
   statusTtlMs = 60_000, startIndex = 0, now = Date.now } = {}) {
-  const lanes = new Map(), breakers = new Map(), cursors = new Map();
+  const lanes = new Map(), breakers = new Map(), cursors = new Map(), nativeReservedUntil = new Map();
   let rangeCache = null, rangePending = null, rangeRetryAt = 0;
   maxConcurrent = Math.max(1, Math.min(16, Math.trunc(maxConcurrent) || 4));
+  const nativeLimit = nativeMaxConcurrent > 0
+    ? Math.max(1, Math.min(maxConcurrent, Math.trunc(nativeMaxConcurrent)))
+    : maxConcurrent;
+  const nativeSpacing = Math.max(0, Math.trunc(Number(nativeMinIntervalMs) || 0));
+  const nativeThrottled = nativeSpacing > 0 || nativeLimit < maxConcurrent;
 
+  const isNativeSwapApi = (base) => [NATIVESWAP_THORNODE, '/__thornode_fallback'].includes(normalize(base));
+  const laneLimit = (base) => (isNativeSwapApi(base) ? nativeLimit : maxConcurrent);
+  const laneSpacing = (base, requested = 0) => Math.max(
+    Math.max(0, Number(requested) || 0),
+    isNativeSwapApi(base) ? nativeSpacing : 0
+  );
   const managed = (base) => Boolean(familyOf(normalize(base))) || isLiquify(normalize(base), 'api') || isLiquify(normalize(base), 'rpc');
 
   function assertAvailable(base, scope = '', enabled = true) {
@@ -132,15 +144,16 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
   }
 
   /** @param {string} base
-   * @param {{signal?: AbortSignal, scope?: string, cooldown?: boolean, minIntervalMs?: number}} options */
-  async function acquire(base, { signal, scope = '', cooldown = true, minIntervalMs = 0 } = {}) {
+   * @param {{signal?: AbortSignal, scope?: string, cooldown?: boolean, minIntervalMs?: number, pace?: boolean}} options */
+  async function acquire(base, { signal, scope = '', cooldown = true, minIntervalMs = 0, pace = true } = {}) {
     signal?.throwIfAborted();
     if (!managed(base)) return () => {};
     assertAvailable(base, scope, cooldown);
     const key = providerCooldownKeys(base).global;
     if (!lanes.has(key)) lanes.set(key, { active: 0, waiting: [], nextStart: 0 });
     const lane = lanes.get(key);
-    if (lane.active >= maxConcurrent) {
+    const limit = laneLimit(base);
+    if (lane.active >= limit) {
       if (lane.waiting.length >= maxQueued) throw Object.assign(new Error('Provider request queue is full'), { skipProvider: true });
       await new Promise((resolve, reject) => {
         const entry = { resolve, reject, signal, abort: null };
@@ -166,9 +179,10 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
       } else lane.active--;
     };
     try {
-      if (minIntervalMs > 0) {
+      const spacing = pace ? laneSpacing(base, minIntervalMs) : Math.max(0, Number(minIntervalMs) || 0);
+      if (spacing > 0) {
         const start = Math.max(now(), lane.nextStart);
-        lane.nextStart = start + minIntervalMs;
+        lane.nextStart = start + spacing;
         const waitMs = start - now();
         if (waitMs > 0) await new Promise((resolve, reject) => {
           const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(signal.reason); };
@@ -190,7 +204,7 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
       let release;
       try {
         release = await acquire(NATIVESWAP_RPC, { signal: options.request?.signal,
-          scope: options.providerScope, cooldown: options.providerCooldownEnabled !== false });
+          scope: options.providerScope, cooldown: options.providerCooldownEnabled !== false, pace: false });
         const payload = await probe(NATIVESWAP_RPC);
         const value = validatedRange(payload, now());
         rangeCache = { value, expires: now() + statusTtlMs };
@@ -227,7 +241,17 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
     }
     const cursor = cursors.get(pair.family) ?? startIndex;
     cursors.set(pair.family, cursor + 1);
-    const peers = cursor % 2 ? [pair.native, pair.liquify] : [pair.liquify, pair.native];
+    const nativeKey = providerCooldownKeys(pair.native).global;
+    const nativeLane = lanes.get(nativeKey);
+    const nativeBusy = pair.family === 'api' && nativeThrottled && Boolean(
+      (nativeLane && (nativeLane.active >= nativeLimit || (nativeSpacing > 0 && nativeLane.nextStart > now())))
+      || (nativeSpacing > 0 && (nativeReservedUntil.get(nativeKey) || 0) > now())
+    );
+    const chooseNative = Boolean(cursor % 2) && !nativeBusy;
+    if (chooseNative && pair.family === 'api' && nativeSpacing > 0) {
+      nativeReservedUntil.set(nativeKey, now() + nativeSpacing);
+    }
+    const peers = chooseNative ? [pair.native, pair.liquify] : [pair.liquify, pair.native];
     return [...peers, ...bases.filter((base) => !peers.includes(base))];
   }
 
@@ -249,10 +273,13 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
         errors.push([rpcError?.message, rpcError?.data].filter(Boolean).join(': ') || 'Missing JSON-RPC batch result');
         continue;
       }
+      if (Number(entry.result?.response?.code) > 0) {
+        errors.push(entry.result.response.log || 'ABCI query failed');
+        continue;
+      }
       const height = positive(call.params?.height);
       const returnedHeight = entry.result?.height || entry.result?.block?.header?.height || entry.result?.response?.height;
       if (height && returnedHeight != null && Number(returnedHeight) !== height) { errors.push('RPC returned a different block height'); continue; }
-      if (Number(entry.result?.response?.code) > 0) errors.push(entry.result.response.log || 'ABCI query failed');
     }
     // Mixed batches retain their valid observations for the collector's
     // existing per-height validation/persistence. A wholly failed request
@@ -261,7 +288,7 @@ export function createThorchainProviderPool({ maxConcurrent = 4, maxQueued = 256
     const error = new Error(errors[0]);
     // Pruned historical state is a request-specific miss, not evidence that
     // this provider's current-height service is unhealthy.
-    if (/no archive|version does not exist|(?:height|block).*?(?:unavailable|not available|not found|pruned)|lowest height|height must be (?:less|greater)/i.test(error.message)) {
+    if (isProviderPrunedStateError(error)) {
       Object.assign(error, { skipProvider: true });
     }
     return error;

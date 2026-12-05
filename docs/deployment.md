@@ -339,7 +339,12 @@ are not balanced. Unsupported endpoints are not added to explicit provider lists
 
 `THORCHAIN_PROVIDER_CONCURRENCY=6` bounds active requests per gateway per backend
 process (browser default: 4); public Liquify API/RPC share a lane, and dedicated
-credentials have a separate lane. This is not a global cross-process quota.
+credentials have a separate lane. `NATIVESWAP_PROVIDER_CONCURRENCY=2` and
+`NATIVESWAP_PROVIDER_MIN_INTERVAL_MS=500` pace the NativeSwap THORNode API lane
+per backend process so short bursts (such as stuck-transaction status and LP
+lookups) overflow cleanly to Liquify instead of tripping NativeSwap's
+Cloudflare rate limit while retaining failover.
+This is not a global cross-process quota.
 The existing SQL circuit breakers remain cross-process, with 60-second failure
 and one-hour quota cooldowns and `Retry-After` floors. Both providers retain
 failover, cancellation, queue bounds, and exact-height checks. Financials' 650ms

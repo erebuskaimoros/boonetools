@@ -5,6 +5,7 @@ import {
   historicalBondHeight, fetchHistoricalBondNode, fetchHistoricalBondNetwork,
   validHistoricalNode, validHistoricalNetwork
 } from './bond-history-rpc.js';
+import { isProviderPrunedStateError } from './provider-cooldown.js';
 
 export async function fetchNodeAtHeight(nodeAddress, height, options = {}) {
   height = historicalBondHeight(height);
@@ -67,7 +68,14 @@ export async function processChurn(bondAddress, nodeAddresses, churnHeight, chur
   ]);
 
   // A failed source is not evidence of a zero bond, regardless of HTTP status.
+  const failures = [
+    ...nodeResults.filter((result) => !result.ok).map((result) => result.error),
+    ...(!networkData.ok ? [networkData.error] : [])
+  ].filter(Boolean);
   if (nodeResults.some((result) => !result.ok) || !networkData.ok || !networkData.data) {
+    if (failures.length > 0 && failures.every((error) => isProviderPrunedStateError(error))) {
+      options.onArchiveUnavailable?.(churnHeight, failures[0]);
+    }
     return null;
   }
 
@@ -82,7 +90,8 @@ export async function processChurn(bondAddress, nodeAddresses, churnHeight, chur
   if (hasBondHistoryValue(row)) {
     try {
       row.operator_fee = await loadChurnOperatorFee(bondAddress, nodes, churnHeight, options);
-    } catch {
+    } catch (feeError) {
+      if (isProviderPrunedStateError(feeError)) options.onOperatorFeeArchiveUnavailable?.(churnHeight, feeError);
       row.operator_fee = null; // Preserve bond history when payout events are unavailable.
     }
   }

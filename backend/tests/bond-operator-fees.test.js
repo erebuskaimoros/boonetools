@@ -73,7 +73,18 @@ test('metadata backfill is bounded, newest first and preserves existing accounti
   assert.ok(rows.every((row) => row.rune_stack === 100 && row.user_bond === 90));
   const failed = await backfillOperatorFees('operator', ['node'], rows, {
     loadFee: async () => { throw new Error('429'); } });
-  assert.equal(failed.complete, false); assert.equal(rows[0].operator_fee, null);
+  assert.equal(failed.complete, false); assert.equal(failed.archiveUnavailable, false); assert.equal(rows[0].operator_fee, null);
+  const pruned = await backfillOperatorFees('operator', ['node'], rows, {
+    loadFee: async () => {
+      throw Object.assign(new Error('HTTP 500'), {
+        status: 500,
+        body: '{"error":{"data":"height 1 is not available, lowest height is 28616001"}}'
+      });
+    }
+  });
+  assert.equal(pruned.complete, false);
+  assert.equal(pruned.archiveUnavailable, true);
+  assert.equal(rows[0].operator_fee, null);
 });
 
 test('a paired provider payout or zero-fee operator yield cannot masquerade as an operator fee', async () => {

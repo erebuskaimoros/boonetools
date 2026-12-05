@@ -253,3 +253,34 @@ test('Bond action window reuses shared Postgres midgard-health watermark with ze
   assert.equal(result.complete, true);
   assert.equal(result.coveredThrough, through + 600);
 });
+
+test('processChurn signals archive unavailability only when all failures are pruned-state errors', async () => {
+  const unavailableHeights = [];
+  const pruned = await processChurn('thor1bond', ['thor1node'], 100, 10, null, {
+    loadAcquisition: async () => null,
+    saveAcquisition: async () => { assert.fail('pruned churn must not save empty proof'); },
+    acquireCached: async (_client, acquisition) => ({ payload: await acquisition.load({}) }),
+    fetchThorchainRpc: async () => ({
+      result: {
+        response: {
+          code: 38,
+          height: '0',
+          log: 'failed to load state at height 99; no commit info found (latest height: 28965562): not found'
+        }
+      }
+    }),
+    onArchiveUnavailable: (height) => unavailableHeights.push(height)
+  });
+  assert.equal(pruned, null);
+  assert.deepEqual(unavailableHeights, [100]);
+
+  const transient = await processChurn('thor1bond', ['thor1node'], 101, 10, null, {
+    loadAcquisition: async () => null,
+    saveAcquisition: async () => { assert.fail('transient error must not save empty proof'); },
+    acquireCached: async (_client, acquisition) => ({ payload: await acquisition.load({}) }),
+    fetchThorchainRpc: async () => { throw new Error('HTTP 503 Service Unavailable'); },
+    onArchiveUnavailable: (height) => unavailableHeights.push(height)
+  });
+  assert.equal(transient, null);
+  assert.deepEqual(unavailableHeights, [100], 'transient 503 must not report archive unavailability');
+});

@@ -6,6 +6,8 @@ import { midgardBudgetContext, midgardRequestBudget, isMidgardBudgetDeferred } f
 
 export const thorchainProviderPool = createThorchainProviderPool({
   maxConcurrent: config.thorchainProviderConcurrency,
+  nativeMaxConcurrent: config.nativeSwapProviderConcurrency,
+  nativeMinIntervalMs: config.nativeSwapProviderMinIntervalMs,
   failureCooldownMs: config.providerFailureCooldownMs,
   rateLimitCooldownMs: config.providerRateLimitCooldownMs
 });

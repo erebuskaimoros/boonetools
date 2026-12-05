@@ -675,3 +675,67 @@ test('handleBondHistory caps processChurn work per pass and preserves unvisited 
   assert.equal(res.body.stale, undefined);
   assert.ok(db.rows.has(`${BOND_ADDR}:current:100`), 'unvisited stale row preserved until later pass');
 });
+
+test('handleBondHistory stops cleanly at RPC archive retention without marking pruned older rows stale', async () => {
+  const db = createMemoryBondHistoryDb([
+    {
+      bond_address: BOND_ADDR,
+      scope: 'current',
+      churn_height: 100,
+      churn_timestamp: 1700000100,
+      rune_stack: 50000000000,
+      user_bond: 50000000000,
+      rune_price: 0.55,
+      rates_json: null,
+      operator_fee: null,
+      node_addresses: [NODE_PRIMARY]
+    }
+  ]);
+
+  const res = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`),
+    {
+      allowSync: true,
+      query: db.query,
+      getClient: db.getClient,
+      getAllNodeAddresses: async () => ({
+        current: [NODE_PRIMARY],
+        all: [NODE_PRIMARY],
+        bondTxEvents: [],
+        discoveryComplete: true,
+        discoveryError: ''
+      }),
+      backfillOperatorFees: async () => ({ updated: [], complete: false, continuing: false, archiveUnavailable: true }),
+      fetchChurns: async () => [
+        { height: '50', date: String(1700000050 * 1e9) },
+        { height: '100', date: String(1700000100 * 1e9) },
+        { height: '200', date: String(1700000200 * 1e9) }
+      ],
+      fetchRatesJson: async () => null,
+      processChurn: async (_addr, _nodes, height, timestampSec, _ratesJson, churnOptions) => {
+        if (height === 50) {
+          churnOptions?.onArchiveUnavailable?.(height, new Error('height 50 is not available, lowest height is 100'));
+          return null;
+        }
+        return {
+          churn_height: height,
+          churn_timestamp: timestampSec,
+          rune_stack: 60000000000,
+          user_bond: 60000000000,
+          rune_price: 0.56,
+          rates_json: null,
+          operator_fee: '0'
+        };
+      }
+    }
+  );
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.archive_unavailable, true);
+  assert.equal(res.body.stale, undefined);
+  assert.equal(res.body.partial, undefined);
+  assert.equal(res.body.warning, undefined);
+  assert.deepEqual(res.body.history.map((row) => row.churn_height), [100, 200]);
+  assert.equal(res.body.history[0].operator_fee, null, 'pruned older operator fee stays null, never fabricated as zero');
+});

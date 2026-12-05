@@ -82,6 +82,8 @@ export const config = Object.freeze({
   providerFailureCooldownMs: readInt('PROVIDER_FAILURE_COOLDOWN_SECONDS', 60) * 1000,
   providerRateLimitCooldownMs: readInt('PROVIDER_RATE_LIMIT_COOLDOWN_SECONDS', 60 * 60) * 1000,
   thorchainProviderConcurrency: readInt('THORCHAIN_PROVIDER_CONCURRENCY', 6),
+  nativeSwapProviderConcurrency: readPositiveInt('NATIVESWAP_PROVIDER_CONCURRENCY', 2),
+  nativeSwapProviderMinIntervalMs: readNonNegativeInt('NATIVESWAP_PROVIDER_MIN_INTERVAL_MS', 500),
   thorchainProviderBalancingEnabled: readBool('THORCHAIN_PROVIDER_BALANCING_ENABLED', true),
   thornodePrimaryUrl,
   thornodeArchiveUrl,

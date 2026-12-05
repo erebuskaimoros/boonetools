@@ -3,6 +3,7 @@
 // height/hash, or confuse Liquify's oversized-response 429 with a quota.
 export const RATE_LIMIT_PATTERN = /\bHTTP(?:\/\d(?:\.\d)?)?\s+429\b|\bRequest failed\s*\(429\)|too many requests|daily request limit|rate.?limit|rune pouch is empty|too many breaches|temporarily blocked/i;
 export const PAYLOAD_SIZE_PATTERN = /\bgrpc:\s*(?:received|sent) message larger than max\b|\b(?:request|response|payload|entity) (?:body )?too large\b/i;
+export const PRUNED_STATE_PATTERN = /no archive|version does not exist|no commit info found|failed to load state at height|(?:height|block).*?(?:unavailable|not available|not found|pruned)|lowest height|height must be (?:less|greater)/i;
 
 export class ProviderCooldownError extends Error {
   constructor(providerKey, blockedUntil, reason = '') {
@@ -44,6 +45,16 @@ function isRequestSizeFailure(error) {
   return isProviderPayloadSizeError(error) && !(Number(error?.retryAfterSeconds) > 0);
 }
 
+export function isProviderPrunedStateError(error) {
+  return PRUNED_STATE_PATTERN.test(providerErrorMessage(error));
+}
+
+function isPrunedStateFailure(error) {
+  return isProviderPrunedStateError(error)
+    && Number(error?.status) !== 429
+    && !(Number(error?.retryAfterSeconds) > 0);
+}
+
 export function isProviderRateLimitError(error) {
   return !isRequestSizeFailure(error)
     && (Number(error?.status) === 429 || RATE_LIMIT_PATTERN.test(providerErrorMessage(error)));
@@ -55,7 +66,7 @@ export function isProviderGatewayRateLimitError(error) {
 }
 
 export function shouldRecordServiceFailure(error) {
-  if (error?.skipProvider || isRequestSizeFailure(error)) return false;
+  if (error?.skipProvider || isRequestSizeFailure(error) || isPrunedStateFailure(error)) return false;
   const status = Number(error?.status) || 0;
   return isProviderRateLimitError(error) || Number(error?.retryAfterSeconds) > 0
     || status === 0 || status === 408 || status === 425 || status >= 500;

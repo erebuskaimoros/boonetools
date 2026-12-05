@@ -8,6 +8,7 @@ import {
   providerCooldownKeys,
   isProviderGatewayRateLimitError,
   isProviderPayloadSizeError,
+  isProviderPrunedStateError,
   isProviderRateLimitError,
   recordProviderFailure,
   recordProviderSuccess
@@ -212,4 +213,30 @@ test('provider availability ignores legacy payload-size cooldowns but still hono
   await assert.rejects(assertProviderAvailable(base, options), ProviderCooldownError);
   rows = [{ ...legacy, last_error: `${legacy.last_error} [Retry-After: 3600s]` }];
   await assert.rejects(assertProviderAvailable(base, options), ProviderCooldownError);
+});
+
+test('pruned historical RPC height errors do not open service or global circuit breakers', async () => {
+  const queries = [];
+  const client = { query: async (sql, params) => (queries.push({ sql, params }), { rows: [] }) };
+  const prunedHttp500 = Object.assign(new Error('HTTP 500 Internal Server Error for /block_results?height=20477443'), {
+    status: 500,
+    body: '{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"height 20477443 is not available, lowest height is 28616001"}}'
+  });
+  const prunedAbci = new Error('failed to load state at height 27633978; no commit info found (latest height: 28965562): not found');
+
+  for (const error of [prunedHttp500, prunedAbci]) {
+    assert.equal(isProviderPrunedStateError(error), true);
+    await recordProviderFailure('https://gateway.liquify.com/chain/thorchain_rpc', error, { client, enabled: true });
+  }
+  assert.equal(queries.length, 0, 'pruned historical heights must not trip shared RPC breakers');
+
+  // An explicit 429 or Retry-After still opens a breaker even if the body mentions a height.
+  const throttled = Object.assign(new Error('Request failed (429)'), {
+    status: 429,
+    body: 'height 20477443 is not available',
+    retryAfterSeconds: 60
+  });
+  await recordProviderFailure('https://gateway.liquify.com/chain/thorchain_rpc', throttled, { client, enabled: true });
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].params[0], 'global:gateway.liquify.com');
 });

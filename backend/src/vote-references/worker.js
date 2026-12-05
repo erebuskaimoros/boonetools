@@ -15,7 +15,15 @@ export async function processReferences({ store, payload, version, authDirectory
   if (!/^\d+\.\d+\.\d+$/.test(version || '')) return { skipped: true, reason: 'source_version_unavailable' };
   const due = (await store.due(version, maxItems)).filter(row => !getManualVoteKeyReference(row.vote_key));
   if (!due.length) return { processed: 0 };
-  await source.init(version);
+  try {
+    await source.init(version);
+  } catch (error) {
+    if (error?.code === 'SOURCE_VERSION_TAG_UNAVAILABLE') {
+      await store.pause('source_version_tag_unavailable', 60);
+      return { skipped: true, reason: 'source_version_tag_unavailable' };
+    }
+    throw error;
+  }
   let processed = 0;
   for (const row of due) {
     const key = row.vote_key;

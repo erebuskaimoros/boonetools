@@ -288,3 +288,77 @@ test('dedicated Liquify remains the Liquify lane; archive alternates are failove
   assert.equal(calls.filter((url) => url.startsWith(dedicated)).length, 2);
   assert.equal(calls.filter((url) => url.startsWith(archive)).length, 0);
 });
+
+test('ABCI code>0 with height=0 and HTTP 500 pruned heights preserve pruned diagnosis without cooling down Liquify', async () => {
+  const providerPool = pool();
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/status')) return json(head());
+    if (url === `${LIQUIFY_RPC}/abci_query?path=%22/types.Query/Network%22&data=0x&height=150`) {
+      return json({
+        jsonrpc: '2.0',
+        id: -1,
+        result: {
+          response: {
+            code: 38,
+            height: '0',
+            log: 'failed to load state at height 150; no commit info found (latest height: 200): not found'
+          }
+        }
+      });
+    }
+    if (url === `${LIQUIFY_RPC}/block_results?height=150`) {
+      return json({
+        jsonrpc: '2.0',
+        id: -1,
+        error: { code: -32603, message: 'Internal error', data: 'height 150 is not available, lowest height is 180' }
+      }, 500);
+    }
+    return json({ result: { height: url.includes('151') ? '151' : '150', response: { code: 0, height: '150', value: 'AA==' } } });
+  };
+
+  await requestFromProviders({
+    bases: RPC,
+    path: '/abci_query?path=%22/types.Query/Network%22&data=0x&height=150',
+    providerPool,
+    fetchImpl
+  });
+  await requestFromProviders({
+    bases: RPC,
+    path: '/block_results?height=150',
+    providerPool,
+    fetchImpl
+  });
+  // Liquify must remain immediately available for current-height reads after both pruned-height misses.
+  await requestFromProviders({ bases: [LIQUIFY_RPC], path: '/block_results?height=151', providerPool, fetchImpl });
+  assert.equal(calls.at(-1), `${LIQUIFY_RPC}/block_results?height=151`);
+});
+
+test('NativeSwap pacing sheds burst traffic to Liquify without stalling and resumes balancing once spaced', async () => {
+  let now = NOW;
+  const providerPool = pool({ now: () => now, maxConcurrent: 6, nativeMaxConcurrent: 2, nativeMinIntervalMs: 500 });
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    return json({ ok: true });
+  };
+
+  await Promise.all(
+    Array.from({ length: 10 }, (_, i) => requestFromProviders({
+      bases: API,
+      path: `/thorchain/tx/status/TX${i}`,
+      providerPool,
+      fetchImpl
+    }))
+  );
+  assert.equal(calls.filter((url) => url.startsWith(NATIVESWAP_THORNODE)).length, 1, 'burst within 500ms sends at most 1 request to NativeSwap');
+  assert.equal(calls.filter((url) => url.startsWith(LIQUIFY_THORNODE)).length, 9, 'Liquify absorbs the burst');
+
+  now += 500;
+  await Promise.all([
+    requestFromProviders({ bases: API, path: '/thorchain/tx/status/NEXT0', providerPool, fetchImpl }),
+    requestFromProviders({ bases: API, path: '/thorchain/tx/status/NEXT1', providerPool, fetchImpl })
+  ]);
+  assert.equal(calls.filter((url) => url.startsWith(NATIVESWAP_THORNODE)).length, 2, 'NativeSwap resumes balancing once interval elapses');
+});

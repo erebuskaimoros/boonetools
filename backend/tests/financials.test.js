@@ -665,6 +665,16 @@ test('Financials bond backfill respects RPC archive floor, preserves cached bond
     await service.refreshHistory('30d');
     await new Promise((resolve) => setTimeout(resolve, 30));
     assert.equal(actionCalls, 1, 'abort backoff must hold across 5m refreshes for 1h');
+
+    // Once the live archive floor advances past all remaining uncached days,
+    // stale bonding.error clears without requiring another bond fetch.
+    const beforePrune = await service.getSnapshot('30d');
+    assert.match(beforePrune.bonding.error, /cooling down|aborted/i);
+    archiveFloorMs = floorCutoffMs;
+    await service.refreshHistory('30d');
+    const afterPrune = await service.getSnapshot('30d');
+    assert.equal(afterPrune.bonding.pending, 0);
+    assert.equal(afterPrune.bonding.error, '');
   } finally {
     await service.stop();
     await rm(cacheDir, { recursive: true, force: true });

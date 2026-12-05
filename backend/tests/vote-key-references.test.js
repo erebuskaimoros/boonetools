@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sourceExcerpts, evidenceHash } from '../src/vote-references/sources.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createSourceRepository, sourceExcerpts, evidenceHash } from '../src/vote-references/sources.js';
 import { validateGeneratedReference } from '../src/vote-references/generate.js';
 import { collectReferenceKeys, createReferenceStore } from '../src/vote-references/catalog.js';
 import { processReferences } from '../src/vote-references/worker.js';
@@ -105,6 +108,38 @@ test('configured usage ceiling and unknown network version make no model calls',
   store.claimCall = async () => false;
   await processReferences({ ...options(store), generate: () => assert.fail('usage ceiling') });
   await processReferences({ ...options(store), version: null, source: { init: () => assert.fail('no source version') } });
+});
+
+test('unpublished upstream release tag pauses cleanly without crashing or substituting another version', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vote-ref-missing-tag-'));
+  try {
+    const repo = createSourceRepository(dir, {
+      run: async (_cmd, args) => {
+        if (args[0] === 'init') return { stdout: '', stderr: '' };
+        if (args.includes('fetch')) {
+          throw Object.assign(new Error('Command failed: git fetch'), {
+            stderr: "fatal: couldn't find remote ref refs/tags/v3.21.5\n"
+          });
+        }
+        return { stdout: '', stderr: '' };
+      }
+    });
+    const store = fakeStore();
+    let published = 0;
+    const outcome = await processReferences({
+      ...options(store),
+      version: '3.21.5',
+      source: repo,
+      publish: async () => { published += 1; },
+      generate: () => assert.fail('missing tag must not invoke model')
+    });
+    assert.deepEqual(outcome, { skipped: true, reason: 'source_version_tag_unavailable' });
+    assert.equal(published, 1, 'existing catalog remains published before pausing');
+    assert.deepEqual(store.calls.find(c => c[0] === 'pause')?.slice(1), ['source_version_tag_unavailable', 60]);
+    assert.equal(store.calls.some(c => c[0] === 'save' || c[0] === 'claim'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('Postgres catalog retains revision history and idempotent queueing', { skip: !process.env.DATABASE_URL }, async t => {

@@ -2,6 +2,7 @@ import { config } from '../lib/config.js';
 import { acquireCached } from './acquisition-cache.js';
 import { fetchThorchainRpc } from './rpc.js';
 import { historicalBondHeight } from './bond-history-rpc.js';
+import { isProviderPrunedStateError } from './provider-cooldown.js';
 
 function decoded(value) {
   const text = String(value ?? '');
@@ -85,15 +86,21 @@ export async function loadChurnOperatorFee(bondAddress, nodeAddresses, height, o
 export async function backfillOperatorFees(bondAddress, nodes, rows, options = {}) {
   const pending = rows.filter((row) => row.operator_fee == null).sort((a, b) => Number(b.churn_height) - Number(a.churn_height));
   const updated = [];
+  let archiveUnavailable = false;
   for (const row of pending.slice(0, options.limit ?? 25)) {
     try {
       const fee = await (options.loadFee || loadChurnOperatorFee)(bondAddress, nodes, Number(row.churn_height), options);
       row.operator_fee = fee;
       updated.push(row);
-    } catch {
+    } catch (error) {
+      if (isProviderPrunedStateError(error)) archiveUnavailable = true;
       break; // Respect upstream cooldowns and leave unavailable fees null for retry.
     }
   }
-  return { updated, complete: updated.length === pending.length,
-    continuing: updated.length < pending.length && updated.length === (options.limit ?? 25) };
+  return {
+    updated,
+    complete: updated.length === pending.length,
+    continuing: updated.length < pending.length && updated.length === (options.limit ?? 25),
+    archiveUnavailable
+  };
 }

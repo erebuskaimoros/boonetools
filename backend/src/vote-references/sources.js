@@ -43,6 +43,12 @@ export function sourceExcerpts(key, files, { commit, version, kind = 'mimir', pr
   return { key, version, kind, sources, truncated: false };
 }
 
+function isMissingRemoteRefError(error) {
+  return /couldn't find remote ref|remote ref .* does not exist/i.test(
+    [error?.stderr, error?.message].filter(Boolean).join('\n')
+  );
+}
+
 export function createSourceRepository(directory, { request = requestFromProviders, run = exec } = {}) {
   const repo = join(directory, 'thornode.git');
   const git = async args => (await run('git', ['--git-dir', repo, ...args], {
@@ -66,7 +72,17 @@ export function createSourceRepository(directory, { request = requestFromProvide
       await git(['cat-file', '-e', `${cached.commit}^{commit}`]);
       release = cached.commit;
     } else {
-      release = await fetchRef(`refs/tags/v${version}`);
+      try {
+        release = await fetchRef(`refs/tags/v${version}`);
+      } catch (error) {
+        if (isMissingRemoteRefError(error)) {
+          throw Object.assign(
+            new Error(`THORNode release tag v${version} is not available upstream`, { cause: error }),
+            { code: 'SOURCE_VERSION_TAG_UNAVAILABLE' }
+          );
+        }
+        throw error;
+      }
       await git(['update-ref', `refs/boonetools/releases/${version}`, release]);
       await writeFile(join(directory, 'release.json'), JSON.stringify({ version, commit: release }));
     }
