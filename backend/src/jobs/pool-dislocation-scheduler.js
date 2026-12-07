@@ -1,4 +1,4 @@
-import { withAdvisoryLock } from '../db/lock.js';
+import { withAdvisoryLock, withAdvisoryLockRetry } from '../db/lock.js';
 import { config } from '../lib/config.js';
 import { requestFromProviders } from '../lib/provider-client.js';
 import { notifyModelReady } from '../shared/live-events.js';
@@ -530,14 +530,16 @@ export async function runPoolDislocationScheduler(options = {}) {
   if (options.mode === 'live_spot') {
     return runPoolDislocationLiveSpot(options);
   }
-  const lockRunner = options.lockRunner || withAdvisoryLock;
   const publish = options.publish || buildAndPublishReadModel;
   let lockedClient = null;
   let publishedMeta = null;
 
-  const result = await lockRunner(LOCK_KEY, (client) => {
-    lockedClient = client;
-    return publish({
+  const result = await withAdvisoryLockRetry(
+    LOCK_KEY,
+    (client) => {
+      lockedClient = client;
+      publishedMeta = null;
+      return publish({
       modelKey: POOL_DISLOCATION_MODEL_KEY,
       schemaVersion: POOL_DISLOCATION_SCHEMA_VERSION,
       ttlMs: options.ttlMs || POOL_DISLOCATION_TTL_MS,
@@ -589,7 +591,15 @@ export async function runPoolDislocationScheduler(options = {}) {
         };
       }
     });
-  });
+    },
+    {
+      lockRunner: options.lockRunner,
+      maxWaitMs: options.lockWaitMs ?? 15_000,
+      retryIntervalMs: options.lockRetryIntervalMs ?? 250,
+      sleep: options.sleep,
+      now: options.lockNow
+    }
+  );
 
   // Strictly post-commit and after advisory lock release.
   await emitPoolDislocationModelReady({

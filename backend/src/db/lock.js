@@ -25,3 +25,28 @@ export async function withAdvisoryLock(lockKey, callback) {
     client.release();
   }
 }
+
+export async function withAdvisoryLockRetry(lockKey, callback, options = {}) {
+  const lockRunner = options.lockRunner || withAdvisoryLock;
+  const maxWaitMs = Math.max(0, Number(options.maxWaitMs ?? 15_000));
+  const retryIntervalMs = Math.max(10, Number(options.retryIntervalMs ?? 250));
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const sleep = typeof options.sleep === 'function'
+    ? options.sleep
+    : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const deadline = now() + maxWaitMs;
+  let attempts = 0;
+
+  while (true) {
+    attempts += 1;
+    const result = await lockRunner(lockKey, callback);
+    if (!result || result.reason !== 'lock_not_acquired') {
+      return result;
+    }
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) {
+      return { ...result, lock_attempts: attempts };
+    }
+    await sleep(Math.min(retryIntervalMs, remainingMs));
+  }
+}

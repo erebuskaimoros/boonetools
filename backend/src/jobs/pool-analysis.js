@@ -1,4 +1,4 @@
-import { withAdvisoryLock } from '../db/lock.js';
+import { withAdvisoryLock, withAdvisoryLockRetry } from '../db/lock.js';
 import { notifyModelReady } from '../shared/live-events.js';
 import { buildAndPublishReadModel } from '../shared/read-models.js';
 import { ingestPoolAnalysisHistory } from '../shared/pool-analysis-ingestion.js';
@@ -99,15 +99,29 @@ export async function runPoolAnalysisScheduler(options = {}) {
   if (readModelOnly) {
     return refreshPoolAnalysisReadModelOnly(options);
   }
-  return (options.lockRunner || withAdvisoryLock)(
+  return withAdvisoryLockRetry(
     LOCK_KEY,
-    (client) => ingestAndPublish(client, options)
+    (client) => ingestAndPublish(client, options),
+    {
+      lockRunner: options.lockRunner,
+      maxWaitMs: options.lockWaitMs ?? 15_000,
+      retryIntervalMs: options.lockRetryIntervalMs ?? 250,
+      sleep: options.sleep,
+      now: options.lockNow
+    }
   );
 }
 
 export async function runPoolAnalysisBackfill(options = {}) {
-  return (options.lockRunner || withAdvisoryLock)(
+  return withAdvisoryLockRetry(
     LOCK_KEY,
-    (client) => ingestAndPublish(client, { ...options, full: true })
+    (client) => ingestAndPublish(client, { ...options, full: true }),
+    {
+      lockRunner: options.lockRunner,
+      maxWaitMs: options.lockWaitMs ?? 15_000,
+      retryIntervalMs: options.lockRetryIntervalMs ?? 250,
+      sleep: options.sleep,
+      now: options.lockNow
+    }
   );
 }

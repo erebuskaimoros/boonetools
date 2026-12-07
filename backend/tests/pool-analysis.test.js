@@ -415,6 +415,61 @@ test('refreshPoolAnalysisReadModelOnly and --refresh-read-model-only acquire the
   ]);
 });
 
+test('runPoolAnalysisScheduler retries transient lock contention while read-model-only tick yields immediately', async () => {
+  let schedulerLockCalls = 0;
+  let ingestCalls = 0;
+  let clock = 1_000;
+  const sleeps = [];
+
+  const schedulerResult = await runPoolAnalysisScheduler({
+    argv: ['node', 'src/run-job.js', 'pool-analysis-scheduler'],
+    lockWaitMs: 2_000,
+    lockRetryIntervalMs: 250,
+    lockNow: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    lockRunner: async (lockKey, callback) => {
+      assert.equal(lockKey, 'boonetools:pool-analysis');
+      schedulerLockCalls += 1;
+      if (schedulerLockCalls < 3) {
+        return { ok: true, skipped: true, reason: 'lock_not_acquired' };
+      }
+      return callback({ id: 'db' });
+    },
+    ingest: async () => {
+      ingestCalls += 1;
+      return { ok: true, successful_pools: 44 };
+    },
+    publish: async () => ({
+      ok: true,
+      model: {
+        generatedAt: '2026-12-07T17:32:01.000Z',
+        payload: { model_revision: 'rev-1730', live: { active: true, through_height: 28994819 } }
+      }
+    }),
+    notify: async () => ({ ok: true, notified: true })
+  });
+
+  assert.equal(schedulerLockCalls, 3);
+  assert.deepEqual(sleeps, [250, 250]);
+  assert.equal(ingestCalls, 1);
+  assert.equal(schedulerResult.published, true);
+  assert.equal(schedulerResult.notified, true);
+
+  let readModelLockCalls = 0;
+  const readModelSkipped = await refreshPoolAnalysisReadModelOnly({
+    lockRunner: async () => {
+      readModelLockCalls += 1;
+      return { ok: true, skipped: true, reason: 'lock_not_acquired' };
+    }
+  });
+  assert.equal(readModelLockCalls, 1, '30s read-model tick must yield immediately without retrying');
+  assert.equal(readModelSkipped.skipped, true);
+  assert.equal(readModelSkipped.reason, 'lock_not_acquired');
+});
+
 test('Pool Analysis handlers are provider-free and validate detail requests', async () => {
   const model = {
     key: 'pool-analysis:v2', schemaVersion: 2, generatedAt: '2026-01-31T12:00:00Z',

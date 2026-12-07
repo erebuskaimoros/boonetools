@@ -957,3 +957,63 @@ test('live_spot skips with zero upstream collection or notifications when 5m gri
   assert.equal(collectedCount, 0);
   assert.equal(notifiedCount, 0);
 });
+
+test('5m pool-dislocation grid scheduler retries transient lock contention from 60s live_spot tick', async () => {
+  let lockCalls = 0;
+  let persistCalls = 0;
+  let notifyCalls = 0;
+  let clock = 5_000;
+  const sleeps = [];
+
+  const result = await runPoolDislocationScheduler({
+    lockWaitMs: 2_000,
+    lockRetryIntervalMs: 250,
+    lockNow: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    lockRunner: async (lockKey, callback) => {
+      assert.equal(lockKey, 'boonetools:pool-dislocation');
+      lockCalls += 1;
+      if (lockCalls < 3) {
+        return { ok: true, skipped: true, reason: 'lock_not_acquired' };
+      }
+      return callback({ name: 'lock-client' });
+    },
+    collect: async () => ({
+      observedAt: '2026-12-07T17:35:00.000Z',
+      rows: [{ asset: 'BTC.BTC' }],
+      sources: {},
+      liveSpot: null,
+      warnings: []
+    }),
+    persist: async () => { persistCalls += 1; },
+    loadWindow: async () => [{
+      observed_at: '2026-12-07T17:35:00.000Z',
+      asset: 'BTC.BTC',
+      symbol: 'BTC',
+      chain: 'BTC',
+      pool_status: 'Available',
+      pool_price_usd: 101,
+      oracle_symbol: 'BTC',
+      oracle_price_usd: 100,
+      binance_symbol: 'BTCUSDT',
+      binance_price_usd: 100
+    }],
+    publish: async (options) => {
+      const built = await options.build();
+      return { ok: true, runId: '12', model: { key: options.modelKey, publishedAt: '2026-12-07T17:35:02.000Z', ...built } };
+    },
+    notify: async () => {
+      notifyCalls += 1;
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(lockCalls, 3);
+  assert.deepEqual(sleeps, [250, 250]);
+  assert.equal(persistCalls, 1);
+  assert.equal(notifyCalls, 1);
+  assert.equal(result.ok, true);
+});
