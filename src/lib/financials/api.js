@@ -26,3 +26,11 @@ export async function fetchFinancialDay(day, { signal, timeZone = localTimeZone(
   return booneToolsApi.get('/financials', { query, signal,
     errorMessage: ({ response }) => `Day details failed (${response.status})` });
 }
+
+/** Swap volume between chains for one local day. Always read from the hosted
+ * backend: the local dev service has no saved swap ledger.
+ * @param {string} day @param {{ signal?: AbortSignal, timeZone?: string }} [options] */
+export async function fetchFinancialChainFlows(day, { signal, timeZone = localTimeZone() } = {}) {
+  return booneToolsApi.get('/financials', { query: { day, timeZone, view: 'chain-flows' }, signal,
+    errorMessage: ({ response }) => `Chain flows failed (${response.status})` });
+}

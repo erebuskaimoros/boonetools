@@ -4,6 +4,7 @@ import { error, json } from '../lib/http.js';
 import { createReadModelEtag, getReadModel } from '../shared/read-models.js';
 import { ageFinancialsPayload, financialsModelKey } from '../shared/financials-read-model.js';
 import { financialDetailDay, readFinancialDay } from '../shared/financials-day-detail.js';
+import { readFinancialChainFlows } from '../shared/financials-chain-flows.js';
 import { financialHourlyWindow, sliceFinancialHourlyPayload, FINANCIALS_HOURLY_MODEL_KEY } from '../../../shared/financials/hourly.js';
 
 export async function handleFinancials(_request, url, options = {}) {
@@ -24,6 +25,12 @@ export async function handleFinancials(_request, url, options = {}) {
     let timeZone;
     try { timeZone = financialDetailDay(day, options.now?.() ?? Date.now(), url.searchParams.get('timeZone') ?? 'UTC').timeZone || 'UTC'; }
     catch (failure) { return error(failure.message, 400); }
+    const view = url.searchParams.get('view');
+    if (view !== null && view !== 'chain-flows') return error('View must be chain-flows', 400);
+    if (view === 'chain-flows') {
+      const flows = await (options.readChainFlows || readFinancialChainFlows)(day, { timeZone });
+      return json(flows, 200, { 'Cache-Control': 'no-store' });
+    }
     const detail = await (options.readDay
       ? options.readDay(day, { timeZone })
       : readFinancialDay(day, {

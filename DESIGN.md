@@ -499,6 +499,12 @@ cumulative baselines. Do not move accounting or fetching into the renderer, or
 coerce event/epoch histories into daily buckets. Feature toolbars retain their
 range/unit/metric choices and reset policies. See
 `knowledge/shared-echarts-time-series.md` for the implemented profile and limits.
+Above those tables, `financials/ChainFlow.svelte` draws swap volume between chains for the same local day as a
+two-sided flow: each chain is a source bar on the left and a destination bar on the right, one ribbon per
+direction. Ribbons stay grey until a chain is picked; then its outflows are info blue and its inflows amber.
+A from/to matrix is the table view. Trade-account and secured assets count as their underlying chain.
+Closed days are stored in `financials_chain_flow_days` by the Financials collector and served from that row;
+only the open day aggregates the swap ledger on read.
 
 ADR26 affiliate trends overlay dated, dashed vertical whitelist-change lines:
 green for active, amber for removed, blue for monitor-only. They follow the
