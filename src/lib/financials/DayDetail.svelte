@@ -19,6 +19,7 @@
   export let onClose = () => {};
   let detail = null, error = '', loading = true, request, timer, sseTimer, streamHandle, destroyed = false, sequence = 0;
   let lastLoadedAt = NaN, lastRevision = null, pendingSseRefresh = false;
+  let showMethod = false;
   $: dayStatus = financialDayStatus(detail, { timeZone });
   const usd = value => formatFinancialAmount(value, 'usd', false);
   const assetLabel = value => String(value || '—').split('-')[0];
@@ -143,12 +144,15 @@
       </div>
     </section>{/if}
   </div>
+  <button class="method-toggle" aria-expanded={showMethod} on:click={() => showMethod = !showMethod}>{showMethod ? '[−] method' : '[?] method'}</button>
+  {#if showMethod}
   {#if poolAsset}
   <p class="basis">Ranked by liquidity fees earned by {assetLabel(poolAsset)}, in USD, for swaps started on the selected local day. Includes this pool’s executed legs across the entire stream. Value is the whole route’s input; rate is this pool’s fees ÷ input value. USD uses the saved RUNE price at the swap’s start.</p>
   <p class="basis">Tracking runs in the background from launch onward. Saved swaps remain available after the day closes; unfinished candidates are checked by transaction ID. Earlier days are not backfilled.</p>
   {:else}
   <p class="basis">Swaps rank by THORChain liquidity fees paid, in USD, for swaps started on the selected local day. Value is the input amount once per route; rate is fees ÷ input value. Pool volume counts each executed leg within the same local day; cross-asset swaps touch two pools.</p>
   <p class="basis">Today’s roster adds newly indexed activity in the background and stays cached after the full local day is covered. Older, untracked days may need a one-time build while this panel is open.</p>
+  {/if}
   {/if}
 </section>
 
@@ -162,6 +166,7 @@
   button:focus-visible, a:focus-visible, .table-scroll:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
   .progress, .basis, .warning { font: 11px/1.7 var(--term-font-mono); color: var(--term-text-3); margin: 10px 0; }
   .progress:empty { display: none; }
+  .method-toggle { margin-top: 12px; }
   .deferred-reason { display: block; color: var(--term-amber); overflow-wrap: anywhere; }
   .warning { color: var(--term-amber); }
   .rankings { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 24px; }

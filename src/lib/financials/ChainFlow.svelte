@@ -16,7 +16,7 @@
   const REST_COLOR = '#8c8c8c';
 
   let raw = null, error = '', loading = true, request, sequence = 0, destroyed = false;
-  let selected = '', hovered = null, showTable = false, width = 0;
+  let selected = '', hovered = null, showTable = false, showMethod = false, width = 0;
 
   async function load(silent) {
     const id = ++sequence;
@@ -81,7 +81,7 @@
 
 <section class="chain-flow" aria-labelledby="chain-flow-title" aria-busy={loading}>
   <h4 id="chain-flow-title">SWAP VOLUME BETWEEN CHAINS
-    <span>{data ? `${plain(unit === 'usd' ? data.totalUsd : data.totalRune)} · ${data.swaps.toLocaleString('en-US')} SWAPS` : ''}</span>
+    <span>{#if data}{plain(unit === 'usd' ? data.totalUsd : data.totalRune)} · {data.swaps.toLocaleString('en-US')} SWAPS{#if raw.partial} · IN PROGRESS{:else if raw.final === false} · <span title="Streaming swaps that started this day can add volume for up to a day after it closes.">SETTLING</span>{/if}{/if}</span>
   </h4>
 
   {#if error}
@@ -95,14 +95,11 @@
   {:else if !chains.length}
     <p class="note">No swaps recorded in this window yet.</p>
   {:else}
-    <p class="note">
-      Each chain appears twice: on the left as the chain swaps came <strong>from</strong>, on the right as the chain they went <strong>to</strong>.
-      A ribbon's thickness is its volume, so BTC → ETH and ETH → BTC are two separate ribbons. Pick a chain to colour its flows.
-    </p>
 
     <div class="chips" role="group" aria-label="Highlight a chain">
       {#each chains as chain (chain.chain)}
         <button type="button" class:active={chain.chain === selected} aria-pressed={chain.chain === selected}
+          title={chain.chain === OTHER_CHAIN ? data.folded.join(', ') : null}
           on:click={() => { selected = chain.chain; }}>{label(chain.chain)}</button>
       {/each}
     </div>
@@ -115,7 +112,7 @@
 
     <div class="plot" bind:clientWidth={width}>
       {#if layout}
-        <svg viewBox="0 0 {layout.width} {layout.height + 18}" width="100%" role="img"
+        <svg viewBox="0 -20 {layout.width} {layout.height + 20}" width="100%" role="img"
           aria-label="Swap volume between chains. Sources on the left, destinations on the right. Use the table view for exact values.">
           {#each ordered as ribbon (`${ribbon.from}>${ribbon.to}`)}
             <!-- svelte-ignore a11y_no_static_element_interactions (Pointer hover only adds detail; every value is in the table view.) -->
@@ -140,8 +137,8 @@
             <text x={node.x + node.width + 8} y={node.y + node.height / 2 + 4} class:on={node.chain === selected}
               on:click={() => { selected = node.chain; }}>{label(node.chain)} <tspan class="val">{nodeValue(node.chain, 'in')}</tspan></text>
           {/each}
-          <text class="axis" x="0" y={layout.height + 14}>FROM CHAIN</text>
-          <text class="axis" x={layout.width} y={layout.height + 14} text-anchor="end">TO CHAIN</text>
+          <text class="axis" x={layout.left[0].x + layout.left[0].width} y="-7" text-anchor="end">FROM</text>
+          <text class="axis" x={layout.right[0].x} y="-7">TO</text>
         </svg>
       {/if}
     </div>
@@ -157,9 +154,10 @@
       {/if}
     </p>
 
-    <button type="button" class="toggle" aria-expanded={showTable} on:click={() => { showTable = !showTable; }}>
-      {showTable ? '[−] hide table' : '[+] show as table'}
-    </button>
+    <div class="toggles">
+      <button type="button" aria-expanded={showTable} on:click={() => { showTable = !showTable; }}>{showTable ? '[−] table' : '[+] table'}</button>
+      <button type="button" aria-expanded={showMethod} on:click={() => { showMethod = !showMethod; }}>{showMethod ? '[−] method' : '[?] method'}</button>
+    </div>
     {#if matrix}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the table.) -->
       <div class="table-scroll" tabindex="0" role="region" aria-label="Swap volume from each chain to each chain">
@@ -174,15 +172,14 @@
       </div>
     {/if}
 
-    <p class="note">
-      Swaps started in this window, grouped by the chain of the asset sold and the asset bought. Trade-account and secured assets count as
-      their underlying chain; RUNE and other native assets are THOR. This is economic flow: a trade-account swap moves nothing on the
-      underlying chains when it executes. Volume is the executed input side{unit === 'usd' ? `, in USD at the window's average RUNE price (${formatFinancialAmount(data.runePriceUsd, 'usd', false)})` : ', in RUNE'}.
-      {#if data.folded.length}Other = {data.folded.join(', ')}.{/if}
-      {#if data.unattributed.swaps}{data.unattributed.swaps.toLocaleString('en-US')} swaps with no recorded output yet are left out.{/if}
-      {#if raw.partial}Day in progress.{/if}
-      {#if !raw.partial && raw.final === false}Still settling: streaming swaps that started this day may add volume for up to a day after it closes.{/if}
-    </p>
+    {#if showMethod}
+      <p class="note">
+        Swaps started this day, by chain of the asset sold and bought. Trade-account and secured assets count as their underlying chain;
+        RUNE and native assets are THOR. {unit === 'usd' ? `USD at the day's average RUNE price (${formatFinancialAmount(data.runePriceUsd, 'usd', false)}).` : 'In RUNE.'}
+        {#if data.folded.length}Other = {data.folded.join(', ')}.{/if}
+        {#if data.unattributed.swaps}{data.unattributed.swaps.toLocaleString('en-US')} swaps with no output yet are left out.{/if}
+      </p>
+    {/if}
   {/if}
 </section>
 
@@ -190,8 +187,9 @@
   .chain-flow { margin: 16px 0 8px; }
   h4 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font: 12px var(--term-font-mono); color: var(--term-text); margin: 16px 0 10px; }
   h4 span { font-size: 11px; color: var(--term-text-3); }
+  h4 span span { color: var(--term-amber); cursor: help; }
   .note, .readout { font: 11px/1.7 var(--term-font-mono); color: var(--term-text-3); margin: 8px 0; max-width: 110ch; }
-  .note strong, .readout strong { color: var(--term-text); font-weight: 600; }
+  .readout strong { color: var(--term-text); font-weight: 600; }
   .readout { font-size: 12px; color: var(--term-text-2); min-height: 20px; }
   .warn { color: var(--term-amber); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
@@ -210,7 +208,7 @@
   text .val { fill: var(--term-text-3); font-weight: 400; }
   text.on .val { fill: var(--term-text-2); }
   text.axis { font-size: 11px; letter-spacing: 0.08em; cursor: default; }
-  .toggle { margin: 4px 0 8px; }
+  .toggles { display: flex; gap: 6px; margin: 4px 0 8px; }
   .table-scroll { overflow: auto; }
   table { border-collapse: collapse; width: 100%; font: 12px var(--term-font-mono); white-space: nowrap; }
   th, td { padding: 8px; text-align: left; border-bottom: 1px solid var(--term-border); font-weight: 400; }
