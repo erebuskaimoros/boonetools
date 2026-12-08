@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import { fetchFinancialDay } from './api.js';
+  import ChainFlow from './ChainFlow.svelte';
   import { fetchPoolAnalysisSwaps } from '../pool-analysis/api.js';
   import { subscribeLiveStream } from '../api/chain-stream.js';
   import {
@@ -115,6 +116,7 @@
   {/if}
   {#if dayStatus.warning}<p class="warning">{dayStatus.warning}</p>{/if}
   {#if dayStatus.settlement}<p class="basis">{dayStatus.settlement}</p>{/if}
+  {#if !poolAsset}<ChainFlow {day} {timeZone} refreshKey={lastLoadedAt} />{/if}
   <div class="rankings" class:pool-only={poolAsset}>
     <section aria-labelledby="top-swaps-title"><h4 id="top-swaps-title">TOP 10 SWAPS BY FEES <span>{poolAsset ? 'THIS POOL’S FEES' : 'LIQUIDITY FEES'} · USD</span></h4>
       {#if !poolAsset && dayStatus.swapThrough}<p class="basis">{dayStatus.swapThrough}</p>{/if}
