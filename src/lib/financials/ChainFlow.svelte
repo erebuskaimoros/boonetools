@@ -1,15 +1,22 @@
 <script>
   import { onDestroy } from 'svelte';
-  import { fetchFinancialChainFlows } from './api.js';
+  import { fetchFinancialChainFlows, fetchFinancialPeriodChainFlows } from './api.js';
   import { foldSmallChains, OTHER_CHAIN } from '../../../shared/financials/chain-flows.js';
   import { chainFlowMatrix, chainFlowSummary, layoutChainFlow } from './chain-flow.js';
   import { formatFinancialAmount } from '../../../shared/financials/model.js';
   import { formatLocalDateTime } from '../utils/datetime.js';
 
-  export let day;
+  export let day = '';
+  export let period = 'day';
+  export let start = '';
   export let timeZone;
-  /** Changes whenever the parent reloads the day, so an open day stays current. */
+  /** Changes whenever the parent reloads the period, so an open period stays current. */
   export let refreshKey = 0;
+
+  $: effectivePeriod = period || 'day';
+  $: effectiveStart = start || day;
+  $: displayZone = effectivePeriod === 'week' || effectivePeriod === 'month' ? 'UTC' : timeZone;
+  $: periodPlural = effectivePeriod === 'day' ? 'days' : `${effectivePeriod}s`;
 
   const OUT_COLOR = '#78b0ff';
   const IN_COLOR = '#f2be36';
@@ -24,7 +31,9 @@
     request?.abort();
     request = new AbortController();
     try {
-      const result = await fetchFinancialChainFlows(day, { signal: request.signal, timeZone });
+      const result = await (effectivePeriod === 'day'
+        ? fetchFinancialChainFlows(effectiveStart, { signal: request.signal, timeZone })
+        : fetchFinancialPeriodChainFlows(effectivePeriod, effectiveStart, { signal: request.signal, timeZone }));
       if (destroyed || id !== sequence) return;
       raw = result;
       error = '';
@@ -43,7 +52,7 @@
     loadedFor = target;
     load(!fresh && raw !== null);
   }
-  $: sync(`${day}|${timeZone}`, refreshKey);
+  $: sync(`${effectivePeriod}|${effectiveStart}|${timeZone}`, refreshKey);
   onDestroy(() => { destroyed = true; sequence++; request?.abort(); });
 
   const label = (chain) => (chain === OTHER_CHAIN ? 'Other' : chain);
@@ -81,7 +90,7 @@
 
 <section class="chain-flow" aria-labelledby="chain-flow-title" aria-busy={loading}>
   <h4 id="chain-flow-title">SWAP VOLUME BETWEEN CHAINS
-    <span>{#if data}{plain(unit === 'usd' ? data.totalUsd : data.totalRune)} · {data.swaps.toLocaleString('en-US')} SWAPS{#if raw.partial} · IN PROGRESS{:else if raw.final === false} · <span title="Streaming swaps that started this day can add volume for up to a day after it closes.">SETTLING</span>{/if}{/if}</span>
+    <span>{#if data}{plain(unit === 'usd' ? data.totalUsd : data.totalRune)} · {data.swaps.toLocaleString('en-US')} SWAPS{#if raw.partial} · IN PROGRESS{:else if raw.final === false} · <span title="Streaming swaps that started in this window can add volume for up to a day after it closes.">SETTLING</span>{/if}{/if}</span>
   </h4>
 
   {#if error}
@@ -89,12 +98,18 @@
   {:else if loading && !raw}
     <p class="note">Loading chain flows…</p>
   {:else if raw?.availability === 'before-tracking'}
-    <p class="note">Chain flows come from the saved swap ledger, which {raw.trackingSince ? `began ${formatLocalDateTime(raw.trackingSince)}` : 'has not started'}. Earlier days are not available.</p>
+    <p class="note">Chain flows come from the saved swap ledger, which {raw.trackingSince ? `began ${formatLocalDateTime(raw.trackingSince, { timeZone: displayZone })}` : 'has not started'}. Earlier {periodPlural} are not available.</p>
   {:else if !tracked}
     <p class="note">Chain flows are not available from this backend yet.</p>
   {:else if !chains.length}
+    {#if raw?.partialCoverage && raw?.coverageFrom}
+      <p class="note warn">PARTIAL COVERAGE · Swap tracking began {formatLocalDateTime(raw.coverageFrom, { timeZone: displayZone })}. Swaps started earlier in this {effectivePeriod} are excluded.</p>
+    {/if}
     <p class="note">No swaps recorded in this window yet.</p>
   {:else}
+    {#if raw?.partialCoverage && raw?.coverageFrom}
+      <p class="note warn">PARTIAL COVERAGE · Swap tracking began {formatLocalDateTime(raw.coverageFrom, { timeZone: displayZone })}. Swaps started earlier in this {effectivePeriod} are excluded.</p>
+    {/if}
 
     <div class="chips" role="group" aria-label="Highlight a chain">
       {#each chains as chain (chain.chain)}
@@ -174,8 +189,16 @@
 
     {#if showMethod}
       <p class="note">
-        Swaps started this day, by chain of the asset sold and bought. Trade-account and secured assets count as their underlying chain;
-        RUNE and native assets are THOR. {unit === 'usd' ? `USD at the day's average RUNE price (${formatFinancialAmount(data.runePriceUsd, 'usd', false)}).` : 'In RUNE.'}
+        {#if effectivePeriod === 'week' || effectivePeriod === 'month'}
+          Swaps started in this UTC {effectivePeriod}, by chain of the asset sold and bought. Trade-account and secured assets count as their underlying chain;
+          RUNE and native assets are THOR. {unit === 'usd' ? `USD sums each day's volume at that day's average RUNE price (implied average ${formatFinancialAmount(data.runePriceUsd, 'usd', false)}).` : 'In RUNE.'}
+        {:else if effectivePeriod === 'hour'}
+          Swaps started in this hour, by chain of the asset sold and bought. Trade-account and secured assets count as their underlying chain;
+          RUNE and native assets are THOR. {unit === 'usd' ? `USD at the hour's average RUNE price (${formatFinancialAmount(data.runePriceUsd, 'usd', false)}).` : 'In RUNE.'}
+        {:else}
+          Swaps started this day, by chain of the asset sold and bought. Trade-account and secured assets count as their underlying chain;
+          RUNE and native assets are THOR. {unit === 'usd' ? `USD at the day's average RUNE price (${formatFinancialAmount(data.runePriceUsd, 'usd', false)}).` : 'In RUNE.'}
+        {/if}
         {#if data.folded.length}Other = {data.folded.join(', ')}.{/if}
         {#if data.unattributed.swaps}{data.unattributed.swaps.toLocaleString('en-US')} swaps with no output yet are left out.{/if}
       </p>

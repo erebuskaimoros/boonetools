@@ -6,7 +6,12 @@
   import { fetchFinancials } from './financials/api.js';
   import { booneToolsApi } from './api/boonetools.js';
   import { subscribeLiveStream } from './api/chain-stream.js';
-  import { financialDetailPicker, selectFinancialDetailDay } from './financials/day-selection.js';
+  import {
+    financialDetailPicker,
+    financialMonthPicker,
+    financialWeekPicker,
+    selectFinancialDetailPeriod
+  } from './financials/day-selection.js';
   import { FINANCIALS_HOURLY_RANGES } from '../../shared/financials/hourly.js';
   import { formatLocalDateTime, formatLocalTime, formatLocalHour, localTimeZone } from './utils/datetime.js';
   import {
@@ -34,13 +39,19 @@
   let destroyed = false;
   let ChartComponent = null;
   let chartError = '';
-  let selectedDay = '';
+  let selectedDetail = null;
   let detailTimeZone = localTimeZone();
   let detailPicker = financialDetailPicker({ timeZone: detailTimeZone });
-  function selectDay(day, source = 'picker') {
+  let weekPicker = financialWeekPicker();
+  let monthPicker = financialMonthPicker();
+  function selectPeriod(rawKey, targetGrain = grain, source = 'picker') {
     detailTimeZone = localTimeZone();
     detailPicker = financialDetailPicker({ timeZone: detailTimeZone });
-    selectedDay = selectFinancialDetailDay(day, { timeZone: detailTimeZone, source });
+    weekPicker = financialWeekPicker();
+    monthPicker = financialMonthPicker();
+    selectedDetail = rawKey
+      ? selectFinancialDetailPeriod(rawKey, targetGrain, { timeZone: detailTimeZone, source })
+      : null;
   }
   let historyPoints = [], historyRequest, historyLoading = false, historyError = '';
   async function loadRollingHistory(ids) {
@@ -177,6 +188,8 @@
   async function load(silent = false, { noCache = false } = {}) {
     detailTimeZone = localTimeZone();
     detailPicker = financialDetailPicker({ timeZone: detailTimeZone });
+    weekPicker = financialWeekPicker();
+    monthPicker = financialMonthPicker();
     const id = ++sequence;
     request?.abort();
     request = new AbortController();
@@ -227,7 +240,7 @@
   function selectRange(next) {
     if (next === range) return;
     range = next;
-    selectedDay = '';
+    selectedDetail = null;
     zoomWindow = null;
     load();
   }
@@ -236,10 +249,10 @@
     if (next === grain) return;
     const sourceChanged = (next === 'hour') !== (grain === 'hour');
     grain = next;
+    selectedDetail = null;
     if (sourceChanged) {
       range = next === 'hour' ? '24h' : '30d';
       zoomWindow = null;
-      selectedDay = '';
       load();
     }
   }
@@ -335,21 +348,43 @@
       <TerminalAlert tone="err" tag="ERR">{chartError} <button class="inline-action" on:click={loadChart}>retry chart</button></TerminalAlert>
     {:else if ChartComponent}
       {#if !hourly && (historyLoading || historyError)}<p class="muted-text">{historyError || 'Loading rolling-average lookback…'}</p>{/if}
-      <svelte:component this={ChartComponent} {points} {historyPoints} {grain} onGrainChange={selectGrain} onRollingChange={loadRollingHistory} {currency} {hidden} {zoomWindow} {loading} {hasData} liveThrottleMs={15_000} onZoom={(window) => zoomWindow = window} onSelect={(day) => selectDay(day, 'chart')} />
+      <svelte:component this={ChartComponent} {points} {historyPoints} {grain} onGrainChange={selectGrain} onRollingChange={loadRollingHistory} {currency} {hidden} {zoomWindow} {loading} {hasData} liveThrottleMs={15_000} onZoom={(window) => zoomWindow = window} onSelect={(key, targetGrain) => selectPeriod(key, targetGrain, 'chart')} />
     {:else}
       <div class="chart-loading" role="status">Loading chart renderer…</div>
     {/if}
     <div class="chart-footer">
-      <span>{(hourly ? formatLocalHour : formatFinancialDay)(selectedPoints[0]?.day)} → {(hourly ? formatLocalHour : formatFinancialDay)(selectedPoints.at(-1)?.day)} <span class="muted-text">· {hourly ? `${localTimeZone()} · hour starts` : 'UTC days'}</span></span>
+      <span>{(hourly ? formatLocalHour : formatFinancialDay)(selectedPoints[0]?.day)} → {(hourly ? formatLocalHour : formatFinancialDay)(selectedPoints.at(-1)?.day)} <span class="muted-text">· {hourly ? `${localTimeZone()} · hour starts` : grain === 'week' ? 'UTC weeks (Mon–Sun)' : grain === 'month' ? 'UTC months' : 'UTC days'}</span></span>
       <span>Independent scales <span class="muted-text">·</span> Drag or pinch to zoom</span>
     </div>
     <div class="day-picker">
-      <label for="financial-detail-day">{hourly ? 'Choose a local day for top swaps & pools' : 'Click a daily bar or choose a local day'}</label>
-      <input id="financial-detail-day" type="date" value={selectedDay} min={detailPicker.min} max={detailPicker.max}
-        disabled={!hasData} on:change={event => selectDay(event.currentTarget.value)} />
-      <span class="muted-text">Top swaps &amp; pools · {detailTimeZone}</span>
+      {#if grain === 'hour'}
+        <label for="financial-detail-day">Click an hourly bar or choose an hour</label>
+        <select id="financial-detail-day" value={selectedDetail?.period === 'hour' ? selectedDetail.start : ''}
+          disabled={!hasData} on:change={event => selectPeriod(event.currentTarget.value, 'hour', 'picker')}>
+          <option value="">Select an hour in view…</option>
+          {#each [...points].reverse() as pt (pt.day)}
+            <option value={pt.day.replace('.000Z', 'Z')}>{formatLocalHour(pt.day, { year: 'numeric', timeZone: detailTimeZone })}{pt.partial ? ' · live' : ''}</option>
+          {/each}
+        </select>
+        <span class="muted-text">Top swaps, pools &amp; flows · {detailTimeZone}</span>
+      {:else if grain === 'week'}
+        <label for="financial-detail-day">Click a weekly bar or choose any date in a week</label>
+        <input id="financial-detail-day" type="date" value={selectedDetail?.period === 'week' ? selectedDetail.start : ''} min={weekPicker.min} max={weekPicker.max}
+          disabled={!hasData} on:change={event => selectPeriod(event.currentTarget.value, 'week', 'picker')} />
+        <span class="muted-text">UTC Mon–Sun · Top pools (all history), swaps &amp; flows (Oct 29, 2026+)</span>
+      {:else if grain === 'month'}
+        <label for="financial-detail-day">Click a monthly bar or choose a month</label>
+        <input id="financial-detail-day" type="month" value={selectedDetail?.period === 'month' ? selectedDetail.start : ''} min={monthPicker.min} max={monthPicker.max}
+          disabled={!hasData} on:change={event => selectPeriod(event.currentTarget.value, 'month', 'picker')} />
+        <span class="muted-text">UTC month · Top pools (all history), swaps &amp; flows (Oct 29, 2026+)</span>
+      {:else}
+        <label for="financial-detail-day">Click a daily bar or choose a local day</label>
+        <input id="financial-detail-day" type="date" value={selectedDetail?.period === 'day' ? selectedDetail.start : ''} min={detailPicker.min} max={detailPicker.max}
+          disabled={!hasData} on:change={event => selectPeriod(event.currentTarget.value, 'day', 'picker')} />
+        <span class="muted-text">Top swaps, pools &amp; flows · {detailTimeZone}</span>
+      {/if}
     </div>
-    {#if selectedDay}{#key `${selectedDay}:${detailTimeZone}`}<DayDetail day={selectedDay} timeZone={detailTimeZone} onClose={() => selectedDay = ''} />{/key}{/if}
+    {#if selectedDetail}{#key `${selectedDetail.period}:${selectedDetail.start}:${selectedDetail.timeZone}`}<DayDetail period={selectedDetail.period} start={selectedDetail.start} endDay={selectedDetail.endDay || ''} day={selectedDetail.start} timeZone={selectedDetail.timeZone} onClose={() => selectedDetail = null} />{/key}{/if}
     {#if livePoint}
       <div class="live-note"><span>{hourly ? 'CURRENT HOUR' : 'TODAY'} · IN PROGRESS</span>
         {#if liveThrough}
@@ -383,7 +418,7 @@
       <div class="table-scroll" tabindex="0" role="region" aria-label={`${hourly ? 'Hourly' : 'Daily'} financials table`}>
         <table>
           <thead><tr><th scope="col">{hourly ? `HOUR · ${localTimeZone()}` : 'DAY · UTC'}</th><th scope="col">VOLUME · {currency.toUpperCase()}</th><th scope="col">SYSTEM INCOME · {currency.toUpperCase()}</th><th scope="col">{hourly ? 'RUNE PRICE · USD' : 'BONDING APR'}</th></tr></thead>
-          <tbody>{#each tablePoints as row}<tr class:partial={row.partial}><th scope="row"><button class="inline-action" on:click={() => selectDay(row.day.slice(0, 10))} aria-label={`Show top swaps and pools for ${row.day.slice(0, 10)}`}>{hourly ? formatLocalHour(row.day, { timeZoneName: 'short' }) : row.day}</button>{#if row.partial}<span class="partial-label">LIVE / PARTIAL</span>{/if}</th><td>{amount(currency === 'usd' ? row.volumeUsd : row.volumeRune, false)}</td><td>{amount(currency === 'usd' ? row.incomeUsd : row.incomeRune, false)}</td><td class="apr-value">{hourly ? formatFinancialAmount(row.runePriceUsd, 'usd', false) : formatFinancialPercent(row.bondingApr)}{!hourly && row.partial ? ' est.' : ''}</td></tr>{/each}</tbody>
+          <tbody>{#each tablePoints as row}<tr class:partial={row.partial}><th scope="row"><button class="inline-action" on:click={() => selectPeriod(hourly ? row.day : row.day.slice(0, 10), hourly ? 'hour' : 'day', 'table')} aria-label={`Show top swaps, pools, and flows for ${hourly ? formatLocalHour(row.day, { timeZoneName: 'short' }) : row.day}`}>{hourly ? formatLocalHour(row.day, { timeZoneName: 'short' }) : row.day}</button>{#if row.partial}<span class="partial-label">LIVE / PARTIAL</span>{/if}</th><td>{amount(currency === 'usd' ? row.volumeUsd : row.volumeRune, false)}</td><td>{amount(currency === 'usd' ? row.incomeUsd : row.incomeRune, false)}</td><td class="apr-value">{hourly ? formatFinancialAmount(row.runePriceUsd, 'usd', false) : formatFinancialPercent(row.bondingApr)}{!hourly && row.partial ? ' est.' : ''}</td></tr>{/each}</tbody>
         </table>
       </div>
     </details>
@@ -396,8 +431,8 @@
   .financials { max-width: 1440px; margin: 0 auto; padding: 24px 24px 56px; color: var(--term-text-body); font-family: var(--term-font-mono); }
   .financials :global(*) { font-family: inherit; }
   .day-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; font-size: 11px; }
-  .day-picker input { color-scheme: dark; border: 1px solid var(--term-border); border-radius: 0; padding: 6px; background: var(--term-surface); color: var(--term-text-body); font: 12px var(--term-font-mono); }
-  .day-picker input:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
+  .day-picker input, .day-picker select { color-scheme: dark; border: 1px solid var(--term-border); border-radius: 0; padding: 6px; background: var(--term-surface); color: var(--term-text-body); font: 12px var(--term-font-mono); }
+  .day-picker input:focus-visible, .day-picker select:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
   .command-line, .command-actions, .chart-controls, .panel-heading, .chart-toolbar, .chart-footer { display: flex; align-items: center; gap: 12px; }
   .command-line { justify-content: space-between; border-bottom: 1px solid var(--term-border); padding-bottom: 14px; font-family: var(--term-font-mono); font-size: 12px; }
   .prompt, .cursor, .panel-heading h2 > span, .metric-index, .bracket-button > span { color: var(--term-accent); }

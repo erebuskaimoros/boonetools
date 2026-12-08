@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { financialChainFlowStoredState, readFinancialChainFlows, refreshFinancialChainFlowDays } from '../src/shared/financials-chain-flows.js';
+import {
+  financialChainFlowStoredState,
+  readFinancialChainFlows,
+  readFinancialPeriodChainFlows,
+  refreshFinancialChainFlowDays
+} from '../src/shared/financials-chain-flows.js';
+import { buildChainFlows, foldSmallChains, mergeChainFlowPayloads } from '../../shared/financials/chain-flows.js';
 import { handleFinancials } from '../src/handlers/financials.js';
 
 const day = '2026-10-12', from = Date.parse(`${day}T00:00:00Z`) / 1000, to = from + 86400;
@@ -25,6 +31,13 @@ function client({ startedAt, rows = [], intraday = null, daily = null, calls = [
         .filter(([, row]) => Date.parse(row.computed_at) < Date.parse(row.window_end) + 86400_000
           && Date.parse(row.computed_at) < Date.parse(args[0]) - 3600_000)
         .map(([key]) => ({ day: key.split('|')[0], time_zone: key.split('|')[1] })) };
+      if (sql.includes('day between')) return { rows: [...stored.entries()]
+        .filter(([key]) => key.endsWith('|UTC') && key.split('|')[0] >= args[0] && key.split('|')[0] <= args[1])
+        .map(([key]) => ({ day: key.split('|')[0] })) };
+      if (sql.includes('day = any')) return { rows: (args[0] || [])
+        .map(target => ({ target, row: stored.get(`${target}|UTC`) }))
+        .filter(({ row }) => Boolean(row))
+        .map(({ target, row }) => ({ day: target, ...row })) };
       const row = stored.get(`${args[0]}|${args[1]}`);
       return { rows: row && row.window_start === args[2] && row.window_end === args[3] ? [row] : [] };
     }
@@ -144,7 +157,9 @@ test('reads still work before the storage table exists and untracked days are ne
 test('the day-close step stores yesterday for UTC and recently used zones, and finalizes early rows', async () => {
   const calls = [];
   const justClosed = to * 1000 + 5 * 60_000;
-  const db = client({ startedAt: new Date((from - 30 * 86400) * 1000).toISOString(), calls, zones: ['America/New_York'] });
+  // Ledger starts at 2026-10-11T04:00:00Z so 2026-10-11 NY and 2026-10-12 UTC
+  // are covered without extra pre-existing full UTC days to backfill.
+  const db = client({ startedAt: new Date((from - 20 * 3600) * 1000).toISOString(), calls, zones: ['America/New_York'] });
   const first = await refreshFinancialChainFlowDays(db, { now: () => justClosed });
   assert.equal(first.computed, 2);
   assert.ok(db.stored.has(`${day}|UTC`));
@@ -160,4 +175,115 @@ test('the day-close step stores yesterday for UTC and recently used zones, and f
   const settled = scans(calls);
   await refreshFinancialChainFlowDays(db, { now: () => later + 60_000, limit: 8 });
   assert.equal(scans(calls), settled);
+});
+
+test('mergeChainFlowPayloads preserves per-day USD valuation across price changes and folding', () => {
+  const dayOne = buildChainFlows([
+    { inputAsset: 'BTC.BTC', outputAsset: 'ETH.ETH', runeE8: e8(100), swaps: 2 },
+    { inputAsset: 'GAIA.ATOM', outputAsset: 'BTC.BTC', runeE8: e8(1), swaps: 1 }
+  ], { runePriceUsd: 1 });
+  const dayTwo = buildChainFlows([
+    { inputAsset: 'BTC.BTC', outputAsset: 'ETH.ETH', runeE8: e8(100), swaps: 3 },
+    { inputAsset: 'AVAX.AVAX', outputAsset: 'BTC.BTC', runeE8: e8(1), swaps: 1 }
+  ], { runePriceUsd: 4 });
+  const merged = mergeChainFlowPayloads([dayOne, dayTwo]);
+  assert.equal(merged.totalRune, 202);
+  assert.equal(merged.totalUsd, 505); // 101 * $1 + 101 * $4
+  assert.equal(merged.swaps, 7);
+  assert.ok(Math.abs(merged.runePriceUsd - 505 / 202) < 1e-9);
+  const btcToEth = merged.flows.find(flow => flow.from === 'BTC' && flow.to === 'ETH');
+  assert.equal(btcToEth.usd, 500);
+  const folded = foldSmallChains(merged, { minShare: 0.01, maxChains: 10 });
+  assert.equal(folded.totalUsd, 505);
+  const other = folded.chains.find(chain => chain.chain === 'OTHER');
+  assert.ok(other);
+  assert.equal(other.outUsd, 5); // 1 * $1 (GAIA) + 1 * $4 (AVAX)
+});
+
+test('multi-grain chain flows serve UTC hour, pre-ledger, partial boundary, and cached weekly/monthly rollups', async () => {
+  const ledgerStart = '2026-10-29T12:00:00.000Z';
+  const refNow = Date.parse('2026-11-05T15:30:00Z');
+  const calls = [];
+  const db = client({
+    startedAt: ledgerStart,
+    intraday: '2',
+    calls,
+    rows: [{ input_asset: 'BTC.BTC', output_asset: 'ETH.ETH', swaps: 5, rune_e8: e8(50) }]
+  });
+
+  // 1. Pre-ledger week never scans candidates
+  const pre = await readFinancialPeriodChainFlows('week', '2026-10-19', { now: () => refNow, client: db, cache: false });
+  assert.equal(pre.availability, 'before-tracking');
+  assert.equal(pre.trackingSince, ledgerStart);
+  assert.equal(scans(calls), 0);
+
+  // 2. Tracked UTC hour reads exact 1h window
+  const hour = await readFinancialPeriodChainFlows('hour', '2026-11-05T14:00:00Z', { now: () => refNow, client: db, cache: false });
+  assert.equal(hour.period, 'hour');
+  assert.equal(hour.availability, 'tracked');
+  assert.equal(hour.partial, false);
+  assert.equal(hour.totalRune, 50);
+  assert.equal(hour.totalUsd, 100);
+  assert.equal(scans(calls), 1);
+
+  // 3. Boundary week (Mon 2026-10-26..Sun 2026-11-01) discloses partialCoverage from Oct 29 12:00Z
+  // and caches closed full days (Oct 30, Oct 31, Nov 1) in financials_chain_flow_days.
+  const boundary = await readFinancialPeriodChainFlows('week', '2026-10-29', { now: () => refNow, client: db, cache: false });
+  assert.equal(boundary.start, '2026-10-26');
+  assert.equal(boundary.endDay, '2026-11-01');
+  assert.equal(boundary.availability, 'tracked');
+  assert.equal(boundary.partialCoverage, true);
+  assert.equal(boundary.coverageFrom, ledgerStart);
+  assert.equal(boundary.final, true);
+  // 4 slices scanned: Oct 29 partial + Oct 30 + Oct 31 + Nov 1
+  assert.equal(boundary.totalRune, 200);
+  assert.equal(db.stored.has('2026-10-30|UTC'), true);
+  assert.equal(db.stored.has('2026-10-31|UTC'), true);
+  assert.equal(db.stored.has('2026-11-01|UTC'), true);
+  const scansAfterFirst = scans(calls);
+  // Repeat uncached read reuses the 3 stored closed days and only scans the partial Oct 29 slice!
+  await readFinancialPeriodChainFlows('week', '2026-10-26', { now: () => refNow, client: db, cache: false });
+  assert.equal(scans(calls), scansAfterFirst + 1);
+});
+
+test('refreshFinancialChainFlowDays backfills missing closed UTC ledger days within its per-tick limit', async () => {
+  const ledgerStart = '2026-10-29T12:00:00.000Z'; // first full UTC day = 2026-10-30
+  const refNow = Date.parse('2026-11-05T01:00:00Z'); // yesterday UTC = 2026-11-04 (6 closed days: Oct 30..Nov 4)
+  const db = client({ startedAt: ledgerStart, intraday: '1' });
+  const first = await refreshFinancialChainFlowDays(db, { now: () => refNow, limit: 4 });
+  assert.equal(first.computed, 4);
+  const second = await refreshFinancialChainFlowDays(db, { now: () => refNow + 60_000, limit: 4 });
+  assert.equal(second.computed, 2);
+  const third = await refreshFinancialChainFlowDays(db, { now: () => refNow + 120_000, limit: 4 });
+  assert.equal(third.computed, 0);
+  for (const d of ['2026-10-30', '2026-10-31', '2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04']) {
+    assert.ok(db.stored.has(`${d}|UTC`), `expected ${d}|UTC to be backfilled`);
+  }
+});
+
+test('period endpoint routes chain-flows, rejects invalid params, and sets cache headers on finalized non-day views', async () => {
+  const refNow = Date.parse('2026-11-10T12:00:00Z');
+  let captured;
+  const closed = await handleFinancials({}, new URL('https://example.test/financials?period=month&start=2026-10&view=chain-flows'), {
+    now: () => refNow,
+    readPeriodChainFlows: async (period, start, opts) => {
+      captured = { period, start, timeZone: opts.timeZone };
+      return { period, start, availability: 'tracked', partial: false, final: true };
+    }
+  });
+  assert.equal(closed.status, 200);
+  assert.deepEqual(captured, { period: 'month', start: '2026-10', timeZone: 'UTC' });
+  assert.equal(closed.headers['Cache-Control'], 'public, max-age=300');
+
+  const open = await handleFinancials({}, new URL('https://example.test/financials?period=week&start=2026-11-10&view=chain-flows'), {
+    now: () => refNow,
+    readPeriodChainFlows: async (period, start) => ({ period, start, availability: 'tracked', partial: true, final: false })
+  });
+  assert.equal(open.status, 200);
+  assert.equal(open.headers['Cache-Control'], 'no-store');
+
+  const badPeriod = await handleFinancials({}, new URL('https://example.test/financials?period=year&start=2026'), { now: () => refNow });
+  assert.equal(badPeriod.status, 400);
+  const badBucketCombo = await handleFinancials({}, new URL('https://example.test/financials?bucket=hour&period=hour&start=2026-11-10T10:00:00Z'), { now: () => refNow });
+  assert.equal(badBucketCombo.status, 400);
 });

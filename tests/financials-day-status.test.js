@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatLocalDateTime } from '../src/lib/utils/datetime.js';
 import { financialDayStatus } from '../src/lib/financials/day-status.js';
+import { financialDayPollDelay, shouldRefreshFinancialDayOnModelReady } from '../src/lib/financials/day-poll.js';
 
 test('saved swap verification explains a budget pause rather than promising an immediate scheduled check', () => {
   const retryAt = '2026-10-30T00:00:00.000Z';
@@ -144,4 +145,24 @@ test('missing pool coverage metadata never invents a current cutoff or zero-volu
   assert.match(invalid.poolEmpty, /unavailable/i);
   const zero = financialDayStatus({poolRanking:{complete:true,through:'2026-10-29T21:30:00Z'},pools:[]});
   assert.equal(zero.poolEmpty,'No pool volume in this window.');
+});
+
+test('pre-ledger multi-day periods omit swapThrough and do not poll once closed', () => {
+  const detail = {
+    period: 'month',
+    start: '2025-06',
+    partial: false,
+    swapAvailability: 'before-tracking',
+    through: '2025-07-01T00:00:00.000Z',
+    windowTo: '2025-07-01T00:00:00.000Z',
+    poolRanking: { through: '2025-07-01T00:00:00.000Z', complete: false, missingPools: ['OLD.COIN'], stale: false }
+  };
+  const status = financialDayStatus(detail, { timeZone: 'UTC' });
+  assert.equal(status.swapThrough, undefined);
+  assert.equal(financialDayPollDelay(detail, ''), null);
+  assert.equal(shouldRefreshFinancialDayOnModelReady(detail), false);
+
+  const openHour = { period: 'hour', partial: true, swapAvailability: 'tracked', deferred: false };
+  assert.equal(shouldRefreshFinancialDayOnModelReady(openHour), true);
+  assert.equal(financialDayPollDelay(openHour, ''), 60_000);
 });

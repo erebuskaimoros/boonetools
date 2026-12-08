@@ -34,3 +34,30 @@ export async function fetchFinancialChainFlows(day, { signal, timeZone = localTi
   return booneToolsApi.get('/financials', { query: { day, timeZone, view: 'chain-flows' }, signal,
     errorMessage: ({ response }) => `Chain flows failed (${response.status})` });
 }
+
+/** Multi-grain drill-down details (`hour`, `day`, `week`, `month`).
+ * `day` preserves local timezone and dev-proxy behavior; other grains read
+ * directly from the hosted Postgres-backed endpoint.
+ * @param {string} period @param {string} start @param {{ signal?: AbortSignal, timeZone?: string }} [options] */
+export async function fetchFinancialPeriod(period, start, { signal, timeZone = localTimeZone() } = {}) {
+  const normalized = String(period || 'day').trim().toLowerCase();
+  if (normalized === 'day') return fetchFinancialDay(start, { signal, timeZone });
+  const label = normalized[0].toUpperCase() + normalized.slice(1);
+  return booneToolsApi.get('/financials', {
+    query: { period: normalized, start },
+    signal,
+    errorMessage: ({ response }) => `${label} details failed (${response.status})`
+  });
+}
+
+/** Multi-grain chain flows (`hour`, `day`, `week`, `month`).
+ * @param {string} period @param {string} start @param {{ signal?: AbortSignal, timeZone?: string }} [options] */
+export async function fetchFinancialPeriodChainFlows(period, start, { signal, timeZone = localTimeZone() } = {}) {
+  const normalized = String(period || 'day').trim().toLowerCase();
+  if (normalized === 'day') return fetchFinancialChainFlows(start, { signal, timeZone });
+  return booneToolsApi.get('/financials', {
+    query: { period: normalized, start, view: 'chain-flows' },
+    signal,
+    errorMessage: ({ response }) => `Chain flows failed (${response.status})`
+  });
+}

@@ -13,7 +13,7 @@ import { saveAcquisition } from '../shared/acquisition-cache.js';
 import { readFinancialRewardAccountingDays, repairFinancialRewardBlocks } from '../shared/financials-reward-source.js';
 import { repairFinancialReserveEmissions } from '../shared/financials-reserve-service.js';
 import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-pool.js';
-import { refreshFinancialDayQueue } from '../shared/financials-day-detail.js';
+import { refreshFinancialDayQueue, refreshFinancialLedgerSwapDays } from '../shared/financials-day-detail.js';
 import { refreshFinancialChainFlowDays } from '../shared/financials-chain-flows.js';
 import { verifyFinancialSwapCandidates } from '../shared/financials-swap-candidates.js';
 import { acquisitionMetrics } from '../lib/acquisition-metrics.js';
@@ -420,6 +420,12 @@ export async function runFinancialsCollector(options = {}) {
         // rescan a finished day. Provider-free and bounded per tick.
         ...(options.service && !options.refreshChainFlowDays ? [] : [loop(60_000, () =>
           (options.refreshChainFlowDays || refreshFinancialChainFlowDays)(client, { signal }))]),
+        // Store per-UTC-day top ledger swaps so weekly/monthly drill-downs
+        // compose without rescanning raw swap candidates. Provider-free.
+        ...(options.service && !options.refreshLedgerSwapDays ? [] : [loop(60_000, () =>
+          (options.refreshLedgerSwapDays || refreshFinancialLedgerSwapDays)(client, {
+            signal, wsSwapPricing: wsSwapPricingEnabled
+          }))]),
         // Saved transaction checks use a separate cooldown lane and the live
         // allowance, while retaining shared total caps and provider pacing.
         ...(!verifySwaps ? [] : [loop(30_000, () =>

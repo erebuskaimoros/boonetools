@@ -4,8 +4,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createFinancialsDayDevQueue, createFinancialsDevPlugin } from '../scripts/dev-financials.mjs';
-import { financialDetailPicker, selectFinancialDetailDay } from '../src/lib/financials/day-selection.js';
-import { fetchFinancialDay } from '../src/lib/financials/api.js';
+import {
+  financialDetailPicker,
+  financialMonthPicker,
+  financialWeekPicker,
+  selectFinancialDetailDay,
+  selectFinancialDetailPeriod
+} from '../src/lib/financials/day-selection.js';
+import {
+  fetchFinancialDay,
+  fetchFinancialPeriod,
+  fetchFinancialPeriodChainFlows
+} from '../src/lib/financials/api.js';
 
 test('local picker accepts dates east of UTC and rejects tomorrow west of UTC independently of plotted days', () => {
   const now = Date.parse('2026-10-29T01:00:00Z');
@@ -134,4 +144,43 @@ test('dev endpoint forwards the timezone and rejects an invalid zone before queu
   const invalid = await request('/__financials?day=2026-10-29&timeZone=Invalid%2FZone');
   assert.equal(invalid.statusCode, 400);
   assert.equal(reads.length, 1);
+});
+
+test('selectFinancialDetailPeriod normalizes hour, day, week, and month selections', () => {
+  const now = Date.parse('2026-11-12T15:45:00Z');
+  const timeZone = 'America/New_York';
+  assert.deepEqual(selectFinancialDetailPeriod('2026-11-12T14:00:00.000Z', 'hour', { now, timeZone }), {
+    period: 'hour', start: '2026-11-12T14:00:00Z', endDay: '2026-11-12', timeZone
+  });
+  assert.equal(selectFinancialDetailPeriod('2026-11-12T16:00:00Z', 'hour', { now, timeZone }), null);
+  assert.deepEqual(selectFinancialDetailPeriod('2026-11-12', 'week', { now, timeZone, source: 'chart' }), {
+    period: 'week', start: '2026-11-09', endDay: '2026-11-15', timeZone: 'UTC'
+  });
+  assert.deepEqual(selectFinancialDetailPeriod('2026-11-12', 'month', { now, timeZone, source: 'chart' }), {
+    period: 'month', start: '2026-11', endDay: '2026-11-30', timeZone: 'UTC'
+  });
+  assert.equal(selectFinancialDetailPeriod('2026-12', 'month', { now, timeZone }), null);
+  assert.deepEqual(financialWeekPicker({ now }), { min: '2021-04-12', max: '2026-11-12' });
+  assert.deepEqual(financialMonthPicker({ now }), { min: '2021-04', max: '2026-11' });
+});
+
+test('multi-grain frontend fetch helpers encode period, start, and chain-flows view', async t => {
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(new URL(url, 'https://example.test'));
+    return { ok: true, headers: new Headers(), json: async () => ({ ok: true }) };
+  });
+  await fetchFinancialPeriod('week', '2026-11-09');
+  assert.equal(urls[0].searchParams.get('period'), 'week');
+  assert.equal(urls[0].searchParams.get('start'), '2026-11-09');
+  assert.equal(urls[0].searchParams.get('view'), null);
+
+  await fetchFinancialPeriodChainFlows('month', '2026-11');
+  assert.equal(urls[1].searchParams.get('period'), 'month');
+  assert.equal(urls[1].searchParams.get('start'), '2026-11');
+  assert.equal(urls[1].searchParams.get('view'), 'chain-flows');
+
+  await fetchFinancialPeriod('day', '2026-11-09', { timeZone: 'America/New_York' });
+  assert.equal(urls[2].searchParams.get('day'), '2026-11-09');
+  assert.equal(urls[2].searchParams.get('timeZone'), 'America/New_York');
 });

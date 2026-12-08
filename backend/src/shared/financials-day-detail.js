@@ -1,4 +1,9 @@
-import { financialCalendarWindow, financialLocalDay } from '../../../shared/financials/day-window.js';
+import {
+  financialCalendarWindow,
+  financialLocalDay,
+  financialPeriodWindow,
+  periodLedgerCoverage
+} from '../../../shared/financials/day-window.js';
 import { midgardActionTimestampSeconds } from '../../../shared/dynamic-fees/affiliate-volume.js';
 import { financialSwapLedgerCovers, financialSwapRow, financialSwapSettlement, readFinancialSwapLedgerDay,
   readFinancialSwapLedgerStart, priceFinancialSwapRows, priceFinancialSwapRowsAtPrices } from './financials-swap-candidates.js';
@@ -12,6 +17,11 @@ export const FINANCIAL_DAY_VISITOR_LEASE_MS = 2 * 60_000;
 export const FINANCIAL_DAY_ROSTER_HORIZON_SECONDS = 900;
 export const FINANCIAL_DAY_ROSTER_SOURCE_LAG_SECONDS = 180;
 export const FINANCIAL_DAY_OPEN_CACHE_TTL_MS = 10_000;
+export const FINANCIAL_PERIOD_OPEN_CACHE_TTL_MS = 15_000;
+export const FINANCIAL_PERIOD_CLOSED_CACHE_TTL_MS = 10 * 60_000;
+export const FINANCIAL_LEDGER_SWAP_DAY_SETTLE_MS = 24 * 3600_000;
+export const FINANCIAL_LEDGER_SWAP_DAY_RECHECK_MS = 3600_000;
+export const FINANCIAL_LEDGER_DAY_TOP_LIMIT = 15;
 const MAX_DAY_DETAIL_CACHE_ENTRIES = 256;
 const dayDetailCachesByDb = new WeakMap();
 const MAX_EXCLUSION_IDS = 512;
@@ -192,10 +202,10 @@ async function advanceSettlement(day, state, getJson, now, priceSwaps) {
   return { state, payload: dayPayload(day, state, now) };
 }
 
-function topSwaps(rows) {
+function topSwaps(rows, limit = 10) {
   return [...new Map(rows.map(row => [row.txId, row])).values()]
     .filter(row => Number.isFinite(row.feeUsd) && row.feeUsd >= 0)
-    .sort((a, b) => b.feeUsd - a.feeUsd || a.txId.localeCompare(b.txId)).slice(0, 10);
+    .sort((a, b) => b.feeUsd - a.feeUsd || a.txId.localeCompare(b.txId)).slice(0, limit);
 }
 
 const topPools = rows => rows.filter(row => row.volumeUsd > 0)
@@ -601,6 +611,211 @@ async function financialDayPools(db, bounds, payload, now) {
     complete: false, missingPools: assets, stale: true, fallback: false } };
 }
 
+/**
+ * Exact multi-grain pool volume reader for UTC `hour`, `week`, and `month`
+ * drill-downs. Preserves strict single-day `readFinancialPoolWindow` semantics
+ * for `day`, while allowing:
+ * - exact 900s prefix fallback at UTC midnight if a day has not sealed yet
+ * - lifespan guards (`first_day` / `last_day`) on multi-day windows so pools
+ *   launched or retired mid-week/month are not falsely dropped as missing.
+ */
+export async function readFinancialPeriodPoolWindow(db, assets, { from, through, period = 'week', now = Date.now() }) {
+  if (!assets.length || through <= from) return [];
+  const firstDay = iso(from).slice(0, 10), lastDay = iso(through - 1).slice(0, 10);
+  const activeHorizonDay = new Date(now - 3 * DAY * 1000).toISOString().slice(0, 10);
+  const boundaryInstants = [iso(from), iso(through)];
+  // Include the latest UTC midnight boundary so a freshly closed UTC day can
+  // fall back to an exact 00:00Z intraday prefix before sealing completes.
+  if (period !== 'hour' && through % DAY !== 0) {
+    const todayMidnight = Math.floor(through / DAY) * DAY;
+    if (todayMidnight > from) boundaryInstants.push(iso(todayMidnight));
+  }
+  const uniqueInstants = [...new Set(boundaryInstants)];
+  const { rows: daily } = await db.query(`select asset, day::text, volume_rune_e8::text, volume_usd_e2::text, rune_price_usd::text,
+      interval_start, interval_end, partial, source, to_jsonb(daily)->>'completed_at' as completed_at
+      from pool_analysis_daily daily where asset = any($1::text[]) and day between $2::date and $3::date`, [assets, firstDay, lastDay]);
+  const { rows: prefixes } = await db.query(`select asset, bucket_end, volume_rune_e8::text, volume_usd_e2::text,
+      to_jsonb(snap)->>'source' as source, to_jsonb(snap)->>'rune_price_usd' as rune_price_usd
+      from pool_analysis_intraday_snapshots snap where asset = any($1::text[]) and bucket_end = any($2::timestamptz[])`,
+  [assets, uniqueInstants]);
+  const { rows: syncRows } = await db.query(`select asset, first_day::text as first_day, last_day::text as last_day
+      from pool_analysis_sync_state where asset = any($1::text[])`, [assets]).catch(() => ({ rows: [] }));
+  const days = new Map(daily.map(row => [`${row.asset}:${String(row.day).slice(0, 10)}`, row]));
+  const heads = new Map(prefixes.map(row => [`${row.asset}:${new Date(row.bucket_end).getTime() / 1000}`, row]));
+  const syncByAsset = new Map(syncRows.map(row => [row.asset, {
+    firstDay: row.first_day ? String(row.first_day).slice(0, 10) : null,
+    lastDay: row.last_day ? String(row.last_day).slice(0, 10) : null
+  }]));
+  const values = row => row && integer(row.volume_rune_e8) && integer(row.volume_usd_e2)
+    ? [BigInt(row.volume_rune_e8), BigInt(row.volume_usd_e2)] : null;
+  const totals = [];
+  for (const asset of assets) {
+    const sync = syncByAsset.get(asset);
+    let cursor = from, rune = 0n, usd = 0n, valid = true, observedSlice = false;
+    while (cursor < through) {
+      const midnight = Math.floor(cursor / DAY) * DAY, end = Math.min(midnight + DAY, through);
+      const dayKey = iso(midnight).slice(0, 10);
+      const beforeLaunch = Boolean(sync?.firstDay && dayKey < sync.firstDay);
+      const afterRetire = Boolean(sync?.lastDay && dayKey > sync.lastDay && sync.lastDay < activeHorizonDay);
+      if (period !== 'hour' && (beforeLaunch || afterRetire)) {
+        cursor = end;
+        continue;
+      }
+      const startRow = cursor === midnight ? null : heads.get(`${asset}:${cursor}`);
+      const startValues = cursor === midnight ? [0n, 0n] : values(startRow);
+      const startSource = startRow?.source || 'liquify-midgard-swaps';
+      let endValues, endSource, tailPriceUsd = null;
+      if (end === midnight + DAY) {
+        const row = days.get(`${asset}:${dayKey}`);
+        const sealed = row && !row.partial && row.completed_at && row.source === 'liquify-midgard-swaps'
+          && Date.parse(row.interval_start) / 1000 === midnight && Date.parse(row.interval_end) / 1000 === end
+          ? values(row) : null;
+        if (sealed) {
+          endValues = sealed;
+          endSource = row.source || 'liquify-midgard-swaps';
+          tailPriceUsd = positive(row.rune_price_usd) ? Number(row.rune_price_usd) : null;
+        } else {
+          const snap = heads.get(`${asset}:${end}`);
+          endValues = values(snap);
+          endSource = snap?.source || 'liquify-midgard-swaps';
+          tailPriceUsd = positive(snap?.rune_price_usd) ? Number(snap.rune_price_usd) : null;
+        }
+      } else {
+        const row = heads.get(`${asset}:${end}`);
+        endValues = values(row);
+        endSource = row?.source || 'liquify-midgard-swaps';
+        tailPriceUsd = positive(row?.rune_price_usd) ? Number(row.rune_price_usd) : null;
+      }
+      if (!startValues || !endValues || endValues[0] < startValues[0]) { valid = false; break; }
+      const tailRune = endValues[0] - startValues[0];
+      let tailUsd;
+      if (cursor > midnight && startSource !== endSource) {
+        if (tailRune === 0n) tailUsd = 0n;
+        else if (endValues[1] >= startValues[1]) tailUsd = endValues[1] - startValues[1];
+        else if (tailPriceUsd !== null && Number.isFinite(Number(tailRune) * tailPriceUsd / 1e6)) {
+          tailUsd = BigInt(Math.max(0, Math.round(Number(tailRune) * tailPriceUsd / 1e6)));
+        } else { valid = false; break; }
+      } else {
+        if (endValues[1] < startValues[1]) { valid = false; break; }
+        tailUsd = endValues[1] - startValues[1];
+      }
+      rune += tailRune; usd += tailUsd; observedSlice = true; cursor = end;
+    }
+    if (valid && (observedSlice || period !== 'hour')) {
+      totals.push({ asset, volumeRune: Number(rune) / 1e8, volumeUsd: Number(usd) / 100 });
+    }
+  }
+  return totals;
+}
+
+async function financialPeriodPools(db, bounds, now) {
+  const { from, to, period } = bounds;
+  const cap = Math.min(to, Math.floor(now / 1000));
+  const isOpenPeriod = cap < to;
+  const firstDay = iso(from).slice(0, 10), lastDay = iso(Math.max(from, cap - 1)).slice(0, 10);
+  const activeHorizonDay = new Date(now - 3 * DAY * 1000).toISOString().slice(0, 10);
+  const { rows: universe } = await db.query(`select asset from pool_analysis_sync_state
+      where (first_day is null or first_day <= $2::date)
+        and (last_day is null or last_day >= $1::date or last_day >= $3::date)
+    union select asset from pool_analysis_daily where day between $1::date and $2::date`,
+  [firstDay, lastDay, activeHorizonDay]);
+  const assets = [...new Set(universe.map(row => row.asset))]
+    .filter(asset => typeof asset === 'string' && asset).sort();
+  let through = to <= cap ? to : null;
+  if (assets.length && !through && cap > from) {
+    const { rows: heads } = await db.query(`select tracked.asset, latest.bucket_end
+      from unnest($1::text[]) as tracked(asset) cross join lateral (
+        select bucket_end from pool_analysis_intraday_snapshots where asset = tracked.asset
+          and bucket_end > $2::timestamptz and bucket_end <= $3::timestamptz
+        order by bucket_end desc limit 1) latest`, [assets, iso(from), iso(cap)]);
+    const { rows: sealed } = await db.query(`select max(interval_end) as through from pool_analysis_daily daily
+      where asset = any($1::text[]) and day between $2::date and $3::date
+        and not partial and to_jsonb(daily)->>'completed_at' is not null
+        and source = 'liquify-midgard-swaps' and interval_start = day::timestamp at time zone 'UTC'
+        and interval_end = (day + 1)::timestamp at time zone 'UTC'
+        and interval_end > $4::timestamptz and interval_end <= $5::timestamptz`,
+    [assets, firstDay, lastDay, iso(from), iso(cap)]);
+    const cutoffs = [...heads.map(row => row.bucket_end), sealed[0]?.through]
+      .map(value => value && new Date(value).getTime() / 1000).filter(value => Number.isFinite(value) && value > from && value <= cap);
+    if (cutoffs.length) through = Math.max(...cutoffs);
+  }
+  const rows = assets.length && through > from
+    ? await readFinancialPeriodPoolWindow(db, assets, { from, through, period, now })
+    : [];
+  const found = new Set(rows.map(row => row.asset));
+  const missingPools = assets.filter(asset => !found.has(asset));
+  const missingSet = new Set(missingPools);
+  const stale = cutoff => !Number.isFinite(cutoff) || cap - cutoff > 20 * 60;
+  if (rows.length) {
+    let effectiveThroughIso = iso(through);
+    let effectiveThroughSec = through;
+    let source = 'pool-analysis-cache';
+    if (isOpenPeriod && through < cap) {
+      const tail = await readFinancialPoolWsTail(db, { tailStart: through, cap });
+      if (tail) {
+        const byAsset = new Map(rows.map(row => [row.asset, { ...row }]));
+        for (const tp of tail.pools) {
+          if (byAsset.has(tp.asset)) {
+            const current = byAsset.get(tp.asset);
+            current.volumeRune += tp.volumeRune;
+            current.volumeUsd += tp.volumeUsd;
+          } else if (!missingSet.has(tp.asset)) {
+            byAsset.set(tp.asset, { asset: tp.asset, volumeRune: tp.volumeRune, volumeUsd: tp.volumeUsd });
+          }
+        }
+        rows.length = 0;
+        rows.push(...byAsset.values());
+        effectiveThroughIso = tail.throughIso;
+        effectiveThroughSec = tail.throughSec;
+        source = 'pool-analysis-cache+ws-tail';
+      }
+    }
+    return {
+      pools: topPools(rows),
+      poolRanking: {
+        from: iso(from),
+        through: effectiveThroughIso,
+        source,
+        complete: missingPools.length === 0,
+        missingPools,
+        stale: stale(effectiveThroughSec),
+        fallback: false
+      }
+    };
+  }
+  // Open period before its first 900s prefix snapshot, or a recently closed
+  // hour before its closing 900s snapshot landed: prove contiguous WS blocks.
+  if (((isOpenPeriod && (!through || through <= from)) || period === 'hour') && cap > from) {
+    const tail = await readFinancialPoolWsTail(db, { tailStart: from, cap });
+    if (tail) {
+      return {
+        pools: topPools(tail.pools),
+        poolRanking: {
+          from: iso(from),
+          through: tail.throughIso,
+          source: 'pool-analysis-ws-live',
+          complete: true,
+          missingPools: [],
+          stale: stale(tail.throughSec),
+          fallback: false
+        }
+      };
+    }
+  }
+  return {
+    pools: [],
+    poolRanking: {
+      from: iso(from),
+      through: null,
+      source: 'unavailable',
+      complete: false,
+      missingPools: assets,
+      stale: true,
+      fallback: false
+    }
+  };
+}
+
 async function readFinancialSwapLedgerHead(db) {
   try {
     const { rows = [] } = await db.query('select max(block_time) as head_time from financials_reward_blocks');
@@ -745,6 +960,419 @@ export async function readFinancialDay(day, options = {}) {
       store.inflight.delete(cacheKey);
     }
   }
+}
+
+function firstFullUtcLedgerDay(ledgerStartMs) {
+  if (ledgerStartMs === null || !Number.isFinite(Number(ledgerStartMs))) return null;
+  const startSec = Math.ceil(Number(ledgerStartMs) / 1000);
+  const alignedSec = Math.ceil(startSec / DAY) * DAY;
+  return new Date(alignedSec * 1000).toISOString().slice(0, 10);
+}
+
+const previousUtcDay = day => new Date(Date.parse(`${day}T00:00:00Z`) - DAY * 1000).toISOString().slice(0, 10);
+
+/** Whether a stored closed-day swap-ranking rollup can be served without recomputing. */
+export function financialLedgerSwapDayStoredState(computedAt, windowEndSeconds, now = Date.now()) {
+  const computed = new Date(computedAt).getTime();
+  if (!Number.isFinite(computed)) return { usable: false, final: false };
+  const final = computed >= windowEndSeconds * 1000 + FINANCIAL_LEDGER_SWAP_DAY_SETTLE_MS;
+  return { usable: final || now - computed < FINANCIAL_LEDGER_SWAP_DAY_RECHECK_MS, final };
+}
+
+async function computeLedgerSwapSlice(db, sliceBounds, now, { wsSwapPricing = true, limit = FINANCIAL_LEDGER_DAY_TOP_LIMIT } = {}) {
+  const ledger = await readFinancialSwapLedgerDay(db, sliceBounds, now, { wsSwapPricing });
+  return {
+    day: sliceBounds.day,
+    windowFrom: iso(sliceBounds.from),
+    windowTo: iso(sliceBounds.to),
+    swaps: topSwaps(ledger.swaps, limit),
+    pendingSwaps: ledger.pending.length,
+    unpricedSwaps: ledger.unpriced.length,
+    excludedSwaps: [
+      ...ledger.pending.map(txId => ({ txId, kind: 'pending' })),
+      ...ledger.unpriced.map(txId => ({ txId, kind: 'unpriced' }))
+    ],
+    checkedAt: ledger.checkedAt,
+    nextCheckAt: ledger.nextCheckAt,
+    ...(ledger.deferred ? { deferred: true, deferredReason: ledger.deferredReason } : {}),
+    observedAt: new Date(now).toISOString()
+  };
+}
+
+async function readStoredLedgerSwapDay(db, day, bounds, now) {
+  try {
+    const { rows = [] } = await db.query(`select payload_json, computed_at from financials_ledger_swap_days
+      where day = $1::date and window_start = $2::timestamptz and window_end = $3::timestamptz`,
+    [day, iso(bounds.from), iso(bounds.to)]);
+    const row = rows[0];
+    if (!row?.payload_json) return null;
+    const state = financialLedgerSwapDayStoredState(row.computed_at, bounds.to, now);
+    return state.usable ? { ...row.payload_json, stored: true, final: state.final } : null;
+  } catch { return null; }
+}
+
+async function storeLedgerSwapDay(db, day, bounds, payload, now) {
+  try {
+    await db.query(`insert into financials_ledger_swap_days (day, window_start, window_end, payload_json, computed_at)
+      values ($1::date, $2::timestamptz, $3::timestamptz, $4::jsonb, $5::timestamptz)
+      on conflict (day) do update set window_start = excluded.window_start, window_end = excluded.window_end,
+        payload_json = excluded.payload_json, computed_at = excluded.computed_at`,
+    [day, iso(bounds.from), iso(bounds.to), JSON.stringify(payload), new Date(now).toISOString()]);
+    return true;
+  } catch { return false; }
+}
+
+async function readClosedLedgerSwapDay(db, day, bounds, now, { wsSwapPricing = true } = {}) {
+  const stored = await readStoredLedgerSwapDay(db, day, bounds, now);
+  if (stored) return stored;
+  const payload = await computeLedgerSwapSlice(db, bounds, now, { wsSwapPricing, limit: FINANCIAL_LEDGER_DAY_TOP_LIMIT });
+  const saved = await storeLedgerSwapDay(db, day, bounds, payload, now);
+  return { ...payload, stored: saved, final: financialLedgerSwapDayStoredState(now, bounds.to, now).final };
+}
+
+function mergeLedgerSwapSlices(slices, { bounds, throughSec, now, coverage, allClosedFinal }) {
+  const allSwaps = [];
+  for (const slice of slices) {
+    if (Array.isArray(slice?.swaps)) allSwaps.push(...slice.swaps);
+  }
+  const swaps = topSwaps(allSwaps, 10);
+  const settledIds = new Set(allSwaps.map(row => row.txId));
+  const exclusionsByKey = new Map();
+  let extraPending = 0;
+  let extraUnpriced = 0;
+  let latestCheckedMs = -Infinity;
+  let earliestNextMs = Infinity;
+  let deferred = false;
+  let deferredReason = null;
+
+  for (const slice of slices) {
+    const listed = Array.isArray(slice?.excludedSwaps) ? slice.excludedSwaps : [];
+    let listedPending = 0;
+    let listedUnpriced = 0;
+    for (const item of listed) {
+      if (!item?.txId || settledIds.has(item.txId)) continue;
+      const kind = item.kind === 'pending' ? 'pending' : item.kind === 'unpriced' ? 'unpriced' : null;
+      if (!kind) continue;
+      if (kind === 'pending') listedPending++;
+      else listedUnpriced++;
+      exclusionsByKey.set(`${kind}:${item.txId}`, { txId: item.txId, kind });
+    }
+    extraPending += Math.max(0, (Number(slice?.pendingSwaps) || 0) - listedPending);
+    extraUnpriced += Math.max(0, (Number(slice?.unpricedSwaps) || 0) - listedUnpriced);
+    const checkedMs = slice?.checkedAt ? Date.parse(slice.checkedAt) : NaN;
+    if (Number.isFinite(checkedMs) && checkedMs > latestCheckedMs) latestCheckedMs = checkedMs;
+    const nextMs = slice?.nextCheckAt ? Date.parse(slice.nextCheckAt) : NaN;
+    if (Number.isFinite(nextMs) && nextMs < earliestNextMs) earliestNextMs = nextMs;
+    if (slice?.deferred) {
+      deferred = true;
+      deferredReason ||= slice.deferredReason || null;
+    }
+  }
+
+  const excludedSwaps = [...exclusionsByKey.values()];
+  const pendingSwaps = excludedSwaps.filter(item => item.kind === 'pending').length + extraPending;
+  const unpricedSwaps = excludedSwaps.filter(item => item.kind === 'unpriced').length + extraUnpriced;
+  const partial = throughSec < bounds.to;
+  const finalized = !partial && !unpricedSwaps && !pendingSwaps && allClosedFinal
+    && now / 1000 >= bounds.to + 2 * DAY;
+
+  return {
+    period: bounds.period,
+    start: bounds.start,
+    day: bounds.day,
+    endDay: bounds.endDay,
+    timeZone: 'UTC',
+    windowFrom: iso(bounds.from),
+    windowTo: iso(bounds.to),
+    through: iso(throughSec),
+    observedAt: new Date(now).toISOString(),
+    partial,
+    finalized,
+    swapAvailability: 'tracked',
+    ...(coverage.status === 'partial-tracking'
+      ? { partialCoverage: true, coverageFrom: coverage.coverageFrom }
+      : {}),
+    swaps,
+    pendingSwaps,
+    unpricedSwaps,
+    excludedSwaps,
+    exclusionsIncomplete: false,
+    settlement: {
+      status: pendingSwaps ? 'pending' : 'complete',
+      checkedAt: Number.isFinite(latestCheckedMs) ? new Date(latestCheckedMs).toISOString() : null,
+      nextCheckAt: pendingSwaps && Number.isFinite(earliestNextMs) ? new Date(earliestNextMs).toISOString() : null,
+      ...(deferred ? { deferred: true, deferredReason } : {}),
+      remaining: pendingSwaps,
+      passCount: 0
+    },
+    swapRankingBasis: 'liquidity-fees-usd',
+    swapSource: 'finalized-block-ledger',
+    swapVolumeBasis: 'input-notional-usd',
+    poolVolumeBasis: 'executed-leg-usd',
+    source: 'finalized-block-ledger',
+    loading: false,
+    refreshing: false,
+    retryAt: null,
+    deferred: false,
+    progress: { phase: pendingSwaps ? 'settlement' : partial ? 'live' : 'done', pages: 0 },
+    error: ''
+  };
+}
+
+async function loadFinancialPeriodUncached(db, bounds, { now, wsSwapPricing }) {
+  const poolRanking = await financialPeriodPools(db, bounds, now);
+  const ledgerStart = await readFinancialSwapLedgerStart(db);
+  const coverage = periodLedgerCoverage(ledgerStart, bounds);
+  const nowSec = Math.floor(now / 1000);
+
+  if (coverage.status === 'before-tracking') {
+    const partial = bounds.to * 1000 > now;
+    return {
+      period: bounds.period,
+      start: bounds.start,
+      day: bounds.day,
+      endDay: bounds.endDay,
+      timeZone: 'UTC',
+      windowFrom: iso(bounds.from),
+      windowTo: iso(bounds.to),
+      through: poolRanking.poolRanking?.through || iso(Math.min(bounds.to, nowSec)),
+      observedAt: new Date(now).toISOString(),
+      partial,
+      finalized: !partial,
+      swapAvailability: 'before-tracking',
+      trackingSince: ledgerStart === null ? null : new Date(ledgerStart).toISOString(),
+      swaps: [],
+      pendingSwaps: 0,
+      unpricedSwaps: 0,
+      excludedSwaps: [],
+      exclusionsIncomplete: false,
+      settlement: null,
+      swapRankingBasis: 'liquidity-fees-usd',
+      swapSource: 'finalized-block-ledger',
+      swapVolumeBasis: 'input-notional-usd',
+      poolVolumeBasis: 'executed-leg-usd',
+      source: 'pool-analysis-cache',
+      ...poolRanking,
+      loading: false,
+      refreshing: false,
+      retryAt: null,
+      deferred: false,
+      progress: { phase: 'done', pages: 0 },
+      error: ''
+    };
+  }
+
+  const headMs = await readFinancialSwapLedgerHead(db);
+
+  if (bounds.period === 'hour') {
+    let throughSec;
+    if (headMs !== null && headMs >= bounds.to * 1000) throughSec = bounds.to;
+    else if (headMs !== null && Math.floor(headMs / 1000) + 1 > bounds.from) {
+      throughSec = Math.min(bounds.to, Math.floor(headMs / 1000) + 1);
+    } else if (headMs === null && bounds.to * 1000 <= now) {
+      throughSec = bounds.to;
+    } else {
+      throughSec = Math.min(bounds.to, Math.max(bounds.from, nowSec));
+    }
+    const slice = throughSec > bounds.from
+      ? await computeLedgerSwapSlice(db, { day: bounds.day, from: bounds.from, to: throughSec }, now, { wsSwapPricing, limit: 10 })
+      : null;
+    const swapPayload = mergeLedgerSwapSlices(slice ? [slice] : [], {
+      bounds, throughSec, now, coverage, allClosedFinal: throughSec === bounds.to
+    });
+    return { ...swapPayload, ...poolRanking };
+  }
+
+  // Multi-day UTC week/month: compose stored daily ledger rollups + live today
+  // (plus any partial first ledger day slice) with zero full-month scans.
+  const closedFullDays = [];
+  const liveSlices = [];
+  for (const day of coverage.trackedDays) {
+    const dayFrom = Math.floor(Date.parse(`${day}T00:00:00Z`) / 1000);
+    const dayTo = dayFrom + DAY;
+    if (dayFrom > nowSec) continue;
+    if (dayFrom < coverage.trackedFrom) {
+      const sliceTo = Math.min(dayTo, bounds.to, headMs !== null ? Math.floor(headMs / 1000) + 1 : nowSec);
+      if (sliceTo > coverage.trackedFrom) {
+        liveSlices.push({ day, from: coverage.trackedFrom, to: sliceTo });
+      }
+    } else if (dayTo <= nowSec && (headMs === null || headMs >= dayTo * 1000)) {
+      closedFullDays.push({ day, from: dayFrom, to: dayTo });
+    } else {
+      const sliceTo = Math.min(dayTo, bounds.to, headMs !== null ? Math.floor(headMs / 1000) + 1 : nowSec);
+      if (sliceTo > dayFrom) {
+        liveSlices.push({ day, from: dayFrom, to: sliceTo });
+      }
+    }
+  }
+
+  const storedByDay = new Map();
+  if (closedFullDays.length) {
+    try {
+      const { rows = [] } = await db.query(
+        `select day::text as day, window_start, window_end, payload_json, computed_at
+           from financials_ledger_swap_days
+          where day = any($1::date[])`,
+        [closedFullDays.map(item => item.day)]
+      );
+      for (const row of rows) {
+        if (!row?.payload_json) continue;
+        const dayBounds = closedFullDays.find(item => item.day === row.day);
+        if (!dayBounds) continue;
+        const startMatch = new Date(row.window_start).getTime() === dayBounds.from * 1000;
+        const endMatch = new Date(row.window_end).getTime() === dayBounds.to * 1000;
+        if (!startMatch || !endMatch) continue;
+        const state = financialLedgerSwapDayStoredState(row.computed_at, dayBounds.to, now);
+        if (state.usable) storedByDay.set(row.day, { ...row.payload_json, stored: true, final: state.final });
+      }
+    } catch { /* fall back to computing missing days directly */ }
+  }
+
+  const slices = [];
+  let allClosedFinal = true;
+  for (const dayBounds of closedFullDays) {
+    const hit = storedByDay.get(dayBounds.day);
+    if (hit) {
+      slices.push(hit);
+      if (hit.final !== true) allClosedFinal = false;
+      continue;
+    }
+    const computed = await readClosedLedgerSwapDay(db, dayBounds.day, dayBounds, now, { wsSwapPricing });
+    slices.push(computed);
+    if (computed.final !== true) allClosedFinal = false;
+  }
+  for (const sliceBounds of liveSlices) {
+    slices.push(await computeLedgerSwapSlice(db, sliceBounds, now, { wsSwapPricing, limit: FINANCIAL_LEDGER_DAY_TOP_LIMIT }));
+  }
+
+  let throughSec;
+  if (bounds.to * 1000 <= now && (headMs === null || headMs >= bounds.to * 1000)) {
+    throughSec = bounds.to;
+  } else if (headMs !== null) {
+    throughSec = Math.min(bounds.to, Math.max(bounds.from, Math.floor(headMs / 1000) + 1));
+  } else {
+    throughSec = Math.min(bounds.to, Math.max(bounds.from, nowSec));
+  }
+  const swapPayload = mergeLedgerSwapSlices(slices, { bounds, throughSec, now, coverage, allClosedFinal });
+  return { ...swapPayload, ...poolRanking };
+}
+
+/**
+ * Multi-grain Financials drill-down reader:
+ * - `day`: delegates to `readFinancialDay` (local timezone, backwards-compatible).
+ * - `hour`: exact UTC clock hour from the swap ledger + 900s Pool Analysis prefixes/WS tail.
+ * - `week` / `month`: UTC Mon–Sun / calendar month from stored daily swap-ledger
+ *   rollups (tracked ledger era onward) and complete Pool Analysis daily history.
+ */
+export async function readFinancialPeriod(period, start, options = {}) {
+  const normalized = String(period || 'day').trim().toLowerCase();
+  if (normalized === 'day') return readFinancialDay(start, options);
+  const now = options.now?.() ?? Date.now();
+  const bounds = financialPeriodWindow(normalized, start, now, 'UTC');
+  const db = options.client || await import('../db/pool.js');
+  const wsSwapPricing = options.wsSwapPricing ?? true;
+  const isOpen = bounds.to * 1000 > now;
+  if (options.cache === false) {
+    return loadFinancialPeriodUncached(db, bounds, { now, wsSwapPricing });
+  }
+  let modelRevision = '';
+  if (isOpen) {
+    if (options.modelRevision !== undefined) {
+      modelRevision = String(options.modelRevision ?? '');
+    } else if (!options.client || typeof options.getReadModel === 'function') {
+      const model = await (options.getReadModel || getReadModel)('financials:all:v1').catch(() => null);
+      modelRevision = String(model?.payload?.model_revision || model?.etag || '');
+    }
+  }
+  const ttlMs = Math.max(0, Number(options.cacheTtlMs ?? (isOpen ? FINANCIAL_PERIOD_OPEN_CACHE_TTL_MS : FINANCIAL_PERIOD_CLOSED_CACHE_TTL_MS)));
+  const cacheKey = `period|${bounds.period}|${bounds.start}|${modelRevision}|${wsSwapPricing ? 1 : 0}|${bounds.from}|${bounds.to}`;
+  const store = getDayDetailCache(db);
+  const cached = store.cache.get(cacheKey);
+  if (cached && now < cached.expiresAt) return structuredClone(cached.value);
+  if (cached) store.cache.delete(cacheKey);
+  const existing = store.inflight.get(cacheKey);
+  if (existing) return structuredClone(await existing);
+  const work = (async () => {
+    const result = await loadFinancialPeriodUncached(db, bounds, { now, wsSwapPricing });
+    if (ttlMs > 0) {
+      if (store.cache.size >= MAX_DAY_DETAIL_CACHE_ENTRIES) {
+        const oldestKey = store.cache.keys().next().value;
+        if (oldestKey !== undefined) store.cache.delete(oldestKey);
+      }
+      store.cache.set(cacheKey, { value: result, expiresAt: now + ttlMs });
+    }
+    return result;
+  })();
+  store.inflight.set(cacheKey, work);
+  try {
+    return structuredClone(await work);
+  } finally {
+    if (store.inflight.get(cacheKey) === work) {
+      store.inflight.delete(cacheKey);
+    }
+  }
+}
+
+/**
+ * Provider-free collector step that backfills and settles per-UTC-day Top-15
+ * ledger swap rankings in `financials_ledger_swap_days` so weekly and monthly
+ * drill-downs compose in milliseconds without rescanning raw swap candidates.
+ */
+export async function refreshFinancialLedgerSwapDays(client, options = {}) {
+  if (options.signal?.aborted) return { computed: 0 };
+  const now = options.now?.() ?? Date.now();
+  const limit = Math.max(1, Math.min(8, Number(options.limit) || 4));
+  const wsSwapPricing = options.wsSwapPricing ?? true;
+  const targets = new Set();
+  let headMs = null;
+  try {
+    const ledgerStart = await readFinancialSwapLedgerStart(client);
+    const firstUtcDay = firstFullUtcLedgerDay(ledgerStart);
+    const yesterdayUtc = previousUtcDay(financialLocalDay(now, 'UTC'));
+    if (!firstUtcDay || firstUtcDay > yesterdayUtc) return { computed: 0 };
+    headMs = await readFinancialSwapLedgerHead(client);
+    targets.add(yesterdayUtc);
+    const pending = await client.query(
+      `select day::text as day from financials_ledger_swap_days
+        where computed_at < window_end + interval '24 hours'
+          and computed_at < $1::timestamptz - interval '1 hour'
+        order by window_end desc limit $2`,
+      [new Date(now).toISOString(), limit]
+    );
+    for (const row of pending.rows) targets.add(row.day);
+
+    const existing = await client.query(
+      `select day::text as day from financials_ledger_swap_days
+        where day between $1::date and $2::date`,
+      [firstUtcDay, yesterdayUtc]
+    );
+    const have = new Set(existing.rows.map(row => row.day));
+    let cursorMs = Date.parse(`${yesterdayUtc}T00:00:00Z`);
+    const minMs = Date.parse(`${firstUtcDay}T00:00:00Z`);
+    let queuedBackfill = 0;
+    while (cursorMs >= minMs && queuedBackfill < limit) {
+      const day = new Date(cursorMs).toISOString().slice(0, 10);
+      if (!have.has(day)) {
+        targets.add(day);
+        queuedBackfill++;
+      }
+      cursorMs -= DAY * 1000;
+    }
+  } catch { return { computed: 0 }; }
+
+  let computed = 0;
+  for (const day of targets) {
+    if (computed >= limit || options.signal?.aborted) break;
+    try {
+      const bounds = financialDetailDay(day, now, 'UTC');
+      if (bounds.to * 1000 > now) continue;
+      if (headMs !== null && headMs < bounds.to * 1000) continue;
+      if (await readStoredLedgerSwapDay(client, day, bounds, now)) continue;
+      const result = await readClosedLedgerSwapDay(client, day, bounds, now, { wsSwapPricing });
+      if (result.stored) computed++;
+    } catch { /* one bad day must not block other days */ }
+  }
+  return { computed };
 }
 
 // Eligibility examines retained IDs, never a bare count. CASE protects older

@@ -39,7 +39,7 @@ export function financialDayStatus(detail, { timeZone = undefined } = {}) {
           ? 'Verification checks paused while the data provider is cooling down.'
           : 'Verification checks are paused.');
     }
-    notes.push(ledger ? 'Saved swap candidates are checked after completion; the day is not rescanned.'
+    notes.push(ledger ? `Saved swap candidates are checked after completion; the ${detail?.period && detail.period !== 'day' ? detail.period : 'day'} is not rescanned.`
       : 'Only saved pending IDs are rechecked; the day is not rescanned.');
     if (!checkedAt) notes.push(ledger ? 'No completed candidate checks yet.' : 'First complete pending-ID check has not finished.');
   } else if (settlement?.status === 'complete') {
@@ -54,7 +54,7 @@ export function financialDayStatus(detail, { timeZone = undefined } = {}) {
       : `Next ${ledger ? 'candidate' : 'pending-ID'} check scheduled for ${nextCheckAt}.`);
   }
 
-  const swapThrough = localTimestamp(detail?.through, timeZone);
+  const swapThrough = detail?.swapAvailability === 'before-tracking' ? '' : localTimestamp(detail?.through, timeZone);
   const ranking = detail?.poolRanking;
   const poolThrough = localTimestamp(ranking?.through, timeZone);
   const poolWarnings = [];

@@ -23,6 +23,7 @@ export function financialDayLiveRefreshDelay(lastLoadedAt, now = Date.now(), deb
  * lease expires. Collector-owned daily rosters continue in the background. */
 export function financialDayPollDelay(detail, error, now = Date.now()) {
   if (detail?.availability === 'before-tracking') return null;
+  if (detail?.swapAvailability === 'before-tracking' && !detail?.partial) return null;
   if (detail?.swapRankingBasis === 'pool-liquidity-fees-usd' && detail?.refreshing) return 60_000;
   if (detail?.deferred) {
     const retryAt = Date.parse(detail.retryAt || '');
