@@ -308,8 +308,12 @@
     <article class="metric metric--accent">
       <span class="metric-index">01</span>
       <span class="metric-label">POL TVL</span>
-      <strong class="metric-value--green">{formatE8Usd(dashboard.summary.totalPositionValueUsdE8, true)}</strong>
-      <small>CURRENT LP POSITION VALUE</small>
+      <strong class="metric-value--green">{formatE8Usd(dashboard.summary.totalTvlUsdE8, true)}</strong>
+      <small
+        title={dashboard.summary.undeployedRune > 0
+          ? `Deployed LP positions (${formatE8Usd(dashboard.summary.totalPositionValueUsdE8, true)}) + undeployed RUNE waiting in module (${formatE8Usd(dashboard.summary.undeployedRuneUsdE8, true)})`
+          : 'Current POL LP position value plus undeployed RUNE waiting in the POL module.'}
+      >{dashboard.summary.undeployedRune > 0 ? 'LP POSITIONS + MODULE RUNE' : 'CURRENT LP POSITION VALUE'}</small>
     </article>
     <article class="metric">
       <span class="metric-index">02</span>
@@ -384,7 +388,11 @@
       <div class="metric-pair">
         <span>
           <strong class="metric-value--orange">{formatE8Rune(dashboard.summary.totalRuneHeldE8, true)}</strong>
-          <small>RUNE HELD</small>
+          <small
+            title={dashboard.summary.undeployedRune > 0
+              ? `LP RUNE held (${formatE8Rune(dashboard.summary.lpRuneHeldE8, true)}) + undeployed module RUNE (${formatE8Rune(dashboard.summary.undeployedRuneE8, true)})`
+              : undefined}
+          >RUNE HELD</small>
         </span>
         <span class="metric-separator" aria-hidden="true">/</span>
         <span>
@@ -408,7 +416,7 @@
     <div class="panel-heading">
       <div>
         <h2 id="assets-title">CURRENT ASSETS HELD BY POL</h2>
-        <p>Redeemable LP inventory by USD value at the latest position reconciliation.</p>
+        <p>Redeemable LP inventory plus undeployed RUNE waiting in the POL module, by USD value at the latest position reconciliation.</p>
       </div>
       <span class="panel-meta">{assetInventory.length} ASSETS · {displayTimestamp(dashboard.freshness.positions_as_of)}</span>
     </div>
@@ -475,7 +483,7 @@
         <span class="section-index">[02]</span>
         <h2 id="history-title">DAILY + CUMULATIVE POL DEPOSITS</h2>
         <p>
-          Daily gross POL deployments stacked by recipient pool, with the all-time total overlaid. Hover or tap for each pool’s amount and share; drag to zoom. Total cards and the cumulative line include all pools, even when a pool is hidden.
+          Daily gross POL deployments stacked by recipient pool, with the all-time total overlaid. Translucent dashed bars show undeployed RUNE waiting in the POL module (excluded from cumulative POL deposited). Hover or tap for amounts and shares; drag to zoom. Total cards and the cumulative line include all deployed pools, even when a pool is hidden.
           {#if chartUnit === 'usd'}USD deposits use each UTC day's closing RUNE price; the cumulative line sums those daily dollar values. Today's estimate is provisional.{/if}
         </p>
       </div>
@@ -543,8 +551,8 @@
         <div><span class="section-index">[04]</span><h2>ACCOUNTING NOTES</h2></div>
       </div>
       <p><b>Exact flows:</b> system income funding and deployments are read from finalized block events and replayed after stream gaps.</p>
-      <p><b>Current holdings:</b> LP units, pool ownership, RUNE held, and external assets held reconcile against THORNode pool state.</p>
-      <p><b>Pool-depth share:</b> current POL LP position value divided by total two-sided THORChain pool depth, including staged pools. Both use pool exchange rates from the position reconciliation; undeployed RUNE is excluded.</p>
+      <p><b>Current holdings:</b> LP units, pool ownership, LP RUNE held, and external assets reconcile against THORNode pool state. POL TVL, THOR.RUNE held, and RUNE “burned” also include undeployed RUNE waiting in the <code>pol_reserve</code> module.</p>
+      <p><b>Pool-depth share:</b> current deployed POL LP position value divided by total two-sided THORChain pool depth, including staged pools. Both use pool exchange rates from the position reconciliation; undeployed module RUNE is excluded.</p>
       <p><b>Fee estimate:</b> pool liquidity fees are multiplied by SIPOL’s time-weighted pool share. This is not position P&amp;L.</p>
       <p><b>Estimated APR:</b> completed hourly fee estimates are divided by matching average SIPOL position-value hours and annualized without compounding. Seeded hours are labeled until measured values replace them.</p>
       <span class="source-line">SOURCE · THORNODE BLOCK EVENTS + CORE POOL SNAPSHOT + POOL ANALYSIS READ MODEL</span>

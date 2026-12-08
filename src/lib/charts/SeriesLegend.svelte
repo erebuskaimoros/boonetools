@@ -1,5 +1,5 @@
 <script>
-  /** @type {ReadonlyArray<{ id: string, label: string, mark: string, color: string }>} */
+  /** @type {ReadonlyArray<{ id: string, label: string, mark: string, color: string, fill?: string, dashed?: boolean }>} */
   export let series = [];
   export let hidden = [];
   /** @type {((id: string) => void) | null} */
@@ -10,10 +10,10 @@
   {#each series as item (item.id)}
     {#if onToggle}
       <button class:muted={hidden.includes(item.id)} aria-pressed={!hidden.includes(item.id)} on:click={() => onToggle(item.id)}>
-        <span class:line={item.mark === 'line'} style={`--series-color:${item.color}`} aria-hidden="true"></span>{item.label}
+        <span class:line={item.mark === 'line'} class:dashed={Boolean(item.dashed)} style={`--series-color:${item.color};--series-fill:${item.fill || item.color}`} aria-hidden="true"></span>{item.label}
       </button>
     {:else}
-      <span class="series-label"><span class:line={item.mark === 'line'} style={`--series-color:${item.color}`} aria-hidden="true"></span>{item.label}</span>
+      <span class="series-label"><span class:line={item.mark === 'line'} class:dashed={Boolean(item.dashed)} style={`--series-color:${item.color};--series-fill:${item.fill || item.color}`} aria-hidden="true"></span>{item.label}</span>
     {/if}
   {/each}
 </div>
@@ -25,6 +25,7 @@
   button:hover { color: var(--term-text-1); }
   button:focus-visible { outline: 1px solid var(--term-accent); outline-offset: 3px; }
   button.muted { opacity: .5; text-decoration: line-through; }
-  button > span, .series-label > span { width: 10px; height: 10px; flex: 0 0 10px; border: 1px solid var(--series-color); background: var(--series-color); }
-  button > span.line, .series-label > span.line { height: 2px; border: 0; }
+  button > span, .series-label > span { width: 10px; height: 10px; flex: 0 0 10px; border: 1px solid var(--series-color); background: var(--series-fill, var(--series-color)); }
+  button > span.dashed, .series-label > span.dashed { border-style: dashed; }
+  button > span.line, .series-label > span.line { height: 2px; border: 0; background: var(--series-color); }
 </style>

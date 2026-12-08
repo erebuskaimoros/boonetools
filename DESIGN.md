@@ -8,26 +8,26 @@ colors:
   surface-hover: "#0d0d0d"
   surface-deep: "#050505"
   inset: "#060606"
-  border-faint: "#111111"
-  border-default: "#1a1a1a"
-  border-strong: "#2a2a2a"
+  border-faint: "#1c1c1c"
+  border-default: "#2a2a2a"
+  border-strong: "#383838"
   ink: "#080808"
-  text-primary: "#f5f5f5"
+  text-primary: "#ffffff"
   text-strong: "#ffffff"
-  text-body: "#e8e8e8"
-  text-secondary: "#d8d8d8"
-  text-muted: "#c8c8c8"
-  text-dim: "#bcbcbc"
-  text-dimmer: "#b2b2b2"
-  text-dimmest: "#a0a0a0"
-  accent: "#00cc66"
-  accent-soft: "rgba(0, 204, 102, 0.07)"
-  accent-edge: "rgba(0, 204, 102, 0.4)"
-  amber: "#d4a017"
-  amber-soft: "rgba(212, 160, 23, 0.06)"
-  error: "#e05260"
-  warning: "#d4a017"
-  info: "#5588cc"
+  text-body: "#f5f5f5"
+  text-secondary: "#ececec"
+  text-muted: "#e0e0e0"
+  text-dim: "#d4d4d4"
+  text-dimmer: "#c8c8c8"
+  text-dimmest: "#b4b4b4"
+  accent: "#18e078"
+  accent-soft: "rgba(24, 224, 120, 0.10)"
+  accent-edge: "rgba(24, 224, 120, 0.50)"
+  amber: "#f2be36"
+  amber-soft: "rgba(242, 190, 54, 0.09)"
+  error: "#ff6b78"
+  warning: "#f2be36"
+  info: "#78b0ff"
   currency: "#ffc107"
 typography:
   display:
@@ -237,21 +237,23 @@ The palette is intentionally narrow:
 
 - **Backgrounds:** `#080808` (page), `#0a0a0a` (panels), `#0d0d0d` (hover),
   `#060606`/`#050505` (inset). No gradients on surfaces.
-- **Borders:** `#1a1a1a` is the default rule. `#111` for very faint internal
-  separators. Use dashed `#1a1a1a` for "this is a soft divider" cues.
-- **Text:** `#f5f5f5` for primary, `#e8e8e8` for body, `#d8d8d8` for
-  secondary, then a high-contrast grey ramp (`#c8c8c8` → `#a0a0a0`) for labels,
-  indices, bracket characters, and incidental metadata. Structural rules may
-  be faint; user-facing content must remain readable.
-- **Accent (Terminal Green):** `#00cc66`. Reserve this for: status dots, the
+- **Borders:** `#2a2a2a` is the default rule. `#1c1c1c` for faint internal
+  separators. Use dashed `#2a2a2a` for "this is a soft divider" cues.
+- **Text:** `#ffffff` for primary titles and metric values, `#f5f5f5` for body,
+  `#ececec` for secondary, then a bright high-contrast grey ramp (`#e0e0e0` →
+  `#b4b4b4`) for labels, indices, bracket characters, and incidental metadata.
+  Structural rules stay restrained; all user-facing text must remain bright and
+  crisp at a glance.
+- **Accent (Terminal Green):** `#18e078`. Reserve this for: status dots, the
   highlighted base layer / primary path, hover states, command-line `$`
   prompts, the blinking `_` cursor in titles, accent numeric columns, primary
   pills, and the spark on section rules. Do not use it for ordinary body
   copy.
-- **Amber:** `#d4a017`. Reserve for: destination/reserve cards, currency-like
+- **Amber:** `#f2be36`. Reserve for: destination/reserve cards, currency-like
   values on charts, event labels in timelines, the `WRN` alert tag.
-- **Reds and blues:** `#e05260` (errors only), `#5588cc` (informational chart
-  series only). Do not introduce new dominant hues for one-off features.
+- **Reds and blues:** `#ff6b78` (errors/alerts), `#78b0ff` (informational
+  badges and chart series). Do not introduce new dominant hues for one-off
+  features.
 
 Use weight, spacing, and position to create hierarchy before reducing contrast.
 Normal-sized text should meet WCAG AA contrast against its actual surface.
@@ -294,7 +296,7 @@ Display titles use `0.06em`. Never use negative letter-spacing.
 - Page padding: `24px 0 56px` on desktop, tightened on mobile.
 - Metric grids: flush 4-up with internal borders and one outer border. No
   gaps between metric cells unless responsive collapse pushes them.
-- Sections (`.block`): square, `1px solid #1a1a1a`, `#0a0a0a` background,
+- Sections (`.block`): square, `1px solid #2a2a2a`, `#0a0a0a` background,
   ~20px padding, with a `▌` green title marker and bracketed `[metadata]` on
   the right side of the header.
 

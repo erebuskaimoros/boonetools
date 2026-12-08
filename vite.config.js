@@ -304,12 +304,109 @@ function createRujiraBaseLayerDataProxy() {
   }
 }
 
+function createNodesBondProgramsDevProxy() {
+  const BRUNE_CONTRACT = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx'
+  const BRUNE_PATH = `/cosmwasm/wasm/v1/contract/${BRUNE_CONTRACT}/smart/eyJzdGF0ZSI6e319`
+  const CACHE_TTL_MS = 60_000
+  let cache = { data: null, expiresAt: 0 }
+
+  async function loadPrograms() {
+    if (cache.data && Date.now() < cache.expiresAt) return cache.data
+    const [bruneRes, vanaRes, upgradeRes] = await Promise.allSettled([
+      requestFromProviders({ bases: THORNODE_PUBLIC_URLS, path: BRUNE_PATH, timeoutMs: 10_000 }),
+      requestFromProviders({ bases: ['https://vanaheimex.com'], path: '/api/nodesInfo', timeoutMs: 12_000 }),
+      requestFromProviders({ bases: THORNODE_PUBLIC_URLS, path: '/thorchain/upgrade_proposals', timeoutMs: 10_000 })
+    ])
+
+    let bruneNodes = null
+    if (bruneRes.status === 'fulfilled') {
+      const state = bruneRes.value?.data || bruneRes.value
+      const rawNodes = Array.isArray(state?.nodes?.nodes) ? state.nodes.nodes : []
+      if (rawNodes.length > 0) {
+        bruneNodes = {
+          contract: BRUNE_CONTRACT,
+          minted: String(state?.minted ?? '0'),
+          bond: String(state?.nodes?.bond ?? '0'),
+          capacity: String(state?.nodes?.capacity ?? '0'),
+          nodes: rawNodes
+            .filter((row) => row?.addr)
+            .map((row) => ({
+              addr: String(row.addr).trim(),
+              bond: String(row.bond ?? '0'),
+              capacity: String(row.capacity ?? '0'),
+              fee: String(row.fee ?? '0'),
+              weight: String(row.weight ?? '0'),
+              status: String(row.status || '').trim(),
+              is_leaving: Boolean(row.is_leaving)
+            }))
+        }
+      }
+    }
+
+    const runebondNodes = []
+    if (vanaRes.status === 'fulfilled' && Array.isArray(vanaRes.value)) {
+      for (const row of vanaRes.value) {
+        const addr = String(row?.node_address || '').trim()
+        const rb = row?.runebond
+        if (!addr || !rb || rb.available !== true) continue
+        runebondNodes.push({
+          node_address: addr,
+          min_rune: Number(rb.minRune) || 0,
+          max_rune: Number(rb.maxRune) || 0,
+          description: String(rb.description || '').trim().slice(0, 320)
+        })
+      }
+    }
+
+    let upgradeProposals = []
+    if (upgradeRes.status === 'fulfilled') {
+      const rawUpgrades = Array.isArray(upgradeRes.value)
+        ? upgradeRes.value
+        : (Array.isArray(upgradeRes.value?.upgrade_proposals) ? upgradeRes.value.upgrade_proposals : [])
+      upgradeProposals = rawUpgrades
+    }
+
+    const data = {
+      brune_nodes: bruneNodes,
+      runebond_nodes: runebondNodes,
+      upgrade_proposals: upgradeProposals
+    }
+    if (bruneNodes || runebondNodes.length > 0 || upgradeProposals.length > 0) {
+      cache = { data, expiresAt: Date.now() + CACHE_TTL_MS }
+    }
+    return data
+  }
+
+  return {
+    name: 'nodes-bond-programs-dev-proxy',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        if (req.method !== 'GET' || !req.url?.startsWith('/__dev/nodes-bond-programs')) {
+          return next()
+        }
+        try {
+          const data = await loadPrograms()
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          res.setHeader('Cache-Control', 'no-store')
+          res.end(JSON.stringify(data))
+        } catch (error) {
+          res.statusCode = 502
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: error.message }))
+        }
+      })
+    }
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [
     svelte(),
     nodePolyfills({ include: ['buffer', 'crypto', 'stream', 'process'] }),
     createTreasuryLpProxy(),
+    createNodesBondProgramsDevProxy(),
     createFinancialsDevPlugin(),
     createProtocolFeeComparisonDevPlugin(),
     createRujiraBaseLayerDataProxy()

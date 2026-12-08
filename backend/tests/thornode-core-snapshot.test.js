@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  BRUNE_STATE_QUERY_PATH,
   THORNODE_CORE_FIELDS,
   buildTargetedThorNodeCoreSnapshot,
   buildThorNodeCoreSnapshot,
@@ -20,6 +21,18 @@ function payloadFor(path) {
   if (path === '/thorchain/mimir/nodes_all') return { mimirs: [] };
   if (path === '/thorchain/network') return { rune_price_in_tor: '100000000' };
   if (path === '/thorchain/oracle/prices') return { prices: [{ symbol: 'RUNE', price: '1' }] };
+  if (path === BRUNE_STATE_QUERY_PATH) {
+    return {
+      data: {
+        minted: '481428186906437',
+        nodes: {
+          bond: '454570029202384',
+          capacity: '432739617666884',
+          nodes: [{ addr: 'thor1active', bond: '1000000000000', capacity: '20000000000000', fee: '0.2', weight: '0.992', status: 'active', is_leaving: false }]
+        }
+      }
+    };
+  }
   if (path === '/thorchain/constants') return { int_64_values: {} };
   if (path === '/thorchain/version') return { current: '3.21.0' };
   return [];

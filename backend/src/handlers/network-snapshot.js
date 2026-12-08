@@ -3,15 +3,22 @@ import { getNetworkSnapshot } from '../shared/network-snapshot.js';
 
 const ALLOWED_FIELDS = new Set([
   'inbound_addresses', 'nodes', 'mimir', 'lastblock', 'network',
-  'pools', 'constants', 'node_mimirs', 'churns', 'version'
+  'pools', 'constants', 'node_mimirs', 'churns', 'version',
+  'upgrade_proposals', 'brune_nodes', 'runebond_nodes'
 ]);
 
-// signer_membership is ~68% of the node list and no browser view reads it.
-// `fields=` narrows each node further for views that need only a few values.
+// signer_membership is ~68% of the node list; omit the full historical array
+// while retaining tiny derived current_vault + vault_count summaries for Nodes.
 export function browserNodes(nodes, fields = []) {
-  return (Array.isArray(nodes) ? nodes : []).map(({ signer_membership: _unused, ...node }) => (
-    fields.length ? Object.fromEntries(fields.filter((key) => key in node).map((key) => [key, node[key]])) : node
-  ));
+  return (Array.isArray(nodes) ? nodes : []).map(({ signer_membership: membership, ...rest }) => {
+    const vaultList = Array.isArray(membership) ? membership : [];
+    const node = {
+      ...rest,
+      current_vault: vaultList.length > 0 ? vaultList[vaultList.length - 1] : null,
+      vault_count: vaultList.length
+    };
+    return fields.length ? Object.fromEntries(fields.filter((key) => key in node).map((key) => [key, node[key]])) : node;
+  });
 }
 
 export async function handleNetworkSnapshot(_request, url) {

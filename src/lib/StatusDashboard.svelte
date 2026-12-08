@@ -2,9 +2,10 @@
   import { formatLocalDateTime } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
 
-  import { applyStatusHeadOverlay, mergeStatusVotesOverlay } from '../../shared/status/model.js';
+  import { applyStatusHeadOverlay, buildScheduledUpgrade, mergeStatusVotesOverlay } from '../../shared/status/model.js';
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchNodeVotesDashboard } from './node-votes/api.js';
+  import { formatCountdownTimer } from './nodes/model.js';
   import { fetchStatusDashboard, fetchStatusLive } from './status/api.js';
   import { mergeLiveStatus, statusPresentation, summarizeStatusWarnings } from './status/freshness.js';
   import BlockProductionChart from './status/BlockProductionChart.svelte';
@@ -21,6 +22,9 @@
   let dashboard = null;
   let liveStatus = null;
   let liveVotesDashboard = null;
+  let devUpgradeProposals = null;
+  let devUpgradeHeight = 0;
+  let devUpgradeAnchorMs = Date.now();
   let latestHead = null;
   let streamStatus = 'connecting';
   let lastUpdated = null;
@@ -80,6 +84,16 @@
   $: activeNodeCount = Number(currentDashboard?.network?.active_node_count || 0);
   $: networkVersion = currentDashboard?.network?.majority_version || '-';
   $: thorchainHeight = Number(currentDashboard?.network?.height || 0);
+  $: if (thorchainHeight > devUpgradeHeight) {
+    devUpgradeHeight = thorchainHeight;
+    devUpgradeAnchorMs = Date.now();
+  }
+  $: scheduledUpgrade = currentDashboard?.network?.scheduled_upgrade
+    || (devUpgradeProposals ? buildScheduledUpgrade(devUpgradeProposals, thorchainHeight, devUpgradeAnchorMs) : null);
+  $: upgradeSecondsLeft = scheduledUpgrade
+    ? Math.max(0, Math.floor((scheduledUpgrade.eta_ms - countdownNowMs) / 1_000))
+    : 0;
+  $: upgradeCountdown = scheduledUpgrade ? formatCountdownTimer(upgradeSecondsLeft) : '';
   $: churnStatus = currentDashboard?.churn || {
     isPaused: false,
     isInProgress: false,
@@ -225,6 +239,19 @@
     try {
       const nextDashboard = await fetchStatusDashboard({ forceRefresh: Boolean(options.revalidate) });
       dashboard = nextDashboard;
+      if (import.meta.env.DEV && !nextDashboard?.network?.scheduled_upgrade && !devUpgradeProposals) {
+        try {
+          const res = await fetch('/__dev/nodes-bond-programs');
+          if (res.ok) {
+            const devData = await res.json();
+            if (Array.isArray(devData?.upgrade_proposals)) {
+              devUpgradeProposals = devData.upgrade_proposals;
+            }
+          }
+        } catch {
+          // Optional dev-only hydration before backend deploy.
+        }
+      }
       const warnings = Array.isArray(nextDashboard?.warnings) ? nextDashboard.warnings : [];
       coreError = nextDashboard?.partial || nextDashboard?.stale ? warnings.join('; ') : '';
       votesError = nextDashboard?.votes ? '' : 'Vote and Mimir history is unavailable.';
@@ -542,8 +569,25 @@
       <div class="metric">
         <span class="metric-index">02</span>
         <span class="metric-label">Active Nodes</span>
-        <strong>{number.format(activeNodeCount)}</strong>
-        <small>version {networkVersion}</small>
+        <div class="metric-split">
+          <div class="metric-main">
+            <strong>{number.format(activeNodeCount)}</strong>
+            <small>version {networkVersion}</small>
+          </div>
+          {#if scheduledUpgrade}
+            <div
+              class="metric-upgrade"
+              title="{scheduledUpgrade.display_version} scheduled at block #{number.format(scheduledUpgrade.height)} ({number.format(scheduledUpgrade.blocks_remaining)} blks · {scheduledUpgrade.approved_percent.toFixed(1)}% approved, {scheduledUpgrade.approver_count}/{activeNodeCount} nodes · ETA {formatDateTime(scheduledUpgrade.eta_ms)})"
+            >
+              <div class="upgrade-line">
+                <span class="upgrade-dot"></span>
+                <span class="upgrade-ver">{scheduledUpgrade.display_version}</span>
+                <span class="upgrade-height">#{number.format(scheduledUpgrade.height)}</span>
+              </div>
+              <div class="upgrade-timer">{upgradeCountdown}</div>
+            </div>
+          {/if}
+        </div>
       </div>
       <div class="metric">
         <span class="metric-index">03</span>
@@ -1065,21 +1109,81 @@
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     margin-bottom: 16px;
-    border: 1px solid #1a1a1a;
-    background: #0a0a0a;
+    border: 1px solid var(--term-border);
+    background: var(--term-surface);
   }
 
   .metric {
     position: relative;
     min-height: 110px;
     padding: 16px 18px;
-    border-right: 1px solid #1a1a1a;
+    border-right: 1px solid var(--term-border);
   }
   .metric:last-child { border-right: 0; }
-  .metric-index { position: absolute; top: 13px; right: 14px; color: #00cc66; font: 600 10px/1.3 'JetBrains Mono', monospace; }
+  .metric-index { position: absolute; top: 13px; right: 14px; color: var(--term-accent); font: 600 10px/1.3 'JetBrains Mono', monospace; }
   .metric-label { display: block; color: var(--term-text-3); font: 700 11px/1.4 'JetBrains Mono', monospace; letter-spacing: .12em; text-transform: uppercase; }
-  .metric strong { display: block; margin: 20px 0 4px; color: var(--term-text, #f5f5f5); font: 800 23px/1 'JetBrains Mono', monospace; }
-  .metric small { color: var(--term-text-4); font: 11px/1.4 'JetBrains Mono', monospace; }
+  .metric strong { display: block; margin: 20px 0 4px; color: var(--term-text); font: 800 23px/1 'JetBrains Mono', monospace; }
+  .metric small { color: var(--term-text-3); font: 11px/1.4 'JetBrains Mono', monospace; }
+  .metric-split {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .metric-main {
+    min-width: 0;
+  }
+  .metric-main strong {
+    margin: 0 0 4px;
+  }
+  .metric-main small {
+    display: block;
+    white-space: nowrap;
+  }
+  .metric-upgrade {
+    padding-left: 10px;
+    border-left: 1px solid var(--term-border);
+    text-align: right;
+    min-width: 0;
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    cursor: help;
+  }
+  .upgrade-line {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    font-size: 10.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+  .upgrade-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--term-accent);
+    box-shadow: var(--term-accent-glow);
+    flex-shrink: 0;
+    animation: pulse-dot 2s infinite;
+  }
+  .upgrade-ver {
+    color: var(--term-accent);
+    font-weight: 700;
+  }
+  .upgrade-height {
+    color: var(--term-text-2);
+    font-weight: 600;
+  }
+  .upgrade-timer {
+    margin-top: 3px;
+    color: var(--term-amber);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    white-space: nowrap;
+  }
 
   .block {
     border: 1px solid #1a1a1a;

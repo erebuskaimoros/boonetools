@@ -14,8 +14,8 @@ export const escapeTooltipText = (text) => String(text)
 export function timeSeriesTooltip(lines) {
   return lines.map((line) => {
     if (typeof line === 'string') return escapeTooltipText(line);
-    const { id, color, fill = color, text } = line;
-    return `<span aria-hidden="true" data-series="${escapeTooltipText(id)}" style="display:inline-block;width:12px;height:12px;box-sizing:border-box;vertical-align:middle;margin-right:6px;border-radius:0;border:1px solid ${escapeTooltipText(color)};background-color:${escapeTooltipText(fill)}"></span> ${escapeTooltipText(text)}`;
+    const { id, color, fill = color, dashed = false, text } = line;
+    return `<span aria-hidden="true" data-series="${escapeTooltipText(id)}" style="display:inline-block;width:12px;height:12px;box-sizing:border-box;vertical-align:middle;margin-right:6px;border-radius:0;border:1px ${dashed ? 'dashed' : 'solid'} ${escapeTooltipText(color)};background-color:${escapeTooltipText(fill)}"></span> ${escapeTooltipText(text)}`;
   }).join('<br>');
 }
 
@@ -163,7 +163,13 @@ export function buildTimeSeriesOption(rows, {
       z: item.order ?? (item.mark === 'line' ? 3 : 2), emphasis: { disabled: true },
       ...(item.mark === 'bar' ? {
         ...(item.barMaxWidth == null ? {} : { barMaxWidth: item.barMaxWidth }),
-        itemStyle: { color: item.fill || item.color, borderColor: item.color, borderWidth: item.barBorderWidth ?? 1, borderRadius: 0 }
+        itemStyle: {
+          color: item.fill || item.color,
+          borderColor: item.color,
+          borderWidth: item.barBorderWidth ?? 1,
+          ...(item.barBorderType ? { borderType: item.barBorderType } : {}),
+          borderRadius: 0
+        }
       } : {
         connectNulls: false, smooth: item.smooth || false,
         symbol: 'circle', showSymbol: Boolean(item.symbolSize) || item.data.filter(value => value != null).length === 1, symbolSize: item.symbolSize || 4,

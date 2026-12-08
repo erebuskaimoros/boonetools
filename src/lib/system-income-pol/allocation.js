@@ -23,12 +23,27 @@ export function buildPolAssetAllocation(inventory = []) {
     const series = polPoolSeries(item.asset);
     const color = item.asset === 'THOR.RUNE' ? palette.accent
       : item.ticker === 'USDT' && item.asset.startsWith('BSC.') ? '#88cbbb' : series.color;
+    const undeployedE8 = nonnegativeE8(item.undeployedAmountE8);
+    const hasUndeployed = undeployedE8 !== null && undeployedE8 > 0;
+    const undeployedAmountLabel = hasUndeployed ? formatE8Rune(item.undeployedAmountE8) : '';
+    const lpE8 = nonnegativeE8(item.lpAmountE8);
+    const lpAmountLabel = lpE8 !== null ? formatE8Rune(item.lpAmountE8) : '';
+    const undeployedUsdE8 = nonnegativeE8(item.undeployedValueUsdE8);
+    const undeployedValueLabel = undeployedUsdE8 !== null ? formatE8Usd(item.undeployedValueUsdE8) : '';
+    const detailLabel = hasUndeployed
+      ? (lpAmountLabel
+        ? `${lpAmountLabel} LP + ${undeployedAmountLabel} waiting in module`
+        : `incl. ${undeployedAmountLabel} waiting in module`)
+      : '';
     return {
       ...item, color, label: item.asset.split('-')[0],
       value: usdE8 === null ? null : usdE8 / 1e8,
       percent: usdE8 === null || totalE8 <= 0 ? null : 100 * usdE8 / totalE8,
       amountLabel: item.ticker === 'RUNE' ? formatE8Rune(item.amountE8) : formatE8Asset(item.amountE8),
-      valueLabel: usdE8 === null ? 'USD unavailable' : formatE8Usd(item.valueUsdE8)
+      valueLabel: usdE8 === null ? 'USD unavailable' : formatE8Usd(item.valueUsdE8),
+      undeployedAmountLabel,
+      undeployedValueLabel,
+      detailLabel
     };
   });
   return {
@@ -59,6 +74,9 @@ export function buildPolAssetAllocationOption(allocation) {
       formatter: ({ data }) => timeSeriesTooltip([
         { id: data.id, color: data.itemStyle.color, text: data.name },
         `${data.amountLabel} ${data.ticker}`,
+        ...(data.undeployedAmountLabel ? [data.undeployedValueLabel
+          ? `Includes ${data.undeployedAmountLabel} RUNE (${data.undeployedValueLabel}) undeployed in module`
+          : `Includes ${data.undeployedAmountLabel} RUNE undeployed in module`] : []),
         `${data.valueLabel} · ${allocationShare(data.percent)} of ${allocation.incomplete ? 'priced' : 'total'} holdings`
       ])
     },

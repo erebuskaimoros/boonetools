@@ -102,25 +102,35 @@ hours so the frontend can distinguish warming, partial, seeded, and complete
 windows. Funding/deployment history still compacts from the durable block
 ledger, not the retention-pruned header overlay.
 
-The six headlines are current POL TVL in USD, POL as a percentage of total
-two-sided THORChain pool depth (one decimal place), total RUNE deposited, estimated
-fees in USD with its 24-hour estimated fee APR, the current
-`POLRESERVESYSTEMINCOMEBPS` allocation, and current RUNE
-held (the dashboard's quoted “burned” measure) as a share of all system income
-since activation. The
-asset inventory lists the reconciled RUNE and external asset legs separately.
+The six headlines are current POL TVL in USD (deployed LP positions plus
+undeployed RUNE waiting in `pol_reserve`), POL as a percentage of total
+two-sided THORChain pool depth (one decimal place, deployed LP only), total
+RUNE deposited, estimated fees in USD with its 24-hour estimated fee APR, the
+current `POLRESERVESYSTEMINCOMEBPS` allocation, and current RUNE held (LP RUNE
+plus undeployed module RUNE — the dashboard's quoted “burned” measure) as a
+share of all system income since activation. The asset inventory lists total
+RUNE held (with its LP/undeployed breakdown when module RUNE is waiting) and
+external asset legs separately.
 
 Read-model schema 7 adds `total_pool_depth_rune_e8` and
 `total_pool_depth_usd_e8` to the summary. The denominator is twice the sum of
 `balance_rune` across the complete core pool snapshot (including staged pools),
 not just POL recipients. Pool exchange rates value both sides consistently
-with current POL TVL. It is saved in reconciliation state alongside positions
-and their RUNE/USD price; the percentage is calculated in RUNE so missing USD
-pricing cannot distort it. Undeployed module RUNE and cumulative deposits are
-not part of current position value. Missing/invalid/zero depth remains unavailable.
+with current deployed LP value (`total_position_value_rune_e8`), which remains
+the numerator so undeployed module RUNE never inflates pool-depth share.
+
+Read-model schema 8 adds `total_tvl_rune_e8`, `total_tvl_usd_e8`,
+`undeployed_rune_usd_e8`, `lp_rune_held_e8`, and `lp_rune_held_usd_e8`, and
+includes `undeployed_rune_e8` in `total_rune_held_e8`, `total_rune_held_usd_e8`,
+and `rune_held_system_income_share_bps`. The frontend derives the same values
+from schema 7 snapshots during staggered rollout without double-counting. On the
+deposit chart, currently undeployed module RUNE is attributed FIFO to the UTC
+days where `funded_e8 > deployed_e8` and plotted as a translucent dashed
+`UNDEPLOYED · MODULE` bar segment; its tooltip notes that it is undeployed RUNE
+waiting in the module and it never counts toward cumulative POL deposited or
+range-summary deposit totals. Missing/invalid/zero depth remains unavailable.
 The existing two-minute reconciliation refreshes it with no extra provider calls,
-database migration, or backfill. Older snapshots render an unavailable card
-until the backend publishes the new fields.
+database migration, or backfill.
 
 The public handler is provider-free: it reads `system-income-pol:v1` and
 overlays committed blocks newer than the model watermark. The frontend applies

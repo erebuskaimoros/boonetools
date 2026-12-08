@@ -69,6 +69,26 @@ test('POL allocation uses USD pool legs plus aggregate RUNE exactly once, not to
   assert.match(runeTooltip, /\$500.00 · 50.0% of total holdings/);
 });
 
+test('POL allocation includes undeployed module RUNE in THOR.RUNE share and tooltip breakdown', () => {
+  const inventory = buildSystemIncomePolAssetInventory({
+    lpRuneHeldE8: '50000000000',
+    undeployedRuneE8: '50000000000',
+    undeployedRuneUsdE8: '25000000000',
+    totalRuneHeldE8: '100000000000',
+    totalRuneHeldUsdE8: '50000000000'
+  }, [
+    { asset: 'XRP.XRP', assetHeldE8: '100000000', assetValueUsdE8: '25000000000', runeHeldE8: '50000000000' }
+  ]);
+  const allocation = buildPolAssetAllocation(inventory);
+  assert.equal(allocation.totalLabel, '$750.00');
+  assert.equal(allocation.assets[0].detailLabel, '500.00 LP + 500.00 waiting in module');
+  assert.ok(Math.abs(allocation.assets[0].percent - (200 / 3)) < 1e-9);
+  const option = buildPolAssetAllocationOption(allocation);
+  const tooltip = option.tooltip.formatter({ data: option.series[0].data[0] });
+  assert.match(tooltip, /1,000\.00 RUNE/);
+  assert.match(tooltip, /Includes 500\.00 RUNE \(\$250\.00\) undeployed in module/);
+});
+
 test('unpriced, zero, and invalid holdings remain visible without invented slices', () => {
   const allocation = buildPolAssetAllocation([
     holding('THOR.RUNE', '100000000'), holding('XRP.XRP', null),

@@ -3,8 +3,9 @@ import { withAdvisoryLock } from '../db/lock.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
 import {
   BIFROST_SCANNER_PROVIDER,
-  fetchBifrostScannerInfo,
-  isBifrostScannerInfo
+  fetchVanaheimexNodesBundle,
+  isBifrostScannerInfo,
+  isRunebondListings
 } from './bifrost-scanner.js';
 import { notifyModelReady } from './live-events.js';
 import { fetchMidgardChurns, fetchMidgardNetwork } from './midgard.js';
@@ -31,6 +32,8 @@ const TARGETED_THORNODE_CORE_FIELD_SET = new Set(TARGETED_THORNODE_CORE_FIELDS);
 const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
 const CHURN_FAST_CADENCE_MS = 120_000;
+export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
+export const BRUNE_STATE_QUERY_PATH = `/cosmwasm/wasm/v1/contract/${BRUNE_CONTRACT_ADDRESS}/smart/eyJzdGF0ZSI6e319`;
 
 export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'lastblock', path: '/thorchain/lastblock', cadenceMs: 15_000, valid: lastblockValue, provider: 'thornode' },
@@ -43,6 +46,7 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'pools', path: '/thorchain/pools', cadenceMs: 120_000, valid: Array.isArray, provider: 'thornode' },
   { key: 'oracle_prices', path: '/thorchain/oracle/prices', cadenceMs: 120_000, valid: oraclePricesValue, provider: 'thornode' },
   { key: 'nodes', path: '/thorchain/nodes', cadenceMs: 300_000, valid: Array.isArray, provider: 'thornode' },
+  { key: 'brune_nodes', path: BRUNE_STATE_QUERY_PATH, cadenceMs: 300_000, normalize: bruneNodesValue, valid: isBruneNodesValue, provider: 'thornode' },
   { key: 'upgrade_proposals', path: '/thorchain/upgrade_proposals', cadenceMs: 300_000, normalize: upgradeProposalsValue, valid: Array.isArray, provider: 'thornode' },
   { key: 'bifrost_scanners', path: '/api/nodesInfo', cadenceMs: 300_000, valid: isBifrostScannerInfo, provider: BIFROST_SCANNER_PROVIDER },
   { key: 'constants', path: '/thorchain/constants', cadenceMs: 900_000, valid: objectValue, provider: 'thornode' },
@@ -163,6 +167,39 @@ function runeSupplyValue(value) {
   return objectValue(value)
     && value.amount?.denom === 'rune'
     && /^\d+$/.test(String(value.amount?.amount || ''));
+}
+
+function bruneNodesValue(value) {
+  const state = value?.data && typeof value.data === 'object' ? value.data : value;
+  const rawNodes = Array.isArray(state?.nodes?.nodes)
+    ? state.nodes.nodes
+    : (Array.isArray(state?.nodes) ? state.nodes : null);
+  if (!rawNodes) return null;
+  const nodes = [];
+  for (const row of rawNodes) {
+    const addr = String(row?.addr || row?.node_address || '').trim();
+    if (!addr) continue;
+    nodes.push({
+      addr,
+      bond: String(row?.bond ?? '0'),
+      capacity: String(row?.capacity ?? '0'),
+      fee: String(row?.fee ?? '0'),
+      weight: String(row?.weight ?? '0'),
+      status: String(row?.status || '').trim(),
+      is_leaving: Boolean(row?.is_leaving)
+    });
+  }
+  return {
+    contract: BRUNE_CONTRACT_ADDRESS,
+    minted: String(state?.minted ?? '0'),
+    bond: String(state?.nodes?.bond ?? state?.bond ?? '0'),
+    capacity: String(state?.nodes?.capacity ?? state?.capacity ?? '0'),
+    nodes
+  };
+}
+
+function isBruneNodesValue(value) {
+  return objectValue(value) && Array.isArray(value.nodes);
 }
 
 function timestampMs(value) {
@@ -291,7 +328,8 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
   const fetchThor = options.fetchThorchain || fetchThorchain;
   const fetchChurns = options.fetchMidgardChurns || fetchMidgardChurns;
   const fetchNetwork = options.fetchMidgardNetwork || fetchMidgardNetwork;
-  const fetchScanners = options.fetchBifrostScannerInfo || fetchBifrostScannerInfo;
+  const fetchScanners = options.fetchBifrostScannerInfo || null;
+  let freshRunebondListings = null;
   const providerMode = resolveThorNodeProviderMode(options);
   let thorSource = null;
   let thorSourceError = null;
@@ -327,7 +365,12 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
             ? await fetchChurns({ cooldownClient: options.client })
             : await fetchNetwork({ cooldownClient: options.client })
           : field.provider === BIFROST_SCANNER_PROVIDER
-            ? await fetchScanners({ cooldownClient: options.client })
+            ? (fetchScanners
+              ? await fetchScanners({ cooldownClient: options.client })
+              : await fetchVanaheimexNodesBundle({ cooldownClient: options.client }).then((bundle) => {
+                freshRunebondListings = bundle.runebond;
+                return bundle.scanners;
+              }))
             : field.key === 'lastblock'
               ? thorSource.lastblock
               : (field.normalize || ((value) => value))(await fetchThor(field.path, {
@@ -407,6 +450,12 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
         vaults_migrating: observedMigrating
       };
     }
+  }
+
+  if (isRunebondListings(freshRunebondListings)) {
+    payload.runebond_nodes = freshRunebondListings;
+  } else if (isRunebondListings(previous?.runebond_nodes)) {
+    payload.runebond_nodes = previous.runebond_nodes;
   }
 
   const missing = THORNODE_CORE_FIELDS
@@ -590,6 +639,10 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
   for (const [errorKey, errorText] of Object.entries(payload.errors)) {
     const reused = Object.prototype.hasOwnProperty.call(payload, errorKey);
     payload.warnings.push(`${errorKey}: ${errorText}${reused ? '; reused last successful value' : ''}`);
+  }
+
+  if (isRunebondListings(previous?.runebond_nodes)) {
+    payload.runebond_nodes = previous.runebond_nodes;
   }
 
   const missing = THORNODE_CORE_FIELDS

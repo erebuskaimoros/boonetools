@@ -3,7 +3,8 @@ import test from 'node:test';
 
 import {
   fetchBifrostScannerInfo,
-  normalizeBifrostScannerInfo
+  normalizeBifrostScannerInfo,
+  normalizeRunebondListings
 } from '../src/shared/bifrost-scanner.js';
 
 function jsonResponse(payload) {
@@ -93,4 +94,16 @@ test('Bifrost scanner provider enforces its request timeout', async () => {
       options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
     })
   }), /aborted/);
+});
+
+test('normalizeRunebondListings extracts available RUNEBond nodes including standby nodes without scanner data', () => {
+  const listings = normalizeRunebondListings([
+    { node_address: 'thor1inactive', scanner: null, runebond: { available: false, minRune: 0, maxRune: 0, description: '' } },
+    { node_address: 'thor1standby', scanner: null, runebond: { available: true, minRune: 100_000_000_000, maxRune: 50_000_000_000_000, description: 'Open node' } },
+    { node_address: 'thor1active', scanner: { BTC: { scanner_height_diff: 0 } }, runebond: { available: true, minRune: 300_000_000_000, maxRune: -5_000_000_000_000, description: '' } }
+  ]);
+  assert.deepEqual(listings, [
+    { node_address: 'thor1standby', min_rune: 100_000_000_000, max_rune: 50_000_000_000_000, description: 'Open node' },
+    { node_address: 'thor1active', min_rune: 300_000_000_000, max_rune: -5_000_000_000_000, description: '' }
+  ]);
 });

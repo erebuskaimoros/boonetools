@@ -392,6 +392,37 @@ function majorityVersion(nodes) {
   return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] || '';
 }
 
+export function buildScheduledUpgrade(upgradeProposals, currentHeight, nowMs = Date.now()) {
+  const height = Math.trunc(numberValue(currentHeight));
+  const proposals = Array.isArray(upgradeProposals)
+    ? upgradeProposals
+    : (Array.isArray(upgradeProposals?.upgrade_proposals) ? upgradeProposals.upgrade_proposals : []);
+  if (height <= 0 || proposals.length === 0) return null;
+
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const upcoming = proposals
+    .filter((proposal) => proposal?.approved === true && Math.trunc(numberValue(proposal?.height)) > height)
+    .map((proposal) => {
+      const name = String(proposal.name || '').trim();
+      const targetHeight = Math.trunc(numberValue(proposal.height));
+      const blocksRemaining = Math.max(0, targetHeight - height);
+      const approvers = Array.isArray(proposal.approvers) ? proposal.approvers : [];
+      return {
+        name,
+        display_version: name ? (/^v/i.test(name) ? name : `v${name}`) : 'Upgrade',
+        height: targetHeight,
+        blocks_remaining: blocksRemaining,
+        eta_ms: effectiveNowMs + (blocksRemaining * 6_000),
+        approved_percent: numberValue(proposal.approved_percent),
+        approver_count: approvers.length,
+        info: String(proposal.info || '').trim()
+      };
+    })
+    .sort((left, right) => left.height - right.height);
+
+  return upcoming[0] || null;
+}
+
 export function buildStatusNetworkReadModel(input = {}) {
   const networkSnapshot = input.networkSnapshot;
   if (!networkSnapshot || !Array.isArray(networkSnapshot.inbound_addresses)) {
@@ -453,6 +484,7 @@ export function buildStatusNetworkReadModel(input = {}) {
       ? 'Chain head sources are delayed or inconsistent; consensus status is unavailable.' : ''
   );
 
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   return {
     schema_version: 2,
     as_of: generatedAt,
@@ -460,6 +492,7 @@ export function buildStatusNetworkReadModel(input = {}) {
       height: thorchainHeight,
       active_node_count: activeNodes.length,
       majority_version: majorityVersion(nodes),
+      scheduled_upgrade: buildScheduledUpgrade(networkSnapshot.upgrade_proposals, thorchainHeight, effectiveNowMs),
       summary,
       consensus
     },
@@ -671,11 +704,25 @@ export function applyStatusHeadOverlay(snapshot, head, options = {}) {
     };
   }
 
+  let nextScheduledUpgrade = snapshot.network?.scheduled_upgrade ?? null;
+  if (nextScheduledUpgrade && typeof nextScheduledUpgrade === 'object') {
+    const upgradeHeight = Math.trunc(numberValue(nextScheduledUpgrade.height));
+    const blocksRemaining = upgradeHeight > headHeight ? upgradeHeight - headHeight : 0;
+    nextScheduledUpgrade = blocksRemaining > 0
+      ? {
+        ...nextScheduledUpgrade,
+        blocks_remaining: blocksRemaining,
+        eta_ms: headTimeMs + (blocksRemaining * 6_000)
+      }
+      : null;
+  }
+
   return {
     ...snapshot,
     network: {
       ...(snapshot.network || {}),
       height: headHeight,
+      scheduled_upgrade: nextScheduledUpgrade,
       ...(nextSummary ? { summary: nextSummary } : {}),
       consensus: nextConsensus
     },

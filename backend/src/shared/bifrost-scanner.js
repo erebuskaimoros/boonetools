@@ -84,7 +84,39 @@ function endpointParts(configuredUrl) {
   };
 }
 
-export async function fetchBifrostScannerInfo(options = {}) {
+function finiteNumber(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : fallback;
+}
+
+export function normalizeRunebondListings(payload) {
+  if (!Array.isArray(payload)) return [];
+  const byAddress = new Map();
+  for (const row of payload) {
+    const nodeAddress = String(row?.node_address || '').trim();
+    const rb = row?.runebond;
+    if (!nodeAddress || !rb || typeof rb !== 'object' || rb.available !== true) continue;
+    byAddress.set(nodeAddress, {
+      node_address: nodeAddress,
+      min_rune: finiteNumber(rb.minRune, 0),
+      max_rune: finiteNumber(rb.maxRune, 0),
+      description: String(rb.description || '').trim().slice(0, 320)
+    });
+  }
+  return [...byAddress.values()];
+}
+
+export function isRunebondListings(value) {
+  return Array.isArray(value) && value.every((row) => (
+    typeof row?.node_address === 'string'
+    && row.node_address.length > 0
+    && Number.isFinite(Number(row?.min_rune))
+    && Number.isFinite(Number(row?.max_rune))
+  ));
+}
+
+export async function fetchVanaheimexNodesBundle(options = {}) {
   const { base, path } = endpointParts(options.url || config.bifrostScannerInfoUrl);
   const raw = await requestFromProviders({
     bases: [base],
@@ -111,5 +143,13 @@ export async function fetchBifrostScannerInfo(options = {}) {
     },
     errorMessage: ({ status }) => `Bifrost scanner request failed (${status}) for ${path}`
   });
-  return normalizeBifrostScannerInfo(raw);
+  return {
+    scanners: normalizeBifrostScannerInfo(raw),
+    runebond: normalizeRunebondListings(raw)
+  };
+}
+
+export async function fetchBifrostScannerInfo(options = {}) {
+  const bundle = await fetchVanaheimexNodesBundle(options);
+  return bundle.scanners;
 }

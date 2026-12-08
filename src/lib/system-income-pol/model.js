@@ -45,6 +45,25 @@ function addBase(...values) {
   return values.reduce((total, value) => total + BigInt(base(value)), 0n).toString();
 }
 
+function positiveBase(value) {
+  const normalized = optionalBase(value);
+  return normalized !== null && BigInt(normalized) > 0n ? normalized : null;
+}
+
+function multiplyE8(left, right) {
+  const a = optionalBase(left);
+  const b = optionalBase(right);
+  if (a === null || b === null) return null;
+  return ((BigInt(a) * BigInt(b)) / 100_000_000n).toString();
+}
+
+function summaryIncludesUndeployed(summary = {}, schemaVersion = 1) {
+  return schemaVersion >= 8
+    || summary.total_tvl_rune_e8 !== undefined
+    || summary.total_tvl_usd_e8 !== undefined
+    || summary.lp_rune_held_e8 !== undefined;
+}
+
 function ratioBps(numerator, denominator) {
   const top = optionalBase(numerator);
   const bottom = optionalBase(denominator);
@@ -91,22 +110,79 @@ export function e8ToNumber(value) {
   return normalized === null ? null : Number(normalized) / E8;
 }
 
-function normalizeSummary(summary = {}) {
+function normalizeSummary(summary = {}, schemaVersion = 1) {
+  const includesUndeployed = summaryIncludesUndeployed(summary, schemaVersion);
   const systemIncomePolShareBps = finite(summary.system_income_pol_share_bps);
   // Fall back to the historical share during a staggered backend/frontend
   // rollout; the explicit Mimir field always wins once the read model has it.
   const polReserveSystemIncomeBps = finite(
     summary.pol_reserve_system_income_bps ?? summary.system_income_pol_share_bps
   );
-  const runeHeldSystemIncomeShareBps = finite(summary.rune_held_system_income_share_bps);
-  const poolDepthShareBps = ratioBps(
-    summary.total_position_value_rune_e8 ?? summary.position_rune_e8,
-    summary.total_pool_depth_rune_e8
-  );
+  const totalSystemIncomeE8 = optionalBase(summary.total_system_income_e8);
+  const systemIncomeSharePending = Boolean(summary.system_income_share_pending);
+  const runePriceUsdE8 = optionalBase(summary.rune_price_usd_e8);
+  const undeployedRuneE8 = optionalBase(summary.undeployed_rune_e8);
+  const positiveUndeployedE8 = positiveBase(undeployedRuneE8);
+  const undeployedRuneUsdE8 = optionalBase(summary.undeployed_rune_usd_e8)
+    ?? (undeployedRuneE8 === null ? null : multiplyE8(undeployedRuneE8, runePriceUsdE8));
+
+  const totalPositionValueRuneE8 = optionalBase(summary.total_position_value_rune_e8 ?? summary.position_rune_e8);
+  const totalPositionValueUsdE8 = optionalBase(summary.total_position_value_usd_e8);
+  // Pool-depth share strictly measures deployed LP positions (excludes undeployed module RUNE).
+  const poolDepthShareBps = ratioBps(totalPositionValueRuneE8, summary.total_pool_depth_rune_e8);
+
+  // POL TVL = deployed LP position value + undeployed RUNE waiting in the POL module.
+  const totalTvlRuneE8 = optionalBase(summary.total_tvl_rune_e8)
+    ?? (totalPositionValueRuneE8 !== null
+      ? addBase(totalPositionValueRuneE8, positiveUndeployedE8 || '0')
+      : positiveUndeployedE8);
+  const totalTvlUsdE8 = optionalBase(summary.total_tvl_usd_e8)
+    ?? (positiveUndeployedE8 === null
+      ? totalPositionValueUsdE8
+      : totalPositionValueUsdE8 !== null && undeployedRuneUsdE8 !== null
+        ? addBase(totalPositionValueUsdE8, undeployedRuneUsdE8)
+        : totalPositionValueUsdE8 === null
+          ? undeployedRuneUsdE8
+          : null);
+
+  // RUNE held by POL = LP RUNE held + undeployed RUNE waiting in the POL module.
+  const rawRuneHeldE8 = optionalBase(summary.total_rune_held_e8);
+  const rawRuneHeldUsdE8 = optionalBase(summary.total_rune_held_usd_e8);
+  const lpRuneHeldE8 = optionalBase(summary.lp_rune_held_e8)
+    ?? (includesUndeployed
+      ? (rawRuneHeldE8 !== null && positiveUndeployedE8 !== null
+        ? (BigInt(rawRuneHeldE8) >= BigInt(positiveUndeployedE8)
+          ? (BigInt(rawRuneHeldE8) - BigInt(positiveUndeployedE8)).toString()
+          : '0')
+        : rawRuneHeldE8)
+      : rawRuneHeldE8);
+  const lpRuneHeldUsdE8 = optionalBase(summary.lp_rune_held_usd_e8)
+    ?? (includesUndeployed
+      ? (lpRuneHeldE8 !== null && runePriceUsdE8 !== null ? multiplyE8(lpRuneHeldE8, runePriceUsdE8) : null)
+      : rawRuneHeldUsdE8);
+  const totalRuneHeldE8 = includesUndeployed
+    ? rawRuneHeldE8
+    : rawRuneHeldE8 !== null
+      ? addBase(rawRuneHeldE8, positiveUndeployedE8 || '0')
+      : positiveUndeployedE8;
+  const totalRuneHeldUsdE8 = includesUndeployed
+    ? rawRuneHeldUsdE8
+    : positiveUndeployedE8 === null
+      ? rawRuneHeldUsdE8
+      : rawRuneHeldUsdE8 !== null && undeployedRuneUsdE8 !== null
+        ? addBase(rawRuneHeldUsdE8, undeployedRuneUsdE8)
+        : rawRuneHeldUsdE8 === null
+          ? undeployedRuneUsdE8
+          : null;
+
+  const runeHeldSystemIncomeShareBps = !includesUndeployed && !systemIncomeSharePending && totalSystemIncomeE8 !== null
+    ? ratioBps(totalRuneHeldE8, totalSystemIncomeE8)
+    : finite(summary.rune_held_system_income_share_bps);
+
   return {
     totalFundedE8: base(summary.total_funded_e8 ?? summary.funded_rune_e8),
-    totalSystemIncomeE8: optionalBase(summary.total_system_income_e8),
-    systemIncomeSharePending: Boolean(summary.system_income_share_pending),
+    totalSystemIncomeE8,
+    systemIncomeSharePending,
     systemIncomePolShareBps,
     systemIncomePolSharePercent: systemIncomePolShareBps === null ? null : systemIncomePolShareBps / 100,
     polReserveSystemIncomeBps,
@@ -114,21 +190,26 @@ function normalizeSummary(summary = {}) {
       ? null
       : polReserveSystemIncomeBps / 100,
     totalDeployedE8: base(summary.total_deployed_e8 ?? summary.deployed_rune_e8),
-    undeployedRuneE8: optionalBase(summary.undeployed_rune_e8),
-    totalPositionValueRuneE8: optionalBase(summary.total_position_value_rune_e8 ?? summary.position_rune_e8),
-    totalPositionValueUsdE8: optionalBase(summary.total_position_value_usd_e8),
+    undeployedRuneE8,
+    undeployedRuneUsdE8,
+    totalPositionValueRuneE8,
+    totalPositionValueUsdE8,
+    totalTvlRuneE8,
+    totalTvlUsdE8,
     totalPoolDepthRuneE8: optionalBase(summary.total_pool_depth_rune_e8),
     totalPoolDepthUsdE8: optionalBase(summary.total_pool_depth_usd_e8),
     poolDepthSharePercent: poolDepthShareBps === null ? null : poolDepthShareBps / 100,
-    totalRuneHeldE8: optionalBase(summary.total_rune_held_e8),
-    totalRuneHeldUsdE8: optionalBase(summary.total_rune_held_usd_e8),
+    lpRuneHeldE8,
+    lpRuneHeldUsdE8,
+    totalRuneHeldE8,
+    totalRuneHeldUsdE8,
     runeHeldSystemIncomeShareBps,
     runeHeldSystemIncomeSharePercent: runeHeldSystemIncomeShareBps === null ? null : runeHeldSystemIncomeShareBps / 100,
     totalAssetValueRuneE8: optionalBase(summary.total_asset_value_rune_e8),
     totalAssetValueUsdE8: optionalBase(summary.total_asset_value_usd_e8),
     totalEstimatedFeesE8: optionalBase(summary.total_estimated_fees_e8 ?? summary.estimated_fees_rune_e8),
     totalEstimatedFeesUsdE8: optionalBase(summary.total_estimated_fees_usd_e8),
-    runePriceUsdE8: optionalBase(summary.rune_price_usd_e8),
+    runePriceUsdE8,
     feeEstimateComplete: Boolean(summary.fee_estimate_complete),
     feeHoursCovered: Math.max(0, Math.trunc(finite(summary.fee_hours_covered, 0))),
     feeHoursTotal: Math.max(0, Math.trunc(finite(summary.fee_hours_total, 0))),
@@ -138,10 +219,14 @@ function normalizeSummary(summary = {}) {
     activePoolCount: Math.max(0, Math.trunc(finite(summary.active_pool_count, 0))),
     totalFundedRune: e8ToNumber(summary.total_funded_e8 ?? summary.funded_rune_e8),
     totalDeployedRune: e8ToNumber(summary.total_deployed_e8 ?? summary.deployed_rune_e8),
-    undeployedRune: e8ToNumber(summary.undeployed_rune_e8),
-    totalPositionValueRune: e8ToNumber(summary.total_position_value_rune_e8 ?? summary.position_rune_e8),
-    totalPositionValueUsd: e8ToNumber(summary.total_position_value_usd_e8),
-    totalRuneHeld: e8ToNumber(summary.total_rune_held_e8),
+    undeployedRune: e8ToNumber(undeployedRuneE8),
+    undeployedRuneUsd: e8ToNumber(undeployedRuneUsdE8),
+    totalPositionValueRune: e8ToNumber(totalPositionValueRuneE8),
+    totalPositionValueUsd: e8ToNumber(totalPositionValueUsdE8),
+    totalTvlRune: e8ToNumber(totalTvlRuneE8),
+    totalTvlUsd: e8ToNumber(totalTvlUsdE8),
+    lpRuneHeld: e8ToNumber(lpRuneHeldE8),
+    totalRuneHeld: e8ToNumber(totalRuneHeldE8),
     totalAssetValueRune: e8ToNumber(summary.total_asset_value_rune_e8),
     totalEstimatedFeesRune: e8ToNumber(summary.total_estimated_fees_e8 ?? summary.estimated_fees_rune_e8),
     totalEstimatedFeesUsd: e8ToNumber(summary.total_estimated_fees_usd_e8)
@@ -254,12 +339,13 @@ export function normalizeSystemIncomePolPayload(payload = {}) {
     row.cumulativeDeployedUsd = dollarHistoryComplete ? cumulativeDeployedUsd : null;
   }
   const liveHeight = Math.max(0, Math.trunc(finite(payload.live?.through_height, 0)));
+  const schemaVersion = finite(payload.schema_version, 1);
   return {
-    schemaVersion: finite(payload.schema_version, 1),
+    schemaVersion,
     asOf: timestamp(payload.as_of),
     moduleAddress: String(payload.module_address || ''),
     config: payload.config && typeof payload.config === 'object' ? payload.config : {},
-    summary: normalizeSummary(payload.summary),
+    summary: normalizeSummary(payload.summary, schemaVersion),
     pools,
     daily,
     coverage: payload.coverage && typeof payload.coverage === 'object' ? payload.coverage : {},
@@ -311,10 +397,18 @@ export function applySystemIncomePolHead(payload = {}, head = {}) {
   const skippedHeight = height !== throughHeight + 1;
   const incomePending = Boolean(summary.system_income_share_pending)
     || priorIncomeE8 === null || systemIncomeE8 === null || skippedHeight;
+  const includesUndeployed = summaryIncludesUndeployed(summary, finite(payload.schema_version, 1));
+  const rawRuneHeldE8 = optionalBase(summary.total_rune_held_e8);
+  const effectiveRuneHeldE8 = includesUndeployed
+    ? rawRuneHeldE8
+    : rawRuneHeldE8 !== null
+      ? addBase(rawRuneHeldE8, positiveBase(summary.undeployed_rune_e8) || '0')
+      : positiveBase(summary.undeployed_rune_e8);
   const confirmedPolShareBps = finite(summary.system_income_pol_share_bps)
     ?? ratioBps(summary.total_funded_e8 ?? summary.funded_rune_e8, priorIncomeE8);
-  const confirmedRuneHeldShareBps = finite(summary.rune_held_system_income_share_bps)
-    ?? ratioBps(summary.total_rune_held_e8, priorIncomeE8);
+  const confirmedRuneHeldShareBps = !includesUndeployed && priorIncomeE8 !== null
+    ? ratioBps(effectiveRuneHeldE8, priorIncomeE8)
+    : (finite(summary.rune_held_system_income_share_bps) ?? ratioBps(effectiveRuneHeldE8, priorIncomeE8));
   summary.total_funded_e8 = addBase(summary.total_funded_e8 ?? summary.funded_rune_e8, rewardE8);
   summary.total_system_income_e8 = incomePending
     ? null
@@ -325,7 +419,7 @@ export function applySystemIncomePolHead(payload = {}, head = {}) {
     : ratioBps(summary.total_funded_e8, summary.total_system_income_e8);
   summary.rune_held_system_income_share_bps = incomePending
     ? confirmedRuneHeldShareBps
-    : ratioBps(summary.total_rune_held_e8, summary.total_system_income_e8);
+    : ratioBps(effectiveRuneHeldE8, summary.total_system_income_e8);
   summary.total_deployed_e8 = addBase(summary.total_deployed_e8 ?? summary.deployed_rune_e8, deployedE8);
   const pools = (Array.isArray(payload.pools) ? payload.pools : []).map((pool) => ({ ...pool }));
   for (const deployment of deployments) {
@@ -419,13 +513,68 @@ export function buildSystemIncomePolFeeChart(rows = [], options = {}) {
   return { unit, points, missingDays: points.filter(point => point.value === null).length };
 }
 
+// Attribute currently undeployed module RUNE backward (FIFO: newest inflows
+// remain waiting in the module) to the UTC days where funded > deployed.
+function dailyUndeployedWaitingRune(rows = []) {
+  if (!rows.length) return [];
+  const useE8 = rows.some((row) => row.fundedE8 !== null && row.fundedE8 !== undefined);
+  if (useE8) {
+    let netE8 = 0n;
+    const last = rows.at(-1);
+    if (last?.cumulativeFundedE8 != null && last?.cumulativeDeployedE8 != null) {
+      netE8 = BigInt(last.cumulativeFundedE8) - BigInt(last.cumulativeDeployedE8);
+    } else {
+      for (const row of rows) {
+        if (row.fundedE8 == null || row.deployedE8 == null) continue;
+        netE8 += BigInt(row.fundedE8) - BigInt(row.deployedE8);
+      }
+    }
+    let remainingE8 = netE8 > 0n ? netE8 : 0n;
+    const waiting = new Array(rows.length).fill(0);
+    for (let index = rows.length - 1; index >= 0 && remainingE8 > 0n; index--) {
+      const row = rows[index];
+      if (row.fundedE8 == null || row.deployedE8 == null) continue;
+      const surplusE8 = BigInt(row.fundedE8) - BigInt(row.deployedE8);
+      if (surplusE8 <= 0n) continue;
+      const allocatedE8 = surplusE8 < remainingE8 ? surplusE8 : remainingE8;
+      waiting[index] = Number(allocatedE8) / E8;
+      remainingE8 -= allocatedE8;
+    }
+    return waiting;
+  }
+
+  let netRune = 0;
+  const last = rows.at(-1);
+  if (Number.isFinite(last?.cumulativeFundedRune) && Number.isFinite(last?.cumulativeDeployedRune)) {
+    netRune = last.cumulativeFundedRune - last.cumulativeDeployedRune;
+  } else {
+    for (const row of rows) {
+      if (!Number.isFinite(row.fundedRune) || !Number.isFinite(row.deployedRune)) continue;
+      netRune += row.fundedRune - row.deployedRune;
+    }
+  }
+  let remaining = netRune > 1e-9 ? netRune : 0;
+  const waiting = new Array(rows.length).fill(0);
+  for (let index = rows.length - 1; index >= 0 && remaining > 1e-9; index--) {
+    const row = rows[index];
+    if (!Number.isFinite(row.fundedRune) || !Number.isFinite(row.deployedRune)) continue;
+    const surplus = row.fundedRune - row.deployedRune;
+    if (surplus <= 1e-9) continue;
+    const allocated = Math.min(surplus, remaining);
+    waiting[index] = allocated;
+    remaining -= allocated;
+  }
+  return waiting;
+}
+
 // Run over the full history before range slicing so the RUNE fallback, like
 // normalized cumulative historical dollars, stays anchored across range changes.
 export function buildSystemIncomePolChart(rows = [], options = {}) {
   const unit = options.unit === 'usd' ? 'usd' : 'rune';
   const unitAvailable = unit === 'rune' || rows.some(row => Number.isFinite(row.deployedUsd));
+  const waitingRune = dailyUndeployedWaitingRune(rows);
   let cumulativeRunning = 0;
-  const points = rows.map((row) => {
+  const points = rows.map((row, index) => {
     const depositedPlotRune = Number.isFinite(row.deployedRune) ? Math.max(0, row.deployedRune) : 0;
     const deposits = mergePoolDeposits(row.poolDeposits);
     const attributedE8 = deposits.reduce((sum, item) => sum + BigInt(item.deployed_e8), 0n);
@@ -438,6 +587,8 @@ export function buildSystemIncomePolChart(rows = [], options = {}) {
       ...item, rune: e8ToNumber(item.deployed_e8), value: plotValue(e8ToNumber(item.deployed_e8))
     }));
     const unattributedRune = valid ? e8ToNumber((totalE8 - attributedE8).toString()) : depositedPlotRune;
+    const undeployedPlotRune = waitingRune[index] || 0;
+    const undeployedPlotValue = plotValue(undeployedPlotRune);
     const cumulativeDepositedRune = Number.isFinite(row.cumulativeDeployedRune)
       ? Math.max(0, row.cumulativeDeployedRune)
       : cumulativeRunning + depositedPlotRune;
@@ -448,6 +599,8 @@ export function buildSystemIncomePolChart(rows = [], options = {}) {
       poolDeposits,
       unattributedRune,
       unattributedValue: plotValue(unattributedRune),
+      undeployedPlotRune,
+      undeployedPlotValue,
       cumulativeDepositedRune,
       depositedPlotValue: unit === 'usd' ? finite(row.deployedUsd) : depositedPlotRune,
       cumulativeDepositedValue: unit === 'usd' ? finite(row.cumulativeDeployedUsd) : cumulativeDepositedRune
@@ -487,11 +640,17 @@ export function formatE8Usd(value, compact = false) {
 }
 
 export function buildSystemIncomePolAssetInventory(summary = {}, pools = []) {
+  const undeployedAmountE8 = positiveBase(summary.undeployedRuneE8);
   const inventory = [{
     asset: 'THOR.RUNE',
     ticker: 'RUNE',
     amountE8: summary.totalRuneHeldE8,
-    valueUsdE8: summary.totalRuneHeldUsdE8
+    valueUsdE8: summary.totalRuneHeldUsdE8,
+    ...(undeployedAmountE8 ? {
+      lpAmountE8: optionalBase(summary.lpRuneHeldE8),
+      undeployedAmountE8,
+      undeployedValueUsdE8: optionalBase(summary.undeployedRuneUsdE8)
+    } : {})
   }];
   for (const pool of pools) {
     if (pool.assetHeldE8 === null) continue;

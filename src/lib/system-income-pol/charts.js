@@ -8,6 +8,18 @@ export const POL_DEPOSIT_SERIES = Object.freeze([
   { id: 'cumulative', label: 'CUMULATIVE POL DEPOSITED', mark: 'line', color: palette.info, rolling: false }
 ]);
 
+export const POL_UNDEPLOYED_SERIES = Object.freeze({
+  id: 'undeployed',
+  label: 'UNDEPLOYED · MODULE',
+  mark: 'bar',
+  color: 'rgba(130, 238, 180, 0.68)',
+  fill: 'rgba(24, 224, 120, 0.13)',
+  barBorderWidth: 1.5,
+  barBorderType: 'dashed',
+  dashed: true,
+  rolling: false
+});
+
 export function polChartValue(value, unit, compact = false) {
   if (!Number.isFinite(value)) return 'Unavailable';
   const formatted = new Intl.NumberFormat('en-US', {
@@ -57,6 +69,8 @@ export function polDepositBuckets(rows, grain = 'day') {
       depositedPlotValue: sum(sample.map(row => row.depositedPlotValue)),
       unattributedRune: sum(sample.map(row => row.unattributedRune ?? row.depositedPlotRune)),
       unattributedValue: sum(sample.map(row => row.unattributedValue ?? row.depositedPlotValue)),
+      undeployedPlotRune: sum(sample.map(row => row.undeployedPlotRune ?? 0)),
+      undeployedPlotValue: sum(sample.map(row => row.undeployedPlotValue ?? 0)),
       poolDeposits: assets.map(asset => ({ asset,
         rune: sum(sample.map(row => row.poolDeposits?.find(pool => pool.asset === asset)?.rune ?? 0)),
         value: sum(sample.map(row => {
@@ -85,12 +99,21 @@ export function polDepositTooltip(row, unit = 'rune', hidden = []) {
     const icon = logo?.startsWith('/assets/') ? `<img alt="" src="${escapeTooltipText(logo)}" width="14" height="14" style="vertical-align:middle;margin-right:5px">` : '';
     return icon + timeSeriesTooltip([{ ...pool, text: `${pool.label}: ${polChartValue(pool.value, unit)}${percentage}` }]);
   });
-  return [header, ...lines, timeSeriesTooltip([
-    ...(!hidden.includes('cumulative') ? [{ ...POL_DEPOSIT_SERIES[1], text: `CUMULATIVE · ALL POOLS: ${polChartValue(row.cumulativeDepositedValue, unit)}` }] : []),
-    ...(row.unattributedRune > 0 ? ['Unattributed: pool breakdown unavailable for part of this total.'] : []),
-    ...(hidden.length ? ['Totals include hidden pools. Percentages are of all deposits.'] : []),
-    ...(unit === 'usd' ? [row.fromDay ? 'USD sums each day at its own closing price; open-day prices are provisional.' : priceDetail(row)] : [])
-  ])].filter(Boolean).join('<br>');
+  const hasUndeployed = (row.undeployedPlotRune ?? 0) > 0;
+  const showUndeployed = hasUndeployed && !hidden.includes(POL_UNDEPLOYED_SERIES.id);
+  const hiddenPools = hidden.filter(id => id !== POL_UNDEPLOYED_SERIES.id);
+  return [header, ...lines,
+    ...(showUndeployed ? [timeSeriesTooltip([{
+      ...POL_UNDEPLOYED_SERIES,
+      text: `${POL_UNDEPLOYED_SERIES.label}: ${polChartValue(row.undeployedPlotValue, unit)}`
+    }])] : []),
+    timeSeriesTooltip([
+      ...(!hidden.includes('cumulative') ? [{ ...POL_DEPOSIT_SERIES[1], text: `CUMULATIVE · ALL POOLS: ${polChartValue(row.cumulativeDepositedValue, unit)}` }] : []),
+      ...(hasUndeployed ? ['Undeployed RUNE waiting in the POL module; excluded from cumulative POL deposited.'] : []),
+      ...(row.unattributedRune > 0 ? ['Unattributed: pool breakdown unavailable for part of this total.'] : []),
+      ...(hiddenPools.length ? ['Totals include hidden pools. Percentages are of all deposits.'] : []),
+      ...(unit === 'usd' ? [row.fromDay ? 'USD sums each day at its own closing price; open-day prices are provisional.' : priceDetail(row)] : [])
+    ])].filter(Boolean).join('<br>');
 }
 
 export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window = null, width = 1000, hidden = [], analysis = null } = {}) {
@@ -100,6 +123,7 @@ export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window 
     if (pools.some(other => other.id !== pool.id && other.label === pool.label)) pool.label += ` · ${pool.asset.split('-').slice(1).join('-')}`;
   }
   const needsUnattributed = !pools.length || rows.some(row => (row.unattributedRune ?? row.depositedPlotRune) > 0);
+  const needsUndeployed = rows.some(row => (row.undeployedPlotRune ?? 0) > 0);
   return buildTimeSeriesOption(rows, {
     width, window, hidden, analysis,
     rollingSeries: [{ id: 'total', label: 'TOTAL', color: palette.accent, axis: 'daily',
@@ -122,6 +146,10 @@ export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window 
       ...(needsUnattributed ? [{ ...POL_DEPOSIT_SERIES[0], label: 'UNATTRIBUTED', color: palette.muted,
         aggregate: 'sum', axis: 'daily', stack: 'deposits', barMaxWidth: 28, barBorderWidth: 0,
         data: rows.map(row => row.unattributedValue === undefined ? row.depositedPlotValue : row.unattributedValue)
+      }] : []),
+      ...(needsUndeployed ? [{ ...POL_UNDEPLOYED_SERIES,
+        aggregate: 'sum', axis: 'daily', stack: 'deposits', barMaxWidth: 28,
+        data: rows.map(row => row.undeployedPlotValue ?? 0)
       }] : []),
       { ...POL_DEPOSIT_SERIES[1], aggregate: 'last', axis: 'cumulative', symbolSize: 6,
         data: rows.map(row => row.cumulativeDepositedValue) }

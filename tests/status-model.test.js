@@ -805,3 +805,35 @@ test('mergeStatusVotesOverlay updates governance and status updates cleanly with
   const olderVotes = { ...fresherVotes, as_of: '2026-12-05T11:59:00.000Z', by_vote: [] };
   assert.equal(mergeStatusVotesOverlay(merged, olderVotes), merged);
 });
+
+test('status network model and live head overlay track approved scheduled upgrades', () => {
+  const baseTime = Date.UTC(2026, 11, 8, 3, 0, 0);
+  const live = buildStatusNetworkReadModel({
+    generatedAt: new Date(baseTime).toISOString(),
+    networkSnapshot: {
+      inbound_addresses: [{ chain: 'BTC', halted: false }],
+      lastblock: [{ chain: 'BTC', thorchain: 29_000_000 }],
+      nodes: [{ status: 'Active', version: '3.21.6' }],
+      mimir: {},
+      upgrade_proposals: [
+        { name: '3.21.6', height: 28_900_000, approved: true, approved_percent: '90', approvers: ['a'] },
+        { name: '3.23.0', height: 29_100_000, approved: false, approved_percent: '35', approvers: ['a'] },
+        { name: '3.22.0', height: 29_048_000, approved: true, approved_percent: '74.74', approvers: Array(71).fill('thor1x') }
+      ]
+    }
+  });
+
+  assert.equal(live.network.scheduled_upgrade?.display_version, 'v3.22.0');
+  assert.equal(live.network.scheduled_upgrade?.height, 29_048_000);
+  assert.equal(live.network.scheduled_upgrade?.blocks_remaining, 48_000);
+  assert.equal(live.network.scheduled_upgrade?.approver_count, 71);
+  assert.equal(live.network.scheduled_upgrade?.eta_ms, baseTime + (48_000 * 6_000));
+
+  const nextHeadMs = baseTime + 60_000;
+  const overlaid = applyStatusHeadOverlay(live, { height: 29_000_010, time_ms: nextHeadMs }, nextHeadMs);
+  assert.equal(overlaid.network.scheduled_upgrade?.blocks_remaining, 47_990);
+  assert.equal(overlaid.network.scheduled_upgrade?.eta_ms, nextHeadMs + (47_990 * 6_000));
+
+  const reached = applyStatusHeadOverlay(live, { height: 29_048_000, time_ms: nextHeadMs }, nextHeadMs);
+  assert.equal(reached.network.scheduled_upgrade, null);
+});

@@ -196,3 +196,42 @@ test('tooltip escapes pool identifiers, uses trusted local token logos and keeps
   assert.doesNotMatch(polDepositTooltip(evil), /<script>/);
   assert.equal(polPoolSeries('TRON.USDT').color, polPoolSeries('TRON.USDT').color);
 });
+
+test('undeployed module RUNE renders as a ghostlike dashed bar excluded from cumulative POL deposited', () => {
+  const source = { daily: [
+    { day: '2026-11-26', funded_e8: '10000000000', deployed_e8: '10000000000', cumulative_funded_e8: '10000000000', cumulative_deployed_e8: '10000000000', rune_price_usd: '2', pool_deposits: [deposit('TRON.USDT', 100)] },
+    { day: '2026-11-27', funded_e8: '8000000000', deployed_e8: '5000000000', cumulative_funded_e8: '18000000000', cumulative_deployed_e8: '15000000000', rune_price_usd: '2', pool_deposits: [deposit('XRP.XRP', 50)] },
+    { day: '2026-11-28', funded_e8: '4000000000', deployed_e8: '0', cumulative_funded_e8: '22000000000', cumulative_deployed_e8: '15000000000', rune_price_usd: '3', pool_deposits: [] }
+  ] };
+  for (const unit of ['rune', 'usd']) {
+    const rows = points(source, unit);
+    const option = buildSystemIncomePolDepositOption(rows, { unit });
+    const ghost = option.series.find(item => item.id === 'undeployed');
+    const cumulative = option.series.find(item => item.id === 'cumulative');
+    assert.ok(ghost, 'adds ghostlike undeployed series when module RUNE is waiting');
+    assert.equal(ghost.stack, 'deposits');
+    assert.equal(ghost.itemStyle.borderType, 'dashed');
+    assert.equal(ghost.itemStyle.borderWidth, 1.5);
+    assert.equal(ghost.data[0].value, 0);
+    assert.equal(ghost.data[0].itemStyle.borderWidth, 0, 'zero-undeployed days stay borderless');
+    assert.deepEqual(ghost.data.map(barValue), unit === 'usd' ? [0, 60, 120] : [0, 30, 40]);
+    assert.deepEqual(cumulative.data, unit === 'usd' ? [200, 300, 300] : [100, 150, 150]);
+    assert.deepEqual(option._spec.rollingSeries[0].data, unit === 'usd' ? [200, 100, 0] : [100, 50, 0]);
+
+    const partialTooltip = polDepositTooltip(rows[1], unit);
+    assert.match(partialTooltip, /UNDEPLOYED · MODULE:/);
+    assert.match(partialTooltip, /Undeployed RUNE waiting in the POL module; excluded from cumulative POL deposited/);
+    assert.match(partialTooltip, unit === 'usd' ? /CUMULATIVE · ALL POOLS: \$300\.00/ : /CUMULATIVE · ALL POOLS: 150\.00 RUNE/);
+
+    const pausedTooltip = polDepositTooltip(rows[2], unit);
+    assert.match(pausedTooltip, unit === 'usd' ? /TOTAL DEPOSITED · ALL POOLS: \$0\.00/ : /TOTAL DEPOSITED · ALL POOLS: 0\.00 RUNE/);
+    assert.match(pausedTooltip, unit === 'usd' ? /UNDEPLOYED · MODULE: \$120\.00/ : /UNDEPLOYED · MODULE: 40\.00 RUNE/);
+
+    assert.doesNotMatch(polDepositTooltip(rows[0], unit), /UNDEPLOYED · MODULE/);
+
+    const weekly = buildSystemIncomePolDepositOption(rows, { unit, analysis: { grain: 'week' } });
+    assert.equal(weekly.series.find(item => item.id === 'undeployed').data[0], unit === 'usd' ? 180 : 70);
+    assert.equal(weekly.series.find(item => item.id === 'cumulative').data[0], unit === 'usd' ? 300 : 150);
+    assert.match(weekly.tooltip.formatter([{ dataIndex: 0 }]), /Undeployed RUNE waiting in the POL module/);
+  }
+});

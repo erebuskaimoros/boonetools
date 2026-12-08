@@ -61,6 +61,9 @@
           <div class="asset-info">
             <span class="asset-name" title={asset.asset}><img src={getAssetLogo(asset.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />{asset.label}</span>
             <span class="asset-amount">{asset.amountLabel} {asset.ticker}</span>
+            {#if asset.detailLabel}
+              <span class="asset-detail">{asset.detailLabel}</span>
+            {/if}
           </div>
           <div class="asset-share"><strong>{asset.valueLabel}</strong><span>{allocationShare(asset.percent)}</span></div>
         </li>
@@ -87,6 +90,7 @@
   .asset-name { display: flex; align-items: center; gap: 7px; color: var(--term-text); font: 600 12px/1.4 var(--term-font-mono); }
   .asset-name img { width: 16px; height: 16px; object-fit: contain; }
   .asset-amount, .asset-share span { color: var(--term-text-3); font: 12px/1.4 var(--term-font-mono); overflow-wrap: anywhere; }
+  .asset-detail { color: var(--term-text-4); font: 11px/1.35 var(--term-font-mono); overflow-wrap: anywhere; }
   .asset-share { text-align: right; }
   .asset-share strong { color: var(--term-text); font: 600 12px/1.4 var(--term-font-mono); }
   .allocation-note { color: var(--term-text-3); font: 12px/1.5 'DM Sans', sans-serif; margin: 12px 0 0; }

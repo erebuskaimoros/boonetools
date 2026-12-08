@@ -24,6 +24,8 @@ test('POL pool-depth share uses current two-sided position value and renders one
     total_deployed_e8: '500000000000000', undeployed_rune_e8: '100000000000000'
   } }).summary;
   assert.equal(summary.poolDepthSharePercent, 1.1);
+  assert.equal(summary.totalPositionValueRuneE8, '110000000000000');
+  assert.equal(summary.totalTvlRuneE8, '210000000000000');
   assert.equal(summary.totalPoolDepthRuneE8, '10000000000000000');
   assert.equal(summary.totalPoolDepthUsdE8, '7500000000000000');
   assert.equal(formatPercent(summary.poolDepthSharePercent, 1), '1.1%');
@@ -102,6 +104,7 @@ test('System Income POL normalization preserves exact base-unit accounting', () 
       pol_reserve_system_income_bps: 2000,
       total_deployed_e8: '900000000',
       undeployed_rune_e8: '300000000',
+      rune_price_usd_e8: '200000000',
       total_position_value_rune_e8: '960000000',
       total_position_value_usd_e8: '1920000000',
       total_rune_held_e8: '470000000',
@@ -178,6 +181,13 @@ test('System Income POL normalization preserves exact base-unit accounting', () 
   assert.equal(dashboard.summary.totalFundedE8, '1200000000');
   assert.equal(dashboard.moduleAddress, 'thor1polmodule');
   assert.equal(dashboard.summary.totalPositionValueUsdE8, '1920000000');
+  assert.equal(dashboard.summary.totalTvlRuneE8, '1260000000');
+  assert.equal(dashboard.summary.totalTvlUsdE8, '2520000000');
+  assert.equal(dashboard.summary.lpRuneHeldE8, '470000000');
+  assert.equal(dashboard.summary.totalRuneHeldE8, '770000000');
+  assert.equal(dashboard.summary.totalRuneHeldUsdE8, '1540000000');
+  assert.equal(dashboard.summary.undeployedRuneUsdE8, '600000000');
+  assert.equal(dashboard.summary.runeHeldSystemIncomeShareBps, 641.66);
   assert.equal(dashboard.summary.systemIncomePolSharePercent, 10);
   assert.equal(dashboard.summary.polReserveSystemIncomePercent, 20);
   assert.equal(dashboard.summary.activePoolCount, 2);
@@ -197,10 +207,59 @@ test('System Income POL normalization preserves exact base-unit accounting', () 
   assert.equal(formatPercent(9.94, 1), '9.9%');
   assert.equal(formatPercent(9.9883, 1), '10.0%');
   assert.deepEqual(buildSystemIncomePolAssetInventory(dashboard.summary, dashboard.pools), [{
-    asset: 'THOR.RUNE', ticker: 'RUNE', amountE8: '470000000', valueUsdE8: '940000000'
+    asset: 'THOR.RUNE',
+    ticker: 'RUNE',
+    amountE8: '770000000',
+    valueUsdE8: '1540000000',
+    lpAmountE8: '470000000',
+    undeployedAmountE8: '300000000',
+    undeployedValueUsdE8: '600000000'
   }, {
     asset: 'BTC.BTC', ticker: 'BTC', amountE8: '1234567', valueUsdE8: '980000000'
   }]);
+});
+
+test('schema 8 snapshots never double-count undeployed RUNE and unpriced undeployed RUNE stays unavailable in USD', () => {
+  const schema8 = normalizeSystemIncomePolPayload({
+    schema_version: 8,
+    summary: {
+      total_system_income_e8: '1000000000',
+      undeployed_rune_e8: '300000000',
+      undeployed_rune_usd_e8: '600000000',
+      rune_price_usd_e8: '200000000',
+      total_position_value_rune_e8: '960000000',
+      total_position_value_usd_e8: '1920000000',
+      total_tvl_rune_e8: '1260000000',
+      total_tvl_usd_e8: '2520000000',
+      total_pool_depth_rune_e8: '9600000000',
+      lp_rune_held_e8: '470000000',
+      lp_rune_held_usd_e8: '940000000',
+      total_rune_held_e8: '770000000',
+      total_rune_held_usd_e8: '1540000000',
+      rune_held_system_income_share_bps: 7700
+    }
+  });
+  assert.equal(schema8.summary.totalTvlRuneE8, '1260000000');
+  assert.equal(schema8.summary.totalTvlUsdE8, '2520000000');
+  assert.equal(schema8.summary.totalRuneHeldE8, '770000000');
+  assert.equal(schema8.summary.totalRuneHeldUsdE8, '1540000000');
+  assert.equal(schema8.summary.lpRuneHeldE8, '470000000');
+  assert.equal(schema8.summary.poolDepthSharePercent, 10);
+  assert.equal(schema8.summary.runeHeldSystemIncomeSharePercent, 77);
+
+  const unpricedLegacy = normalizeSystemIncomePolPayload({
+    schema_version: 7,
+    summary: {
+      undeployed_rune_e8: '300000000',
+      total_position_value_rune_e8: '960000000',
+      total_position_value_usd_e8: '1920000000',
+      total_rune_held_e8: '470000000',
+      total_rune_held_usd_e8: '940000000'
+    }
+  });
+  assert.equal(unpricedLegacy.summary.totalTvlRuneE8, '1260000000');
+  assert.equal(unpricedLegacy.summary.totalTvlUsdE8, null);
+  assert.equal(unpricedLegacy.summary.totalRuneHeldUsdE8, null);
 });
 
 test('POL depth increase compares liquidity with the non-POL baseline', () => {
@@ -344,8 +403,36 @@ test('System Income POL history charts each day\'s POL deposit as a bar', () => 
   }]);
 
   assert.deepEqual(chart.points.map((point) => point.depositedPlotRune), [690, 55]);
+  assert.deepEqual(chart.points.map((point) => point.undeployedPlotRune), [10, 5]);
   assert.deepEqual(chart.points.map((point) => point.cumulativeDepositedRune), [690, 745]);
   assert.deepEqual(chart.points.map((point) => point.depositedPlotValue), [690, 55]);
+});
+
+test('undeployed module RUNE attributes FIFO to waiting days and clears once deployed', () => {
+  const paused = normalizeSystemIncomePolPayload({ daily: [
+    { day: '2026-11-26', funded_e8: '10000000000', deployed_e8: '10000000000', cumulative_funded_e8: '10000000000', cumulative_deployed_e8: '10000000000', rune_price_usd: '2' },
+    { day: '2026-11-27', funded_e8: '8000000000', deployed_e8: '5000000000', cumulative_funded_e8: '18000000000', cumulative_deployed_e8: '15000000000', rune_price_usd: '2' },
+    { day: '2026-11-28', funded_e8: '4000000000', deployed_e8: '0', cumulative_funded_e8: '22000000000', cumulative_deployed_e8: '15000000000', rune_price_usd: '3' }
+  ] }).daily;
+  const runeChart = buildSystemIncomePolChart(paused, { unit: 'rune' });
+  assert.deepEqual(runeChart.points.map(p => p.undeployedPlotRune), [0, 30, 40]);
+  assert.deepEqual(runeChart.points.map(p => p.cumulativeDepositedValue), [100, 150, 150]);
+  const usdChart = buildSystemIncomePolChart(paused, { unit: 'usd' });
+  assert.deepEqual(usdChart.points.map(p => p.undeployedPlotValue), [0, 60, 120]);
+  assert.deepEqual(usdChart.points.map(p => p.cumulativeDepositedValue), [200, 300, 300]);
+
+  const partiallyCleared = normalizeSystemIncomePolPayload({ daily: [
+    { day: '2026-11-27', funded_e8: '8000000000', deployed_e8: '5000000000', cumulative_funded_e8: '8000000000', cumulative_deployed_e8: '5000000000' },
+    { day: '2026-11-28', funded_e8: '4000000000', deployed_e8: '0', cumulative_funded_e8: '12000000000', cumulative_deployed_e8: '5000000000' },
+    { day: '2026-11-29', funded_e8: '1000000000', deployed_e8: '6000000000', cumulative_funded_e8: '13000000000', cumulative_deployed_e8: '11000000000' }
+  ] }).daily;
+  assert.deepEqual(buildSystemIncomePolChart(partiallyCleared).points.map(p => p.undeployedPlotRune), [0, 20, 0]);
+
+  const fullyCleared = normalizeSystemIncomePolPayload({ daily: [
+    { day: '2026-11-27', funded_e8: '8000000000', deployed_e8: '5000000000', cumulative_funded_e8: '8000000000', cumulative_deployed_e8: '5000000000' },
+    { day: '2026-11-28', funded_e8: '4000000000', deployed_e8: '7000000000', cumulative_funded_e8: '12000000000', cumulative_deployed_e8: '12000000000' }
+  ] }).daily;
+  assert.deepEqual(buildSystemIncomePolChart(fullyCleared).points.map(p => p.undeployedPlotRune), [0, 0]);
 });
 
 test('System Income POL USD deposits use daily prices and sum historic dollars before range selection', () => {

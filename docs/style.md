@@ -65,41 +65,41 @@ The palette is intentionally narrow.
 
 | Token | Hex | Use |
 | --- | --- | --- |
-| `--term-border-faint` | `#111111` | Internal row separators in tables. |
-| `--term-border` | `#1a1a1a` | Default border on cards, blocks, metric cells. |
-| `--term-border-soft` | `#141414` | Dashed/soft dividers between block sections. |
+| `--term-border-faint` | `#1c1c1c` | Internal row separators in tables. |
+| `--term-border` | `#2a2a2a` | Default border on cards, blocks, metric cells. |
+| `--term-border-soft` | `#222222` | Dashed/soft dividers between block sections. |
 
 ### Text Ramp
 
 | Token | Hex | Use |
 | --- | --- | --- |
-| `--term-text-strong` | `#ffffff` | Almost never — reserved for hot states. |
-| `--term-text` | `#f5f5f5` | Display titles, primary metric values. |
-| `--term-text-body` | `#e8e8e8` | Body text, default table cells. |
-| `--term-text-2` | `#d8d8d8` | Secondary text, status text, table mono content. |
-| `--term-text-3` | `#c8c8c8` | Labels, chart ticks, descriptive prose. |
-| `--term-text-4` | `#bcbcbc` | Sub-labels and nonessential metadata. |
-| `--term-text-5` | `#b2b2b2` | Inactive affordances and decorative labels. |
-| `--term-text-6` | `#a8a8a8` | Bracket characters and decorative indices. |
-| `--term-text-7` | `#a0a0a0` | The dimmest permitted UI ink; decorative use only. |
+| `--term-text-strong` | `#ffffff` | Primary display values, titles, hot states. |
+| `--term-text` | `#ffffff` | Display titles, primary metric values, key row identifiers. |
+| `--term-text-body` | `#f5f5f5` | Body text, default table cells. |
+| `--term-text-2` | `#ececec` | Secondary text, status text, table mono content. |
+| `--term-text-3` | `#e0e0e0` | Labels, table headers, chart ticks, descriptive prose. |
+| `--term-text-4` | `#d4d4d4` | Sub-labels and secondary metadata. |
+| `--term-text-5` | `#c8c8c8` | Inactive affordances and ancillary labels. |
+| `--term-text-6` | `#bebebe` | Bracket characters, icons, and decorative indices. |
+| `--term-text-7` | `#b4b4b4` | The dimmest permitted UI ink; decorative use only. |
 
-Create hierarchy with weight, spacing, and position before reducing contrast.
-Structural rules may be faint, but text must remain readable. Use the dimmest
-tokens only for decorative or inactive elements, never content, controls,
-table headers, or chart labels.
+Create hierarchy with weight, spacing, and position rather than dimming text.
+Structural rules stay restrained, while all readable text stays bright and crisp
+on `#080808`. Use `--term-text-6`/`--term-text-7` only for decorative brackets
+or inactive glyphs — never for data values, table headers, controls, or labels.
 
 ### Accents
 
 | Token | Hex | Use |
 | --- | --- | --- |
-| `--term-accent` | `#00cc66` | Terminal green. Status dots, highlighted path, hover names, `$` prompts, blinking cursor, accent numeric columns. |
-| `--term-accent-soft` | `rgba(0,204,102,0.07)` | Primary card vertical fade. |
-| `--term-accent-edge` | `rgba(0,204,102,0.4)` | Primary card border, primary pill border. |
-| `--term-accent-glow` | `0 0 6px rgba(0,204,102,0.4)` | Status-dot glow only. |
-| `--term-amber` | `#d4a017` | Reserve/destination cards, event labels in timelines, currency line on charts, `WRN` tag. |
-| `--term-amber-soft` | `rgba(212,160,23,0.06)` | Reserve card vertical fade. |
-| `--term-error` | `#e05260` | Error alert borders/labels. |
-| `--term-info` | `#5588cc` | Informational chart series only. |
+| `--term-accent` | `#18e078` | Terminal green. Status dots, highlighted path, hover names, `$` prompts, blinking cursor, accent numeric columns. |
+| `--term-accent-soft` | `rgba(24,224,120,0.10)` | Primary card vertical fade. |
+| `--term-accent-edge` | `rgba(24,224,120,0.50)` | Primary card border, primary pill border. |
+| `--term-accent-glow` | `0 0 6px rgba(24,224,120,0.45)` | Status-dot glow only. |
+| `--term-amber` | `#f2be36` | Reserve/destination cards, event labels in timelines, currency line on charts, `WRN` tag. |
+| `--term-amber-soft` | `rgba(242,190,54,0.09)` | Reserve card vertical fade. |
+| `--term-error` | `#ff6b78` | Error/alert borders, tags, and slash highlights. |
+| `--term-info` | `#78b0ff` | Informational badges and chart series. |
 
 Do not introduce a new dominant hue for a one-off feature.
 
@@ -157,10 +157,10 @@ starts at 13px and uses at least 1.5 line-height.
 
 - Page padding: `24px 0 56px` on desktop, tighter on mobile.
 - Metric grids: flush 4-up (`grid-template-columns: repeat(4, 1fr)`, `gap: 0`)
-  inside a single `1px solid #1a1a1a` outer border. Internal cells use
-  `border-right: 1px solid #1a1a1a` and drop the right border on the last
+  inside a single `1px solid #2a2a2a` outer border. Internal cells use
+  `border-right: 1px solid #2a2a2a` and drop the right border on the last
   cell.
-- Sections (`.block`): square, `1px solid #1a1a1a`, `#0a0a0a` background,
+- Sections (`.block`): square, `1px solid #2a2a2a`, `#0a0a0a` background,
   ~20px padding. `▌` green title marker + h2 + right-aligned `[meta]`.
 - Do not nest cards inside cards. Sections group; cards represent repeated
   items or focused metrics.
@@ -375,10 +375,10 @@ example. Quick recipe:
 
 ```js
 {
-  legend: { labels: { color: '#e8e8e8', font: { family: "'JetBrains Mono', monospace", size: 11, weight: 600 } } },
+  legend: { labels: { color: '#f5f5f5', font: { family: "'JetBrains Mono', monospace", size: 11, weight: 600 } } },
   tooltip: {
     backgroundColor: '#0a0a0a',
-    borderColor: '#1a1a1a',
+    borderColor: '#2a2a2a',
     borderWidth: 1,
     titleColor: '#ffffff',
     bodyColor: '#f5f5f5',
@@ -387,21 +387,21 @@ example. Quick recipe:
   },
   scales: {
     x: {
-      grid: { color: '#111', drawBorder: false },
-      border: { color: '#1a1a1a' },
-      ticks: { color: '#c8c8c8', font: { family: "'JetBrains Mono', monospace", size: 11 } }
+      grid: { color: '#1c1c1c', drawBorder: false },
+      border: { color: '#2a2a2a' },
+      ticks: { color: '#e0e0e0', font: { family: "'JetBrains Mono', monospace", size: 11 } }
     },
     y: {
-      grid: { color: '#111' },
-      border: { color: '#1a1a1a' },
-      ticks: { color: '#00cc66', font: { family: "'JetBrains Mono', monospace", size: 11 } }
+      grid: { color: '#1c1c1c' },
+      border: { color: '#2a2a2a' },
+      ticks: { color: '#18e078', font: { family: "'JetBrains Mono', monospace", size: 11 } }
     }
   }
 }
 ```
 
-Bar series: `#00cc66` border + `rgba(0,204,102,0.55)` fill, `borderRadius: 0`.
-Line series for cumulative/secondary: `#d4a017`. Point border `#080808` for
+Bar series: `#18e078` border + `rgba(24,224,120,0.55)` fill, `borderRadius: 0`.
+Line series for cumulative/secondary: `#f2be36`. Point border `#080808` for
 crisp contrast against the dark surface.
 
 ## Legacy System

@@ -163,6 +163,15 @@
     description: "Track observed Rujira fee sharing into the THORChain Reserve"
   };
 
+  const nodesApp = {
+    name: "Nodes",
+    component: () => import("./lib/NodesDashboard.svelte"),
+    icon: "▣",
+    path: "nodes",
+    keywords: ['validators', 'bond', 'churn', 'isp', 'bifrost', 'operators'],
+    description: "Monitor THORChain validators, bond distribution, churn forecast, ISP share, and chain sync"
+  };
+
   const voteTrackerApp = {
     name: "Vote Tracker",
     component: () => import("./lib/NodeVotes.svelte"),
@@ -202,6 +211,7 @@
     treasuryTrackerApp,
     dynamicFeeApp,
     ...(SHOW_LIMIT_ORDERS ? [limitOrdersApp] : []),
+    nodesApp,
     ...(SHOW_VOTE_TRACKER ? [voteTrackerApp] : []),
     appLayerBaseLayerApp,
     briefingsApp

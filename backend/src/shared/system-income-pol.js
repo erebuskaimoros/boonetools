@@ -9,7 +9,7 @@ import {
 } from './system-income-pol-store.js';
 
 export const SYSTEM_INCOME_POL_MODEL_KEY = 'system-income-pol:v1';
-export const SYSTEM_INCOME_POL_SCHEMA_VERSION = 7;
+export const SYSTEM_INCOME_POL_SCHEMA_VERSION = 8;
 export const SYSTEM_INCOME_POL_TTL_MS = 5 * 60 * 1000;
 
 const FEE_APR_WINDOWS = Object.freeze([
@@ -383,8 +383,14 @@ export async function buildSystemIncomePolReadModel(client, options = {}) {
     fee_hours_seeded: poolHourlyRows.filter((row) => row.fee_coverage === 'seeded').length,
     fee_hours_provisional: poolHourlyRows.filter((row) => row.provisional).length
   };
+  const undeployedRuneE8 = state?.undeployed_rune_e8 == null
+    ? null
+    : integer(state.undeployed_rune_e8);
+  const undeployedContributionE8 = undeployedRuneE8 || '0';
   const totalPositionValueRuneE8 = add(...pools.map((row) => row.position_value_rune_e8));
-  const totalRuneHeldE8 = add(...pools.map((row) => row.rune_held_e8));
+  const totalTvlRuneE8 = add(totalPositionValueRuneE8, undeployedContributionE8);
+  const lpRuneHeldE8 = add(...pools.map((row) => row.rune_held_e8));
+  const totalRuneHeldE8 = add(lpRuneHeldE8, undeployedContributionE8);
   const totalAssetValueRuneE8 = add(...pools.map((row) => row.asset_value_rune_e8));
   return {
     payload: {
@@ -400,14 +406,17 @@ export async function buildSystemIncomePolReadModel(client, options = {}) {
           state?.stats_json?.pol_reserve_system_income_bps
         ),
         total_deployed_e8: cumulativeDeployed.toString(),
-        undeployed_rune_e8: state?.undeployed_rune_e8 == null
-          ? null
-          : integer(state.undeployed_rune_e8),
+        undeployed_rune_e8: undeployedRuneE8,
+        undeployed_rune_usd_e8: multiplyE8(undeployedRuneE8, runePriceUsdE8),
         rune_price_usd_e8: runePriceUsdE8,
         total_position_value_rune_e8: totalPositionValueRuneE8,
         total_position_value_usd_e8: multiplyE8(totalPositionValueRuneE8, runePriceUsdE8),
+        total_tvl_rune_e8: totalTvlRuneE8,
+        total_tvl_usd_e8: multiplyE8(totalTvlRuneE8, runePriceUsdE8),
         total_pool_depth_rune_e8: totalPoolDepthRuneE8,
         total_pool_depth_usd_e8: multiplyE8(totalPoolDepthRuneE8, runePriceUsdE8),
+        lp_rune_held_e8: lpRuneHeldE8,
+        lp_rune_held_usd_e8: multiplyE8(lpRuneHeldE8, runePriceUsdE8),
         total_rune_held_e8: totalRuneHeldE8,
         total_rune_held_usd_e8: multiplyE8(totalRuneHeldE8, runePriceUsdE8),
         rune_held_system_income_share_bps: ratioBps(totalRuneHeldE8, totalSystemIncome),
@@ -469,8 +478,16 @@ export function applySystemIncomePolLiveOverlay(payload = {}, overlay = {}) {
     summary.total_funded_e8,
     summary.total_system_income_e8
   );
+  const includesUndeployed = Number(payload.schema_version) >= 8
+    || summary.total_tvl_rune_e8 !== undefined
+    || summary.lp_rune_held_e8 !== undefined;
+  const effectiveRuneHeld = includesUndeployed
+    ? summary.total_rune_held_e8
+    : summary.total_rune_held_e8 == null
+      ? null
+      : add(summary.total_rune_held_e8, summary.undeployed_rune_e8 || '0');
   summary.rune_held_system_income_share_bps = ratioBps(
-    summary.total_rune_held_e8,
+    effectiveRuneHeld,
     summary.total_system_income_e8
   );
   const byAsset = new Map(deployments.map((row) => [row.asset, row]));

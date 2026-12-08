@@ -59,7 +59,7 @@ test('SIPOL deposit history exposes each UTC day price without substituting the 
   assert.equal(payload.daily[1].price_provisional, false);
   assert.equal(payload.daily[2].price_provisional, true);
   assert.equal(payload.summary.rune_price_usd_e8, '900000000');
-  assert.equal(payload.schema_version, 7);
+  assert.equal(payload.schema_version, 8);
 });
 
 test('SIPOL daily history loader joins only matching stored UTC-day prices and retains unpriced days', async () => {
@@ -505,14 +505,19 @@ test('SIPOL read model combines exact daily flows, reconciled positions, and hou
     pol_reserve_system_income_bps: 2000,
     total_deployed_e8: '60',
     undeployed_rune_e8: '40',
+    undeployed_rune_usd_e8: '80',
     rune_price_usd_e8: '200000000',
     total_position_value_rune_e8: '60',
     total_position_value_usd_e8: '120',
+    total_tvl_rune_e8: '100',
+    total_tvl_usd_e8: '200',
     total_pool_depth_rune_e8: '6000',
     total_pool_depth_usd_e8: '12000',
-    total_rune_held_e8: '30',
-    total_rune_held_usd_e8: '60',
-    rune_held_system_income_share_bps: 300,
+    lp_rune_held_e8: '30',
+    lp_rune_held_usd_e8: '60',
+    total_rune_held_e8: '70',
+    total_rune_held_usd_e8: '140',
+    rune_held_system_income_share_bps: 700,
     total_asset_value_rune_e8: '30',
     total_asset_value_usd_e8: '60',
     total_estimated_fees_e8: '3',

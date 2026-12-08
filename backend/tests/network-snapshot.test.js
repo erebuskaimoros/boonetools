@@ -138,8 +138,18 @@ test('browser node lists drop signer membership and honor a field projection', a
   process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
   const { browserNodes } = await import('../src/handlers/network-snapshot.js');
   const nodes = [{ node_address: 'thor1a', status: 'Active', total_bond: '5', signer_membership: ['pk1', 'pk2'] }];
-  assert.deepEqual(browserNodes(nodes), [{ node_address: 'thor1a', status: 'Active', total_bond: '5' }]);
-  assert.deepEqual(browserNodes(nodes, ['status', 'total_bond', 'missing']), [{ status: 'Active', total_bond: '5' }]);
+  assert.deepEqual(browserNodes(nodes), [{
+    node_address: 'thor1a',
+    status: 'Active',
+    total_bond: '5',
+    current_vault: 'pk2',
+    vault_count: 2
+  }]);
+  assert.deepEqual(browserNodes(nodes, ['status', 'total_bond', 'current_vault', 'missing']), [{
+    status: 'Active',
+    total_bond: '5',
+    current_vault: 'pk2'
+  }]);
   assert.deepEqual(browserNodes(nodes, ['signer_membership']), [{}]);
   assert.deepEqual(browserNodes(null), []);
 });
