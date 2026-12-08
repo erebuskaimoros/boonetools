@@ -27,9 +27,9 @@ test('empty search preserves navigation order and only public production tools',
 // The one routing contract: update this table when a tool joins, leaves or hides from navigation.
 test('every tool routes to an existing component; direct-only tools and aliases stay out of navigation', () => {
   assert.deepEqual(apps.map(app => app.path), [
-    'status', 'rapid-swaps', 'tc-fee-dash', 'pool-dislocation', 'pool-analysis', 'financials', 'pol-tvl',
-    'pol-tracker', 'burn-tracker', 'thorfolio', 'vault-explorer', 'treasury', 'adr26-dynamic-fees',
-    'nodes', 'bond-providers', 'vote-tracker', 'app-layer-base-layer', 'briefings'
+    'status', 'financials', 'pool-analysis', 'vote-tracker', 'thorfolio', 'pol-tracker', 'pol-tvl',
+    'nodes', 'bond-providers', 'pool-dislocation', 'tc-fee-dash', 'vault-explorer', 'treasury',
+    'rapid-swaps', 'burn-tracker', 'adr26-dynamic-fees', 'app-layer-base-layer', 'briefings'
   ]);
   assert.deepEqual(Array.from(routes.hiddenApps, app => app.path), ['wasm-arb-economics', 'bond-tracker']);
   assert.deepEqual({ ...routes.routeAliases }, { 'bond-tracker-classic': 'bond-tracker' });
