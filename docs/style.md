@@ -65,9 +65,9 @@ The palette is intentionally narrow.
 
 | Token | Hex | Use |
 | --- | --- | --- |
-| `--term-border-faint` | `#1c1c1c` | Internal row separators in tables. |
-| `--term-border` | `#2a2a2a` | Default border on cards, blocks, metric cells. |
-| `--term-border-soft` | `#222222` | Dashed/soft dividers between block sections. |
+| `--term-border-faint` | `#111111` | Internal row separators in tables. |
+| `--term-border` | `#1a1a1a` | Default border on cards, blocks, metric cells. |
+| `--term-border-soft` | `#141414` | Dashed/soft dividers between block sections. |
 
 ### Text Ramp
 
@@ -157,10 +157,10 @@ starts at 13px and uses at least 1.5 line-height.
 
 - Page padding: `24px 0 56px` on desktop, tighter on mobile.
 - Metric grids: flush 4-up (`grid-template-columns: repeat(4, 1fr)`, `gap: 0`)
-  inside a single `1px solid #2a2a2a` outer border. Internal cells use
-  `border-right: 1px solid #2a2a2a` and drop the right border on the last
+  inside a single `1px solid #1a1a1a` outer border. Internal cells use
+  `border-right: 1px solid #1a1a1a` and drop the right border on the last
   cell.
-- Sections (`.block`): square, `1px solid #2a2a2a`, `#0a0a0a` background,
+- Sections (`.block`): square, `1px solid #1a1a1a`, `#0a0a0a` background,
   ~20px padding. `▌` green title marker + h2 + right-aligned `[meta]`.
 - Do not nest cards inside cards. Sections group; cards represent repeated
   items or focused metrics.
@@ -378,7 +378,7 @@ example. Quick recipe:
   legend: { labels: { color: '#f5f5f5', font: { family: "'JetBrains Mono', monospace", size: 11, weight: 600 } } },
   tooltip: {
     backgroundColor: '#0a0a0a',
-    borderColor: '#2a2a2a',
+    borderColor: '#1a1a1a',
     borderWidth: 1,
     titleColor: '#ffffff',
     bodyColor: '#f5f5f5',
@@ -387,13 +387,13 @@ example. Quick recipe:
   },
   scales: {
     x: {
-      grid: { color: '#1c1c1c', drawBorder: false },
-      border: { color: '#2a2a2a' },
+      grid: { color: '#111', drawBorder: false },
+      border: { color: '#1a1a1a' },
       ticks: { color: '#e0e0e0', font: { family: "'JetBrains Mono', monospace", size: 11 } }
     },
     y: {
-      grid: { color: '#1c1c1c' },
-      border: { color: '#2a2a2a' },
+      grid: { color: '#111' },
+      border: { color: '#1a1a1a' },
       ticks: { color: '#18e078', font: { family: "'JetBrains Mono', monospace", size: 11 } }
     }
   }

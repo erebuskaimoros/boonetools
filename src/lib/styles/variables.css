@@ -31,9 +31,9 @@
   --term-surface-inset: #060606;
 
   /* Borders */
-  --term-border-faint: #1c1c1c;
-  --term-border: #2a2a2a;
-  --term-border-soft: #222222;
+  --term-border-faint: #111111;
+  --term-border: #1a1a1a;
+  --term-border-soft: #141414;
 
   /*
    * Text ramp

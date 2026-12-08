@@ -18,7 +18,7 @@ const paths = query => searchTools(apps, query).map(app => app.path);
 
 test('empty search preserves navigation order and only public production tools', () => {
   for (const query of ['', '   ', '---']) assert.deepEqual(paths(query), apps.map(app => app.path));
-  assert.equal(apps.length, 17);
+  assert.equal(apps.length, 18);
   for (const hidden of ['bond-tracker', 'wasm-arb-economics', 'limit-orders']) {
     assert.equal(paths(hidden).includes(hidden), false);
   }
@@ -29,7 +29,7 @@ test('every tool routes to an existing component; direct-only tools and aliases 
   assert.deepEqual(apps.map(app => app.path), [
     'status', 'rapid-swaps', 'tc-fee-dash', 'pool-dislocation', 'pool-analysis', 'financials', 'pol-tvl',
     'pol-tracker', 'burn-tracker', 'thorfolio', 'vault-explorer', 'treasury', 'adr26-dynamic-fees',
-    'nodes', 'vote-tracker', 'app-layer-base-layer', 'briefings'
+    'nodes', 'bond-providers', 'vote-tracker', 'app-layer-base-layer', 'briefings'
   ]);
   assert.deepEqual(Array.from(routes.hiddenApps, app => app.path), ['wasm-arb-economics', 'bond-tracker']);
   assert.deepEqual({ ...routes.routeAliases }, { 'bond-tracker-classic': 'bond-tracker' });
@@ -96,7 +96,7 @@ test('collapsed navigation stays complete and provides an expand-search button',
   const html = render(Navigation, { props: { apps, compact: true, query: 'fees' } }).body;
   assert.match(html, /aria-label="Search pages"/);
   assert.doesNotMatch(html, /<input/);
-  assert.equal((html.match(/class="tool-item/g) || []).length, 17);
+  assert.equal((html.match(/class="tool-item/g) || []).length, 18);
 });
 
 test('idle navigation omits the shortcut hint and its status row on desktop and mobile', () => {
@@ -104,7 +104,7 @@ test('idle navigation omits the shortcut hint and its status row on desktop and 
     const html = render(Navigation, { props: { apps, mobile } }).body;
     assert.doesNotMatch(html, /Ctrl\/Cmd\+K to search|class="search-note/);
     assert.match(html, /aria-label="Search pages"/);
-    assert.equal((html.match(/class="tool-item/g) || []).length, 17);
+    assert.equal((html.match(/class="tool-item/g) || []).length, 18);
   }
 });
 

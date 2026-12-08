@@ -8,9 +8,9 @@ colors:
   surface-hover: "#0d0d0d"
   surface-deep: "#050505"
   inset: "#060606"
-  border-faint: "#1c1c1c"
-  border-default: "#2a2a2a"
-  border-strong: "#383838"
+  border-faint: "#111111"
+  border-default: "#1a1a1a"
+  border-strong: "#2a2a2a"
   ink: "#080808"
   text-primary: "#ffffff"
   text-strong: "#ffffff"
@@ -237,8 +237,8 @@ The palette is intentionally narrow:
 
 - **Backgrounds:** `#080808` (page), `#0a0a0a` (panels), `#0d0d0d` (hover),
   `#060606`/`#050505` (inset). No gradients on surfaces.
-- **Borders:** `#2a2a2a` is the default rule. `#1c1c1c` for faint internal
-  separators. Use dashed `#2a2a2a` for "this is a soft divider" cues.
+- **Borders:** `#1a1a1a` is the default rule. `#111` for very faint internal
+  separators. Use dashed `#1a1a1a` for "this is a soft divider" cues.
 - **Text:** `#ffffff` for primary titles and metric values, `#f5f5f5` for body,
   `#ececec` for secondary, then a bright high-contrast grey ramp (`#e0e0e0` →
   `#b4b4b4`) for labels, indices, bracket characters, and incidental metadata.
@@ -296,7 +296,7 @@ Display titles use `0.06em`. Never use negative letter-spacing.
 - Page padding: `24px 0 56px` on desktop, tightened on mobile.
 - Metric grids: flush 4-up with internal borders and one outer border. No
   gaps between metric cells unless responsive collapse pushes them.
-- Sections (`.block`): square, `1px solid #2a2a2a`, `#0a0a0a` background,
+- Sections (`.block`): square, `1px solid #1a1a1a`, `#0a0a0a` background,
   ~20px padding, with a `▌` green title marker and bracketed `[metadata]` on
   the right side of the header.
 

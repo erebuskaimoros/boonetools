@@ -172,6 +172,15 @@
     description: "Monitor THORChain validators, bond distribution, churn forecast, ISP share, and chain sync"
   };
 
+  const bondProvidersApp = {
+    name: "Bond Providers",
+    component: () => import("./lib/BondProvidersDashboard.svelte"),
+    icon: "⬡",
+    path: "bond-providers",
+    keywords: ['bp', 'whales', 'operators', 'concentration', 'gini', 'brune', 'coalition', 'autopayout'],
+    description: "Analyze THORChain bond provider concentration, operator floors, coalitions, fee economics, and bRUNE"
+  };
+
   const voteTrackerApp = {
     name: "Vote Tracker",
     component: () => import("./lib/NodeVotes.svelte"),
@@ -212,6 +221,7 @@
     dynamicFeeApp,
     ...(SHOW_LIMIT_ORDERS ? [limitOrdersApp] : []),
     nodesApp,
+    bondProvidersApp,
     ...(SHOW_VOTE_TRACKER ? [voteTrackerApp] : []),
     appLayerBaseLayerApp,
     briefingsApp
