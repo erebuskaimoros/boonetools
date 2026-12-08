@@ -365,6 +365,8 @@ test('known BP labels tag Treasury in role and match search queries', () => {
   const treasuryBp = model.providers.find((bp) => bp.address === treasuryAddr);
   assert.equal(treasuryBp?.knownLabel, 'Treasury');
   assert.equal(treasuryBp?.roleTag, 'TREASURY');
+  const regularBp = model.providers.find((bp) => bp.address === 'thor1retail00000000000000000000000000000001');
+  assert.equal(regularBp?.roleTag, '');
   const matches = filterBondProviders(model.providers, { search: 'treasury' });
   assert.equal(matches.length, 1);
   assert.equal(matches[0].address, treasuryAddr);

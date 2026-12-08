@@ -846,7 +846,11 @@
                       </button>
                     </td>
                     <td class="col-role">
-                      <span class={roleBadgeClass(bp.roleTag)} title={bp.roleLabel}>{bp.roleTag}</span>
+                      {#if bp.roleTag}
+                        <span class={roleBadgeClass(bp.roleTag)} title={bp.roleLabel}>{bp.roleTag}</span>
+                      {:else if bp.soloMajorityNodeCount === 0}
+                        <span class="dim">—</span>
+                      {/if}
                       {#if bp.soloMajorityNodeCount > 0}
                         <span class="mini-pill" title="Controls ≥50% of bond on {bp.soloMajorityNodeCount} node(s)">
                           {bp.soloMajorityNodeCount}× ≥50%
@@ -2214,6 +2218,7 @@
     border: 1px solid var(--term-amber-edge);
     padding: 0 4px;
   }
+  .mini-pill:first-child { margin-left: 0; }
 
   .empty-row { text-align: center; padding: 28px 12px !important; color: var(--term-text-4); }
 

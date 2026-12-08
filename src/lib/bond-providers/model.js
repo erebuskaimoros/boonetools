@@ -971,8 +971,8 @@ export function buildBondProvidersModel(snapshot = {}, {
 
       const knownLabel = getKnownBpLabel(bp.address);
 
-      let roleTag = 'EXTERNAL';
-      let roleLabel = 'External BP';
+      let roleTag = '';
+      let roleLabel = 'Bond provider';
       if (bp.isBrune) {
         roleTag = 'bRUNE';
         roleLabel = 'CosmWasm Liquid Bond (rujira-brune)';
