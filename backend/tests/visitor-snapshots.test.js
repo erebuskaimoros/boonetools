@@ -23,7 +23,7 @@ test('shared vault observations are fetched once and preserve their source age',
   const options = { coreSnapshot: core, acquire: cachedAcquisition(), fetchThorchain: async (path) => { calls.push(path); return []; } };
   const first = await buildVisitorSnapshot('vault', {}, options);
   const second = await buildVisitorSnapshot('vault', {}, options);
-  assert.equal(calls.length, 3); assert.equal(first.field_meta.vaults.fetched_at, observedAt);
+  assert.equal(calls.length, 5); assert.equal(first.field_meta.vaults.fetched_at, observedAt);
   assert.deepEqual(second, first);
 });
 
@@ -103,7 +103,7 @@ test('vault snapshots share independent balances and preserve their real observa
   assert.equal(input[0].coins[0].amount, '100');
 });
 
-test('cached L1 observations compare against the latest THORNode amounts without duplicating acquisitions', async () => {
+test('a cached L1 reading stays paired with the THORNode books read when it was collected', async () => {
   let amount = '100'; let collected = 0;
   const acquire = cachedAcquisition();
   const options = { coreSnapshot: core,
@@ -112,15 +112,74 @@ test('cached L1 observations compare against the latest THORNode amounts without
     fetchThorchain: async path => path.endsWith('/vaults/asgard') ? [{ pub_key: 'vault', coins: [{ asset: 'BTC.BTC', amount }] }] : [],
     collectVaultBalances: async vaults => {
       collected++;
-      return { vaults: [{ ...vaults[0], coins: [{ asset: 'BTC.BTC', amount: '80', thornode_amount: amount, balance_status: 'verified' }] }], routerChecks: [], observed_at: observedAt, expires_at: '2026-09-02T10:01:30Z' };
+      return { vaults: [{ ...vaults[0], coins: [{ asset: 'BTC.BTC', amount: '80', thornode_amount: vaults[0].coins[0].amount, balance_status: 'verified' }] }], routerChecks: [], observed_at: observedAt, expires_at: '2026-09-02T10:01:30Z' };
     }
   };
   await buildVisitorSnapshot('vault', {}, options);
+  // THORNode has since recorded an outbound. Comparing the old L1 reading with
+  // the new books would invent a gap, so the pair from collection time is kept.
   amount = '90';
   const updated = await buildVisitorSnapshot('vault', {}, options);
   assert.equal(collected, 1);
-  assert.equal(updated.vaults[0].coins[0].thornode_amount, '90');
+  assert.equal(updated.vaults[0].coins[0].thornode_amount, '100');
   assert.equal(updated.vaults[0].coins[0].amount, '80');
+});
+
+test('L1 collection reads fresh THORNode books and nets the outbound queue per vault and asset', async () => {
+  const paths = []; let vaultReads = 0; let collectedWith = null;
+  const options = { coreSnapshot: core, acquire: cachedAcquisition(),
+    fetchThorchain: async path => {
+      paths.push(path);
+      if (path.endsWith('/vaults/asgard')) {
+        vaultReads++;
+        // The shared vault field is cached for minutes; collection must not reuse it.
+        return [{ pub_key: 'vault', coins: [{ asset: 'BTC.BTC', amount: vaultReads === 1 ? '100' : '95' }, { asset: 'ETH.USDT-0X', amount: '500' }] }];
+      }
+      if (path.endsWith('/queue/outbound')) return [
+        { vault_pub_key: 'vault', coin: { asset: 'ETH.USDT-0X', amount: '40' }, max_gas: [{ asset: 'BTC.BTC', amount: '3' }] },
+        { vault_pub_key: 'vault', coin: { asset: 'BTC.BTC', amount: '20' }, max_gas: [{ asset: 'BTC.BTC', amount: '3' }] },
+        { vault_pub_key: 'other', coin: { asset: 'BTC.BTC', amount: '999' }, max_gas: [{ asset: 'BTC.BTC', amount: '9' }] }
+      ];
+      return [];
+    },
+    collectVaultBalances: async vaults => {
+      collectedWith = vaults[0].coins[0].amount;
+      return { vaults: vaults.map(vault => ({ ...vault, coins: vault.coins.map(coin => ({ asset: coin.asset,
+        amount: coin.asset === 'BTC.BTC' ? '70' : '460', thornode_amount: coin.amount, balance_status: 'verified' })) })),
+        routerChecks: [], observed_at: observedAt, expires_at: '2026-09-02T10:01:30Z' };
+    }
+  };
+  const snapshot = await buildVisitorSnapshot('vault', {}, options);
+  const coin = asset => snapshot.vaults[0].coins.find(item => item.asset === asset);
+  assert.equal(collectedWith, '95');
+  assert.equal(coin('BTC.BTC').thornode_amount, '95');
+  assert.equal(coin('BTC.BTC').amount, '70');
+  // Its own 20 out plus the gas ceiling of both of this vault's queued sends.
+  assert.equal(coin('BTC.BTC').pending_outbound_amount, '26');
+  assert.equal(coin('ETH.USDT-0X').pending_outbound_amount, '40');
+  assert.ok(paths.some(path => path.endsWith('/queue/outbound')));
+  // The queue is read before the books so a send observed in between is over-, never under-, allowed for.
+  assert.ok(paths.findIndex(path => path.endsWith('/queue/outbound')) < paths.lastIndexOf('/thorchain/vaults/asgard'));
+});
+
+test('a failed queue or fresh-books read degrades to the cached books with no pending allowance', async () => {
+  let vaultReads = 0;
+  const options = { coreSnapshot: core, acquire: cachedAcquisition(),
+    fetchThorchain: async path => {
+      if (path.endsWith('/vaults/asgard')) {
+        if (++vaultReads > 1) throw new Error('thornode unavailable');
+        return [{ pub_key: 'vault', coins: [{ asset: 'BTC.BTC', amount: '100' }] }];
+      }
+      if (path.endsWith('/queue/outbound')) throw new Error('thornode unavailable');
+      return [];
+    },
+    collectVaultBalances: async vaults => ({ vaults: vaults.map(vault => ({ ...vault, coins: [{ asset: 'BTC.BTC', amount: '70',
+      thornode_amount: vault.coins[0].amount, balance_status: 'verified' }] })), routerChecks: [], observed_at: observedAt, expires_at: '2026-09-02T10:01:30Z' })
+  };
+  const snapshot = await buildVisitorSnapshot('vault', {}, options);
+  assert.equal(snapshot.vaults[0].coins[0].amount, '70');
+  assert.equal(snapshot.vaults[0].coins[0].thornode_amount, '100');
+  assert.equal(snapshot.vaults[0].coins[0].pending_outbound_amount ?? null, null);
 });
 
 test('refreshVisitorSnapshots ignores fast-ticking lastblock and open-day rune_prices expiries', async () => {

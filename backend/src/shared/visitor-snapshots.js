@@ -114,6 +114,21 @@ export async function readVisitorSnapshot(client, kind, params = {}) {
   return record ? { ...record.payload, stale: record.stale || Number(record.payload?.pending_prices) > 0 || Number(record.payload?.pending_details) > 0, observed_at: record.observedAt } : null;
 }
 
+function queuedAmount(value) {
+  try { return BigInt(value ?? '0'); } catch { return 0n; }
+}
+
+/** Sum of a vault's unobserved outbounds of `asset`, plus every queued send's gas ceiling in it (1e8 units). */
+function pendingOutbound(queue, pubKey, asset) {
+  let total = 0n;
+  for (const item of queue) {
+    if (item?.vault_pub_key !== pubKey) continue;
+    if (item.coin?.asset === asset) total += queuedAmount(item.coin.amount);
+    for (const gas of Array.isArray(item.max_gas) ? item.max_gas : []) if (gas?.asset === asset) total += queuedAmount(gas.amount);
+  }
+  return total.toString();
+}
+
 export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
   const client = options.client;
   const acquire = options.acquire || acquireCached;
@@ -178,7 +193,22 @@ export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
     const identity = createHash('sha256').update(JSON.stringify({ targets, assets: payload.pools.map(pool => pool.asset).sort() })).digest('hex');
     const l1 = await acquire(client, { namespace: 'vault-l1-balances:v1', identity, ttlMs: VAULT_L1_BALANCE_TTL_MS,
       source: 'independent-l1', validate: value => Array.isArray(value?.vaults),
-      load: () => (options.collectVaultBalances || collectVaultBalances)(vaults, payload.pools, options) });
+      load: async (db) => {
+        // Pair the L1 reading with books read now, not the minutes-old cached
+        // vaults. The queue is read first so a send observed in between is
+        // over-, never under-, allowed for.
+        const readThor = async (path) => {
+          if (requests >= maxRequests) throw Object.assign(new Error('Visitor acquisition request budget reached'), { code: 'visitor_request_budget' });
+          requests += 1;
+          return fetchThor(path, { cooldownClient: db });
+        };
+        const queue = await readThor('/thorchain/queue/outbound').then(value => Array.isArray(value) ? value : null, () => null);
+        const fresh = await readThor('/thorchain/vaults/asgard').then(value => Array.isArray(value) ? value : null, () => null);
+        const result = await (options.collectVaultBalances || collectVaultBalances)(fresh || vaults, payload.pools, options);
+        if (!queue || !Array.isArray(result?.vaults)) return result;
+        return { ...result, vaults: result.vaults.map(vault => ({ ...vault,
+          coins: (vault.coins || []).map(coin => ({ ...coin, pending_outbound_amount: pendingOutbound(queue, vault.pub_key, coin.asset) })) })) };
+      } });
     fieldMeta.l1_balances = { fetched_at: l1.payload.observed_at, expires_at: l1.payload.expires_at };
     const comparedVaults = vaults.map(vault => {
       const observed = l1.payload.vaults.find(item => item.pub_key === vault.pub_key);
@@ -188,9 +218,13 @@ export async function buildVisitorSnapshot(kind, params = {}, options = {}) {
       return { ...vault, coins: [...assets].map(asset => {
         const observation = measured.get(asset);
         const recorded = expected.get(asset);
+        const verified = observation?.balance_status === 'verified';
         return { balance_status: 'unsupported', ...observation, ...recorded, asset,
-          amount: observation?.balance_status === 'verified' ? observation.amount : recorded?.amount || '0',
-          thornode_amount: recorded?.amount ?? null };
+          amount: verified ? observation.amount : recorded?.amount || '0',
+          // A verified reading keeps the books read alongside it; newer books
+          // would count sends THORNode observed after the chain was read.
+          thornode_amount: verified && observation.thornode_amount != null ? observation.thornode_amount : recorded?.amount ?? null,
+          pending_outbound_amount: observation?.pending_outbound_amount ?? null };
       }) };
     });
     return { vaults: comparedVaults, routerChecks: l1.payload.routerChecks, tradeUnits, securedAssets, pools: payload.pools, network: payload.network,

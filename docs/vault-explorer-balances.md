@@ -59,7 +59,7 @@ are always read from Cosmos Hub, never from that configuration or THORNode.
 The existing `boonetools-visitor-data.timer` runs once per minute and handles
 visitor-requested snapshot refreshes. The backend's `vault-l1-balances:v1`
 acquisition cache shares an observation for the same custody targets and asset
-set for 60 seconds, reattaching the latest THORNode accounting for comparison. Public `/functions/v1/vault-explorer-snapshot` requests stay
+set for 60 seconds, keeping the THORNode accounting read when it was collected. Public `/functions/v1/vault-explorer-snapshot` requests stay
 provider-free. Browsers fetch that snapshot every 15 seconds while visible;
 Refresh requests the latest shared snapshot and queues collection if stale.
 This is a demand-driven comparison page, not an unattended incident monitor.
@@ -86,6 +86,18 @@ unsettled outbound fees, are labelled "within fee tolerance" and counted
 separately. The header says balances are delayed once the older of the
 `vaults` and `l1_balances` fields passes the same 90-second expiry
 (`BALANCE_DELAY_MS`); slower fields such as `nodes` do not trigger it.
+
+Each L1 collection first reads `/thorchain/queue/outbound`, then
+`/thorchain/vaults/asgard`, and compares the chain balances with those freshly
+read vault amounts. A cached L1 reading keeps the THORNode amount it was paired
+with, so a later THORNode update cannot open a gap against an older chain
+reading. Per vault and asset, the queued outbound amounts plus every queued
+send's `max_gas` in that asset are stored as `pending_outbound_amount`: funds
+that have left the chain but that THORNode subtracts only after observing the
+outbound. The tolerance rule is applied to the deficit left after that
+allowance; a deficit the queue brings within tolerance is counted as "in
+flight" rather than as a shortfall or as fee tolerance. If the queue read fails no allowance is
+applied, and if the fresh vault read fails the cached vault amounts are used.
 
 A negative difference is an investigation signal, not proof of a hack: pending
 transfers, churn and different THORNode/L1 observation times also cause gaps.

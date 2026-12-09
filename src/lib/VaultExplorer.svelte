@@ -36,6 +36,20 @@
 
   // Vault Details state
   let showAssetBalances = true;
+  let showMethod = false;
+  let openVaults = [];
+  let balanceView = 'attention';
+
+  function toggleVault(pubKey) {
+    openVaults = openVaults.includes(pubKey) ? openVaults.filter((key) => key !== pubKey) : [...openVaults, pubKey];
+  }
+
+  function formatDelta(balance) {
+    if (balance.delta == null) return '—';
+    const delta = BigInt(balance.delta);
+    if (delta === 0n) return '0';
+    return `${delta > 0n ? '+' : ''}${formatAssetAmount(fromBaseUnit(balance.delta))}`;
+  }
   let balanceNow = Date.now();
   $: vaultBalanceSummaries = (data?.rawVaults || []).map(vault => ({ vault, ...summarizeVaultBalances(vault, data?.prices || {}, balanceNow) }));
   $: totalL1Checks = vaultBalanceSummaries.reduce((sum, vault) => sum + vault.total, 0);
@@ -220,6 +234,29 @@
     return formatNumber(amount, { maximumFractionDigits: 8 });
   }
 
+
+  const TYPE_COLORS = { pooled: 'var(--ve-pooled)', trade: 'var(--ve-trade)', secured: 'var(--ve-secured)' };
+  const sharePct = (part, whole) => (whole > 0 ? (part / whole) * 100 : 0);
+
+  $: typeSplit = data ? [
+    { id: 'pooled', label: 'Pooled', usd: data.summary.pooledTotalUSD },
+    { id: 'trade', label: 'Trade', usd: data.summary.tradeTotalUSD },
+    { id: 'secured', label: 'Secured', usd: data.summary.securedTotalUSD }
+  ].map((part, _i, all) => ({ ...part, pct: sharePct(part.usd, all.reduce((sum, item) => sum + item.usd, 0)) })) : [];
+
+  // Same attribution as the mosaics: per-vault balances where THORNode reports
+  // them, otherwise the pool's native split across vaults.
+  $: vaultSplit = data ? data.vaults.map((vault, vi) => ({
+    name: vault.name,
+    usd: data.pools.reduce((sum, pool) => sum + pool.assetTypes.reduce((inner, at) => inner
+      + (at.isPerVault ? (at.vaultBalances[vi]?.valueUSD || 0) : at.totalValueUSD * pool.vaultPcts[vi]), 0), 0)
+  })).map((part, _i, all) => ({ ...part, pct: sharePct(part.usd, all.reduce((sum, item) => sum + item.usd, 0)) })) : [];
+  $: attentionRows = data ? data.rawVaults.flatMap((vault) => getVisibleVaultCoins(vault, data.prices)
+    .map((coin) => ({ vault, coin, balance: describeBalance(coin, balanceNow) }))
+    .filter((row) => row.balance.fresh && row.balance.shortfall)) : [];
+  $: toleranceCount = vaultBalanceSummaries.reduce((sum, vault) => sum + (vault.withinTolerance || 0), 0);
+  $: inFlightCount = vaultBalanceSummaries.reduce((sum, vault) => sum + (vault.inFlight || 0), 0);
+  $: vaultColumns = vaultSplit.map((part) => `${Math.max(part.pct, 6).toFixed(2)}fr`).join(' ');
 </script>
 
 <div class="ve">
@@ -231,49 +268,66 @@
   {:else if error}
     <div class="error-wrap">Error: {error}</div>
   {:else if data}
-    <!-- Dashboard header: metrics + tabs -->
-    <div class="dashboard-header">
-    <div class="metrics">
-      <div class="metric">
-        <div class="metric-val accent">{formatUSDCompact(data.summary.totalVaultValueUSD)}</div>
-        <div class="metric-key">{activeTab === 'details' ? 'PROTOCOL VALUE' : 'TOTAL VAULT VALUE'}</div>
+    <header class="cmd-head">
+      <div class="cmd-left">
+        <span class="cmd-prompt">$</span>
+        <span class="cmd-verb">vault-explorer</span>
+        <span class="cmd-args">--network thorchain --compare l1</span>
       </div>
-      <div class="metric">
-        <div class="metric-val">{data.summary.activeVaultCount}</div>
-        <div class="metric-key">ACTIVE VAULTS</div>
+      <div class="cmd-right">
+        {#if lastUpdated}
+          <span class="cmd-asof">THORNode {formatLastUpdated(lastUpdated)}{balanceDelayLabel}</span>
+        {/if}
+        <button class="bracket-btn" on:click={() => loadVaultData(false)} disabled={refreshing}>
+          <span class="b-char">[</span><span class="b-key">R</span><span class="b-char">]</span> {refreshing ? 'sync…' : 'refresh'}
+        </button>
       </div>
-      <div class="metric">
-        <div class="metric-val">{data.summary.totalPools}</div>
-        <div class="metric-key">POOLS</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val" style="color: #00cc66">{formatUSDCompact(data.summary.pooledTotalUSD)}</div>
-        <div class="metric-key">POOLED</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val" style="color: #5588cc">{formatUSDCompact(data.summary.tradeTotalUSD)}</div>
-        <div class="metric-key">TRADE</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val amber">{formatUSDCompact(data.summary.securedTotalUSD)}</div>
-        <div class="metric-key">SECURED</div>
-      </div>
-    </div>
+    </header>
+    <h1 class="page-title">VAULT EXPLORER<span class="cursor">_</span></h1>
 
-    <!-- Tab bar -->
+    <section class="custody" aria-label="Custody summary">
+      <div class="custody-total">
+        <span class="custody-value">{formatUSDCompact(data.summary.totalVaultValueUSD)}</span>
+        <span class="custody-label">in custody</span>
+        <span class="custody-meta">{data.summary.activeVaultCount} active vaults · {data.summary.totalPools} pools</span>
+      </div>
+      <div class="splits">
+        <div class="split">
+          <span class="split-name">By balance</span>
+          <div class="split-bar" role="img" aria-label={typeSplit.map((part) => `${part.label} ${part.pct.toFixed(0)}%`).join(', ')}>
+            {#each typeSplit.filter((part) => part.usd > 0) as part (part.id)}
+              <span class="split-seg" style="flex-grow: {part.pct.toFixed(3)}; background: {TYPE_COLORS[part.id]}"
+                title="{part.label}: {formatUSDCompact(part.usd)} · {part.pct.toFixed(1)}%"></span>
+            {/each}
+          </div>
+          <ul class="split-legend">
+            {#each typeSplit as part (part.id)}
+              <li><i style="background: {TYPE_COLORS[part.id]}"></i>{part.label} <strong>{formatUSDCompact(part.usd)}</strong> <em>{part.pct.toFixed(0)}%</em></li>
+            {/each}
+          </ul>
+        </div>
+        <div class="split">
+          <span class="split-name">By vault</span>
+          <div class="split-bar vault-bar" style="grid-template-columns: {vaultColumns}" role="img"
+            aria-label={vaultSplit.map((part) => `Vault ${part.name} ${part.pct.toFixed(0)}%`).join(', ')}>
+            {#each vaultSplit as part (part.name)}
+              <span class="split-seg" title="Vault {part.name}: {formatUSDCompact(part.usd)} · {part.pct.toFixed(1)}%"></span>
+            {/each}
+          </div>
+          <div class="vault-legend" style="grid-template-columns: {vaultColumns}">
+            {#each vaultSplit as part (part.name)}
+              <span><b>{part.name}</b> <strong>{formatUSDCompact(part.usd)}</strong> <em>{part.pct.toFixed(0)}%</em></span>
+            {/each}
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div class="tab-bar" role="tablist" aria-label="Vault Explorer sections">
-      <button class="tab-btn" role="tab" aria-selected={activeTab === 'overview'} class:tab-active={activeTab === 'overview'} on:click={() => activeTab = 'overview'}>Overview</button>
-      <button class="tab-btn" role="tab" aria-selected={activeTab === 'assets'} class:tab-active={activeTab === 'assets'} on:click={() => activeTab = 'assets'}>Assets</button>
-      <button class="tab-btn" role="tab" aria-selected={activeTab === 'details'} class:tab-active={activeTab === 'details'} on:click={() => activeTab = 'details'}>Vault Details</button>
-      <div class="tab-spacer"></div>
-      {#if lastUpdated}
-        <span class="last-updated">THORNode {formatLastUpdated(lastUpdated)}{balanceDelayLabel}</span>
-      {/if}
-      <button class="refresh-btn" on:click={() => loadVaultData(false)} disabled={refreshing}>
-        {refreshing ? 'Refreshing...' : 'Refresh'}
-      </button>
+      <button class="tab-btn" role="tab" aria-selected={activeTab === 'overview'} class:tab-active={activeTab === 'overview'} on:click={() => activeTab = 'overview'}>POOLS × VAULTS</button>
+      <button class="tab-btn" role="tab" aria-selected={activeTab === 'assets'} class:tab-active={activeTab === 'assets'} on:click={() => activeTab = 'assets'}>ASSETS <span class="tab-count">{data.assetSummary.assetCount}</span></button>
+      <button class="tab-btn" role="tab" aria-selected={activeTab === 'details'} class:tab-active={activeTab === 'details'} on:click={() => activeTab = 'details'}>VAULT DETAILS <span class="tab-count" class:alert={lowerBalanceVaults.length > 0}>{freshL1Checks}/{totalL1Checks} L1</span></button>
     </div>
-    </div><!-- /dashboard-header -->
 
     {#if activeTab === 'overview'}
       <!-- Pool Grid Visualizations -->
@@ -289,78 +343,71 @@
               <span class="pool-inactive-badge">{pool.status}</span>
             {/if}
             <span class="pool-total">{formatUSDCompact(pool.totalValueUSD)}</span>
-            <span class="pool-type-pills">
-              {#each pool.assetTypes as at}
-                <span class="type-pill" style="background: {at.colorAlpha}; color: {at.color}; border-color: {at.color}">{at.label}</span>
-              {/each}
-            </span>
           </div>
 
-          <!-- Mosaic grid: square, proportional columns + rows -->
-          <div class="mosaic-wrap">
-            <!-- Vault column headers -->
-            <div class="mosaic-col-headers" style="grid-template-columns: {pool.vaultPcts.map(p => Math.max(p, 0.02).toFixed(4) + 'fr').join(' ')}">
+          <!-- Square mosaic: width is split by vault, height by balance type. Hovering a
+               cell shows that vault's total above its column and that type's total beside
+               its row. Labels sit in fixed-size tracks, so nothing moves. -->
+          <!-- svelte-ignore a11y_no_static_element_interactions (Hover only adds detail; the Assets tab lists every amount.) -->
+          <div class="mosaic-wrap" class:hovering={hoveredPool === poolIdx} on:mouseleave={handleCellLeave}>
+            <div class="mosaic-cols" style="grid-template-columns: {pool.vaultPcts.map(p => Math.max(p, 0.02).toFixed(4) + 'fr').join(' ')}">
               {#each data.vaults as vault, vi}
-                {@const nativeAt = pool.assetTypes.find(at => at.type === 'native')}
-                {@const vaultAmount = nativeAt?.vaultBalances[vi]?.amount || 0}
-                {@const vaultUSD = pool.assetTypes.reduce((s, at) => {
-                  if (at.isPerVault) return s + (at.vaultBalances[vi]?.valueUSD || 0);
-                  return s + at.totalValueUSD * pool.vaultPcts[vi];
-                }, 0)}
+                {@const active = hoveredPool === poolIdx && hoveredCol === vi}
+                {@const vaultAmount = pool.assetTypes.reduce((sum, at) => sum + (at.isPerVault ? (at.vaultBalances[vi]?.amount || 0) : at.totalAmount * pool.vaultPcts[vi]), 0)}
+                {@const vaultUSD = pool.assetTypes.reduce((sum, at) => sum + (at.isPerVault ? (at.vaultBalances[vi]?.valueUSD || 0) : at.totalValueUSD * pool.vaultPcts[vi]), 0)}
                 {@const explorerUrl = getVaultExplorerUrl(vault, pool.poolAsset)}
-                <div class="mosaic-col-header"
-                     class:col-hl={hoveredPool === poolIdx && hoveredCol === vi}>
-                  {#if explorerUrl}
-                    <a class="col-name" href={explorerUrl} target="_blank" rel="noopener noreferrer">{vault.name}</a>
-                  {:else}
-                    <span class="col-name">{vault.name}</span>
-                  {/if}
-                  {#if hoveredPool === poolIdx && hoveredCol === vi}
-                    <span class="axis-detail">{formatAssetAmount(vaultAmount)} {pool.displayName}</span>
-                    <span class="axis-usd">{formatUSDCompact(vaultUSD)}</span>
-                  {:else}
-                    <span class="col-pct">{(pool.vaultPcts[vi] * 100).toFixed(1)}%</span>
+                <div class="mosaic-col" class:active>
+                  {#if active}
+                    <div class="axis-total">
+                      <b>{vault.name}</b>
+                      <span>{formatAssetAmount(vaultAmount)} {pool.displayName}</span>
+                      <strong>{formatUSDCompact(vaultUSD)}</strong>
+                    </div>
+                  {:else if pool.vaultPcts[vi] >= 0.08}
+                    <div class="axis-label">
+                      {#if explorerUrl}
+                        <a href={explorerUrl} target="_blank" rel="noopener noreferrer">{vault.name}</a>
+                      {:else}
+                        <b>{vault.name}</b>
+                      {/if}
+                      <em>{(pool.vaultPcts[vi] * 100).toFixed(0)}%</em>
+                    </div>
                   {/if}
                 </div>
               {/each}
             </div>
 
             <div class="mosaic-body">
-              <!-- Row labels (left side) -->
-              <div class="mosaic-row-labels">
+              <div class="mosaic-rows">
                 {#each pool.assetTypes as assetType, ri}
-                  <div class="mosaic-row-label" style="flex: {Math.max(assetType.pct, 0.02).toFixed(4)}"
-                       class:row-hl={hoveredPool === poolIdx && hoveredRow === ri}>
-                    <div class="row-label-line">
-                      <span class="type-dot" style="background: {assetType.color}"></span>
-                      <span class="type-label">{assetType.label}</span>
-                      {#if !(hoveredPool === poolIdx && hoveredRow === ri)}
-                        <span class="row-pct">{(assetType.pct * 100).toFixed(1)}%</span>
-                      {/if}
-                    </div>
-                    {#if hoveredPool === poolIdx && hoveredRow === ri}
-                      <div class="row-label-detail">
-                        <span class="axis-detail">{formatAssetAmount(assetType.totalAmount)} {pool.displayName}</span>
-                        <span class="axis-usd">{formatUSDCompact(assetType.totalValueUSD)}</span>
+                  {@const active = hoveredPool === poolIdx && hoveredRow === ri}
+                  <div class="mosaic-row-label" class:active style="flex: {Math.max(assetType.pct, 0.02).toFixed(4)}">
+                    {#if active}
+                      <div class="axis-total">
+                        <b><i style="background: {assetType.color}"></i>{assetType.label}</b>
+                        <span>{formatAssetAmount(assetType.totalAmount)} {pool.displayName}</span>
+                        <strong>{formatUSDCompact(assetType.totalValueUSD)}</strong>
+                      </div>
+                    {:else if assetType.pct >= 0.07}
+                      <div class="axis-label">
+                        <b><i style="background: {assetType.color}"></i>{assetType.label}</b>
+                        <em>{(assetType.pct * 100).toFixed(0)}%</em>
                       </div>
                     {/if}
                   </div>
                 {/each}
               </div>
 
-              <!-- The square mosaic -->
-              <div class="mosaic-square">
+              <div class="mosaic">
                 {#each pool.assetTypes as assetType, ri}
                   <div class="mosaic-row" style="flex: {Math.max(assetType.pct, 0.02).toFixed(4)}">
                     {#each data.vaults as vault, vi}
-                      {@const cell = assetType.isPerVault ? assetType.vaultBalances[vi] : { amount: assetType.totalAmount * pool.vaultPcts[vi], valueUSD: assetType.totalValueUSD * pool.vaultPcts[vi] }}
+                      <!-- svelte-ignore a11y_no_static_element_interactions (Hover only adds detail; the Assets tab lists every amount.) -->
                       <div class="mosaic-cell"
-                           style="flex: {Math.max(pool.vaultPcts[vi], 0.02).toFixed(4)}; background: {assetType.colorAlpha}; border-right: 1px solid #0d0d0d"
-                           class:row-hl={hoveredPool === poolIdx && hoveredRow === ri}
-                           class:col-hl={hoveredPool === poolIdx && hoveredCol === vi}
+                           style="flex: {Math.max(pool.vaultPcts[vi], 0.02).toFixed(4)}; background: {assetType.color}"
+                           class:lit={hoveredPool === poolIdx && (hoveredRow === ri || hoveredCol === vi)}
                            class:cell-active={hoveredPool === poolIdx && hoveredRow === ri && hoveredCol === vi}
-                           on:mouseenter={() => handleCellEnter(null, poolIdx, ri, vi)}
-                           on:mouseleave={handleCellLeave}>
+                           on:mouseenter={() => handleCellEnter(null, poolIdx, ri, vi)}>
                       </div>
                     {/each}
                   </div>
@@ -374,34 +421,14 @@
 
     {:else if activeTab === 'assets'}
       <section class="assets-panel" aria-label="Assets">
-        <div class="asset-summary-grid">
-          <div class="asset-summary-cell">
-            <span class="asset-summary-value">{formatUSDCompact(data.assetSummary.totalValueUSD)}</span>
-            <span class="asset-summary-label">EXOGENOUS TOTAL</span>
-          </div>
-          <div class="asset-summary-cell pooled">
-            <span class="asset-summary-value">{formatUSDCompact(data.assetSummary.pooledTotalUSD)}</span>
-            <span class="asset-summary-label">POOLED</span>
-          </div>
-          <div class="asset-summary-cell trade">
-            <span class="asset-summary-value">{formatUSDCompact(data.assetSummary.tradeTotalUSD)}</span>
-            <span class="asset-summary-label">TRADE</span>
-          </div>
-          <div class="asset-summary-cell secured">
-            <span class="asset-summary-value">{formatUSDCompact(data.assetSummary.securedTotalUSD)}</span>
-            <span class="asset-summary-label">SECURED</span>
-          </div>
-        </div>
-
         <div class="assets-heading">
-          <div>
-            <div class="assets-title-row">
-              <span class="assets-title-marker"></span>
-              <h2>EXOGENOUS ASSET CUSTODY</h2>
-            </div>
-            <p>Current non-RUNE inventory across pooled, trade, and secured balances. Values use the same live state and prices as Overview.</p>
-          </div>
-          <span class="assets-count">{data.assetSummary.assetCount} ASSETS</span>
+          <h2><span class="marker">▌</span> ASSETS HELD, EXCLUDING RUNE</h2>
+          <ul class="split-legend">
+            <li>Total <strong>{formatUSDCompact(data.assetSummary.totalValueUSD)}</strong></li>
+            <li><i style="background: var(--ve-pooled)"></i>Pooled <strong>{formatUSDCompact(data.assetSummary.pooledTotalUSD)}</strong></li>
+            <li><i style="background: var(--ve-trade)"></i>Trade <strong>{formatUSDCompact(data.assetSummary.tradeTotalUSD)}</strong></li>
+            <li><i style="background: var(--ve-secured)"></i>Secured <strong>{formatUSDCompact(data.assetSummary.securedTotalUSD)}</strong></li>
+          </ul>
         </div>
 
         <div class="assets-table-wrap">
@@ -471,19 +498,167 @@
 
     {:else if activeTab === 'details'}
       <div class="balance-note">
-        <strong>Independent L1 balances · {freshL1Checks}/{totalL1Checks} fresh checks</strong>
-        {#if lowerBalanceVaults.length}
-          <p class="balance-alert">Lower than THORNode: {lowerBalanceVaults.map(entry => `Vault ${formatVaultName(entry.vault.pub_key)} (${entry.shortfalls})`).join(' · ')}</p>
+        <div class="balance-note-head">
+          <strong><span class="marker">▌</span> L1 BALANCES vs THORNODE</strong>
+          <span class="balance-note-stat">{freshL1Checks}/{totalL1Checks} fresh · <span class:balance-alert={attentionRows.length > 0}>{attentionRows.length} lower</span> · {inFlightCount} in flight · {toleranceCount} fee noise</span>
+          <button class="bracket-btn" aria-expanded={showMethod} on:click={() => showMethod = !showMethod}>{showMethod ? '[−] method' : '[?] method'}</button>
+        </div>
+        {#if showMethod}
+          <p>Each chain's own balance is compared with THORNode's recorded inventory, both read at the same time. Lower balances are highlighted, including zero. Gaps covered by outbounds THORNode has queued but not yet observed are marked in flight, and gaps under 0.01% are treated as fee noise.</p>
+          <p>Legacy router tokens show per-vault allowances, with the shared backing checked under Router custody. A missing or stale check does not show that funds are present.</p>
         {/if}
-        <p>Compare what each chain holds with THORNode’s recorded inventory. Lower balances are highlighted, including zero; differences under 0.01% of THORNode’s amount are treated as fee/timing noise and noted quietly. Pending transfers and different observation times can also cause differences.</p>
-        <p>Legacy router tokens show per-vault allowances; their shared token backing is checked below. Newer routers keep tokens at the vault address. Missing or stale checks do not establish that funds are present.</p>
       </div>
+      {#if attentionRows.length}
+        <div class="vd-block vd-alert">
+          <div class="vd-head"><strong><span class="marker">▌</span> LOWER THAN THORNODE</strong><span>{attentionRows.length} {attentionRows.length === 1 ? 'balance' : 'balances'}</span></div>
+          <div class="vd-scroll">
+            <table class="vd-table">
+              <thead><tr><th scope="col">VAULT</th><th scope="col">ASSET</th><th scope="col" class="num">ON CHAIN</th><th scope="col" class="num">THORNODE</th><th scope="col" class="num">DIFFERENCE</th></tr></thead>
+              <tbody>
+                {#each attentionRows as row (`${row.vault.pub_key}:${row.coin.asset}`)}
+                  <tr title={row.balance.detail}>
+                    <th scope="row">{formatVaultName(row.vault.pub_key)}</th>
+                    <td title={row.coin.asset}>{getAssetDisplayName(row.coin.asset)}</td>
+                    <td class="num">{formatAssetAmount(fromBaseUnit(row.balance.amount))}</td>
+                    <td class="num">{formatAssetAmount(fromBaseUnit(row.balance.expected))}</td>
+                    <td class="num balance-alert">{formatDelta(row.balance)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      {/if}
+
+      <div class="vd-block">
+        <div class="vd-scroll">
+          <table class="vd-table vd-vaults">
+            <thead>
+              <tr>
+                <th scope="col">VAULT</th>
+                <th scope="col" class="num">ON-CHAIN VALUE</th>
+                <th scope="col" class="num">BOND</th>
+                <th scope="col" class="num">TX IN / OUT</th>
+                <th scope="col" class="num">SIGNERS</th>
+                <th scope="col">BALANCE CHECKS</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each data.rawVaults as vault (vault.pub_key)}
+                {@const summary = summarizeVaultBalances(vault, data.prices, balanceNow)}
+                {@const open = openVaults.includes(vault.pub_key)}
+                {@const unverified = summary.unavailable + summary.stale}
+                {@const bond = calculateVaultBond(vault, data.nodesData)}
+                <tr class="vd-vault-row" class:open on:click={() => toggleVault(vault.pub_key)}>
+                  <th scope="row">
+                    <button class="vd-toggle" aria-expanded={open} aria-label="Toggle details for Vault {formatVaultName(vault.pub_key)}"
+                      on:click|stopPropagation={() => toggleVault(vault.pub_key)}>{open ? '▾' : '▸'}</button>
+                    <span class="vd-name">{formatVaultName(vault.pub_key)}</span>
+                    {#if vault.status !== 'ActiveVault'}<span class="vd-tag warn">RETIRING</span>{/if}
+                  </th>
+                  <td class="num strong">{summary.fresh ? formatUSDCompact(summary.valueUSD) : '—'}</td>
+                  <td class="num">{formatNumber(Math.floor(bond), { maximumFractionDigits: 0 })} ᚱ <em>{formatUSDCompact(calculateVaultBondUSD(bond))}</em></td>
+                  <td class="num">{(vault.inbound_tx_count || 0).toLocaleString()} / {(vault.outbound_tx_count || 0).toLocaleString()}</td>
+                  <td class="num">{vault.membership?.length || 0}</td>
+                  <td>
+                    {#if summary.shortfalls}<span class="vd-tag err">{summary.shortfalls} LOWER</span>{/if}
+                    {#if unverified}<span class="vd-tag warn">{unverified} UNVERIFIED</span>{/if}
+                    {#if summary.inFlight}<span class="vd-tag" title="The chain already shows these sends; THORNode subtracts them once it observes the outbound.">{summary.inFlight} IN FLIGHT</span>{/if}
+                    {#if !summary.shortfalls && !unverified}<span class="vd-tag ok">ALL {summary.total} MATCH</span>
+                    {:else}<em>{summary.fresh - summary.shortfalls} of {summary.total} match</em>{/if}
+                  </td>
+                </tr>
+                {#if open}
+                  {@const coins = getVisibleVaultCoins(vault, data.prices).map((coin) => ({ coin, balance: describeBalance(coin, balanceNow) }))}
+                  {@const flagged = coins.filter(({ balance }) => !balance.fresh || balance.shortfall)}
+                  {@const shown = balanceView === 'all' ? coins : flagged}
+                  <tr class="vd-detail-row">
+                    <td colspan="6">
+                      <div class="vd-detail" transition:slide={{ duration: 160 }}>
+                        <div class="vd-col">
+                          <div class="vd-sub">
+                            <span>BALANCES</span>
+                            <span class="vd-switch" role="group" aria-label="Balances shown">
+                              <button class:active={balanceView === 'attention'} aria-pressed={balanceView === 'attention'} on:click={() => balanceView = 'attention'}>NEEDS A LOOK {flagged.length}</button>
+                              <button class:active={balanceView === 'all'} aria-pressed={balanceView === 'all'} on:click={() => balanceView = 'all'}>ALL {coins.length}</button>
+                            </span>
+                          </div>
+                          {#if shown.length}
+                            <div class="vd-scroll">
+                              <table class="vd-table vd-balances">
+                                <thead><tr><th scope="col">ASSET</th><th scope="col" class="num">ON CHAIN</th><th scope="col" class="num">THORNODE</th><th scope="col" class="num">DIFFERENCE</th><th scope="col">CHECK</th></tr></thead>
+                                <tbody>
+                                  {#each shown as { coin, balance } (coin.asset)}
+                                    {@const explorer = getVaultExplorerUrl(vault, coin.asset)}
+                                    <tr title={balance.detail}>
+                                      <th scope="row" title={coin.asset}>
+                                        {#if getAssetLogo(coin.asset)}<img src={getAssetLogo(coin.asset)} alt="" class="vd-logo" on:error={handleIconError} />{/if}
+                                        {#if explorer}<a href={explorer} target="_blank" rel="noopener noreferrer">{getAssetDisplayName(coin.asset)}</a>{:else}{getAssetDisplayName(coin.asset)}{/if}
+                                      </th>
+                                      <td class="num">{balance.amount == null ? '—' : formatAssetAmount(fromBaseUnit(balance.amount))}</td>
+                                      <td class="num">{balance.expected == null ? '—' : formatAssetAmount(fromBaseUnit(balance.expected))}</td>
+                                      <td class="num" class:balance-alert={balance.fresh && balance.shortfall}>{formatDelta(balance)}</td>
+                                      <td>
+                                        {#if balance.fresh && balance.shortfall}<span class="vd-tag err">LOWER</span>
+                                        {:else if !balance.fresh}<span class="vd-tag warn">{balance.label.replace('L1 ', '').toUpperCase()}</span>
+                                        {:else if balance.inFlight}<span class="vd-tag" title="Covered by outbounds THORNode has queued but not yet observed on chain.">OUTBOUND IN FLIGHT</span>
+                                        {:else if balance.withinTolerance}<span class="vd-tag">FEE NOISE</span>{/if}
+                                      </td>
+                                    </tr>
+                                  {/each}
+                                </tbody>
+                              </table>
+                            </div>
+                          {:else}
+                            <p class="vd-empty">All {coins.length} balances match THORNode.</p>
+                          {/if}
+                          {#if summary.unpriced}<p class="vd-empty">{summary.unpriced} non-pool {summary.unpriced === 1 ? 'asset has' : 'assets have'} no price and {summary.unpriced === 1 ? 'is' : 'are'} left out of the value.</p>{/if}
+                        </div>
+
+                        <div class="vd-col">
+                          <div class="vd-sub"><span>ADDRESSES</span></div>
+                          <div class="vd-addresses">
+                            {#each vault.addresses as addr (`${addr.chain}:${addr.address}`)}
+                              {@const chain = addr.chain.split('.')[0]}
+                              <div class="vd-addr">
+                                <img src={getChainIcon(chain)} alt="" class="vd-logo" on:error={handleIconError} />
+                                <span class="vd-chain">{chain}</span>
+                                <button on:click={() => copyToClipboard(addr.address, `${addr.chain} address`)} title="Copy {addr.address}">{shortenAddress(addr.address, 20)}</button>
+                                {#if chainExplorers[chain]}<button class="vd-out" on:click={() => openExplorer(chain, addr.address)} aria-label="Open {chain} address in explorer">↗</button>{/if}
+                              </div>
+                            {/each}
+                          </div>
+                          <div class="vd-sub"><span>KEYS</span></div>
+                          <div class="vd-keys">
+                            <button on:click={() => copyToClipboard(vault.pub_key, 'ECDSA pubkey')} title="Copy ECDSA public key">ECDSA {shortenAddress(vault.pub_key)}</button>
+                            {#if vault.pub_key_eddsa}<button on:click={() => copyToClipboard(vault.pub_key_eddsa, 'EdDSA pubkey')} title="Copy EdDSA public key">EdDSA {shortenAddress(vault.pub_key_eddsa)}</button>{/if}
+                          </div>
+                          <div class="vd-sub"><span>SIGNERS</span><span>{vault.membership?.length || 0}</span></div>
+                          <div class="vd-signers">
+                            {#each getVaultSignerNodes(vault) as signer (signer.pubkey)}
+                              {#if signer.nodeAddress}
+                                <a href={getNodeExplorerUrl(signer.nodeAddress)} target="_blank" rel="noopener noreferrer" title={signer.nodeAddress}>{signer.suffix}</a>
+                              {:else}
+                                <span title={signer.pubkey}>{signer.suffix}</span>
+                              {/if}
+                            {/each}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {#if data.routerChecks.length}
         <details class="router-checks" open={routerShortfalls.length > 0}>
           <summary class:balance-alert={routerShortfalls.length > 0}>
             Router custody · {routerShortfalls.length} shortfalls · {routerUnavailable.length} unavailable / stale · {data.routerChecks.length} checks
           </summary>
-          <p>Actual router holdings versus the sum of allowances for the listed vaults, at the same L1 block. Shared holdings cannot be attributed to an individual vault.</p>
           {#each data.routerChecks as check (`${check.chain}:${check.router}:${check.asset}`)}
             {@const checkStatus = routerCheckStatus(check, balanceNow)}
             <div class="router-check-row" class:balance-alert={checkStatus === 'shortfall'} title={check.error || `${check.provider} · block ${check.block} · ${check.observed_at}`}>
@@ -497,157 +672,6 @@
           {/each}
         </details>
       {/if}
-      <div class="vaults-grid">
-        {#each data.rawVaults as vault (vault.pub_key)}
-          {@const balanceSummary = summarizeVaultBalances(vault, data.prices, balanceNow)}
-          <div class="vault-card">
-            <div class="vault-card-header" class:retiring={vault.status === 'RetiringVault'}>
-              <div class="vault-name-row">
-                <span class="vault-name">Vault {formatVaultName(vault.pub_key)}</span>
-                <span class="vault-status-badge" class:active={vault.status === 'ActiveVault'} class:ret={vault.status === 'RetiringVault'}>
-                  {vault.status === 'ActiveVault' ? 'Active' : 'Retiring'}
-                </span>
-              </div>
-              <button class="pubkey-btn" on:click={() => copyToClipboard(vault.pub_key, 'ECDSA pubkey')}>
-                ECDSA: {shortenAddress(vault.pub_key)}
-              </button>
-              {#if vault.pub_key_eddsa}
-                <button class="pubkey-btn" on:click={() => copyToClipboard(vault.pub_key_eddsa, 'EdDSA pubkey')}>
-                  EdDSA: {shortenAddress(vault.pub_key_eddsa)}
-                </button>
-              {/if}
-            </div>
-
-            <div class="vault-card-body">
-              <div class="vault-section-title">CHAIN ADDRESSES</div>
-              {#each vault.addresses as addr (`${addr.chain}:${addr.address}`)}
-                {@const chain = addr.chain.split('.')[0]}
-                <div class="addr-row">
-                  <img src={getChainIcon(chain)} alt={addr.chain} class="addr-chain-icon"
-                       on:error={handleIconError} loading="eager" decoding="async" />
-                  <span class="addr-chain">{chain}</span>
-                  <button class="addr-val" on:click={() => copyToClipboard(addr.address, `${addr.chain} address`)}>
-                    {shortenAddress(addr.address, 20)}
-                  </button>
-                  {#if chainExplorers[chain]}
-                    <button class="addr-explorer" on:click={() => openExplorer(chain, addr.address)} title="View on explorer">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
-                        <polyline points="15,3 21,3 21,9"></polyline>
-                        <line x1="10" y1="14" x2="21" y2="3"></line>
-                      </svg>
-                    </button>
-                  {/if}
-                </div>
-              {/each}
-
-              <div class="vault-divider"></div>
-
-              <div class="vault-stats-grid">
-                <div class="vault-stat">
-                  <span class="vault-stat-label">TX IN</span>
-                  <span class="vault-stat-val">{(vault.inbound_tx_count || 0).toLocaleString()}</span>
-                </div>
-                <div class="vault-stat">
-                  <span class="vault-stat-label">TX OUT</span>
-                  <span class="vault-stat-val">{(vault.outbound_tx_count || 0).toLocaleString()}</span>
-                </div>
-                <div class="vault-stat">
-                  <span class="vault-stat-label">BOND</span>
-                  <span class="vault-stat-val">{formatNumber(Math.floor(calculateVaultBond(vault, data.nodesData)), { maximumFractionDigits: 0 })} ᚱ</span>
-                </div>
-                <div class="vault-stat">
-                  <span class="vault-stat-label">BOND VALUE</span>
-                  <span class="vault-stat-val">{formatUSDCompact(calculateVaultBondUSD(calculateVaultBond(vault, data.nodesData)))}</span>
-                </div>
-                <div class="vault-stat">
-                  <span class="vault-stat-label">L1 VALUE (PRICED)</span>
-                  <span class="vault-stat-val accent">{balanceSummary.fresh ? formatUSDCompact(balanceSummary.valueUSD) : '—'}</span>
-                </div>
-                <button
-                  type="button"
-                  class="vault-stat vault-stat-button"
-                  class:expanded={expandedSignerVaultPubKeys.includes(vault.pub_key)}
-                  aria-expanded={expandedSignerVaultPubKeys.includes(vault.pub_key)}
-                  aria-label="Toggle signers for Vault {formatVaultName(vault.pub_key)}"
-                  on:click={() => toggleSignerList(vault)}
-                >
-                  <span class="vault-stat-label">SIGNERS</span>
-                  <span class="vault-stat-val signer-stat-val">
-                    {vault.membership?.length || 0}
-                    <ChevronDownIcon size={12} />
-                  </span>
-                </button>
-              </div>
-
-              {#if expandedSignerVaultPubKeys.includes(vault.pub_key)}
-                <div class="signer-list" transition:slide={{ duration: 160 }} aria-label="Vault signers">
-                  {#each getVaultSignerNodes(vault) as signer (signer.pubkey)}
-                    {#if signer.nodeAddress}
-                      <a class="signer-link" href={getNodeExplorerUrl(signer.nodeAddress)} target="_blank" rel="noopener noreferrer" title={signer.nodeAddress}>
-                        {signer.suffix}
-                      </a>
-                    {:else}
-                      <span class="signer-link signer-link-missing" title={signer.pubkey}>
-                        {signer.suffix}
-                      </span>
-                    {/if}
-                  {/each}
-                </div>
-              {/if}
-
-              <div class="vault-divider"></div>
-
-              <div class="balance-coverage" class:balance-alert={balanceSummary.shortfalls > 0}>
-                {balanceSummary.fresh}/{balanceSummary.total} fresh L1 checks · {balanceSummary.shortfalls} lower than THORNode{balanceSummary.withinTolerance ? ` · ${balanceSummary.withinTolerance} within fee tolerance` : ''}
-                {#if balanceSummary.unavailable || balanceSummary.stale}
-                  <span>{balanceSummary.unavailable} unchecked · {balanceSummary.stale} stale</span>
-                {/if}
-                {#if balanceSummary.unpriced}<span>{balanceSummary.unpriced} non-pool {balanceSummary.unpriced === 1 ? 'asset' : 'assets'} · no THORNode price, excluded from value</span>{/if}
-              </div>
-              <button class="expand-toggle" class:expanded={showAssetBalances} on:click={() => showAssetBalances = !showAssetBalances}>
-                <span>Asset Balances</span>
-                <ChevronDownIcon size={16} />
-              </button>
-
-              {#if showAssetBalances}
-                <div class="asset-list" transition:slide={{ duration: 200 }}>
-                  {#each getVisibleVaultCoins(vault, data.prices) as coin (coin.asset)}
-                    {@const logo = getAssetLogo(coin.asset)}
-                    {@const name = getAssetDisplayName(coin.asset)}
-                    {@const balance = describeBalance(coin, balanceNow)}
-                    <div class="asset-row" class:balance-alert={balance.fresh && balance.shortfall}>
-                      <div class="asset-id">
-                        {#if logo}
-                          <img src={logo} alt={name} class="asset-logo" on:error={handleIconError} loading="eager" decoding="async" />
-                        {/if}
-                        <span title={coin.asset}>{name}</span>
-                        <span class="asset-source" class:unverified={!balance.fresh} title={balance.detail}>{balance.label}</span>
-                        {#if getVaultExplorerUrl(vault, coin.asset)}
-                          <a href={getVaultExplorerUrl(vault, coin.asset)} target="_blank" rel="noopener noreferrer" aria-label={`View ${name} custody address`}>↗</a>
-                        {/if}
-                      </div>
-                      <div class="asset-vals">
-                        <span><small>L1</small> {balance.amount == null ? '—' : formatAssetAmount(fromBaseUnit(balance.amount))}</span>
-                        <span><small>THOR</small> {balance.expected == null ? '—' : formatAssetAmount(fromBaseUnit(balance.expected))}</span>
-                        <span title="L1 minus THORNode"><small>Δ</small> {balance.delta == null ? '—' : `${BigInt(balance.delta) > 0n ? '+' : ''}${formatAssetAmount(fromBaseUnit(balance.delta))}`}{#if balance.fresh && balance.withinTolerance}<small class="balance-tolerance">within fee tolerance</small>{/if}</span>
-                      </div>
-                      <div class="balance-observation">
-                        {#if coin.balance_observed_at}
-                          {coin.balance_provider} · {formatLastUpdated(new Date(coin.balance_observed_at))}
-                          {#if data.prices[coin.asset]} · {formatUSD(fromBaseUnit(coin.amount) * data.prices[coin.asset])}{/if}
-                        {:else}
-                          {balance.detail}
-                        {/if}
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          </div>
-        {/each}
-      </div>
     {/if}
   {/if}
 
@@ -659,7 +683,14 @@
 <style>
   /* ---- WRAPPER ---- */
   .ve {
+    --ve-pooled: #00cc66;
+    --ve-trade: #5588cc;
+    --ve-secured: #d4a017;
+    --ve-vault: #8c8c8c;
     width: 100%;
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 16px 0 48px;
     display: flex;
     flex-direction: column;
     gap: 0;
@@ -680,157 +711,127 @@
     color: var(--term-text-3);
   }
 
-  /* ---- DASHBOARD HEADER ---- */
-  .dashboard-header {
-    background: #0d0d0d;
+  /* ---- PAGE HEADER ---- */
+  .cmd-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font: 12px var(--term-font-mono);
+    color: var(--term-text-3);
+    margin-bottom: 10px;
   }
+  .cmd-left, .cmd-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .cmd-prompt { color: var(--term-accent); font-weight: 700; }
+  .cmd-verb { color: var(--term-text); font-weight: 700; }
+  .cmd-asof { font-size: 11px; color: var(--term-text-2); letter-spacing: 0.04em; }
+  .bracket-btn {
+    font: 600 11px var(--term-font-mono);
+    letter-spacing: 0.06em;
+    color: var(--term-text-2);
+    background: transparent;
+    border: 1px solid var(--term-border);
+    border-radius: 0;
+    padding: 5px 9px;
+    cursor: pointer;
+  }
+  .bracket-btn:hover:not(:disabled) { color: var(--term-accent); border-color: var(--term-accent); }
+  .bracket-btn:disabled { cursor: wait; color: var(--term-text-3); }
+  .bracket-btn:focus-visible, .tab-btn:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
+  .b-char { color: var(--term-text-3); }
+  .b-key { color: var(--term-accent); }
+  .page-title {
+    margin: 0 0 16px;
+    font: 800 26px/1.1 var(--term-font-mono);
+    letter-spacing: 0.06em;
+    color: var(--term-text);
+  }
+  .cursor { color: var(--term-accent); animation: ve-blink 1s steps(2, start) infinite; }
+  @keyframes ve-blink { 50% { opacity: 0; } }
+  .marker { color: var(--term-accent); font-family: var(--term-font-mono); }
 
-  /* ---- METRICS ---- */
-  .metrics {
+  /* The app sets DM Sans on every element, so structural text opts in to mono. */
+  .cmd-head *, .custody *, .tab-bar *, .assets-heading *, .balance-note-head * { font-family: var(--term-font-mono); }
+
+  /* ---- CUSTODY SUMMARY: the total, split the two ways the mosaics split it ---- */
+  .custody {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-    border-bottom: 1px solid #1a1a1a;
-    background: #0d0d0d;
+    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+    border: 1px solid var(--term-border);
+    background: var(--term-surface);
+    margin-bottom: 16px;
   }
-
-  .metric {
-    padding: 20px 16px;
-    border-right: 1px solid #1a1a1a;
-    text-align: center;
+  .custody-total {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    padding: 20px;
+    border-right: 1px solid var(--term-border);
   }
-
-  .metric:last-child { border-right: none; }
-
-  .metric-val {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 26px;
-    font-weight: 700;
-    color: var(--term-text-body, #e8e8e8);
-    letter-spacing: -0.02em;
-    line-height: 1;
-    margin-bottom: 8px;
+  .custody-value { font: 800 34px/1 var(--term-font-mono); color: var(--term-text); }
+  .custody-label { font: 600 12px var(--term-font-mono); letter-spacing: 0.08em; color: var(--term-text-2); text-transform: uppercase; }
+  .custody-meta { font: 11px var(--term-font-mono); color: var(--term-text-3); margin-top: 6px; }
+  .splits { display: flex; flex-direction: column; min-width: 0; }
+  .split {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    align-items: center;
+    gap: 6px 14px;
+    padding: 14px 20px;
   }
-
-  .metric-val.accent { color: #00cc66; }
-  .metric-val.amber { color: #d4a017; }
-
-  .metric-key {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    color: var(--term-text-4);
-    text-transform: uppercase;
+  .split + .split { border-top: 1px solid var(--term-border-faint); }
+  .split-name { font: 600 11px var(--term-font-mono); letter-spacing: 0.08em; color: var(--term-text-3); text-transform: uppercase; }
+  .split-bar { display: flex; gap: 2px; height: 14px; min-width: 0; }
+  .split-bar.vault-bar { display: grid; }
+  .split-seg { flex-basis: 0; min-width: 2px; background: var(--ve-vault); }
+  .split-legend, .vault-legend {
+    grid-column: 2;
+    font: 11px var(--term-font-mono);
+    color: var(--term-text-3);
+    font-variant-numeric: tabular-nums;
   }
+  .split-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; }
+  .split-legend li { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .split-legend i { width: 9px; height: 9px; display: inline-block; }
+  .vault-legend { display: grid; gap: 2px; }
+  .vault-legend span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vault-legend b { display: block; color: var(--term-text-2); font-weight: 600; }
+  .split-legend strong, .vault-legend strong { color: var(--term-text); font-weight: 600; }
+  .split-legend em, .vault-legend em { font-style: normal; }
 
   /* ---- TAB BAR ---- */
-  .tab-bar {
-    display: flex;
-    align-items: center;
-    gap: 0;
-    background: #0a0a0a;
-    border-bottom: 1px solid #1a1a1a;
-    padding: 0 16px;
-  }
-
+  .tab-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   .tab-btn {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: var(--term-text-4);
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 10px 16px;
-    cursor: pointer;
-    transition: color 0.15s, border-color 0.15s;
-  }
-
-  .tab-btn:hover { color: var(--term-text-4, #bcbcbc); }
-  .tab-active { color: #00cc66; border-bottom-color: #00cc66; }
-
-  .tab-spacer {
-    flex: 1;
-  }
-
-  .last-updated {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-4);
-    margin-right: 10px;
-    white-space: nowrap;
-  }
-
-  .refresh-btn {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 700;
+    font: 700 11.5px var(--term-font-mono);
     letter-spacing: 0.08em;
-    color: #00cc66;
-    background: rgba(0, 204, 102, 0.08);
-    border: 1px solid rgba(0, 204, 102, 0.35);
-    border-radius: 4px;
-    padding: 6px 10px;
+    color: var(--term-text-3);
+    background: var(--term-surface);
+    border: 1px solid var(--term-border);
+    border-radius: 0;
+    padding: 7px 12px;
     cursor: pointer;
-    text-transform: uppercase;
-    transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
-
-  .refresh-btn:hover:not(:disabled) {
-    background: rgba(0, 204, 102, 0.14);
-    border-color: rgba(0, 204, 102, 0.6);
-    color: #66ffaa;
-  }
-
-  .refresh-btn:disabled {
-    color: var(--term-text-4);
-    border-color: #222;
-    background: #111;
-    cursor: wait;
-  }
+  .tab-btn:hover { color: var(--term-text); }
+  .tab-active { color: var(--term-accent); border-color: var(--term-accent); background: var(--term-accent-soft); }
+  .tab-count { font-weight: 500; color: var(--term-text-3); margin-left: 4px; }
+  .tab-count.alert { color: var(--term-error, #e05260); }
 
   /* ---- POOL SECTIONS ---- */
   .pools-grid {
+    border: 1px solid var(--term-border);
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
     gap: 1px;
-    background: #1a1a1a;
+    background: var(--term-border);
   }
-
-  .pool-section {
-    background: #0d0d0d;
-  }
-
-  .pool-header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 14px 16px 10px;
-    background: #0a0a0a;
-    border-bottom: 1px solid #141414;
-  }
-
-  .pool-icon {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-  }
-
-  .pool-name {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    color: var(--term-text-2, #d8d8d8);
-    text-decoration: none;
-    transition: color 0.15s;
-  }
-
-  .pool-name:hover {
-    color: #00cc66;
-  }
-
+  .pool-section { background: var(--term-surface); min-width: 0; }
+  .pool-section * { font-family: var(--term-font-mono); }
+  .pool-header { display: flex; align-items: center; gap: 9px; padding: 14px 16px 0; }
+  .pool-icon { width: 20px; height: 20px; border-radius: 50%; }
+  .pool-name { font-size: 13px; font-weight: 700; letter-spacing: 0.05em; color: var(--term-text); text-decoration: none; }
+  .pool-name:hover { color: var(--term-accent); }
   .pool-inactive-badge {
     font-family: 'JetBrains Mono', monospace;
     font-size: 11px;
@@ -838,286 +839,74 @@
     letter-spacing: 0.08em;
     text-transform: uppercase;
     padding: 2px 6px;
-    border-radius: 2px;
     background: rgba(212, 160, 23, 0.15);
     color: #d4a017;
     border: 1px solid rgba(212, 160, 23, 0.3);
   }
+  .pool-total { margin-left: auto; font-size: 13px; font-weight: 700; color: var(--term-text); }
 
-  .pool-total {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    color: var(--term-text-4);
-    margin-left: auto;
-  }
+  /* ---- MOSAIC: a square whose width is split by vault and height by balance type ---- */
+  .mosaic-wrap { --gutter: 84px; padding: 10px 16px 18px; max-width: 440px; margin: 0 auto; }
+  .mosaic-cols { display: grid; gap: 0 2px; height: 48px; margin-left: var(--gutter); }
+  .mosaic-col { position: relative; min-width: 0; }
+  .mosaic-body { display: flex; }
+  .mosaic-rows { width: var(--gutter); flex: 0 0 var(--gutter); display: flex; flex-direction: column; gap: 2px; }
+  .mosaic-row-label { position: relative; min-height: 0; }
 
-  .pool-type-pills {
-    display: flex;
-    gap: 4px;
-    margin-left: 8px;
-  }
-
-  .type-pill {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 2px;
-    border: 1px solid;
-  }
-
-  /* ---- MOSAIC GRID ---- */
-  .mosaic-wrap {
-    padding: 12px 16px 16px;
-    background: #0d0d0d;
-    max-width: 460px;
-    margin: 0 auto;
-  }
-
-  .mosaic-col-headers {
-    display: grid;
-    margin-left: 90px;
-    overflow: visible;
-  }
-
-  .mosaic-col-header {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: var(--term-text-4);
-    text-align: center;
-    padding: 6px 0;
-    transition: color 0.1s;
+  /* Labels are absolutely placed inside fixed tracks: swapping a label for its
+     hover total changes no box size, so the square never shifts. */
+  .axis-label, .axis-total {
+    position: absolute;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    gap: 2px;
-    overflow: visible;
-    white-space: nowrap;
-    position: relative;
-    z-index: 1;
-  }
-
-  .mosaic-col-header.col-hl { color: var(--term-text-3, #c8c8c8); }
-
-  a.col-name {
-    color: inherit;
-    text-decoration: none;
-  }
-  a.col-name:hover {
-    color: #00cc66;
-    text-decoration: underline;
-  }
-
-  .col-pct, .row-pct {
     font-size: 11px;
+    line-height: 1.25;
+    white-space: nowrap;
     color: var(--term-text-3);
-    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
+  .mosaic-col .axis-label, .mosaic-col .axis-total { left: 50%; bottom: 5px; transform: translateX(-50%); align-items: center; }
+  .mosaic-row-label .axis-label, .mosaic-row-label .axis-total { right: 10px; top: 50%; transform: translateY(-50%); align-items: flex-end; }
+  .axis-label b, .axis-label a, .axis-total b { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: var(--term-text-2); text-decoration: none; }
+  .axis-label a:hover { color: var(--term-accent); }
+  .axis-label em { font-style: normal; }
+  .axis-label i, .axis-total i { width: 7px; height: 7px; display: inline-block; }
+  .axis-total { z-index: 2; color: var(--term-text-2); }
+  .axis-total b, .axis-total strong { color: var(--term-text); }
+  .axis-total strong { font-weight: 700; color: var(--term-accent); }
+  /* While a cell is hovered only its own row and column speak. */
+  .mosaic-wrap.hovering .axis-label { visibility: hidden; }
 
-  .mosaic-body {
-    display: flex;
-    gap: 0;
-  }
-
-  .mosaic-row-labels {
-    width: 90px;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: visible;
-  }
-
-  .mosaic-row-label {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--term-text-4);
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 1px;
-    padding: 2px 8px;
-    transition: color 0.1s;
-    min-height: 0;
-    overflow: visible;
-    position: relative;
-    z-index: 1;
-  }
-
-  .row-label-line {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-  }
-
-  .row-label-detail {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    padding-left: 11px;
-  }
-
-  .mosaic-row-label.row-hl { color: var(--term-text-3, #c8c8c8); }
-
-  .type-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 1px;
-    flex-shrink: 0;
-  }
-
-  .type-label {
-    white-space: nowrap;
-    letter-spacing: 0.06em;
-  }
-
-  .mosaic-square {
-    flex: 1;
-    aspect-ratio: 1;
-    display: flex;
-    flex-direction: column;
-    border: 1px solid #1a1a1a;
-    border-radius: 3px;
-    overflow: hidden;
-  }
-
-  .mosaic-row {
-    display: flex;
-    min-height: 0;
-  }
-
-  .mosaic-cell {
-    min-width: 0;
-    cursor: crosshair;
-    transition: filter 0.1s, outline-color 0.15s;
-    position: relative;
-  }
-
-  .mosaic-cell.row-hl,
-  .mosaic-cell.col-hl {
-    filter: brightness(1.3);
-  }
-
-  .mosaic-cell.cell-active {
-    filter: brightness(1.6);
-    outline: 2px solid rgba(255, 255, 255, 0.3);
-    outline-offset: -2px;
-    z-index: 1;
-  }
-
-
-  /* ---- AXIS DETAIL (hover info) ---- */
-  .axis-detail {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--term-text-2, #d8d8d8);
-    white-space: nowrap;
-  }
-
-  .axis-usd {
-    font-size: 11px;
-    color: #00cc66;
-    white-space: nowrap;
-  }
+  .mosaic { flex: 1; min-width: 0; aspect-ratio: 1; display: flex; flex-direction: column; gap: 2px; }
+  .mosaic-row { display: flex; gap: 2px; min-height: 2px; }
+  .mosaic-cell { min-width: 0; opacity: 0.62; cursor: crosshair; }
+  .mosaic-wrap.hovering .mosaic-cell { opacity: 0.25; }
+  .mosaic-wrap.hovering .mosaic-cell.lit { opacity: 0.7; }
+  .mosaic-wrap.hovering .mosaic-cell.cell-active { opacity: 1; outline: 2px solid rgba(255, 255, 255, 0.55); outline-offset: -2px; }
 
   /* ---- ASSETS TAB ---- */
   .assets-panel {
+    border: 1px solid var(--term-border);
     background: #0a0a0a;
     min-width: 0;
   }
 
-  .asset-summary-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    background: #1a1a1a;
-    gap: 1px;
-    border-bottom: 1px solid #1a1a1a;
-  }
-
-  .asset-summary-cell {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-    padding: 16px;
-    background: #0d0d0d;
-    text-align: center;
-  }
-
-  .asset-summary-value {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 20px;
-    font-weight: 700;
-    line-height: 1;
-    color: var(--term-text-body, #e8e8e8);
-  }
-
-  .asset-summary-label {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    color: var(--term-text-4);
-  }
-
-  .asset-summary-cell.pooled .asset-summary-value { color: #00cc66; }
-  .asset-summary-cell.trade .asset-summary-value { color: #5588cc; }
-  .asset-summary-cell.secured .asset-summary-value { color: #d4a017; }
-
   .assets-heading {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 24px;
-    padding: 16px;
-    border-bottom: 1px solid #1a1a1a;
-    background: #080808;
-  }
-
-  .assets-title-row {
-    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 9px;
+    justify-content: space-between;
+    gap: 8px 24px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--term-border);
   }
-
-  .assets-title-marker {
-    width: 3px;
-    height: 14px;
-    background: #00cc66;
-  }
-
-  .assets-title-row h2 {
+  .assets-heading h2 {
     margin: 0;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    font-weight: 700;
+    font: 700 12px var(--term-font-mono);
     letter-spacing: 0.1em;
-    color: var(--term-text-body);
+    color: var(--term-text);
   }
-
-  .assets-heading p {
-    margin: 7px 0 0 12px;
-    max-width: 760px;
-    font-size: 13px;
-    line-height: 1.5;
-    color: var(--term-text-3);
-  }
-
-  .assets-count {
-    flex-shrink: 0;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    color: #00cc66;
-    border: 1px solid rgba(0, 204, 102, 0.25);
-    padding: 4px 7px;
-  }
+  .assets-heading .split-legend { grid-column: auto; }
 
   .assets-table-wrap {
     width: 100%;
@@ -1253,293 +1042,51 @@
   }
 
   /* ---- VAULT DETAILS TAB ---- */
-  .vaults-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-    gap: 1px;
-    background: #1a1a1a;
-  }
-
-  .vault-card {
-    background: #0d0d0d;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .vault-card-header {
-    padding: 14px 16px;
-    background: linear-gradient(135deg, #0a2a1a 0%, #0d0d0d 100%);
-    border-bottom: 1px solid #1a1a1a;
-  }
-
-  .vault-card-header.retiring {
-    background: linear-gradient(135deg, #2a1a0a 0%, #0d0d0d 100%);
-  }
-
-  .vault-name-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 6px;
-  }
-
-  .vault-name {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--term-text-body, #e8e8e8);
-    letter-spacing: 0.04em;
-  }
-
-  .vault-status-badge {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 2px;
-  }
-
-  .vault-status-badge.active {
-    background: rgba(0, 204, 102, 0.15);
-    color: #00cc66;
-    border: 1px solid rgba(0, 204, 102, 0.3);
-  }
-
-  .vault-status-badge.ret {
-    background: rgba(212, 160, 23, 0.15);
-    color: #d4a017;
-    border: 1px solid rgba(212, 160, 23, 0.3);
-  }
-
-  .pubkey-btn {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-4);
-    background: none;
-    border: none;
-    padding: 2px 0;
-    cursor: pointer;
-    display: block;
-    text-align: left;
-    transition: color 0.15s;
-  }
-
-  .pubkey-btn:hover { color: var(--term-text-4, #bcbcbc); }
-
-  .vault-card-body {
-    padding: 12px 16px;
-    flex: 1;
-  }
-
-  .vault-section-title {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    color: var(--term-text-5);
-    margin-bottom: 8px;
-  }
-
-  .addr-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 4px;
-    font-size: 11px;
-  }
-
-  .addr-chain-icon {
-    width: 16px;
-    height: 16px;
-    flex: 0 0 16px;
-    object-fit: contain;
-  }
-
-  .addr-chain {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--term-text-3);
-    min-width: 40px;
-  }
-
-  .addr-val {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-4);
-    background: none;
-    border: none;
-    cursor: pointer;
-    flex: 1;
-    text-align: left;
-    padding: 2px 0;
-    transition: color 0.15s;
-  }
-
-  .addr-val:hover { color: #00cc66; }
-
-  .addr-explorer {
-    background: none;
-    border: none;
-    color: var(--term-text-5);
-    cursor: pointer;
-    padding: 2px;
-    display: flex;
-    align-items: center;
-    transition: color 0.15s;
-  }
-
-  .addr-explorer:hover { color: #00cc66; }
-
-  .vault-divider {
-    height: 1px;
-    background: #1a1a1a;
-    margin: 10px 0;
-  }
-
-  .vault-stats-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 1px;
-    background: #1a1a1a;
-    border-radius: 3px;
-    overflow: hidden;
-  }
-
-  .vault-stat {
-    background: #111;
-    padding: 8px 10px;
-    text-align: center;
-  }
-
-  .vault-stat-button {
-    border: 0;
-    color: inherit;
-    cursor: pointer;
-    font: inherit;
-    width: 100%;
-    transition: background 0.15s;
-  }
-
-  .vault-stat-button:hover,
-  .vault-stat-button.expanded {
-    background: #141414;
-  }
-
-  .vault-stat-button:hover .vault-stat-label,
-  .vault-stat-button.expanded .vault-stat-label {
-    color: var(--term-text-3);
-  }
-
-  .vault-stat-button:hover .vault-stat-val,
-  .vault-stat-button.expanded .vault-stat-val {
-    color: #00cc66;
-  }
-
-  .vault-stat-label {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    color: var(--term-text-5);
-    display: block;
-    margin-bottom: 4px;
-  }
-
-  .vault-stat-val {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--term-text-3, #c8c8c8);
-  }
-
-  .vault-stat-val.accent { color: #00cc66; }
-
-  .signer-stat-val {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-  }
-
-  .signer-stat-val :global(svg) {
-    transition: transform 0.15s;
-  }
-
-  .vault-stat-button.expanded .signer-stat-val :global(svg) {
-    transform: rotate(180deg);
-  }
-
-  .signer-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(48px, 1fr));
-    gap: 6px;
-    margin-top: 8px;
-  }
-
-  .signer-link {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--term-text-3, #c8c8c8);
-    text-decoration: none;
-    background: #111;
-    border: 1px solid #1e1e1e;
-    border-radius: 3px;
-    padding: 5px 6px;
-    text-align: center;
-    transition: background 0.15s, border-color 0.15s, color 0.15s;
-  }
-
-  .signer-link:hover {
-    color: #00cc66;
-    background: rgba(0, 204, 102, 0.06);
-    border-color: rgba(0, 204, 102, 0.35);
-  }
-
-  .signer-link-missing {
-    color: var(--term-text-3);
-    cursor: default;
-  }
-
-  .signer-link-missing:hover {
-    color: var(--term-text-3);
-    background: #111;
-    border-color: #1e1e1e;
-  }
-
-  .expand-toggle {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: var(--term-text-4);
-    background: none;
-    border: none;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 0;
-    transition: color 0.15s;
-    width: 100%;
-  }
-
-  .expand-toggle:hover { color: var(--term-text-4, #bcbcbc); }
-
-  .expand-toggle.expanded :global(svg) {
-    transform: rotate(180deg);
-  }
-
-  .expand-toggle :global(svg) {
-    transition: transform 0.2s;
-  }
-
-  .asset-list {
-    margin-top: 8px;
-  }
+  .vd-block { border: 1px solid var(--term-border); background: var(--term-surface); margin-bottom: 12px; }
+  .vd-block *, .router-checks * { font-family: var(--term-font-mono); }
+  .vd-alert { border-color: var(--term-error, #e05260); }
+  .vd-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px 16px; font-size: 12px; letter-spacing: 0.1em; color: var(--term-text); }
+  .vd-head span { font-size: 11px; letter-spacing: 0.04em; color: var(--term-text-3); }
+  .vd-scroll { overflow-x: auto; }
+  .vd-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .vd-table th, .vd-table td { padding: 10px 16px; text-align: left; font-weight: 400; border-top: 1px solid var(--term-border-faint); color: var(--term-text-2); }
+  .vd-table thead th { border-top: none; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--term-text-3); }
+  .vd-table .num { text-align: right; }
+  .vd-table .strong, .vd-table tbody th { color: var(--term-text); font-weight: 600; }
+  .vd-table em { font-style: normal; color: var(--term-text-3); margin-left: 6px; }
+  .vd-table a { color: inherit; text-underline-offset: 3px; }
+  .vd-table a:hover { color: var(--term-accent); }
+  .vd-vault-row { cursor: pointer; }
+  .vd-vault-row:hover, .vd-vault-row.open { background: var(--term-surface-hover, #0d0d0d); }
+  .vd-vault-row th { display: flex; align-items: center; gap: 8px; }
+  .vd-name { font-size: 14px; font-weight: 700; letter-spacing: 0.04em; }
+  .vd-toggle { background: none; border: none; padding: 0 2px; color: var(--term-accent); font-size: 12px; cursor: pointer; }
+  .vd-toggle:focus-visible, .vd-detail button:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
+  .vd-tag { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 2px 6px; border: 1px solid var(--term-border); color: var(--term-text-3); }
+  .vd-tag.ok { color: var(--term-accent); border-color: rgba(24, 224, 120, 0.35); }
+  .vd-tag.warn { color: var(--term-amber); border-color: rgba(242, 190, 54, 0.4); }
+  .vd-tag.err { color: var(--term-error, #e05260); border-color: var(--term-error, #e05260); }
+  .vd-detail-row > td { padding: 0; border-top: none; }
+  .vd-detail { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 24px; padding: 4px 16px 20px 40px; background: var(--term-surface-inset, #060606); border-top: 1px solid var(--term-border-faint); white-space: normal; }
+  .vd-col { min-width: 0; }
+  .vd-sub { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: var(--term-text-3); }
+  .vd-switch { display: inline-flex; border: 1px solid var(--term-border); }
+  .vd-switch button { background: transparent; border: none; border-right: 1px solid var(--term-border); padding: 4px 9px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--term-text-3); cursor: pointer; }
+  .vd-switch button:last-child { border-right: none; }
+  .vd-switch button.active { color: var(--term-accent); background: var(--term-accent-soft); }
+  .vd-balances th, .vd-balances td { padding: 7px 10px; }
+  .vd-balances tbody th { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  .vd-logo { width: 15px; height: 15px; flex: 0 0 15px; object-fit: contain; }
+  .vd-empty { margin: 8px 0 0; font-size: 12px; color: var(--term-text-3); }
+  .vd-addresses { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 2px 16px; }
+  .vd-addr { display: grid; grid-template-columns: 15px 44px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 11.5px; padding: 3px 0; }
+  .vd-chain { color: var(--term-text-2); font-weight: 600; }
+  .vd-addr button, .vd-keys button { background: none; border: none; padding: 0; text-align: left; font-size: 11.5px; color: var(--term-text-3); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vd-addr button:hover, .vd-keys button:hover { color: var(--term-accent); }
+  .vd-keys { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+  .vd-signers { display: flex; flex-wrap: wrap; gap: 4px; }
+  .vd-signers a, .vd-signers span { font-size: 11px; padding: 2px 5px; border: 1px solid var(--term-border-faint); color: var(--term-text-3); text-decoration: none; }
+  .vd-signers a:hover { color: var(--term-accent); border-color: var(--term-accent); }
 
   .balance-note, .router-checks {
     padding: 16px;
@@ -1547,97 +1094,33 @@
     color: var(--term-text-body, #e8e8e8);
     font-size: 13px;
   }
+  .balance-note, .router-checks { border: 1px solid var(--term-border); margin-bottom: 12px; background: var(--term-surface); }
+  .balance-note-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  .balance-note-head strong { font-size: 12px; letter-spacing: 0.1em; }
+  .balance-note-stat { font: 11px var(--term-font-mono); color: var(--term-text-3); margin-right: auto; }
+  .balance-note p { max-width: 90ch; color: var(--term-text-2); }
   .balance-note strong, .router-checks summary { font-family: 'JetBrains Mono', monospace; }
-  .balance-note p, .router-checks p { margin: 8px 0 0; line-height: 1.55; }
+  .balance-note p { margin: 8px 0 0; line-height: 1.55; }
   .router-checks summary { cursor: pointer; font-size: 12px; }
   .router-check-row { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 0; border-bottom: 1px solid #1a1a1a; font: 11px 'JetBrains Mono', monospace; }
-  .router-check-row a, .asset-id a { color: var(--term-text-body, #e8e8e8); }
-  .balance-coverage { margin: 12px 0; font: 11px/1.6 'JetBrains Mono', monospace; }
-  .balance-coverage span { display: block; color: var(--term-text-3, #c8c8c8); }
+  .router-check-row a { color: var(--term-text-body, #e8e8e8); }
   .balance-alert { color: var(--term-error, #e05260); }
-  .asset-vals small.balance-tolerance { margin: 4px 0 0; }
-  .asset-row { padding: 10px 0; border-bottom: 1px solid #1a1a1a; }
-  .asset-row:last-child { border-bottom: none; }
-  .asset-id { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font: 12px 'JetBrains Mono', monospace; }
-  .asset-logo { width: 16px; height: 16px; flex: 0 0 16px; object-fit: contain; }
-  .asset-source { font: 11px 'JetBrains Mono', monospace; color: var(--term-accent, #00cc66); border: 1px solid #2a2a2a; padding: 2px 4px; }
-  .asset-source.unverified { color: var(--term-warning, #d4a017); }
-  .asset-vals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; font: 11px 'JetBrains Mono', monospace; overflow-wrap: anywhere; }
-  .asset-vals small { display: block; margin-bottom: 4px; color: var(--term-text-3, #c8c8c8); font-size: 11px; }
-  .balance-observation { margin-top: 6px; color: var(--term-text-3, #c8c8c8); font: 11px/1.5 'JetBrains Mono', monospace; overflow-wrap: anywhere; }
 
   /* ---- RESPONSIVE ---- */
   @media (max-width: 900px) {
-    .metrics {
-      grid-template-columns: repeat(3, 1fr);
-    }
+    .custody { grid-template-columns: 1fr; }
+    .custody-total { border-right: none; border-bottom: 1px solid var(--term-border); flex-direction: row; flex-wrap: wrap; justify-content: flex-start; align-items: baseline; gap: 6px 12px; padding: 16px; }
+    .custody-meta { margin-top: 0; width: 100%; }
 
-    .metric-val {
-      font-size: 20px;
-    }
+    .vd-detail { grid-template-columns: 1fr; gap: 0; padding-left: 16px; }
 
-    .pool-grid {
-      overflow-x: auto;
-    }
-
-    .vaults-grid {
-      grid-template-columns: 1fr;
-    }
-
-    .pool-header {
-      flex-wrap: wrap;
-    }
-
-    .pool-type-pills {
-      margin-left: 0;
-    }
-
-    .asset-summary-value {
-      font-size: 17px;
-    }
   }
 
   @media (max-width: 600px) {
-    .metrics {
-      grid-template-columns: repeat(2, 1fr);
-    }
-
-    .metric-val {
-      font-size: 18px;
-    }
-
-    .tab-btn {
-      font-size: 12px;
-      padding: 8px 12px;
-    }
-
-    .tab-bar {
-      flex-wrap: wrap;
-      gap: 4px;
-      padding: 0 12px 8px;
-    }
-
-    .last-updated {
-      order: 3;
-      width: 100%;
-      margin: 0;
-    }
-
-    .asset-summary-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .asset-summary-cell {
-      padding: 13px 10px;
-    }
-
-    .assets-heading {
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .assets-heading p {
-      margin-left: 0;
-    }
+    .split { grid-template-columns: 1fr; padding: 12px 16px; }
+    .split-legend, .vault-legend { grid-column: 1; }
+    .vault-legend span { white-space: normal; }
+    .vault-legend strong { display: block; }
+    .page-title { font-size: 22px; }
   }
 </style>
