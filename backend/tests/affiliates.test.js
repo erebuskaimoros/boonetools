@@ -306,6 +306,7 @@ test('parseAffiliatesBlock deduplicates double-swap volume, excludes same-block 
         }),
 
         // Outbound non-RUNE affiliate_fee + its same-block affiliateSwapToRune conversion swap.
+        // AdvSwapQueue v2 emits streaming_swap_quantity='1', streaming_swap_count='1' on conversion swaps.
         // The conversion swap must be excluded from user swap volume AND provide exact RUNE output (495e8).
         evt('affiliate_fee', {
           tx_id: 'TX_DOUBLE', thorname: 't1', rune_address: 'thor1t1addr',
@@ -315,7 +316,7 @@ test('parseAffiliatesBlock deduplicates double-swap volume, excludes same-block 
           pool: 'ETH.ETH', coin: '2000000 ETH.ETH', emit_asset: '49500000000 THOR.RUNE',
           liquidity_fee_in_rune: '500000000', id: 'TX_DOUBLE',
           memo: '=:THOR.RUNE:thor1t1addr:0:t1:0',
-          streaming_swap_quantity: '0', streaming_swap_count: '0'
+          streaming_swap_quantity: '1', streaming_swap_count: '1'
         }),
 
         // Direct RUNE affiliate_fee for raw thor1 address (empty thorname falls back to rune_address).

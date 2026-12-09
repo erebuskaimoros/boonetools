@@ -392,7 +392,9 @@ export function parseAffiliatesBlock(payload = {}, expectedHeight) {
     const streamCount = String(attrs.get('streaming_swap_count') || '0').trim() || '0';
 
     // Check if this swap is a protocol-internal affiliateSwapToRune conversion swap.
-    const conversionMemo = toIsRune && streamQty === 0 && isAffiliateFeeConversionMemo(memo);
+    // AdvSwapQueue v2 sets streaming_swap_quantity=1 on single-shot market swaps,
+    // while legacy v1 uses 0; accept streamQty <= 1.
+    const conversionMemo = toIsRune && streamQty <= 1 && isAffiliateFeeConversionMemo(memo);
     if (conversionMemo && rawId) {
       const key = feeMatchKey(rawId, fromCoin.asset, fromCoin.amountE8);
       const bucket = unmatchedFeesByKey.get(key);
