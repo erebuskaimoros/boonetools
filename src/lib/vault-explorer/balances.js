@@ -11,13 +11,22 @@ export function describeBalance(coin, now = Date.now()) {
   const fresh = verified && Date.parse(coin.balance_expires_at || '') > now;
   const expected = coin.thornode_amount ?? (verified ? null : coin.amount);
   const delta = verified && expected != null ? base(coin.amount) - base(expected) : null;
-  const material = delta != null && delta < 0n && -delta * 10000n > base(expected) * SHORTFALL_TOLERANCE_BPS;
+  const isMaterial = deficit => deficit * 10000n > base(expected) * SHORTFALL_TOLERANCE_BPS;
+  const deficit = delta != null && delta < 0n ? -delta : 0n;
+  // Outbounds THORNode has queued but not yet observed already left the chain.
+  const pending = base(coin.pending_outbound_amount);
+  const unexplained = deficit > pending ? deficit - pending : 0n;
+  const material = deficit > 0n && isMaterial(unexplained);
+  // Any immaterial deficit the queue helps explain reads as in flight, even
+  // when the raw gap alone would have been within fee tolerance.
+  const inFlight = deficit > 0n && pending > 0n && !material;
   return {
     verified, fresh, expected,
     amount: verified ? coin.amount : null,
     delta: delta == null ? null : delta.toString(),
     shortfall: material,
-    withinTolerance: delta != null && delta < 0n && !material,
+    inFlight,
+    withinTolerance: deficit > 0n && !material && !inFlight,
     state: verified ? (fresh ? 'verified' : 'stale') : coin.balance_status || 'unsupported',
     label: verified ? (fresh ? (coin.balance_scope === 'router_allowance' ? 'L1 allowance' : 'L1 balance') : 'L1 stale')
       : coin.balance_status === 'unavailable' ? 'L1 unavailable' : 'THORNode only',
@@ -41,7 +50,7 @@ export function getVisibleVaultCoins(vault, prices = {}) {
 
 export function summarizeVaultBalances(vault, prices = {}, now = Date.now()) {
   const coins = getVisibleVaultCoins(vault, prices);
-  const result = { total: coins.length, fresh: 0, unavailable: 0, stale: 0, shortfalls: 0, withinTolerance: 0, valueUSD: 0, unpriced: 0 };
+  const result = { total: coins.length, fresh: 0, unavailable: 0, stale: 0, shortfalls: 0, withinTolerance: 0, inFlight: 0, valueUSD: 0, unpriced: 0 };
   for (const coin of coins) {
     const state = describeBalance(coin, now);
     if (state.fresh) {
@@ -50,6 +59,7 @@ export function summarizeVaultBalances(vault, prices = {}, now = Date.now()) {
       else if (base(coin.amount) > 0n) result.unpriced++;
       if (state.shortfall) result.shortfalls++;
       if (state.withinTolerance) result.withinTolerance++;
+      if (state.inFlight) result.inFlight++;
     } else if (state.verified) result.stale++;
     else result.unavailable++;
   }

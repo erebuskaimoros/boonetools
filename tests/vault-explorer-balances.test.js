@@ -67,3 +67,37 @@ test('balances are delayed only when vault or L1 observations are missing or ove
   assert.equal(balancesDelayed({ ...meta, vaults: { fetched_at: 'not a date' } }, now), true);
   assert.equal(balancesDelayed(undefined, now), true);
 });
+
+test('a deficit covered by queued outbounds is in flight, not a shortfall', () => {
+  const pending = (amount, thornode, queued) => ({ ...verifiedCoin('BTC.BTC', amount, thornode), pending_outbound_amount: queued });
+  // The chain already shows the send; THORNode subtracts it only once observed.
+  const covered = describeBalance(pending('9000', '10000', '1000'), now);
+  assert.equal(covered.delta, '-1000');
+  assert.equal(covered.shortfall, false);
+  assert.equal(covered.inFlight, true);
+  assert.equal(covered.withinTolerance, false);
+
+  // Fee noise on top of a queued outbound is still tolerated.
+  const coveredWithDust = describeBalance(pending('99998995', '100000000', '1000'), now);
+  assert.equal(coveredWithDust.shortfall, false);
+  assert.equal(coveredWithDust.inFlight, true);
+
+  // Only the part the queue cannot explain is judged, and it still alerts when material.
+  const beyond = describeBalance(pending('8000', '10000', '1000'), now);
+  assert.equal(beyond.shortfall, true);
+  assert.equal(beyond.inFlight, false);
+
+  // A queue entry never hides a surplus or an exact match, and no queue means no change.
+  assert.equal(describeBalance(pending('10000', '10000', '1000'), now).inFlight, false);
+  assert.equal(describeBalance(verifiedCoin('BTC.BTC', '9000', '10000'), now).shortfall, true);
+  assert.equal(describeBalance(verifiedCoin('BTC.BTC', '9000', '10000'), now).inFlight, false);
+
+  const summary = summarizeVaultBalances({ coins: [pending('9000', '10000', '1000'), pending('8000', '10000', '1000')] }, {}, now);
+  assert.equal(summary.shortfalls, 1);
+  assert.equal(summary.inFlight, 1);
+  // Only the unexplained deficit sorts to the top.
+  const ordered = getVisibleVaultCoins({ coins: [
+    { ...pending('9000', '10000', '1000'), asset: 'A.A' }, { ...pending('8000', '10000', '1000'), asset: 'B.B' }
+  ] }, { 'A.A': 5, 'B.B': 1 });
+  assert.equal(ordered[0].asset, 'B.B');
+});
