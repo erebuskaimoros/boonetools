@@ -15,7 +15,7 @@ export function financialDayStatus(detail, { timeZone = undefined } = {}) {
   const feeRanking = ['liquidity-fees-usd', 'pool-liquidity-fees-usd'].includes(detail?.swapRankingBasis);
   const warnings = [];
   if (pending || unpriced || detail?.exclusionsIncomplete) {
-    warnings.push(`Provisional snapshot · ${unpriced} unpriced and ${pending} swaps ${ledger ? 'awaiting completion or verification' : 'last seen pending'} are excluded.`);
+    warnings.push(`Provisional snapshot · ${unpriced} unpriced and ${pending} ${pending === 1 ? 'swap' : 'swaps'} ${ledger ? 'awaiting completion or verification' : 'last seen pending'} are excluded.`);
     if (pending) warnings.push(ledger ? 'These counts reflect saved observations, not a live on-chain count.'
       : 'Pending reflects saved Midgard status, not a live on-chain count.');
     if (unpriced) warnings.push(feeRanking ? 'Swaps with missing fee or price data are excluded, never treated as zero.'

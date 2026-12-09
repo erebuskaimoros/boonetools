@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import pg from 'pg';
 import {
-  decodedEventText, parseFinancialSwapCandidates, readFinancialSwapLedgerDay, verifyFinancialSwapCandidates
+  decodedEventText, parseFinancialSwapCandidates, readFinancialSwapLedgerDay,
+  reconcileStaleIncompleteSwaps, verifyFinancialSwapCandidates
 } from '../src/shared/financials-swap-candidates.js';
 import { parseFinancialRevshareBlock, saveFinancialRewardBlocks } from '../src/shared/financials-reward-source.js';
 import { readFinancialDay, refreshFinancialDayQueue } from '../src/shared/financials-day-detail.js';
@@ -62,7 +63,7 @@ async function withDatabase(run) {
       '067_financials_reward_accounting.sql', '068_financials_day_details.sql',
       '072_financials_background_rosters.sql', '073_financials_swap_candidates.sql', '074_financials_swap_fees.sql',
       '075_financials_local_fee_rankings.sql', '076_financials_fee_candidates.sql', '077_financials_pool_swap_fees.sql',
-      '078_financials_verification_pause.sql', '084_financials_ws_intraday.sql']) {
+      '078_financials_verification_pause.sql', '084_financials_ws_intraday.sql', '087_financials_ledger_swap_days.sql']) {
       const sql = await readFile(new URL(`../migrations/${migration}`, import.meta.url), 'utf8');
       await client.query(sql.replace(/^\s*(begin|commit);\s*$/gim, '').replaceAll('public.', ''));
     }
@@ -237,4 +238,132 @@ test('the collector makes zero Midgard requests for a day the stream ledger cove
     return assert.fail(`unexpected provider request ${route}`);
   } });
   assert.deepEqual(routes, []);
+});
+
+test('parseFinancialRevshareBlock captures successful tx streaming_swap completions without pulling tx revshare or failed txs', () => {
+  const cancelEvent = event('streaming_swap', {
+    tx_id: TX, interval: '14400', quantity: '24', count: '10', last_height: '28988170',
+    deposit: '500000000000 TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+    in: '208333333338 TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+    out: '788436380800 TRON.TRX'
+  });
+  const failedCancel = event('streaming_swap', {
+    tx_id: 'FAILEDTX', interval: '14400', quantity: '10', count: '1',
+    deposit: '100000000 BTC.BTC', in: '0 BTC.BTC', out: ''
+  });
+  const parsed = parseFinancialRevshareBlock({
+    result: {
+      height: '28988498',
+      finalize_block_events: [],
+      txs_results: [
+        { code: 0, events: [cancelEvent, event('rev_share', { payout: '999999' })] },
+        { code: 5, events: [failedCancel] }
+      ]
+    }
+  }, 28988498);
+  assert.equal(parsed.revshareE8, '0', 'REVSHARE must remain strictly finalized-block-only');
+  assert.equal(parsed.swapCandidates.length, 1);
+  assert.equal(parsed.swapCandidates[0].txId, TX);
+  assert.equal(parsed.swapCandidates[0].complete, true);
+  assert.equal(parsed.swapCandidates[0].feeRuneE8, '0');
+  assert.equal(parsed.swapCandidates[0].swappedRuneE8, '0');
+
+  // WebSocket NewBlock format (`result_finalize_block.tx_results`) works identically.
+  const wsParsed = parseFinancialRevshareBlock({
+    block: { header: { height: '28988498' } },
+    result_finalize_block: { events: [], tx_results: [{ code: 0, events: [cancelEvent] }] }
+  }, 28988498);
+  assert.equal(wsParsed.swapCandidates.length, 1);
+  assert.equal(wsParsed.swapCandidates[0].complete, true);
+});
+
+test('a cancelled limit swap in txs_results completes the row while preserving rune_value_e8, output_asset, and WS fees', postgres, async () => {
+  await withDatabase(async client => {
+    const cancelBlock = {
+      ...parseFinancialRevshareBlock({
+        result: {
+          height: '28420200',
+          finalize_block_events: [],
+          txs_results: [{
+            code: 0,
+            events: [event('streaming_swap', {
+              tx_id: TX, interval: '14400', quantity: '96', count: '1', last_height: '28420088',
+              deposit: '517060000 BTC.BTC', in: '5386042 BTC.BTC', out: ''
+            })]
+          }]
+        }
+      }, 28420200),
+      blockTime: '2026-10-27T14:00:00Z',
+      source: 'thorchain-rpc:rev_share.payout'
+    };
+    await saveFinancialRewardBlocks(client, [observe(firstBlock), cancelBlock]);
+    const { rows } = await client.query(
+      `select complete, completed_at, rune_value_e8::text, output_asset, fee_rune_e8::text, swapped_rune_e8::text
+         from financials_swap_candidates where tx_id = $1`,
+      [TX]
+    );
+    assert.equal(rows[0].complete, true);
+    assert.equal(rows[0].completed_at.toISOString(), '2026-10-27T14:00:00.000Z');
+    assert.equal(rows[0].rune_value_e8, '66353823973728', 'cancel-only block must not zero existing rune_value_e8');
+    assert.equal(rows[0].output_asset, 'ETH.ETH', 'empty cancel output must not erase known output_asset');
+    assert.equal(rows[0].fee_rune_e8, '1382714917');
+    assert.equal(rows[0].swapped_rune_e8, '691185666393');
+
+    const ledger = await readFinancialSwapLedgerDay(client, day, Date.parse('2026-10-27T15:00:00Z'), { wsSwapPricing: true });
+    assert.deepEqual(ledger.pending, []);
+    assert.deepEqual(ledger.swaps.map(s => s.txId), [TX]);
+  });
+});
+
+test('reconcileStaleIncompleteSwaps skips live open streams, fails closed on non-done txs, settles done ones, and invalidates daily rollups', postgres, async () => {
+  await withDatabase(async client => {
+    const OPEN_TX = 'OPENSTREAM111111111111111111111111111111111111111111111111111111';
+    const NOT_DONE_TX = 'PENDINGTX2222222222222222222222222222222222222222222222222222222';
+    // Seed 3 incomplete streams: TX (closed on-chain), OPEN_TX (still live), NOT_DONE_TX (status not done)
+    await saveFinancialRewardBlocks(client, [observe(firstBlock)]);
+    await client.query(
+      `insert into financials_swap_candidates
+         (tx_id, day, first_height, first_seen_at, input_asset, input_e8, rune_value_e8, output_asset,
+          streaming, started, complete, fee_rune_e8, swapped_rune_e8)
+       values
+         ($1, '2026-10-27', 28420089, '2026-10-27T13:30:00Z', 'ETH.ETH', 100000000, 100000000, 'BTC.BTC', true, true, false, 1000000, 100000000),
+         ($2, '2026-10-27', 28420090, '2026-10-27T13:31:00Z', 'ETH.ETH', 100000000, 100000000, 'BTC.BTC', true, true, false, 1000000, 100000000)`,
+      [OPEN_TX, NOT_DONE_TX]
+    );
+    await client.query(
+      `insert into financials_ledger_swap_days (day, window_start, window_end, payload_json, computed_at)
+       values ('2026-10-27', '2026-10-27T00:00:00Z', '2026-10-28T00:00:00Z', '{"swaps":[]}'::jsonb, '2026-10-30T00:00:00Z')`
+    );
+
+    const calls = [];
+    const at = Date.parse('2026-10-27T16:00:00Z');
+    const result = await reconcileStaleIncompleteSwaps(client, {
+      now: () => at,
+      maxChecks: 10,
+      getThornodeJson: async route => {
+        calls.push(route);
+        if (route === '/thorchain/swaps/streaming') return [{ tx_id: OPEN_TX }];
+        if (route.endsWith(TX)) return { tx: { status: 'done' }, outbound_height: 28420088 };
+        if (route.endsWith(NOT_DONE_TX)) return { tx: { status: 'pending' } };
+        throw new Error(`unexpected route ${route}`);
+      }
+    });
+
+    assert.equal(result.checked, 2);
+    assert.equal(result.completed, 1);
+    assert.deepEqual(result.invalidatedDays, ['2026-10-27']);
+    assert.equal(calls.some(c => c.includes(OPEN_TX)), false, 'live open streaming swap must not trigger tx/details lookup');
+
+    const { rows } = await client.query(
+      'select tx_id, complete, next_check_at from financials_swap_candidates order by tx_id'
+    );
+    const byId = Object.fromEntries(rows.map(r => [r.tx_id, r]));
+    assert.equal(byId[TX].complete, true);
+    assert.equal(byId[OPEN_TX].complete, false);
+    assert.equal(byId[NOT_DONE_TX].complete, false);
+    assert.ok(byId[NOT_DONE_TX].next_check_at !== null, 'non-done tx receives retry backoff');
+
+    const cached = await client.query("select count(*)::int as c from financials_ledger_swap_days where day = '2026-10-27'");
+    assert.equal(cached.rows[0].c, 0, 'invalidated day rollup is cleared for rebuild');
+  });
 });

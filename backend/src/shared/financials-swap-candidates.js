@@ -8,6 +8,8 @@ import { readFinancialSwapVerificationPause, deferFinancialSwapVerification, cle
 export const FINANCIAL_SWAP_CANDIDATE_RANK = 12;
 export const FINANCIAL_SWAP_SELECTION_TTL_MS = 15 * 60_000;
 export const FINANCIAL_SWAP_SETTLE_DELAY_MS = 10 * 60_000;
+export const STALE_INCOMPLETE_SWAP_MIN_AGE_MS = 15 * 60_000;
+export const STALE_INCOMPLETE_SWAP_RETRY_MS = 30 * 60_000;
 const VERIFY_BACKOFF_MS = [10 * 60_000, 30 * 60_000, 3600_000, 6 * 3600_000, 24 * 3600_000];
 const RUNE = 'THOR.RUNE';
 const positive = value => value !== null && value !== '' && Number.isFinite(Number(value)) && Number(value) > 0;
@@ -443,4 +445,123 @@ export async function readFinancialSwapLedgerDay(client, dayOrBounds, now = Date
     pending: pending.map(row => row.tx_id), unpriced,
     checkedAt: checked.length ? new Date(checked.reduce((latest, at) => Math.max(latest, at), -Infinity)).toISOString() : null,
     ...financialSwapVerificationSchedule(due, pause, now) };
+}
+
+async function resolveReconciledCompletedAt(client, txId, details, fallbackTime) {
+  const outboundHeight = Number(details?.outbound_height);
+  if (Number.isSafeInteger(outboundHeight) && outboundHeight > 0) {
+    try {
+      const { rows = [] } = await client.query('select block_time from financials_reward_blocks where height = $1', [outboundHeight]);
+      if (rows[0]?.block_time) return new Date(rows[0].block_time).toISOString();
+    } catch { /* fall back to last sub-swap block time */ }
+  }
+  try {
+    const { rows = [] } = await client.query(
+      `select max(blocks.block_time) as block_time
+         from financials_swap_fee_blocks fees
+         join financials_reward_blocks blocks on blocks.height = fees.height
+        where fees.tx_id = $1`,
+      [txId]
+    );
+    if (rows[0]?.block_time) return new Date(rows[0].block_time).toISOString();
+  } catch { /* fall back to first_seen_at */ }
+  return new Date(fallbackTime).toISOString();
+}
+
+/**
+ * Reconcile historical or missed `complete = false` streaming/limit swaps whose
+ * closing `streaming_swap` event landed outside EndBlock (e.g. user-cancelled
+ * limit swaps in `txs_results` prior to tx-event capture). Fail-closed: only
+ * settles rows absent from live `/thorchain/swaps/streaming` AND explicitly
+ * confirmed `tx.status === 'done'` by `/thorchain/tx/details/{txid}`, then
+ * invalidates affected `financials_ledger_swap_days` rows so rollups rebuild.
+ */
+export async function reconcileStaleIncompleteSwaps(client, {
+  getThornodeJson,
+  now = Date.now,
+  maxChecks = 15,
+  minAgeMs = STALE_INCOMPLETE_SWAP_MIN_AGE_MS,
+  signal
+} = {}) {
+  if (signal?.aborted || typeof getThornodeJson !== 'function') {
+    return { checked: 0, completed: 0, invalidatedDays: [] };
+  }
+  const atStart = Number(now());
+  const limit = Math.max(1, Math.min(50, Math.trunc(Number(maxChecks) || 15)));
+  const scanLimit = Math.max(limit + 200, 250);
+  const { rows = [] } = await client.query(
+    `select tx_id, day::text as day, first_seen_at
+       from financials_swap_candidates
+      where started
+        and not complete
+        and status in ('observed', 'pending')
+        and first_seen_at <= $1::timestamptz
+        and (next_check_at is null or next_check_at <= $2::timestamptz)
+      order by first_seen_at desc
+      limit $3`,
+    [new Date(atStart - minAgeMs).toISOString(), new Date(atStart).toISOString(), scanLimit]
+  );
+  if (!rows.length) return { checked: 0, completed: 0, invalidatedDays: [] };
+
+  const activeList = await getThornodeJson('/thorchain/swaps/streaming');
+  if (!Array.isArray(activeList)) return { checked: 0, completed: 0, invalidatedDays: [] };
+  const activeIds = new Set(activeList
+    .map(item => String(item?.tx_id || '').trim().toUpperCase())
+    .filter(Boolean));
+
+  const targets = rows
+    .filter(row => !activeIds.has(String(row.tx_id || '').trim().toUpperCase()))
+    .slice(0, limit);
+  if (!targets.length) return { checked: 0, completed: 0, invalidatedDays: [] };
+
+  let checked = 0;
+  let completed = 0;
+  const touchedDays = new Set();
+  for (const row of targets) {
+    if (signal?.aborted) break;
+    let details;
+    try {
+      details = await getThornodeJson(`/thorchain/tx/details/${encodeURIComponent(row.tx_id)}`);
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError' || error?.skipProvider) break;
+      const retryAt = new Date(Number(now()) + STALE_INCOMPLETE_SWAP_RETRY_MS).toISOString();
+      await client.query(
+        'update financials_swap_candidates set next_check_at = $2::timestamptz where tx_id = $1 and not complete',
+        [row.tx_id, retryAt]
+      ).catch(() => {});
+      continue;
+    }
+    checked++;
+    const txStatus = String(details?.tx?.status || '').trim().toLowerCase();
+    if (txStatus !== 'done') {
+      const retryAt = new Date(Number(now()) + STALE_INCOMPLETE_SWAP_RETRY_MS).toISOString();
+      await client.query(
+        'update financials_swap_candidates set next_check_at = $2::timestamptz where tx_id = $1 and not complete',
+        [row.tx_id, retryAt]
+      ).catch(() => {});
+      continue;
+    }
+    const completedAt = await resolveReconciledCompletedAt(client, row.tx_id, details, row.first_seen_at);
+    const updated = await client.query(
+      `update financials_swap_candidates
+          set complete = true,
+              completed_at = coalesce(completed_at, $2::timestamptz),
+              next_check_at = null
+        where tx_id = $1 and not complete`,
+      [row.tx_id, completedAt]
+    );
+    if ((updated?.rowCount ?? 1) > 0) {
+      completed++;
+      if (row.day) touchedDays.add(String(row.day).slice(0, 10));
+    }
+  }
+
+  const invalidatedDays = [...touchedDays].sort();
+  if (invalidatedDays.length) {
+    await client.query(
+      'delete from financials_ledger_swap_days where day = any($1::date[])',
+      [invalidatedDays]
+    ).catch(() => {});
+  }
+  return { checked, completed, invalidatedDays };
 }

@@ -165,4 +165,7 @@ test('pre-ledger multi-day periods omit swapThrough and do not poll once closed'
   const openHour = { period: 'hour', partial: true, swapAvailability: 'tracked', deferred: false };
   assert.equal(shouldRefreshFinancialDayOnModelReady(openHour), true);
   assert.equal(financialDayPollDelay(openHour, ''), 60_000);
+
+  const single = financialDayStatus({ swapSource: 'finalized-block-ledger', pendingSwaps: 1 });
+  assert.match(single.warning, /0 unpriced and 1 swap awaiting completion or verification/);
 });

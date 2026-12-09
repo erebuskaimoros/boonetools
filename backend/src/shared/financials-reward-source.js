@@ -93,10 +93,34 @@ export function parseFinancialRevshareBlock(payload = {}, expectedHeight) {
   try { reserveObservation = parseFinancialReserveObservation(payload, height); }
   catch (error) { reserveObservationError = error.message; }
   const rewardsBreakdown = parseBlockRewardsBreakdown(events);
+  // Limit swaps cancelled via MsgModifyLimitSwap emit their closing
+  // `streaming_swap` event in tx results rather than finalize_block_events.
+  // Keep REVSHARE, rewards, and pool fees strictly on finalized block events.
+  const transactions = Array.isArray(finalize.tx_results)
+    ? finalize.tx_results
+    : Array.isArray(finalize.txs_results)
+      ? finalize.txs_results
+      : Array.isArray(result.txs_results)
+        ? result.txs_results
+        : Array.isArray(result.tx_results)
+          ? result.tx_results
+          : [];
+  const txStreamingCompletions = [];
+  for (const transaction of transactions) {
+    if (Number(transaction?.code ?? 0) !== 0) continue;
+    for (const entry of transaction?.events || []) {
+      if (decoded(entry?.type).toLowerCase() === 'streaming_swap') {
+        txStreamingCompletions.push(entry);
+      }
+    }
+  }
+  const swapEvents = txStreamingCompletions.length
+    ? [...(events || []), ...txStreamingCompletions]
+    : (events || []);
   return { height, revshareE8: total.toString(), reserveObservation,
     ...(rewardsBreakdown ? { rewardsBreakdown } : {}),
     ...(reserveObservationError ? { reserveObservationError } : {}),
-    swapCandidates: parseFinancialSwapCandidates(events), poolSwapFees: parseFinancialPoolSwapFees(events) };
+    swapCandidates: parseFinancialSwapCandidates(swapEvents), poolSwapFees: parseFinancialPoolSwapFees(events) };
 }
 
 export async function saveFinancialRewardBlocks(client, observations = []) {
@@ -212,8 +236,8 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
          (input_asset, input_e8, rune_value_e8, output_asset, complete, completed_at) = (
            select case when sizing.incoming then excluded.input_asset else candidate.input_asset end,
              case when sizing.incoming then excluded.input_e8 else candidate.input_e8 end,
-             case when sizing.incoming then excluded.rune_value_e8 else candidate.rune_value_e8 end,
-             case when sizing.incoming then excluded.output_asset else candidate.output_asset end,
+             case when sizing.incoming and excluded.rune_value_e8 > 0 then excluded.rune_value_e8 else candidate.rune_value_e8 end,
+             case when sizing.incoming and excluded.output_asset <> '' then excluded.output_asset else candidate.output_asset end,
              candidate.complete or excluded.complete,
              case when sizing.incoming then excluded.completed_at else candidate.completed_at end
            from (select excluded.complete and not candidate.complete as incoming) as sizing),
@@ -258,9 +282,18 @@ export async function saveFinancialRewardBlocks(client, observations = []) {
 function mergeSwapCandidate(current, next) {
   if (!current) return next;
   const dated = next.started && !current.started ? next : current;
-  const sized = next.complete && !current.complete ? next : current;
-  return { ...sized, first_height: dated.first_height, first_seen_at: dated.first_seen_at, day: dated.day,
-    started: dated.started, streaming: current.streaming || next.streaming };
+  const incomingComplete = Boolean(next.complete && !current.complete);
+  const sized = incomingComplete ? next : current;
+  return {
+    ...sized,
+    rune_value_e8: incomingComplete && BigInt(next.rune_value_e8 || 0) === 0n ? current.rune_value_e8 : sized.rune_value_e8,
+    output_asset: incomingComplete && !next.output_asset ? current.output_asset : sized.output_asset,
+    first_height: dated.first_height,
+    first_seen_at: dated.first_seen_at,
+    day: dated.day,
+    started: dated.started,
+    streaming: current.streaming || next.streaming
+  };
 }
 
 function windowEvidence(from, through) {

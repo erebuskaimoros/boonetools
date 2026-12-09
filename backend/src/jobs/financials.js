@@ -15,7 +15,7 @@ import { repairFinancialReserveEmissions } from '../shared/financials-reserve-se
 import { hasThorchainProviderPair } from '../../../shared/thorchain-provider-pool.js';
 import { refreshFinancialDayQueue, refreshFinancialLedgerSwapDays } from '../shared/financials-day-detail.js';
 import { refreshFinancialChainFlowDays } from '../shared/financials-chain-flows.js';
-import { verifyFinancialSwapCandidates } from '../shared/financials-swap-candidates.js';
+import { reconcileStaleIncompleteSwaps, verifyFinancialSwapCandidates } from '../shared/financials-swap-candidates.js';
 import { acquisitionMetrics } from '../lib/acquisition-metrics.js';
 import { createFinancialsHourlyService, WS_HOURLY_REFRESH_MS } from '../shared/financials-hourly.js';
 import { FINANCIALS_HOURLY_MODEL_KEY } from '../../../shared/financials/hourly.js';
@@ -187,7 +187,7 @@ export function createFinancialsProviderRequest(client, { transport = requestFro
   const request = createBackendProviderServices({ transport, services: { midgard: midgardBases } });
   const cachedRequest = createFinancialsRequestCache({ now, client, midgardBases });
   return (path, { service = 'midgard', lane = 'history', midgardBudgetClass, signal } = {}) => {
-    if (!['midgard', 'rpc'].includes(service)) throw new Error('Financials provider is not allowlisted');
+    if (!['midgard', 'rpc', 'thornode'].includes(service)) throw new Error('Financials provider is not allowlisted');
     return cachedRequest(path, { service, midgardBudgetClass, signal }, () => request(service, path, { timeoutMs: 60_000, request: { signal },
       // Preserve the existing 650ms start-rate limit separately on each RPC
       // provider, instead of serializing both behind the Midgard queue.
@@ -343,8 +343,12 @@ export async function runFinancialsCollector(options = {}) {
       { lane: 'day-details', midgardBudgetClass: route === '/health' ? 'live' : 'bulk', signal });
     const verificationRequest = route => providerRequest(route,
       { lane: 'swap-verification', midgardBudgetClass: 'verification', signal });
+    const thornodeRequest = route => providerRequest(route,
+      { service: 'thornode', lane: 'swap-reconciliation', signal });
     const verifySwaps = options.verifySwapCandidates || (!options.service && verifyFinancialSwapCandidates);
+    const reconcileSwaps = options.reconcileIncompleteSwaps || (!options.service && reconcileStaleIncompleteSwaps);
     const swapSelection = {};
+    let lastReconcileCompleted = 0;
     let stopping;
     const stop = () => {
       controller.abort();
@@ -431,6 +435,19 @@ export async function runFinancialsCollector(options = {}) {
         ...(!verifySwaps ? [] : [loop(30_000, () =>
           verifySwaps(client, { signal, getJson: verificationRequest, maxRequests: 5, poolScopes: true,
             selection: swapSelection, wsSwapPricing: wsSwapPricingEnabled }))]),
+        // Reconcile historical or missed closed streaming/limit swaps against
+        // THORNode (independent of Midgard budget), draining quickly while work
+        // remains and idling at 5m once caught up.
+        ...(!reconcileSwaps ? [] : [loop(
+          () => (lastReconcileCompleted > 0 ? 10_000 : 5 * 60_000),
+          async () => {
+            const result = await reconcileSwaps(client, { signal, getThornodeJson: thornodeRequest, maxChecks: 20 });
+            lastReconcileCompleted = Number(result?.completed) || 0;
+            if (lastReconcileCompleted > 0) {
+              log(`Swap reconciliation: completed ${lastReconcileCompleted} closed streaming/limit swaps across ${result.invalidatedDays?.length || 0} day(s)`);
+            }
+          }
+        )]),
         loop(60_000, () => {
           const acquisition = acquisitionMetrics({ reset: true });
           if (acquisition) log({ type: 'acquisition_metrics', window_seconds: 60, acquisition });
