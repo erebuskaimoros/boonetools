@@ -745,6 +745,7 @@
   <div class="title-row">
     <div class="title-left">
       <h1 class="page-title">THORCHAIN <span class="accent">NODES</span><span class="cursor">_</span></h1>
+      <p class="page-lede">Every THORChain validator: bond, rewards, churn outlook and chain sync.</p>
       {#if model?.runePriceUsd}
         <span class="ticker-chip">RUNE <strong class="amber">${model.runePriceUsd.toFixed(4)}</strong></span>
       {/if}
@@ -1445,7 +1446,7 @@
                     <span class="op-short">.{node.operatorShort}</span>
                   </td>
                   <td
-                    class="col-bond num accent-col"
+                    class="col-bond num white-col"
                     title="{formatWholeRune(node.totalBondRune)} RUNE ({formatCompactUsd(node.totalBondUsd)}){node.isOverEffectiveCap ? ' — Above 2/3 Max Effective Bond Cap' : ''}"
                   >
                     {formatBondCell(node, currencyMode)}
@@ -1458,7 +1459,7 @@
                     <td class="col-award num" title="{formatWholeRune(node.currentAwardRune)} RUNE ({formatCompactUsd(node.currentAwardUsd)})">
                       {formatAwardCell(node, currencyMode)}
                     </td>
-                    <td class="col-yield num amber">{formatYieldCell(node, yieldMode)}</td>
+                    <td class="col-yield num white-col">{formatYieldCell(node, yieldMode)}</td>
                   {/if}
                   <td class="col-slash num">
                     {node.slashPoints.toLocaleString('en-US')}
@@ -1468,7 +1469,7 @@
                       {formatAgeCell(node)}
                     </td>
                   {/if}
-                  <td class="col-ver" class:ok={node.isLatestVersion} class:warn={!node.isLatestVersion && node.isActive}>
+                  <td class="col-ver" class:white-col={node.isLatestVersion} class:warn={!node.isLatestVersion && node.isActive}>
                     {node.version || '—'}
                   </td>
                   {#if hasVaultData}
@@ -1805,7 +1806,7 @@
                                             {copiedKey === `prov:${node.nodeAddress}:${prov.address}` ? '✓' : '⧉'}
                                           </button>
                                         </td>
-                                        <td class="num accent-col">{formatWholeRune(prov.bondRune)}</td>
+                                        <td class="num white-col">{formatWholeRune(prov.bondRune)}</td>
                                         <td class="num dim">{formatCompactUsd(prov.bondUsd)}</td>
                                         <td class="num">{prov.sharePct.toFixed(2)}%</td>
                                         <td class="num">
@@ -1910,7 +1911,7 @@
     width: 100%;
     max-width: 1440px;
     margin: 0 auto;
-    padding: 16px 0 48px;
+    padding: 24px 24px 56px;
     color: var(--term-text-body);
     font-family: var(--term-font-body);
   }
@@ -1925,7 +1926,7 @@
     font-family: var(--term-font-mono);
     font-size: 12px;
     color: var(--term-text-3);
-    margin-bottom: 10px;
+    margin-bottom: 18px;
   }
   .cmd-left {
     display: flex;
@@ -1959,30 +1960,40 @@
   .title-row {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
+    gap: 14px 20px;
+    margin-bottom: 16px;
   }
   .title-left {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    gap: 12px;
+    gap: 10px;
+    flex: 1 1 520px;
+    min-width: 0;
   }
   .page-title {
     margin: 0;
     font-family: var(--term-font-mono);
-    font-size: 26px;
+    font-size: 30px;
     font-weight: 800;
     letter-spacing: 0.06em;
     line-height: 1.1;
     color: var(--term-text);
     text-transform: uppercase;
+    flex-basis: 100%;
   }
   .cursor {
     color: var(--term-accent);
     animation: blink 1s steps(2, start) infinite;
+  }
+  .page-lede {
+    flex: 0 0 100%;
+    margin: 0 0 8px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--term-text-2);
   }
   .ticker-chip {
     font-family: var(--term-font-mono);
@@ -2002,7 +2013,7 @@
   .rule {
     height: 1px;
     background: linear-gradient(90deg, var(--term-accent) 0%, var(--term-border) 14%, var(--term-border) 100%);
-    margin-bottom: 16px;
+    margin-bottom: 22px;
   }
 
   /* Status pills & bracket buttons */
@@ -2117,15 +2128,16 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     border: 1px solid var(--term-border);
     background: var(--term-surface);
-    margin-bottom: 16px;
+    margin-bottom: 24px;
   }
   .metric-cell {
-    padding: 14px 16px;
+    padding: 18px 20px;
     border-right: 1px solid var(--term-border);
     transition: background var(--term-transition);
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 8px;
+    min-height: 128px;
   }
   .metric-cell:last-child {
     border-right: none;
@@ -2174,7 +2186,7 @@
   }
   .metric-value {
     font-family: var(--term-font-mono);
-    font-size: 24px;
+    font-size: 28px;
     font-weight: 800;
     line-height: 1.15;
     color: var(--term-text);
@@ -2201,8 +2213,8 @@
   .block {
     background: var(--term-surface);
     border: 1px solid var(--term-border);
-    padding: 16px 18px 18px;
-    margin-bottom: 16px;
+    padding: 20px 22px 24px;
+    margin-bottom: 24px;
   }
   .distribution-block.collapsed {
     padding: 11px 18px;
@@ -2528,12 +2540,13 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 10px;
+    margin-bottom: 16px;
   }
   .tab-strip {
     display: flex;
     flex-wrap: wrap;
     border: 1px solid var(--term-border);
+    gap: 8px;
   }
   .tab-btn {
     display: inline-flex;
@@ -2720,7 +2733,7 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     text-align: left;
-    padding: 9px 6px;
+    padding: 9px 7px;
     border-bottom: 1px solid var(--term-border);
     white-space: nowrap;
     user-select: none;
@@ -2765,8 +2778,9 @@
   .node-row.churn-in {
     box-shadow: inset 2px 0 0 var(--term-accent);
   }
+  .white-col { color: var(--term-text); font-weight: 700; }
   .node-row td {
-    padding: 7px 6px;
+    padding: 11px 7px;
     white-space: nowrap;
     vertical-align: middle;
   }
@@ -2923,10 +2937,6 @@
   .op-short {
     color: var(--term-text-2);
   }
-  .accent-col {
-    color: var(--term-accent);
-    font-weight: 700;
-  }
   .col-slash {
     color: var(--term-text);
   }
@@ -2968,7 +2978,7 @@
 
   .col-chain-cell {
     font-size: 11px;
-    padding: 7px 6px !important;
+    padding: 11px 6px !important;
   }
   .ch-ok { color: var(--term-accent); }
   .ch-warn { color: var(--term-amber); font-weight: 700; }
@@ -3294,6 +3304,10 @@
   }
 
   @media (max-width: 680px) {
+    .nodes-page { padding: 16px 12px 40px; }
+    .page-title { font-size: 24px; }
+    .block { padding: 16px 14px 18px; }
+    .metric-cell { min-height: 0; }
     .metric-grid {
       grid-template-columns: 1fr;
     }

@@ -521,6 +521,7 @@
       <h1 class="page-title">
         THORCHAIN <span class="accent">BOND PROVIDERS</span><span class="cursor">_</span>
       </h1>
+      <p class="page-lede">Who supplies the bond that secures THORChain, and on what terms.</p>
       {#if model}
         <span class="ticker-chip">
           RUNE <strong class="amber">${model.runePriceUsd > 0 ? model.runePriceUsd.toFixed(4) : '—'}</strong>
@@ -857,7 +858,7 @@
                         </span>
                       {/if}
                     </td>
-                    <td class="num accent-col" title="{formatPreciseRune(bp.scopedBondRune)} RUNE ({formatCompactUsd(bp.scopedBondUsd)})">
+                    <td class="num white-col" title="{formatPreciseRune(bp.scopedBondRune)} RUNE ({formatCompactUsd(bp.scopedBondUsd)})">
                       {formatMoney(bp.scopedBondRune, bp.scopedBondUsd, currencyMode)}
                     </td>
                     <td class="num">{bp.sharePct.toFixed(2)}%</td>
@@ -968,7 +969,7 @@
                                         .{pos.shortOperator}
                                       </a>
                                     </td>
-                                    <td class="num accent-col">{formatPreciseRune(pos.bondRune)}</td>
+                                    <td class="num white-col">{formatPreciseRune(pos.bondRune)}</td>
                                     <td class="num" class:amber={pos.nodeSharePct >= 50}>{pos.nodeSharePct.toFixed(2)}%</td>
                                     <td class="num">{pos.feePct.toFixed(2)}%</td>
                                     <td class="num">{pos.proRataAwardRune > 0 ? formatPreciseRune(pos.proRataAwardRune) : '—'}</td>
@@ -1385,7 +1386,7 @@
                       <td><strong>{t.label}</strong></td>
                       <td class="num">{t.bpCount}</td>
                       <td class="num dim">{t.bpSharePct.toFixed(1)}%</td>
-                      <td class="num accent-col">{formatMoney(t.totalBondRune, t.totalBondUsd, currencyMode)}</td>
+                      <td class="num white-col">{formatMoney(t.totalBondRune, t.totalBondUsd, currencyMode)}</td>
                       <td class="num"><strong>{t.bondSharePct.toFixed(2)}%</strong></td>
                       <td class="num">{t.avgNodesPerBp.toFixed(2)}</td>
                       <td class="num amber">{t.commercialWAvgFeePct !== null ? `${t.commercialWAvgFeePct.toFixed(2)}%` : '—'}</td>
@@ -1462,7 +1463,7 @@
                     <tr>
                       <td><strong>{c.label}</strong></td>
                       <td class="num">{c.nodeCount} <span class="dim">({c.nodeSharePct.toFixed(1)}%)</span></td>
-                      <td class="num accent-col">{formatMoney(c.totalBondRune, c.totalBondUsd, currencyMode)}</td>
+                      <td class="num white-col">{formatMoney(c.totalBondRune, c.totalBondUsd, currencyMode)}</td>
                       <td class="num">{c.bondSharePct.toFixed(2)}%</td>
                       <td class="num amber">{c.wAvgFeePct.toFixed(2)}%</td>
                       <td class="num">{c.avgTop1SharePct.toFixed(1)}%</td>
@@ -1494,7 +1495,7 @@
                     <tr>
                       <td><strong>{g.label}</strong></td>
                       <td class="num">{g.nodeCount}</td>
-                      <td class="num accent-col">{formatMoney(g.totalBondRune, g.totalBondUsd, currencyMode)}</td>
+                      <td class="num white-col">{formatMoney(g.totalBondRune, g.totalBondUsd, currencyMode)}</td>
                       <td class="num amber">{g.directOpPct.toFixed(2)}%</td>
                       <td class="num">{g.externalPct.toFixed(2)}%</td>
                     </tr>
@@ -1552,7 +1553,7 @@
                       </a>
                     </td>
                     <td><span class="tag" class:ok={r.nodeStatus.toLowerCase() === 'active'} class:dim={r.nodeStatus.toLowerCase() !== 'active'}>{r.nodeStatus.toUpperCase()}</span></td>
-                    <td class="num accent-col">{formatMoney(r.bondRune, r.bondUsd, currencyMode)}</td>
+                    <td class="num white-col">{formatMoney(r.bondRune, r.bondUsd, currencyMode)}</td>
                     <td class="num" class:amber={r.isFullSweep}>{r.payoutPct.toFixed(1)}%</td>
                     <td class="num">{formatWhole(r.routedWeightRune)}</td>
                     <td>
@@ -1601,7 +1602,7 @@
     width: 100%;
     max-width: 1440px;
     margin: 0 auto;
-    padding: 16px 0 48px;
+    padding: 24px 24px 56px;
     color: var(--term-text-body);
     font-family: var(--term-font-body);
   }
@@ -1616,7 +1617,7 @@
     font-family: var(--term-font-mono);
     font-size: 12px;
     color: var(--term-text-3);
-    margin-bottom: 10px;
+    margin-bottom: 18px;
   }
   .cmd-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .cmd-prompt { color: var(--term-accent); font-weight: 700; }
@@ -1629,26 +1630,34 @@
   .title-row {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
+    gap: 14px 20px;
+    margin-bottom: 16px;
   }
-  .title-left { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+  .title-left { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; flex: 1 1 520px; min-width: 0; }
   .page-title {
     margin: 0;
     font-family: var(--term-font-mono);
-    font-size: 26px;
+    font-size: 30px;
     font-weight: 800;
     letter-spacing: 0.06em;
     line-height: 1.1;
     color: var(--term-text);
     text-transform: uppercase;
+    flex-basis: 100%;
   }
   .cursor { color: var(--term-accent); animation: blink 1s steps(2, start) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
   @keyframes pulse-dot { 50% { opacity: 0.45; } }
 
+  .page-lede {
+    flex: 0 0 100%;
+    margin: 0 0 8px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--term-text-2);
+  }
   .ticker-chip {
     font-family: var(--term-font-mono);
     font-size: 11px;
@@ -1682,7 +1691,7 @@
   .rule {
     height: 1px;
     background: linear-gradient(90deg, var(--term-accent) 0%, var(--term-border) 14%, var(--term-border) 100%);
-    margin-bottom: 16px;
+    margin-bottom: 22px;
   }
 
   /* Status pills & buttons */
@@ -1765,15 +1774,16 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     border: 1px solid var(--term-border);
     background: var(--term-surface);
-    margin-bottom: 16px;
+    margin-bottom: 24px;
   }
   .metric-cell {
-    padding: 14px 18px;
+    padding: 18px 20px;
     border-right: 1px solid var(--term-border);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     transition: background var(--term-transition);
+    min-height: 128px;
   }
   .metric-cell:last-child { border-right: none; }
   .metric-cell:hover { background: var(--term-surface-hover); }
@@ -1790,7 +1800,7 @@
   .metric-label { font-weight: 700; color: var(--term-text-body); }
   .metric-value {
     font-family: var(--term-font-mono);
-    font-size: 26px;
+    font-size: 28px;
     font-weight: 800;
     line-height: 1.15;
     color: var(--term-text);
@@ -1802,8 +1812,8 @@
   .block {
     background: var(--term-surface);
     border: 1px solid var(--term-border);
-    padding: 16px 18px 18px;
-    margin-bottom: 16px;
+    padding: 20px 22px 24px;
+    margin-bottom: 24px;
   }
   .marker { color: var(--term-accent); font-family: var(--term-font-mono); }
 
@@ -2056,11 +2066,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 12px;
+    margin-bottom: 16px;
     border-bottom: 1px solid var(--term-border);
     padding-bottom: 10px;
   }
-  .tab-strip { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tab-strip { display: flex; flex-wrap: wrap; gap: 8px; }
   .tab-btn {
     border: 1px solid var(--term-border);
     background: var(--term-surface-inset);
@@ -2113,9 +2123,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 10px;
+    margin-bottom: 14px;
   }
-  .filter-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .filter-pills { display: flex; flex-wrap: wrap; gap: 8px; }
   .filter-pill {
     font-family: var(--term-font-mono);
     font-size: 10.5px;
@@ -2161,7 +2171,7 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     text-align: left;
-    padding: 9px 8px;
+    padding: 12px 10px;
     border-bottom: 1px solid var(--term-border);
     white-space: nowrap;
     user-select: none;
@@ -2171,7 +2181,7 @@
   .term-table th.num,
   .term-table td.num { text-align: right; }
   .term-table tbody tr { border-bottom: 1px solid var(--term-border-faint); color: var(--term-text-body); }
-  .term-table tbody td { padding: 7px 8px; white-space: nowrap; vertical-align: middle; }
+  .term-table tbody td { padding: 11px 10px; white-space: nowrap; vertical-align: middle; }
   .bp-row { cursor: pointer; transition: background var(--term-transition); }
   .bp-row:hover { background: var(--term-surface-hover); }
   .bp-row.expanded { background: var(--term-accent-soft); }
@@ -2322,8 +2332,8 @@
   }
 
   /* Semantic helpers */
-  .accent, .accent-col, .ok { color: var(--term-accent); }
-  .accent-col { font-weight: 700; }
+  .accent, .ok { color: var(--term-accent); }
+  .white-col { color: var(--term-text); font-weight: 700; }
   .amber, .warn { color: var(--term-amber); }
   .err { color: var(--term-error); }
   .info { color: var(--term-info); }
@@ -2341,6 +2351,10 @@
     .drawer-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 640px) {
+    .bp-page { padding: 16px 12px 40px; }
+    .page-title { font-size: 24px; }
+    .block { padding: 16px 14px 18px; }
+    .metric-cell { min-height: 0; }
     .stat-row { grid-template-columns: 1fr; }
     .source-list li { grid-template-columns: 10px minmax(0, 1fr); }
     .source-num { grid-column: 2; justify-content: start; text-align: left; }
