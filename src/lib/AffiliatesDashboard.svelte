@@ -13,6 +13,7 @@
     AFFILIATES_COLUMNS,
     AFFILIATES_LINE_OVERLAYS,
     AFFILIATES_TABLE_PERIODS,
+    computeTcFeesSummary,
     filterAffiliateRows,
     formatAffBps,
     formatAffCount,
@@ -51,6 +52,7 @@
   let search = '';
   let sort = { column: 'volumeUsd', direction: 'desc' };
   let showAllRows = false;
+  let excludeStoFromTcFees = false;
   let failedLogos = {};
 
   // Expanded row detail drawer state
@@ -81,6 +83,9 @@
   $: currentRevision = dashboard.modelRevision || dashboard.asOf || 'init';
   $: tablePeriod = AFFILIATES_TABLE_PERIODS.find((p) => p.id === tablePeriodId) || AFFILIATES_TABLE_PERIODS[2];
   $: activeSummary = dashboard.periodSummaries?.[tablePeriodId] || {};
+  $: tcFeesCard = computeTcFeesSummary(activeSummary, dashboard.brands, tablePeriodId, {
+    excludeSto: excludeStoFromTcFees
+  });
   $: sourceEntities = viewMode === 'code' ? dashboard.codes : dashboard.brands;
   $: periodRows = selectAffiliatePeriodRows(sourceEntities, tablePeriodId);
   $: filteredRows = sortAffiliateRows(filterAffiliateRows(periodRows, { search }), sort);
@@ -518,11 +523,21 @@
 
     <article class="kpi-card">
       <span class="kpi-label"><span class="kpi-idx">02</span> TC FEES GENERATED · {tablePeriod.label}</span>
-      <strong class="kpi-value amber" title={formatAffUsd(activeSummary.affiliatedTcFeesUsd)}>
-        {loading && !payload ? '…' : formatAffUsd(activeSummary.affiliatedTcFeesUsd, { compact: true })}
-      </strong>
+      <div class="kpi-value-row">
+        <strong class="kpi-value amber" title={formatAffUsd(tcFeesCard.tcFeesUsd)}>
+          {loading && !payload ? '…' : formatAffUsd(tcFeesCard.tcFeesUsd, { compact: true })}
+        </strong>
+        <button
+          type="button"
+          class="kpi-toggle"
+          class:active={excludeStoFromTcFees}
+          aria-pressed={excludeStoFromTcFees}
+          on:click={() => excludeStoFromTcFees = !excludeStoFromTcFees}
+          title="Exclude swap.THORChain.org (sto) from TC fees generated total"
+        >{excludeStoFromTcFees ? '[✓ EXCL. STO]' : '[EXCL. STO]'}</button>
+      </div>
       <small class="kpi-sub">
-        AVG {formatAffPercent(activeSummary.avgTcFeePercent, 2)} ({formatAffBps(activeSummary.avgTcFeeBps)}) · {formatAffRune(activeSummary.affiliatedTcFeesRune)}
+        AVG {formatAffPercent(tcFeesCard.avgTcFeePercent, 2)} ({formatAffBps(tcFeesCard.avgTcFeeBps)}) · {formatAffRune(tcFeesCard.tcFeesRune)}
       </small>
     </article>
 
@@ -854,7 +869,11 @@
   /* KPI Grid */
   .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 16px; border-top: 1px solid var(--term-border, #1a1a1a); border-left: 1px solid var(--term-border, #1a1a1a); }
   .kpi-card { min-width: 0; padding: 14px 16px; border-right: 1px solid var(--term-border, #1a1a1a); border-bottom: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); display: flex; flex-direction: column; gap: 6px; }
+  .kpi-value-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .kpi-label { color: var(--term-text-4, #666); font-size: 10px; font-weight: 700; letter-spacing: .1em; }
+  .kpi-toggle { padding: 3px 7px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface-deep, #050505); color: var(--term-text-3, #777); font-size: 10px; font-weight: 600; letter-spacing: .06em; line-height: 1.3; cursor: pointer; white-space: nowrap; }
+  .kpi-toggle:hover { border-color: rgba(242, 190, 54, 0.5); color: var(--term-amber, #f2be36); }
+  .kpi-toggle.active { border-color: rgba(242, 190, 54, 0.65); background: rgba(242, 190, 54, 0.1); color: var(--term-amber, #f2be36); }
   .kpi-idx { color: var(--term-accent, #00cc66); margin-right: 4px; }
   .kpi-value { color: var(--term-text, #e8e8e8); font-size: clamp(20px, 2vw, 26px); font-weight: 700; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
   .kpi-value.amber { color: var(--term-amber, #f2be36); }

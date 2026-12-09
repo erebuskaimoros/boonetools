@@ -199,6 +199,48 @@ export function selectAffiliatePeriodRows(rows = [], periodId = '30d') {
   });
 }
 
+export function computeTcFeesSummary(summary = {}, brands = [], periodId = '30d', { excludeSto = false } = {}) {
+  const baseTcFeesUsd = finite(summary?.affiliatedTcFeesUsd, 0);
+  const baseTcFeesRune = finite(summary?.affiliatedTcFeesRune, 0);
+  const baseVolumeUsd = finite(summary?.affiliatedVolumeUsd, 0);
+  if (!excludeSto) {
+    return {
+      tcFeesUsd: baseTcFeesUsd,
+      tcFeesRune: baseTcFeesRune,
+      avgTcFeePercent: finite(summary?.avgTcFeePercent, null),
+      avgTcFeeBps: finite(summary?.avgTcFeeBps, null),
+      excludedStoUsd: 0,
+      excludedStoRune: 0
+    };
+  }
+  const stoBrand = (Array.isArray(brands) ? brands : []).find(
+    (brand) => brand?.id === 'thorchain-org' || (Array.isArray(brand?.codes) && brand.codes.includes('sto'))
+  );
+  const stoMetrics = stoBrand?.periodMetrics?.[periodId] || null;
+  const stoTcFeesUsd = finite(stoMetrics?.tcFeesUsd, 0);
+  const stoTcFeesRune = finite(stoMetrics?.tcFeesRune, 0);
+  const stoVolumeUsd = finite(stoMetrics?.volumeUsd, 0);
+
+  const tcFeesUsd = Math.max(0, Math.round((baseTcFeesUsd - stoTcFeesUsd) * 100) / 100);
+  const tcFeesRune = Math.max(0, Math.round((baseTcFeesRune - stoTcFeesRune) * 10000) / 10000);
+  const remainingVolumeUsd = Math.max(0, baseVolumeUsd - stoVolumeUsd);
+  const avgTcFeePercent = remainingVolumeUsd > 0
+    ? Math.round(((tcFeesUsd / remainingVolumeUsd) * 100) * 10000) / 10000
+    : null;
+  const avgTcFeeBps = avgTcFeePercent !== null
+    ? Math.round((avgTcFeePercent * 100) * 100) / 100
+    : null;
+
+  return {
+    tcFeesUsd,
+    tcFeesRune,
+    avgTcFeePercent,
+    avgTcFeeBps,
+    excludedStoUsd: stoTcFeesUsd,
+    excludedStoRune: stoTcFeesRune
+  };
+}
+
 export function filterAffiliateRows(rows = [], { search = '', hideZero = true } = {}) {
   const query = String(search || '').trim().toLowerCase();
   return rows.filter((row) => {

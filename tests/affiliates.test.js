@@ -14,6 +14,7 @@ import {
 } from '../shared/affiliates/model.js';
 import {
   buildMarketOverviewView,
+  computeTcFeesSummary,
   filterAffiliateRows,
   formatAffBps,
   formatAffUsd,
@@ -282,4 +283,25 @@ test('frontend model and chart builders normalize, sort, filter, and construct v
   assert.equal(enriched.modelRevision, 'aff:h29050005:deadbeef');
   assert.equal(enriched.live.active, true);
   assert.equal(enriched.live.throughHeight, 29050005);
+
+  // Exclude-STO helper subtracts swap.THORChain.org TC fees (USD & RUNE) and excludes its volume from AVG bps.
+  const tcAll = computeTcFeesSummary(
+    { affiliatedVolumeUsd: 500_000, affiliatedTcFeesUsd: 1_000, affiliatedTcFeesRune: 2_000, avgTcFeePercent: 0.2, avgTcFeeBps: 20 },
+    [{ id: 'thorchain-org', codes: ['sto'], periodMetrics: { '30d': { volumeUsd: 300_000, tcFeesUsd: 540, tcFeesRune: 1_080 } } }],
+    '30d',
+    { excludeSto: false }
+  );
+  assert.equal(tcAll.tcFeesUsd, 1_000);
+  assert.equal(tcAll.avgTcFeeBps, 20);
+
+  const tcExSto = computeTcFeesSummary(
+    { affiliatedVolumeUsd: 500_000, affiliatedTcFeesUsd: 1_000, affiliatedTcFeesRune: 2_000, avgTcFeePercent: 0.2, avgTcFeeBps: 20 },
+    [{ id: 'thorchain-org', codes: ['sto'], periodMetrics: { '30d': { volumeUsd: 300_000, tcFeesUsd: 540, tcFeesRune: 1_080 } } }],
+    '30d',
+    { excludeSto: true }
+  );
+  assert.equal(tcExSto.tcFeesUsd, 460);
+  assert.equal(tcExSto.tcFeesRune, 920);
+  assert.equal(tcExSto.avgTcFeePercent, 0.23);
+  assert.equal(tcExSto.avgTcFeeBps, 23);
 });
