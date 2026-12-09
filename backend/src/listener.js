@@ -42,6 +42,7 @@ import {
 import { saveSystemIncomePolBlock } from './shared/system-income-pol-store.js';
 import { saveFinancialRewardBlocks } from './shared/financials-reward-source.js';
 import { createListenerPoolSwapWriter } from './shared/pool-analysis-block-swaps.js';
+import { createListenerAffiliateEventWriter } from './shared/affiliates-block-events.js';
 import { createRapidSwapWsProcessor } from './shared/rapid-swaps-ws.js';
 import { classifyStreamBlock } from './shared/chain-head-probe.js';
 
@@ -219,6 +220,11 @@ const poolSwapWriter = createListenerPoolSwapWriter({
   priceMaxAgeMs: config.poolAnalysisSwapPriceMaxAgeMs,
   log
 });
+const affiliateEventWriter = createListenerAffiliateEventWriter({
+  getThorNodeCoreSnapshot,
+  priceMaxAgeMs: config.poolAnalysisSwapPriceMaxAgeMs,
+  log
+});
 const rapidSwapWs = createRapidSwapWsProcessor({ log });
 
 export function buildRapidSwapHeartbeatStats(baseStats = {}, rapidStats = rapidSwapWs.getStats()) {
@@ -239,10 +245,15 @@ export function buildRapidSwapHeartbeatStats(baseStats = {}, rapidStats = rapidS
   };
 }
 
-export function buildSharedListenerStats(baseStats = {}, poolSwapStats = poolSwapWriter.getStats()) {
+export function buildSharedListenerStats(
+  baseStats = {},
+  poolSwapStats = poolSwapWriter.getStats(),
+  affiliateStats = affiliateEventWriter.getStats()
+) {
   return {
     ...baseStats,
-    ...poolSwapStats
+    ...poolSwapStats,
+    ...affiliateStats
   };
 }
 
@@ -630,6 +641,7 @@ export async function processConsolidatedBlock(data, deps = {}) {
   const saveSipolFn = deps.saveSystemIncomePolBlock || saveSystemIncomePolBlock;
   const saveRewardsFn = deps.saveFinancialRewardBlocks || saveFinancialRewardBlocks;
   const activePoolSwapWriter = deps.poolSwapWriter || poolSwapWriter;
+  const activeAffiliateEventWriter = deps.affiliateEventWriter || affiliateEventWriter;
   const saveStreamStateFn = deps.saveChainStreamState || saveChainStreamState;
   const saveReserveFn = deps.saveParsedRujiraReservePaymentBlock || saveParsedRujiraReservePaymentBlock;
   const recordBaseFeesFn = deps.recordRujiraBaseFeeWsBlock || recordRujiraBaseFeeWsBlock;
@@ -643,6 +655,7 @@ export async function processConsolidatedBlock(data, deps = {}) {
     system_income_pol: WRITER_STATUS.INCOMPLETE,
     financial_rewards: WRITER_STATUS.INCOMPLETE,
     pool_swaps: WRITER_STATUS.INCOMPLETE,
+    affiliate_events: WRITER_STATUS.INCOMPLETE,
     reserve_payments: WRITER_STATUS.INCOMPLETE,
     base_fees: WRITER_STATUS.INCOMPLETE
   };
@@ -756,6 +769,41 @@ export async function processConsolidatedBlock(data, deps = {}) {
       logger(`Pool Analysis swap block ${storedHeader.height}: ${parsed.poolSwapsError}`);
     }
 
+    if (parsed.affiliateEvents) {
+      try {
+        const affWriteResult = await activeAffiliateEventWriter.writeBlock(parsed.affiliateEvents, {
+          client,
+          blockTime: storedHeader.blockTime,
+          source: 'liquify-ws'
+        });
+        const explicitStatus = affWriteResult?.status;
+        if (
+          explicitStatus === WRITER_STATUS.COMPLETE_EMPTY
+          || explicitStatus === WRITER_STATUS.COMPLETE_NONEMPTY
+          || explicitStatus === WRITER_STATUS.INCOMPLETE
+          || explicitStatus === WRITER_STATUS.FAILED
+        ) {
+          writerStatus.affiliate_events = explicitStatus;
+        } else if (affWriteResult && affWriteResult.persisted === false) {
+          writerStatus.affiliate_events = WRITER_STATUS.INCOMPLETE;
+        } else if (parsed.affiliateEvents.complete === false) {
+          writerStatus.affiliate_events = WRITER_STATUS.INCOMPLETE;
+        } else {
+          const eventCount = Number(affWriteResult?.swapEventCount ?? parsed.affiliateEvents.swapEventCount ?? 0)
+            + Number(affWriteResult?.affiliateFeeEventCount ?? parsed.affiliateEvents.affiliateFeeEventCount ?? 0);
+          writerStatus.affiliate_events = eventCount > 0
+            ? WRITER_STATUS.COMPLETE_NONEMPTY
+            : WRITER_STATUS.COMPLETE_EMPTY;
+        }
+      } catch (error) {
+        writerStatus.affiliate_events = WRITER_STATUS.FAILED;
+        logger(`Affiliates WS block ${storedHeader.height}: ${error.message}`);
+      }
+    } else if (parsed.affiliateEventsError) {
+      writerStatus.affiliate_events = WRITER_STATUS.INCOMPLETE;
+      logger(`Affiliates WS block ${storedHeader.height}: ${parsed.affiliateEventsError}`);
+    }
+
     if (parsed.reservePayments.events.length > 0) {
       await saveReserveFn(client, storedHeader.height, data, {
         blockTime: storedHeader.blockTime,
@@ -814,7 +862,8 @@ export async function processConsolidatedBlock(data, deps = {}) {
         writer_status: writerStatus,
         complete_writers: completeWriters,
         incomplete_writers: incompleteWriters,
-        ...activePoolSwapWriter.getStats()
+        ...activePoolSwapWriter.getStats(),
+        ...(typeof activeAffiliateEventWriter.getStats === 'function' ? activeAffiliateEventWriter.getStats() : {})
       }
     });
 

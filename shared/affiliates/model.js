@@ -151,6 +151,7 @@ export function buildAffiliatesReadModelPayload({
   routeRows = [],
   feeRows = [],
   swapDays = [],
+  rolling24hOverlay = null,
   asOf = null,
   warnings = [],
   coverage = null
@@ -304,7 +305,13 @@ export function buildAffiliatesReadModelPayload({
   }
 
   for (const period of AFFILIATES_TABLE_PERIODS) {
-    const { startDay, endDay } = windowBounds(period);
+    const useRolling24h = period.days === 1 && rolling24hOverlay?.ok === true;
+    const { startDay, endDay } = useRolling24h
+      ? {
+        startDay: utcDay(rolling24hOverlay.windowStart || asOf) || latestDay,
+        endDay: utcDay(rolling24hOverlay.windowEnd || asOf) || latestDay
+      }
+      : windowBounds(period);
     let affiliatedVolumeUsd = 0;
     let affiliatedTcFeesUsd = 0;
     let affiliatedTcFeesRune = 0;
@@ -323,18 +330,69 @@ export function buildAffiliatesReadModelPayload({
     const coveredRouteDays = new Set();
     const coveredFeeDays = new Set();
 
-    for (const [day, swapInfo] of swapDayMap.entries()) {
-      if (startDay && (day < startDay || day > endDay)) continue;
-      if (swapInfo.totalVolumeUsd !== null) {
-        networkVolumeUsd += swapInfo.totalVolumeUsd;
-        networkDays += 1;
+    let periodRoutes = normalizedRoutes;
+    let periodFees = normalizedFees;
+
+    if (useRolling24h) {
+      const rNet = rolling24hOverlay.networkRow || {};
+      const rPrice = finite(rNet.rune_price_usd, null);
+      const rVol = finite(rNet.total_volume_usd, null)
+        ?? (finite(rNet.total_volume_usd_e2, null) !== null ? Number(rNet.total_volume_usd_e2) / 100 : null);
+      const rFeesRune = finite(rNet.total_fees_rune_e8, null) !== null ? Number(rNet.total_fees_rune_e8) / E8 : null;
+      const rFeesUsd = rFeesRune !== null && rPrice > 0 ? rFeesRune * rPrice : null;
+      if (rVol !== null && rVol >= 0) {
+        networkVolumeUsd = rVol;
+        networkDays = 1;
       }
-      if (swapInfo.totalFeesUsd !== null) networkTcFeesUsd += swapInfo.totalFeesUsd;
-      networkSwaps += swapInfo.totalSwaps;
+      if (rFeesUsd !== null && rFeesUsd >= 0) networkTcFeesUsd = rFeesUsd;
+      networkSwaps = Math.max(0, Math.trunc(nonNegNumber(rNet.total_swaps, 0)));
+
+      periodRoutes = (Array.isArray(rolling24hOverlay.routeRows) ? rolling24hOverlay.routeRows : []).map((row) => {
+        const routeKey = String(row?.route_key ?? '').trim().toLowerCase();
+        const price = finite(row?.rune_price_usd, null) ?? rPrice;
+        const volumeUsd = finite(row?.volume_usd, null)
+          ?? (finite(row?.volume_usd_e2, null) !== null ? nonNegNumber(row.volume_usd_e2) / 100 : 0);
+        const tcFeesRuneBase = nonNegNumber(row?.tc_fees_rune_e8, 0);
+        return {
+          day: endDay,
+          routeKey,
+          codes: splitAffiliateRoute(routeKey),
+          volumeUsd,
+          tcFeesUsd: tcFeesUsdFromRuneBase(tcFeesRuneBase, price),
+          tcFeesRune: tcFeesRuneBase / E8,
+          swaps: Math.max(0, Math.trunc(nonNegNumber(row?.swap_count, 0))),
+          partial: true
+        };
+      }).filter((r) => r.volumeUsd > 0 || r.tcFeesRune > 0 || r.swaps > 0);
+
+      periodFees = (Array.isArray(rolling24hOverlay.feeRows) ? rolling24hOverlay.feeRows : []).map((row) => {
+        const code = normalizeAffiliateCode(row?.thorname ?? row?.code);
+        const runeBase = nonNegNumber(row?.affiliate_fees_rune_e8, 0);
+        const usd = finite(row?.affiliate_fees_usd_e2, null) !== null ? nonNegNumber(row.affiliate_fees_usd_e2) / 100 : 0;
+        const feeSwaps = Math.max(0, Math.trunc(nonNegNumber(row?.fee_count, 0)));
+        return {
+          day: endDay,
+          code,
+          affiliateFeesUsd: usd,
+          affiliateFeesRune: runeBase / E8,
+          feeSwaps,
+          partial: true
+        };
+      }).filter((f) => f.code && (f.affiliateFeesUsd > 0 || f.affiliateFeesRune > 0 || f.feeSwaps > 0));
+    } else {
+      for (const [day, swapInfo] of swapDayMap.entries()) {
+        if (startDay && (day < startDay || day > endDay)) continue;
+        if (swapInfo.totalVolumeUsd !== null) {
+          networkVolumeUsd += swapInfo.totalVolumeUsd;
+          networkDays += 1;
+        }
+        if (swapInfo.totalFeesUsd !== null) networkTcFeesUsd += swapInfo.totalFeesUsd;
+        networkSwaps += swapInfo.totalSwaps;
+      }
     }
 
-    for (const route of normalizedRoutes) {
-      if (startDay && (route.day < startDay || route.day > endDay)) continue;
+    for (const route of periodRoutes) {
+      if (!useRolling24h && startDay && (route.day < startDay || route.day > endDay)) continue;
       coveredRouteDays.add(route.day);
       if (!route.codes.length) {
         unaffiliatedVolumeUsd += route.volumeUsd;
@@ -374,8 +432,8 @@ export function buildAffiliatesReadModelPayload({
       }
     }
 
-    for (const fee of normalizedFees) {
-      if (startDay && (fee.day < startDay || fee.day > endDay)) continue;
+    for (const fee of periodFees) {
+      if (!useRolling24h && startDay && (fee.day < startDay || fee.day > endDay)) continue;
       coveredFeeDays.add(fee.day);
       affiliatedFeesUsd += fee.affiliateFeesUsd;
       affiliatedFeesRune += fee.affiliateFeesRune;

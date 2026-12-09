@@ -1,4 +1,8 @@
 import {
+  getAffiliateBrandById,
+  resolveAffiliateCodeMeta
+} from '../../../shared/affiliates/catalog.js';
+import {
   AFFILIATES_CHART_RANGES,
   AFFILIATES_TABLE_PERIODS
 } from '../../../shared/affiliates/model.js';
@@ -92,16 +96,29 @@ function normalizeEntity(raw = {}, isCode = false) {
   for (const period of AFFILIATES_TABLE_PERIODS) {
     periodMetrics[period.id] = normalizeRowMetrics(raw.period_metrics?.[period.id]);
   }
+  const id = String(raw.id || raw.code || '');
+  const code = isCode ? String(raw.code || raw.id || '') : null;
+  const brandId = isCode ? String(raw.brand_id || raw.id || '') : id;
+  const codes = Array.isArray(raw.codes) ? raw.codes.map(String) : [];
+  const catalogBrand = getAffiliateBrandById(brandId)
+    || (code ? resolveAffiliateCodeMeta(code) : null)
+    || (!raw.known && codes.length === 1 ? resolveAffiliateCodeMeta(codes[0]) : null);
+  const resolvedBrandName = (!raw.known && catalogBrand?.known)
+    ? catalogBrand.name
+    : String(raw.brand_name || raw.name || raw.id || '');
+  const resolvedName = (!raw.known && catalogBrand?.known && !isCode)
+    ? catalogBrand.name
+    : String(raw.name || raw.id || '');
   return {
-    id: String(raw.id || raw.code || ''),
-    code: isCode ? String(raw.code || raw.id || '') : null,
-    brandId: isCode ? String(raw.brand_id || raw.id || '') : String(raw.id || ''),
-    name: String(raw.name || raw.id || ''),
-    brandName: String(raw.brand_name || raw.name || raw.id || ''),
-    logo: String(raw.logo || ''),
-    color: String(raw.color || '#18e078'),
-    known: Boolean(raw.known),
-    codes: Array.isArray(raw.codes) ? raw.codes.map(String) : [],
+    id,
+    code,
+    brandId,
+    name: resolvedName,
+    brandName: resolvedBrandName,
+    logo: String(raw.logo || catalogBrand?.logo || ''),
+    color: String(raw.color || catalogBrand?.color || '#18e078'),
+    known: Boolean(raw.known || catalogBrand?.known),
+    codes,
     periodMetrics
   };
 }
@@ -136,10 +153,32 @@ export function normalizeAffiliatesSummary(payload = {}) {
     partial: Boolean(row.partial)
   })).filter((row) => row.day);
 
+  const liveRaw = payload.live && typeof payload.live === 'object' ? payload.live : null;
+  const modelRevision = String(
+    payload.model_revision
+    || liveRaw?.model_revision
+    || payload.read_model?.model_revision
+    || ''
+  ) || null;
+  const live = {
+    active: Boolean(liveRaw?.active),
+    source: String(liveRaw?.source || ''),
+    day: String(liveRaw?.day || ''),
+    throughHeight: finite(liveRaw?.through_height, null),
+    throughTime: liveRaw?.through_time || null,
+    blocksCovered: Math.max(0, Math.trunc(finite(liveRaw?.blocks_covered, 0))),
+    swapEvents: Math.max(0, Math.trunc(finite(liveRaw?.swap_events, 0))),
+    affiliateFeeEvents: Math.max(0, Math.trunc(finite(liveRaw?.affiliate_fee_events, 0))),
+    runePriceUsd: finite(liveRaw?.rune_price_usd, null),
+    reason: String(liveRaw?.reason || '')
+  };
+
   return {
     asOf: payload.as_of || payload.read_model?.generated_at || null,
     latestDay: payload.latest_day || null,
     latestCompletedDay: payload.latest_completed_day || null,
+    modelRevision,
+    live,
     periodSummaries,
     brands,
     codes,
@@ -208,15 +247,23 @@ export function normalizeAffiliateSeries(payload = {}) {
     partial: Boolean(row.partial)
   })).filter((point) => point.day);
 
+  const affiliate = String(payload.affiliate || '');
+  const catalogBrand = getAffiliateBrandById(affiliate) || resolveAffiliateCodeMeta(affiliate);
+  const liveRaw = payload.live && typeof payload.live === 'object' ? payload.live : null;
   return {
-    affiliate: String(payload.affiliate || ''),
+    affiliate,
     viewMode: payload.view_mode === 'code' ? 'code' : 'brand',
     name: String(payload.name || payload.affiliate || ''),
-    logo: String(payload.logo || ''),
-    color: String(payload.color || '#18e078'),
+    logo: String(payload.logo || catalogBrand?.logo || ''),
+    color: String(payload.color || catalogBrand?.color || '#18e078'),
     codes: Array.isArray(payload.codes) ? payload.codes.map(String) : [],
     range: String(payload.range || '90d'),
     asOf: payload.as_of || null,
+    live: {
+      active: Boolean(liveRaw?.active),
+      throughHeight: finite(liveRaw?.through_height, null),
+      throughTime: liveRaw?.through_time || null
+    },
     points,
     coverage: payload.coverage && typeof payload.coverage === 'object' ? payload.coverage : {},
     warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : []

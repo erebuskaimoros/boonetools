@@ -444,7 +444,8 @@ export function getEnabledLiveModels(cfg = {}) {
   models.push(
     'financials:all:v1',
     'pool-analysis:v2',
-    'pool-dislocation-summary:v1'
+    'pool-dislocation-summary:v1',
+    'affiliates:v1'
   );
   return [...new Set(models)];
 }

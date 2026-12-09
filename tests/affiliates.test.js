@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import {
+  AFFILIATE_BRANDS,
   resolveAffiliateBrandMeta,
   resolveAffiliateCodeMeta,
   splitAffiliateRoute
@@ -44,6 +46,11 @@ test('catalog splits composite routes, groups multi-code brands, and formats unk
   const raw = resolveAffiliateCodeMeta('thor1upuw8abcd1234567890kyzarc');
   assert.equal(raw.known, false);
   assert.match(raw.name, /^thor1upuw…zarc$/);
+
+  for (const brand of AFFILIATE_BRANDS) {
+    assert.ok(brand.logo, `${brand.id} should have a local logo`);
+    assert.ok(existsSync(new URL(`../public${brand.logo}`, import.meta.url)), `missing logo asset for ${brand.id}: ${brand.logo}`);
+  }
 });
 
 test('tcFeesUsdFromRuneBase values historical TC fees using historical daily RUNE price instead of spot fallback', () => {
@@ -249,4 +256,30 @@ test('frontend model and chart builders normalize, sort, filter, and construct v
   assert.deepEqual(hiddenMiddle._spec.series.map((s) => s.id), ['volume', 'tcFees', 'affiliateFees']);
   assert.equal(formatAffUsd(1_250_000, { compact: true }), '$1.25M');
   assert.equal(formatAffBps(50), '50 bps');
+
+  // Frontend normalization backfills missing logos and newly mapped single codes from the shared catalog
+  // and preserves live WS revision/height metadata.
+  const enriched = normalizeAffiliatesSummary({
+    model_revision: 'aff:h29050005:deadbeef',
+    live: {
+      active: true,
+      source: 'thorchain-block-swaps',
+      day: '2026-12-09',
+      through_height: 29050005,
+      through_time: '2026-12-09T12:00:05Z',
+      blocks_covered: 10005
+    },
+    brands: [
+      { id: 'gem-wallet', name: 'Gem Wallet', logo: '', known: true, codes: ['g1'], period_metrics: {} },
+      { id: 'kns', name: 'kns', logo: '', known: false, codes: ['kns'], period_metrics: {} }
+    ],
+    codes: []
+  });
+  assert.equal(enriched.brands[0].logo, '/assets/services/gemwallet.png');
+  assert.equal(enriched.brands[1].name, 'Keystone');
+  assert.equal(enriched.brands[1].logo, '/assets/services/keystone.png');
+  assert.equal(enriched.brands[1].known, true);
+  assert.equal(enriched.modelRevision, 'aff:h29050005:deadbeef');
+  assert.equal(enriched.live.active, true);
+  assert.equal(enriched.live.throughHeight, 29050005);
 });

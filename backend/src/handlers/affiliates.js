@@ -32,11 +32,19 @@ export async function handleAffiliates(request, _url, options = {}) {
 
   const payload = model.payload || {};
   const stale = Boolean(model.stale);
-  const etag = createReadModelEtag({ etag: model.etag, stale });
+  const liveActive = Boolean(payload?.live?.active);
+  const modelRevision = payload.model_revision
+    || payload.live?.model_revision
+    || model.etag
+    || model.generatedAt
+    || null;
+  const etag = createReadModelEtag({ etag: model.etag, stale, modelRevision });
   const headers = {
     'Cache-Control': stale
       ? 'public, max-age=30, stale-if-error=3600'
-      : 'public, max-age=120, stale-while-revalidate=600, stale-if-error=3600',
+      : liveActive
+        ? 'public, max-age=15, must-revalidate'
+        : 'public, max-age=120, stale-while-revalidate=600, stale-if-error=3600',
     ETag: etag,
     'Last-Modified': model.publishedAt || model.generatedAt,
     'X-Boone-Age': String(model.ageSeconds ?? 0),
@@ -46,6 +54,7 @@ export async function handleAffiliates(request, _url, options = {}) {
 
   return json({
     ...payload,
+    model_revision: modelRevision,
     stale,
     warnings: [...new Set([
       ...(Array.isArray(payload.warnings) ? payload.warnings : []),
@@ -58,7 +67,8 @@ export async function handleAffiliates(request, _url, options = {}) {
       source_updated_at: model.sourceUpdatedAt,
       fresh_until: model.freshUntil,
       published_at: model.publishedAt,
-      stale
+      stale,
+      model_revision: modelRevision
     }
   }, 200, headers);
 }
@@ -85,6 +95,8 @@ export async function handleAffiliatesSeries(_request, url, options = {}) {
 
   const payload = await loadSeries({ affiliate, viewMode: mode, range });
   return json(payload, 200, {
-    'Cache-Control': 'public, max-age=60, stale-while-revalidate=300'
+    'Cache-Control': payload?.live?.active
+      ? 'public, max-age=15, must-revalidate'
+      : 'public, max-age=60, stale-while-revalidate=300'
   });
 }

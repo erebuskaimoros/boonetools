@@ -5,6 +5,7 @@ import { observeSystemIncomeBurnBlock } from './burn-tracker-blocks.js';
 import { parseSystemIncomePolBlock } from './system-income-pol-blocks.js';
 import { FINANCIAL_REVSHARE_FIRST_HEIGHT, parseFinancialRevshareBlock } from './financials-reward-source.js';
 import { parsePoolAnalysisSwapBlock } from './pool-analysis-block-swaps.js';
+import { parseAffiliatesBlock } from './affiliates-block-events.js';
 
 export function normalizeNewBlockForRujiraBaseFees(data = {}, blockHeight = 0) {
   const finalize = data?.result_finalize_block || data?.result_end_block || {};
@@ -38,6 +39,10 @@ export function parseConsolidatedChainBlock(input = {}) {
   let poolSwapsError = '';
   try { poolSwaps = parsePoolAnalysisSwapBlock(data, header.height); }
   catch (error) { poolSwapsError = error.message; }
+  let affiliateEvents = null;
+  let affiliateEventsError = '';
+  try { affiliateEvents = parseAffiliatesBlock(data, header.height); }
+  catch (error) { affiliateEventsError = error.message; }
   return {
     header,
     data,
@@ -49,6 +54,8 @@ export function parseConsolidatedChainBlock(input = {}) {
     financialRewardsError,
     poolSwaps,
     poolSwapsError,
+    affiliateEvents,
+    affiliateEventsError,
     reservePayments: parseRujiraReservePaymentBlock(header.height, data, {
       blockTime: header.blockTime,
       source: 'liquify-ws'

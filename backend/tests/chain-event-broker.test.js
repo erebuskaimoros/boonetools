@@ -222,7 +222,8 @@ test('broker separates ?v=2 and legacy subscribers, pre-serializes Buffers, and 
       'app-layer-base-layer-earnings:v1',
       'financials:all:v1',
       'pool-analysis:v2',
-      'pool-dislocation-summary:v1'
+      'pool-dislocation-summary:v1',
+      'affiliates:v1'
     ],
     server_time: '2026-12-05T16:00:00.000Z'
   });

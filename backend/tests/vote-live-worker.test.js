@@ -482,6 +482,7 @@ test('vote-live-worker listens on boonetools_work_wake, supports extensible hand
       }
     },
     poolAnalysisRefreshEnabled: false,
+    affiliatesRefreshEnabled: false,
     poolDislocationLiveSpotEnabled: false,
     log: () => {}
   });
@@ -524,6 +525,7 @@ test('vote-live-worker registers app_layer wake handler by default and runs non-
   const logs = [];
   const appLayerRefreshes = [];
   const poolAnalysisCalls = [];
+  const affiliatesCalls = [];
   const poolDislocationCalls = [];
   let releasePoolAnalysis = null;
   let releasePoolDislocation = null;
@@ -568,6 +570,10 @@ test('vote-live-worker registers app_layer wake handler by default and runs non-
       }
       return { ok: true, mode: 'read-model-only' };
     },
+    refreshAffiliatesReadModelOnly: async () => {
+      affiliatesCalls.push({ idx: affiliatesCalls.length + 1, at: clock.now() });
+      return { ok: true, mode: 'read-model-only' };
+    },
     runPoolDislocationLiveSpot: async () => {
       const idx = poolDislocationCalls.length + 1;
       poolDislocationCalls.push({ idx, at: clock.now() });
@@ -600,9 +606,10 @@ test('vote-live-worker registers app_layer wake handler by default and runs non-
   await clock.advanceBy(3_000);
   assert.equal(appLayerRefreshes.length, 1);
 
-  // At t=30s (remaining 27s): pool-analysis fires once and hangs in flight.
+  // At t=30s (remaining 27s): pool-analysis fires once and hangs in flight, affiliates fires once.
   await clock.advanceBy(27_000);
   assert.equal(poolAnalysisCalls.length, 1);
+  assert.equal(affiliatesCalls.length, 1);
   assert.equal(poolDislocationCalls.length, 0);
 
   // Advance another 30s (to t=60s): pool-analysis MUST NOT overlap while #1 is in flight,
@@ -635,15 +642,19 @@ test('vote-live-worker registers app_layer wake handler by default and runs non-
   assert.equal(poolDislocationCalls.length, 2);
 
   // Stop clears all timers so advancing clock fires nothing further.
+  const affiliatesBeforeStop = affiliatesCalls.length;
+  assert.ok(affiliatesBeforeStop >= 4);
   await worker.stop();
   await clock.advanceBy(180_000);
   assert.equal(poolAnalysisCalls.length, 3);
+  assert.equal(affiliatesCalls.length, affiliatesBeforeStop);
   assert.equal(poolDislocationCalls.length, 2);
 });
 
 test('vote-live-worker gates periodic timers on liveModelHintsEnabled and poolDislocationLiveSpotEnabled', async () => {
   const clock = createFakeClock();
   let poolAnalysisRuns = 0;
+  let affiliatesRuns = 0;
   let poolDislocationRuns = 0;
 
   const hintsDisabledWorker = createVoteLiveWorker({
@@ -654,12 +665,14 @@ test('vote-live-worker gates periodic timers on liveModelHintsEnabled and poolDi
     clearIntervalFn: clock.clearIntervalFn,
     liveModelHintsEnabled: false,
     refreshPoolAnalysisReadModelOnly: async () => { poolAnalysisRuns += 1; },
+    refreshAffiliatesReadModelOnly: async () => { affiliatesRuns += 1; },
     runPoolDislocationLiveSpot: async () => { poolDislocationRuns += 1; },
     log: () => {}
   });
   await hintsDisabledWorker.start();
   await clock.advanceBy(120_000);
   assert.equal(poolAnalysisRuns, 0);
+  assert.equal(affiliatesRuns, 0);
   assert.equal(poolDislocationRuns, 0);
   await hintsDisabledWorker.stop();
 
@@ -672,12 +685,14 @@ test('vote-live-worker gates periodic timers on liveModelHintsEnabled and poolDi
     liveModelHintsEnabled: true,
     poolDislocationLiveSpotEnabled: false,
     refreshPoolAnalysisReadModelOnly: async () => { poolAnalysisRuns += 1; },
+    refreshAffiliatesReadModelOnly: async () => { affiliatesRuns += 1; },
     runPoolDislocationLiveSpot: async () => { poolDislocationRuns += 1; },
     log: () => {}
   });
   await spotDisabledWorker.start();
   await clock.advanceBy(60_000);
   assert.equal(poolAnalysisRuns, 2);
+  assert.equal(affiliatesRuns, 2);
   assert.equal(poolDislocationRuns, 0);
   await spotDisabledWorker.stop();
 });

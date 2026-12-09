@@ -2,6 +2,7 @@ import { config } from '../lib/config.js';
 import { createDedicatedPgClient, pool } from '../db/pool.js';
 import { runNodeVotesSummary } from '../jobs/node-votes-summary.js';
 import { refreshPoolAnalysisReadModelOnly } from '../jobs/pool-analysis.js';
+import { refreshAffiliatesReadModelOnly } from '../jobs/affiliates.js';
 import { runPoolDislocationLiveSpot } from '../jobs/pool-dislocation-scheduler.js';
 import { runStatusLiveScheduler } from '../jobs/status-live-scheduler.js';
 import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
@@ -32,6 +33,7 @@ export const WORK_WAKE_PROBE_TIMEOUT_MS = 5_000;
 export const WORK_WAKE_RECONNECT_MS = 3_000;
 export const WORK_WAKE_UNLISTEN_TIMEOUT_MS = 1_500;
 export const POOL_ANALYSIS_REFRESH_INTERVAL_MS = 30_000;
+export const AFFILIATES_REFRESH_INTERVAL_MS = 30_000;
 export const POOL_DISLOCATION_LIVE_SPOT_INTERVAL_MS = 60_000;
 export const PERIODIC_STOP_TIMEOUT_MS = 5_000;
 
@@ -818,6 +820,15 @@ export function createVoteLiveWorker(options = {}) {
   ) && poolAnalysisRefreshIntervalMs > 0;
   const refreshPoolAnalysisFn = options.refreshPoolAnalysisReadModelOnly || refreshPoolAnalysisReadModelOnly;
 
+  const affiliatesRefreshIntervalMs = nonNegativeInt(
+    options.affiliatesRefreshIntervalMs,
+    AFFILIATES_REFRESH_INTERVAL_MS
+  );
+  const affiliatesRefreshEnabled = Boolean(
+    options.affiliatesRefreshEnabled ?? liveModelHintsEnabled
+  ) && affiliatesRefreshIntervalMs > 0;
+  const refreshAffiliatesFn = options.refreshAffiliatesReadModelOnly || refreshAffiliatesReadModelOnly;
+
   const poolDislocationLiveSpotIntervalMs = nonNegativeInt(
     options.poolDislocationLiveSpotIntervalMs,
     POOL_DISLOCATION_LIVE_SPOT_INTERVAL_MS
@@ -941,6 +952,12 @@ export function createVoteLiveWorker(options = {}) {
       intervalMs: poolAnalysisRefreshIntervalMs,
       enabled: poolAnalysisRefreshEnabled,
       run: () => refreshPoolAnalysisFn()
+    }),
+    createPeriodicTask({
+      name: 'affiliates-read-model',
+      intervalMs: affiliatesRefreshIntervalMs,
+      enabled: affiliatesRefreshEnabled,
+      run: () => refreshAffiliatesFn()
     }),
     createPeriodicTask({
       name: 'pool-dislocation-live-spot',

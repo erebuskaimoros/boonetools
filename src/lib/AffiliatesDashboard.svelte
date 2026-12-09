@@ -1,5 +1,6 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
+  import { subscribeLiveStream } from './api/chain-stream.js';
   import { formatLocalDateTime, localTimeZone } from './utils/datetime.js';
   import { createVisiblePoll } from './utils/visible-poll.js';
   import RangeSummary from './charts/RangeSummary.svelte';
@@ -27,6 +28,8 @@
   const REFRESH_MS = 5 * 60 * 1000;
   const MAX_SERIES_CACHE_ENTRIES = 64;
   const DEFAULT_VISIBLE_ROWS = 25;
+  const JITTER_MIN_MS = 150;
+  const JITTER_MAX_MS = 1_200;
 
   let payload = null;
   let loading = true;
@@ -35,6 +38,12 @@
   let summaryGeneration = 0;
   let summaryController;
   let refreshPoll;
+  let streamSubscription;
+  let streamState = 'connecting';
+  let lastRevision = '';
+  let pendingRefreshTimer = null;
+  let pendingTargetRevision = '';
+  let pendingForceRerun = false;
 
   // Section [01] matrix state
   let tablePeriodId = '30d';
@@ -66,6 +75,10 @@
   const seriesCache = new Map();
 
   $: dashboard = normalizeAffiliatesSummary(payload || {});
+  $: liveOverlayActive = Boolean(dashboard.live?.active);
+  $: liveThroughHeight = dashboard.live?.throughHeight ?? null;
+  $: liveThroughTime = dashboard.live?.throughTime || dashboard.asOf;
+  $: currentRevision = dashboard.modelRevision || dashboard.asOf || 'init';
   $: tablePeriod = AFFILIATES_TABLE_PERIODS.find((p) => p.id === tablePeriodId) || AFFILIATES_TABLE_PERIODS[2];
   $: activeSummary = dashboard.periodSummaries?.[tablePeriodId] || {};
   $: sourceEntities = viewMode === 'code' ? dashboard.codes : dashboard.brands;
@@ -85,11 +98,50 @@
     loadRollingHistory(selectedId, selectedMode, selectedSeries);
   }
 
-  function cacheKey(id, mode, range) {
-    return `${mode}|${id}|${range}|${dashboard.asOf || 'init'}`;
+  function extractRevision(rawPayload) {
+    return String(
+      rawPayload?.model_revision
+      || rawPayload?.live?.model_revision
+      || rawPayload?.read_model?.model_revision
+      || rawPayload?.as_of
+      || ''
+    );
   }
 
-  function setSeriesCache(id, mode, range, value) {
+  function randomJitterMs(minMs = JITTER_MIN_MS, maxMs = JITTER_MAX_MS) {
+    const span = Math.max(0, maxMs - minMs);
+    return minMs + Math.floor(Math.random() * (span + 1));
+  }
+
+  function scheduleSilentRefresh(delayMs = randomJitterMs(), targetRevision = '') {
+    pendingTargetRevision = targetRevision || '';
+    if (typeof window === 'undefined') {
+      void loadSummary(true, true);
+      return;
+    }
+    if (pendingRefreshTimer) window.clearTimeout(pendingRefreshTimer);
+    pendingRefreshTimer = window.setTimeout(() => {
+      pendingRefreshTimer = null;
+      const target = pendingTargetRevision;
+      pendingTargetRevision = '';
+      if (target && target === lastRevision) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadSummary(true, true);
+    }, Math.max(0, Math.trunc(delayMs)));
+  }
+
+  function streamStateLabel(status) {
+    if (status === 'live') return 'LIVE';
+    if (status === 'connecting') return 'CONNECTING';
+    if (status === 'reconnecting') return 'RECONNECTING';
+    return 'OFFLINE';
+  }
+
+  function cacheKey(id, mode, range, revision = currentRevision) {
+    return `${mode}|${id}|${range}|${revision || 'init'}`;
+  }
+
+  function setSeriesCache(id, mode, range, value, revision = currentRevision) {
     const prefix = `${mode}|${id}|${range}|`;
     for (const existing of seriesCache.keys()) {
       if (existing.startsWith(prefix)) seriesCache.delete(existing);
@@ -98,10 +150,14 @@
       const oldest = seriesCache.keys().next().value;
       if (oldest) seriesCache.delete(oldest);
     }
-    seriesCache.set(cacheKey(id, mode, range), value);
+    seriesCache.set(cacheKey(id, mode, range, revision), value);
   }
 
   async function loadSummary(forceRefresh = false, silent = false) {
+    if (refreshing && silent) {
+      pendingForceRerun = true;
+      return;
+    }
     const generation = ++summaryGeneration;
     summaryController?.abort();
     summaryController = new AbortController();
@@ -116,10 +172,19 @@
         signal: summaryController.signal
       });
       if (generation !== summaryGeneration) return;
+      const prevRevision = extractRevision(payload);
       payload = nextPayload;
+      const nextRevision = extractRevision(nextPayload);
+      if (nextRevision) lastRevision = nextRevision;
       summaryError = '';
-      if (selectedId && forceRefresh) {
-        void loadSelectedSeries(selectedId, selectedMode, rangeId, true, { silent: true });
+      if (selectedId && (forceRefresh || (nextRevision && nextRevision !== prevRevision))) {
+        void loadSelectedSeries(selectedId, selectedMode, rangeId, true, {
+          silent: true,
+          revision: nextRevision || currentRevision
+        });
+        if (detailRolling.length && rangeId !== 'all') {
+          void loadRollingHistory(selectedId, selectedMode, null, true);
+        }
       }
     } catch (error) {
       if (error?.name !== 'AbortError' && generation === summaryGeneration) {
@@ -129,13 +194,18 @@
       if (generation === summaryGeneration) {
         loading = false;
         refreshing = false;
+        if (pendingForceRerun) {
+          pendingForceRerun = false;
+          scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, JITTER_MAX_MS));
+        }
       }
     }
   }
 
   async function loadSelectedSeries(id, mode, range, forceRefresh = false, options = {}) {
     const silent = Boolean(options.silent);
-    const key = cacheKey(id, mode, range);
+    const revision = options.revision ?? currentRevision;
+    const key = cacheKey(id, mode, range, revision);
     const cached = !forceRefresh ? seriesCache.get(key) : null;
     if (cached) {
       selectedSeries = cached;
@@ -158,7 +228,7 @@
       });
       const result = normalizeAffiliateSeries(raw);
       if (sequence !== seriesSequence || id !== selectedId || mode !== selectedMode || range !== rangeId) return;
-      setSeriesCache(id, mode, range, result);
+      setSeriesCache(id, mode, range, result, revision);
       selectedSeries = result;
       seriesError = '';
     } catch (error) {
@@ -330,6 +400,27 @@
   }
 
   onMount(() => {
+    // Subscribe before initial HTTP fetch so model_ready hints arriving during
+    // initial load are never missed.
+    streamSubscription = subscribeLiveStream({
+      models: ['affiliates:v1'],
+      onStateChange(state) {
+        streamState = state?.status || 'closed';
+      },
+      onModelReady(event) {
+        if (event?.revision && event.revision === lastRevision) return;
+        scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, JITTER_MAX_MS), event?.revision || '');
+      },
+      onReset(event) {
+        const maxJitter = Math.max(
+          JITTER_MAX_MS,
+          Math.min(3_500, Number(event?.resync_jitter_ms) || JITTER_MAX_MS)
+        );
+        scheduleSilentRefresh(randomJitterMs(JITTER_MIN_MS, maxJitter), '');
+      }
+    });
+    streamState = streamSubscription?.getState?.()?.status || streamState;
+
     void loadSummary(false, false);
     refreshPoll = createVisiblePoll(() => loadSummary(true, true), {
       intervalMs: REFRESH_MS,
@@ -338,7 +429,9 @@
   });
 
   onDestroy(() => {
+    streamSubscription?.close();
     refreshPoll?.stop();
+    if (pendingRefreshTimer && typeof window !== 'undefined') window.clearTimeout(pendingRefreshTimer);
     summaryController?.abort();
     seriesController?.abort();
     cancelRollingHistory();
@@ -362,13 +455,23 @@
     <div class="header-telemetry">
       <div class="status-pills">
         <span
-          class="status-pill"
-          class:live={!dashboard.stale && !refreshing && Boolean(payload)}
-          class:refreshing
-          class:stale={dashboard.stale}
+          class="status-pill stream-pill"
+          class:live={streamState === 'live'}
+          class:warn={streamState === 'connecting' || streamState === 'reconnecting'}
+          title="Live event stream health (independent of model freshness)"
         >
           <span class="status-dot"></span>
-          <span>{refreshing ? 'SYNCING' : dashboard.stale ? 'STALE CACHE' : 'MIDGARD · UTC'}</span>
+          <span>STREAM · {streamStateLabel(streamState)}</span>
+        </span>
+        <span
+          class="status-pill"
+          class:live={!dashboard.stale && liveOverlayActive}
+          class:refreshing
+          class:stale={dashboard.stale}
+          title="Authoritative server read-model state"
+        >
+          <span class="status-dot"></span>
+          <span>{refreshing ? 'RECONCILING' : dashboard.stale ? 'STALE MODEL' : liveOverlayActive ? 'LIVE OVERLAY' : '15M SNAPSHOT'}</span>
         </span>
         <button
           class="refresh-btn"
@@ -378,7 +481,7 @@
         >[R] REFRESH</button>
       </div>
       <div class="freshness-meta">
-        <span>AS OF · {displayTimestamp(dashboard.asOf)}</span>
+        <span>THROUGH · {displayTimestamp(liveThroughTime)}{liveThroughHeight ? ` · BLK ${formatAffCount(liveThroughHeight)}` : ''}</span>
         {#if dashboard.latestDay}
           <span>LATEST UTC DAY · {dashboard.latestDay}</span>
         {/if}
@@ -714,7 +817,7 @@
 
   <footer class="method-line">
     <span>METHOD</span>
-    <span>SOURCE · MIDGARD AFFILIATE STATS, EARNINGS &amp; FEE HISTORY</span>
+    <span>SOURCE · MIDGARD HISTORICAL + LIVE THORCHAIN WS BLOCK OVERLAY</span>
     <span>COMPOSITE ROUTES (E.G. SWAPKIT + WALLET) DEDUPLICATED IN NETWORK TOTALS</span>
     <span>PER-ROW VOLUME &amp; TC FEES CREDIT EACH PARTICIPATING AFFILIATE; AFF FEES CREDIT OWN EARNINGS ONLY</span>
     <span>TC FEES VALUED AT HISTORICAL UTC DAILY RUNE PRICE</span>
@@ -738,7 +841,7 @@
   .status-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; align-items: center; }
   .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); color: var(--term-text-2, #888); font-size: 10px; font-weight: 700; letter-spacing: .1em; white-space: nowrap; }
   .status-pill.live { border-color: var(--term-accent-edge, rgba(0, 204, 102, 0.4)); color: var(--term-accent, #00cc66); }
-  .status-pill.stale { border-color: rgba(212, 160, 23, 0.4); color: var(--term-amber, #d4a017); }
+  .status-pill.warn, .status-pill.stale { border-color: rgba(212, 160, 23, 0.4); color: var(--term-amber, #d4a017); }
   .status-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
   .status-pill.live .status-dot { box-shadow: 0 0 6px rgba(0, 204, 102, 0.4); }
   .status-pill.refreshing .status-dot { animation: pulse .9s steps(2) infinite; }
