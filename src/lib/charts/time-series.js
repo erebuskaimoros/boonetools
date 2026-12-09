@@ -38,6 +38,7 @@ export function buildTimeSeriesOption(rows, {
   rollingSeries = [], events = []
 }) {
   const spec = { rows, axes, series, sourceGrain, calendar, rollingSeries };
+  const hiddenSeriesIds = analysis ? (analysis.hidden || []) : hidden;
   if (analysis) {
     const sourceRows = rows;
     const view = analyzeTimeSeries(rows, analysis.baseSpec || spec, analysis);
@@ -155,7 +156,9 @@ export function buildTimeSeriesOption(rows, {
       }
     },
     yAxis,
-    series: [...series.map((item) => ({
+    series: [...series
+      .filter((item) => !(item.omitWhenHidden && hiddenSeriesIds.includes(item.visibilityId || item.id)))
+      .map((item) => ({
       id: item.id, name: item.label, type: item.mark,
       ...(item.stack ? { stack: item.stack } : {}),
       yAxisIndex: axes.findIndex((axis) => axis.id === item.axis),
@@ -163,6 +166,8 @@ export function buildTimeSeriesOption(rows, {
       z: item.order ?? (item.mark === 'line' ? 3 : 2), emphasis: { disabled: true },
       ...(item.mark === 'bar' ? {
         ...(item.barMaxWidth == null ? {} : { barMaxWidth: item.barMaxWidth }),
+        ...(item.barGap == null ? {} : { barGap: item.barGap }),
+        ...(item.barCategoryGap == null ? {} : { barCategoryGap: item.barCategoryGap }),
         itemStyle: {
           color: item.fill || item.color,
           borderColor: item.color,

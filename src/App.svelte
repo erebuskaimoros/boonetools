@@ -190,6 +190,15 @@
     description: "Compare THORChain node operators by fleet size, BPs, total vs. own bond, slash points, and 2/3-consensus vote response time"
   };
 
+  const affiliatesApp = {
+    name: "Affiliates",
+    component: () => import("./lib/AffiliatesDashboard.svelte"),
+    icon: "⇄",
+    path: "affiliates",
+    keywords: ['affiliate', 'frontends', 'wallets', 'swapkit', 'thorwallet', 'trust wallet', 'asgardex', 'fees', 'revenue', 'volume', 'thorname'],
+    description: "Track THORChain affiliate swap volume, TC liquidity fees generated, affiliate revenue, market share, and daily history"
+  };
+
   const voteTrackerApp = {
     name: "Vote Tracker",
     component: () => import("./lib/NodeVotes.svelte"),
@@ -222,6 +231,7 @@
     positionTrackerApp,
     systemIncomePolApp,
     polTvlApp,
+    affiliatesApp,
     nodesApp,
     bondProvidersApp,
     operatorsApp,

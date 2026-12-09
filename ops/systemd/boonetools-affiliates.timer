@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh Affiliates summary and daily history every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:04,19,34,49:00 UTC
+AccuracySec=30s
+Persistent=true
+Unit=boonetools-affiliates.service
+
+[Install]
+WantedBy=timers.target

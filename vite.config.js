@@ -4,6 +4,7 @@ import { nodePolyfills } from 'vite-plugin-node-polyfills'
 import path from 'path'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { createAffiliatesDevPlugin } from './scripts/dev-affiliates.mjs'
 import { createFinancialsDevPlugin } from './scripts/dev-financials.mjs'
 import { createProtocolFeeComparisonDevPlugin } from './scripts/dev-protocol-fee-comparison.mjs'
 import { requestFromProviders } from './shared/provider-client.js'
@@ -407,6 +408,7 @@ export default defineConfig({
     nodePolyfills({ include: ['buffer', 'crypto', 'stream', 'process'] }),
     createTreasuryLpProxy(),
     createNodesBondProgramsDevProxy(),
+    createAffiliatesDevPlugin(),
     createFinancialsDevPlugin(),
     createProtocolFeeComparisonDevPlugin(),
     createRujiraBaseLayerDataProxy()
