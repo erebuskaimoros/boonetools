@@ -16,7 +16,7 @@ import {
   mergeMidgardRouteIntervals,
   parseMidgardAffiliateFeeRows,
   parseMidgardSwapsNetworkRows
-} from '../backend/src/shared/affiliates-ingestion.js';
+} from '../shared/affiliates/ingestion.js';
 import { createDevDataCache } from './dev-data-cache.mjs';
 
 const REFRESH_TTL_MS = 10 * 60_000;

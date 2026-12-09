@@ -27,6 +27,8 @@ function cooldownScope(path) {
   if (/^\/actions\/?$/.test(route)) return 'actions';
   const endpoint = route.match(/^\/(health|churns|network|bonds)(?:\/|$)/)?.[1];
   if (endpoint) return `midgard-${endpoint}`;
+  const affiliateSub = route.match(/^\/history\/affiliate\/(stats|earnings)(?:\/|$)/)?.[1];
+  if (affiliateSub) return `midgard-history-affiliate-${affiliateSub}`;
   const history = route.match(/^\/history\/(swaps|depths|earnings|rune|affiliate)(?:\/|$)/)?.[1];
   return history ? `midgard-history-${history}` : undefined;
 }
