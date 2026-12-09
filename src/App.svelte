@@ -181,6 +181,15 @@
     description: "Analyze THORChain bond provider concentration, operator floors, coalitions, fee economics, and bRUNE"
   };
 
+  const operatorsApp = {
+    name: "Operators",
+    component: () => import("./lib/OperatorsDashboard.svelte"),
+    icon: "⊞",
+    path: "operators",
+    keywords: ['node operators', 'validators', 'fleets', 'own bond', 'self bond', 'slash', 'votes', 'governance', 'consensus'],
+    description: "Compare THORChain node operators by fleet size, BPs, total vs. own bond, slash points, and 2/3-consensus vote response time"
+  };
+
   const voteTrackerApp = {
     name: "Vote Tracker",
     component: () => import("./lib/NodeVotes.svelte"),
@@ -215,6 +224,7 @@
     polTvlApp,
     nodesApp,
     bondProvidersApp,
+    operatorsApp,
     poolDislocationApp,
     tcFeeDashApp,
     vaultExplorerApp,

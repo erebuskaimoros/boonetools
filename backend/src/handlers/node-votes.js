@@ -17,6 +17,7 @@ import {
   resolveLatestChurnAnchor,
   resolveObservedBlockTimeSeconds
 } from '../../../shared/thorchain-block-time.js';
+import { buildConsensusVoteResponse } from '../../../shared/node-votes/consensus-response.js';
 
 export const NODE_VOTES_READ_MODEL_KEY = ANALYTICS_READ_MODEL_KEYS.nodeVotes;
 export { buildNodeVotesModelRevision };
@@ -182,10 +183,12 @@ function buildNodeMetadataByAddress(nodes) {
 
     const nodeStatus = String(node?.status || '');
     const operator = String(node?.node_operator_address || '').trim();
+    const activeBlockHeight = Number(node?.active_block_height || node?.status_since || 0) || 0;
     metadata.set(nodeAddress, {
       operator_address: operator || nodeAddress,
       node_status: nodeStatus,
-      is_active: nodeStatus === 'Active'
+      is_active: nodeStatus === 'Active',
+      active_block_height: nodeStatus === 'Active' ? activeBlockHeight : 0
     });
   }
 
@@ -1198,6 +1201,16 @@ export async function loadCurrentNodeVoteChainState(options = {}) {
     upgradeProposals: Object.values(upgradeState.proposalsByKey),
     activeNodeCount,
     activeNodes,
+    nodeOperatorsByNode: Object.fromEntries(
+      [...nodeMetadataByAddress.entries()].map(([nodeAddr, meta]) => [nodeAddr, meta.operator_address])
+    ),
+    nodeTenures: [...nodeMetadataByAddress.entries()].map(([nodeAddr, meta]) => ({
+      node_address: nodeAddr,
+      operator_address: meta.operator_address,
+      status: meta.node_status,
+      is_active: meta.is_active,
+      active_block_height: meta.active_block_height
+    })),
     currentHeight,
     blockTimeMs,
     lastChurnHeight,
@@ -1413,6 +1426,13 @@ async function buildNodeVotesPayload(client, options = {}) {
     ...currentUpgradeStances
   ];
   const byNode = buildNodeGroups(rows, byNodeLatestRows);
+  const consensusResponse = buildConsensusVoteResponse({
+    rows,
+    byVote,
+    nodes: chainState.nodeTenures || [],
+    nodeToOperator: chainState.nodeOperatorsByNode || chainState.activeNodes || [],
+    nowMs: now.getTime()
+  });
   return {
     payload: {
       schema_version: 4,
@@ -1444,6 +1464,7 @@ async function buildNodeVotesPayload(client, options = {}) {
       },
       by_vote: options.compact === false ? byVote : byVote.map(compactVoteGroup),
       by_node: options.compact === false ? byNode : byNode.map(compactNodeGroup),
+      consensus_response: consensusResponse,
       latest_events: rows.slice(0, options.compact === false ? 50 : 20),
       backend,
       chain_state: {

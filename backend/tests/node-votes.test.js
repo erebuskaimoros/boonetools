@@ -1296,4 +1296,97 @@ test('loadCurrentNodeVoteChainState exposes observed block-time anchor fields fr
   assert.equal(state.lastChurnHeight, lastChurnHeight);
   assert.equal(state.lastChurnTimestampMs, lastChurnMs);
   assert.ok(Math.abs(state.secondsPerBlock - 6.14) < 1e-4);
+  assert.equal(state.nodeOperatorsByNode.thor1a, 'thor1a');
+});
+
+test('buildNodeVotesSummaryPayload publishes 2/3-consensus operator response metrics without operational noise', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { buildNodeVotesSummaryPayload } = await import('../src/handlers/node-votes.js');
+  const baseMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const voteRows = [];
+  for (let i = 0; i < 10; i += 1) {
+    voteRows.push({
+      canonical_key: `nv:UPGRADE:${i}`,
+      event_key: `UPGRADE:${i}`,
+      tx_id: `TXU${i}`,
+      height: 29_000_000 + i,
+      block_time: new Date(baseMs + i * 3_600_000).toISOString(),
+      event_index: 0,
+      node_address: `thor1node${i}`,
+      node_operator_address: `thor1op${i}`,
+      node_status: 'Active',
+      mimir_key: 'UPGRADE-3.22.0',
+      vote_value: 'approve',
+      vote_value_numeric: null,
+      source: 'ws',
+      observed_at: new Date(baseMs + i * 3_600_000).toISOString()
+    });
+    // Operational key must be excluded from consensus_response.
+    voteRows.push({
+      canonical_key: `nv:OP:${i}`,
+      event_key: `OP:${i}`,
+      tx_id: `TXO${i}`,
+      height: 29_000_100 + i,
+      block_time: new Date(baseMs + (i * 100) * 3_600_000).toISOString(),
+      event_index: 0,
+      node_address: `thor1node${i}`,
+      node_operator_address: `thor1op${i}`,
+      node_status: 'Active',
+      mimir_key: 'HALTBTCTRADING',
+      vote_value: '1',
+      vote_value_numeric: 1,
+      source: 'ws',
+      observed_at: new Date(baseMs + (i * 100) * 3_600_000).toISOString()
+    });
+  }
+
+  const fakeClient = {
+    async query(sql) {
+      if (sql.includes('from node_votes')) return { rows: voteRows };
+      return { rows: [] };
+    }
+  };
+
+  const result = await buildNodeVotesSummaryPayload(fakeClient, {
+    now: new Date(baseMs + 20 * 3_600_000),
+    chainState: {
+      currentMimirValues: {},
+      currentMimirValuesAvailable: true,
+      currentConstants: {},
+      currentConstantsAvailable: true,
+      currentNodeMimirsByKey: {},
+      currentNodeMimirsAvailable: true,
+      currentUpgradeVotesByKey: {},
+      currentUpgradeProposalsByKey: {},
+      currentUpgradeVotesAvailable: true,
+      upgradeProposals: [],
+      activeNodeCount: 11,
+      activeNodes: Array.from({ length: 11 }, (_, i) => ({
+        node_address: `thor1node${i}`,
+        operator_address: `thor1op${i}`
+      })),
+      nodeOperatorsByNode: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`thor1node${i}`, `thor1op${i}`])),
+      nodeTenures: Array.from({ length: 11 }, (_, i) => ({
+        node_address: `thor1node${i}`,
+        operator_address: `thor1op${i}`,
+        status: 'Active',
+        is_active: true,
+        active_block_height: 28_900_000
+      })),
+      source: 'test'
+    }
+  });
+
+  const cr = result.payload.consensus_response;
+  assert.ok(cr);
+  assert.equal(cr.methodology_version, 2);
+  assert.equal(cr.tracked_proposals, 1);
+  assert.deepEqual(cr.breakdown, { upgrade: 1, adr: 0, economic: 0 });
+  assert.equal(cr.by_operator.thor1op0.avg_response_ms, 0);
+  assert.equal(cr.by_operator.thor1op5.avg_response_ms, 5 * 3_600_000);
+  // thor1op10 was active at launch (28,900,000 <= 29,000,000) and abstained -> penalized (20h elapsed > 9h span).
+  assert.equal(cr.by_operator.thor1op10.voted_proposals, 0);
+  assert.equal(cr.by_operator.thor1op10.missed_proposals, 1);
+  assert.equal(cr.by_operator.thor1op10.eligible_proposals, 1);
+  assert.equal(cr.by_operator.thor1op10.avg_response_ms, 20 * 3_600_000);
 });

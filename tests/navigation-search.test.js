@@ -18,7 +18,7 @@ const paths = query => searchTools(apps, query).map(app => app.path);
 
 test('empty search preserves navigation order and only public production tools', () => {
   for (const query of ['', '   ', '---']) assert.deepEqual(paths(query), apps.map(app => app.path));
-  assert.equal(apps.length, 18);
+  assert.equal(apps.length, 19);
   for (const hidden of ['bond-tracker', 'wasm-arb-economics', 'limit-orders']) {
     assert.equal(paths(hidden).includes(hidden), false);
   }
@@ -28,7 +28,7 @@ test('empty search preserves navigation order and only public production tools',
 test('every tool routes to an existing component; direct-only tools and aliases stay out of navigation', () => {
   assert.deepEqual(apps.map(app => app.path), [
     'status', 'financials', 'pool-analysis', 'vote-tracker', 'thorfolio', 'pol-tracker', 'pol-tvl',
-    'nodes', 'bond-providers', 'pool-dislocation', 'tc-fee-dash', 'vault-explorer', 'treasury',
+    'nodes', 'bond-providers', 'operators', 'pool-dislocation', 'tc-fee-dash', 'vault-explorer', 'treasury',
     'rapid-swaps', 'burn-tracker', 'adr26-dynamic-fees', 'app-layer-base-layer', 'briefings'
   ]);
   assert.deepEqual(Array.from(routes.hiddenApps, app => app.path), ['wasm-arb-economics', 'bond-tracker']);
@@ -44,7 +44,8 @@ test('page search prioritizes names, normalizes punctuation/case, and handles ty
     ['POOL ANALYSIS', 'pool-analysis'], [' pool--analysis ', 'pool-analysis'],
     ['pool anal', 'pool-analysis'], ['financals', 'financials'], ['finanicals', 'financials'],
     ['thorflio', 'thorfolio'], ['trsy', 'treasury'], ['tcfd', 'tc-fee-dash'],
-    ['portfolio', 'thorfolio'], ['pol tracker', 'pol-tracker'], ['vault', 'vault-explorer']
+    ['portfolio', 'thorfolio'], ['pol tracker', 'pol-tracker'], ['vault', 'vault-explorer'],
+    ['operators', 'operators']
   ]) assert.equal(paths(query)[0], expected, query);
 });
 
@@ -96,7 +97,7 @@ test('collapsed navigation stays complete and provides an expand-search button',
   const html = render(Navigation, { props: { apps, compact: true, query: 'fees' } }).body;
   assert.match(html, /aria-label="Search pages"/);
   assert.doesNotMatch(html, /<input/);
-  assert.equal((html.match(/class="tool-item/g) || []).length, 18);
+  assert.equal((html.match(/class="tool-item/g) || []).length, 19);
 });
 
 test('idle navigation omits the shortcut hint and its status row on desktop and mobile', () => {
@@ -104,7 +105,7 @@ test('idle navigation omits the shortcut hint and its status row on desktop and 
     const html = render(Navigation, { props: { apps, mobile } }).body;
     assert.doesNotMatch(html, /Ctrl\/Cmd\+K to search|class="search-note/);
     assert.match(html, /aria-label="Search pages"/);
-    assert.equal((html.match(/class="tool-item/g) || []).length, 18);
+    assert.equal((html.match(/class="tool-item/g) || []).length, 19);
   }
 });
 

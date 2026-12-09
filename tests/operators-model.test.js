@@ -1,0 +1,378 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildConsensusVoteResponse,
+  formatVoteResponseDuration
+} from '../shared/node-votes/consensus-response.js';
+import {
+  buildOperatorsModel,
+  filterOperators,
+  sortOperators
+} from '../src/lib/operators/model.js';
+
+function isoAt(baseMs, hoursOffset) {
+  return new Date(baseMs + hoursOffset * 3_600_000).toISOString();
+}
+
+test('buildConsensusVoteResponse isolates 2/3 votes, splits economic value campaigns, and weights proposals equally per operator', () => {
+  const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+  const opA = 'thor1operatoraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const opB = 'thor1operatorbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const opC = 'thor1operatorccccccccccccccccccccccccccccccc';
+  const nodeA1 = 'thor1nodea1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const nodeA2 = 'thor1nodea2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const nodeB1 = 'thor1nodeb1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const nodeC1 = 'thor1nodec1ccccccccccccccccccccccccccccccccc';
+
+  const nodeToOperator = {
+    [nodeA1]: opA,
+    [nodeA2]: opA,
+    [nodeB1]: opB,
+    [nodeC1]: opC
+  };
+
+  const rows = [
+    // Operational 3-vote key: MUST be excluded.
+    { mimir_key: 'HALTBTCTRADING', mimir_category: 'operational', node_address: nodeA1, vote_value: '1', block_time: isoAt(baseMs, 0) },
+    { mimir_key: 'HALTBTCTRADING', mimir_category: 'operational', node_address: nodeB1, vote_value: '1', block_time: isoAt(baseMs, 100) },
+    { mimir_key: 'HALTBTCTRADING', mimir_category: 'operational', node_address: nodeC1, vote_value: '1', block_time: isoAt(baseMs, 200) },
+
+    // Economic key campaign 1: MEMOLESSTXNCOST = 200000 at t=0h
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeB1, vote_value: '200000', block_time: isoAt(baseMs, 0) },
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeA1, vote_value: '200000', block_time: isoAt(baseMs, 4) },
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeA2, vote_value: '200000', block_time: isoAt(baseMs, 8) },
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeC1, vote_value: '200000', block_time: isoAt(baseMs, 12) },
+
+    // Economic key campaign 2 (30 days later): MEMOLESSTXNCOST = 2000000 at t=720h
+    // Must measure delay from 720h, NOT 0h!
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeA1, vote_value: '2000000', block_time: isoAt(baseMs, 720) },
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeB1, vote_value: '2000000', block_time: isoAt(baseMs, 726) },
+    { mimir_key: 'MEMOLESSTXNCOST', mimir_category: 'economic', node_address: nodeC1, vote_value: '2000000', block_time: isoAt(baseMs, 738) },
+
+    // ADR key: yes/no stances share one proposal timeline.
+    { mimir_key: 'ADR032', mimir_category: 'economic', node_address: nodeA2, vote_value: '1', block_time: isoAt(baseMs, 800) },
+    { mimir_key: 'ADR032', mimir_category: 'economic', node_address: nodeB1, vote_value: '0', block_time: isoAt(baseMs, 810) },
+    { mimir_key: 'ADR032', mimir_category: 'economic', node_address: nodeC1, vote_value: '1', block_time: isoAt(baseMs, 820) },
+
+    // Upgrade proposal: approve & reject share one proposal timeline.
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: nodeC1, vote_value: 'approve', block_time: isoAt(baseMs, 900) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: nodeA1, vote_value: 'approve', block_time: isoAt(baseMs, 902) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: nodeA2, vote_value: 'approve', block_time: isoAt(baseMs, 906) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: nodeB1, vote_value: 'reject', block_time: isoAt(baseMs, 908) },
+
+    // Low-participation noise key (only 2 nodes < minNodes=3): excluded.
+    { mimir_key: 'TYPOKEY', mimir_category: 'economic', node_address: nodeA1, vote_value: '1', block_time: isoAt(baseMs, 950) },
+    { mimir_key: 'TYPOKEY', mimir_category: 'economic', node_address: nodeB1, vote_value: '1', block_time: isoAt(baseMs, 951) },
+
+    // Removal event: excluded.
+    { mimir_key: 'ADR032', mimir_category: 'economic', node_address: nodeA1, vote_value: '-1', vote_removed: true, block_time: isoAt(baseMs, 790) }
+  ];
+
+  const result = buildConsensusVoteResponse({
+    rows,
+    byVote: [
+      { mimir_key: 'UPGRADE-3.22.0', passed_at: isoAt(baseMs, 910), consensus_ready: true },
+      { mimir_key: 'MEMOLESSTXNCOST', passed_at: isoAt(baseMs, 740), consensus_ready: true }
+    ],
+    nodeToOperator,
+    minNodes: 3
+  });
+
+  assert.equal(result.tracked_proposals, 4);
+  assert.deepEqual(result.breakdown, { upgrade: 1, adr: 1, economic: 2 });
+
+  // opA earliest delays: MEMOLESSTXNCOST=200000 (4h), MEMOLESSTXNCOST=2000000 (0h), ADR032 (0h), UPGRADE-3.22.0 (2h)
+  // Mean = (4 + 0 + 0 + 2) / 4 = 1.5h = 5,400,000 ms; Median = (0 + 2) / 2 = 1h = 3,600,000 ms
+  assert.equal(result.by_operator[opA].voted_proposals, 4);
+  assert.equal(result.by_operator[opA].avg_response_ms, 1.5 * 3_600_000);
+  assert.equal(result.by_operator[opA].median_response_ms, 1 * 3_600_000);
+  assert.equal(result.by_operator[opA].proposals['UPGRADE-3.22.0'].nodes_voted, 2);
+  assert.equal(result.by_operator[opA].by_subtype.upgrade.avg_ms, 2 * 3_600_000);
+
+  // opB delays: 0h, 6h, 10h, 8h -> mean = 6h, median = 7h
+  assert.equal(result.by_operator[opB].avg_response_ms, 6 * 3_600_000);
+  assert.equal(result.by_operator[opB].median_response_ms, 7 * 3_600_000);
+
+  // opC delays: 12h, 18h, 20h, 0h -> mean = 12.5h, median = 15h
+  assert.equal(result.by_operator[opC].avg_response_ms, 12.5 * 3_600_000);
+  assert.equal(result.by_operator[opC].median_response_ms, 15 * 3_600_000);
+});
+
+test('buildConsensusVoteResponse penalizes missed votes when active at launch and spares newly activated nodes', () => {
+  const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+  const nowMs = Date.parse('2026-11-15T00:00:00.000Z');
+  const opDiligent = 'thor1diligent000000000000000000000000000000';
+  const opAbstainer = 'thor1abstainer00000000000000000000000000000';
+  const opNewcomer = 'thor1newcomer000000000000000000000000000000';
+  const opOther = 'thor1other000000000000000000000000000000000';
+
+  const nodes = [
+    // Active since block 28,000,000 (before both proposals)
+    { node_address: 'thor1ndil', node_operator_address: opDiligent, status: 'Active', active_block_height: 28_000_000 },
+    { node_address: 'thor1nabs', node_operator_address: opAbstainer, status: 'Active', active_block_height: 28_000_000 },
+    { node_address: 'thor1noth', node_operator_address: opOther, status: 'Active', active_block_height: 28_000_000 },
+    // Activated at block 28,500,000 (AFTER proposal 1 at 28,100,000, BEFORE proposal 2 at 28,600,000)
+    { node_address: 'thor1nnew', node_operator_address: opNewcomer, status: 'Active', active_block_height: 28_500_000 }
+  ];
+
+  const rows = [
+    // Proposal 1 (old, launched at height 28,100,000 on Oct 1; span = 12h; age on Nov 15 = 45d -> missed penalty capped at 14d)
+    { mimir_key: 'UPGRADE-3.21.0', mimir_category: 'upgrade', node_address: 'thor1noth', vote_value: 'approve', height: 28_100_000, block_time: isoAt(baseMs, 0) },
+    { mimir_key: 'UPGRADE-3.21.0', mimir_category: 'upgrade', node_address: 'thor1ndil', vote_value: 'approve', height: 28_100_500, block_time: isoAt(baseMs, 6) },
+    // Newcomer helpfully votes on old proposal after joining on Oct 30 (700h later): must be tagged pre-active, not ruin avg!
+    { mimir_key: 'UPGRADE-3.21.0', mimir_category: 'upgrade', node_address: 'thor1nnew', vote_value: 'approve', height: 28_510_000, block_time: isoAt(baseMs, 700) },
+    // Abstainer was active at 28,000,000 and NEVER voted on UPGRADE-3.21.0!
+
+    // Proposal 2 (launched at height 28,600,000 on Nov 10 = baseMs + 960h; age on Nov 15 = 5d; span = 10h -> missed penalty = 5d)
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: 'thor1noth', vote_value: 'approve', height: 28_600_000, block_time: isoAt(baseMs, 960) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: 'thor1nnew', vote_value: 'approve', height: 28_600_100, block_time: isoAt(baseMs, 962) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: 'thor1nabs', vote_value: 'approve', height: 28_600_200, block_time: isoAt(baseMs, 964) },
+    { mimir_key: 'UPGRADE-3.22.0', mimir_category: 'upgrade', node_address: 'thor1ndil', vote_value: 'approve', height: 28_600_500, block_time: isoAt(baseMs, 970) }
+  ];
+
+  const res = buildConsensusVoteResponse({ rows, nodes, minNodes: 3, nowMs });
+  assert.equal(res.methodology_version, 2);
+
+  // Diligent voted on both eligible proposals (6h, 10h) -> avg = 8h, 0 missed.
+  const dil = res.by_operator[opDiligent];
+  assert.equal(dil.eligible_proposals, 2);
+  assert.equal(dil.voted_proposals, 2);
+  assert.equal(dil.missed_proposals, 0);
+  assert.equal(dil.avg_response_ms, 8 * 3_600_000);
+
+  // Abstainer voted on 1/2 (4h on P2) and MISSED P1 while active (penalized by max(700h span, 14d cap) = 700h!).
+  // Average must be far slower than Diligent's 8h!
+  const abs = res.by_operator[opAbstainer];
+  assert.equal(abs.eligible_proposals, 2);
+  assert.equal(abs.voted_proposals, 1);
+  assert.equal(abs.missed_proposals, 1);
+  assert.equal(abs.proposals['UPGRADE-3.21.0'].status, 'missed');
+  assert.ok(abs.avg_response_ms > dil.avg_response_ms * 10, 'abstainer must be penalized behind diligent voter');
+
+  // Newcomer was only active for P2 (2h), NOT P1 -> eligible = 1, avg = 2h, P1 tagged pre-active-voted.
+  const newc = res.by_operator[opNewcomer];
+  assert.equal(newc.eligible_proposals, 1);
+  assert.equal(newc.voted_proposals, 1);
+  assert.equal(newc.missed_proposals, 0);
+  assert.equal(newc.avg_response_ms, 2 * 3_600_000);
+  assert.equal(newc.proposals['UPGRADE-3.21.0'].status, 'pre-active-voted');
+});
+
+test('formatVoteResponseDuration formats sub-minute, minutes, hours, days, and null', () => {
+  assert.equal(formatVoteResponseDuration(null), '—');
+  assert.equal(formatVoteResponseDuration(15_000), '<1m');
+  assert.equal(formatVoteResponseDuration(22 * 60_000), '22m');
+  assert.equal(formatVoteResponseDuration(5.7 * 3_600_000), '5.7h');
+  assert.equal(formatVoteResponseDuration(72 * 3_600_000), '3.0d');
+});
+
+test('buildOperatorsModel aggregates fleet nodes, unique BPs, total vs own bond, slash pts, and sorting/filtering', () => {
+  const op1 = 'thor1op1111111111111111111111111111111111111';
+  const op2 = 'thor1op2222222222222222222222222222222222222';
+  const op3 = 'thor1op3333333333333333333333333333333333333';
+  const bpShared = 'thor1bpshared1111111111111111111111111111111';
+  const bpOther = 'thor1bpother22222222222222222222222222222222';
+
+  const snapshot = {
+    height: 29_015_000,
+    as_of: '2026-12-09T03:00:00Z',
+    network: { rune_price_in_tor: '200000000' }, // $2.00
+    mimir: {},
+    constants: { int_64_values: { MinimumBondInRune: 30_000_000_000_000 } },
+    runebond_nodes: [
+      {
+        node_address: 'thor1n11111111111111111111111111111111111111',
+        min_rune: String(1_000 * 1e8),
+        max_rune: String(250_000 * 1e8),
+        description: 'Open RUNEBond listing'
+      }
+    ],
+    nodes: [
+      // op1: 2 active nodes sharing bpShared + 1 standby node
+      {
+        node_address: 'thor1n11111111111111111111111111111111111111',
+        node_operator_address: op1,
+        status: 'Active',
+        version: '3.21.6',
+        total_bond: String(1_000_000 * 1e8),
+        slash_points: 40_000,
+        current_award: String(10_000 * 1e8),
+        bond_providers: {
+          node_operator_fee: '1500',
+          providers: [
+            { bond_address: op1, bond: String(200_000 * 1e8) },
+            { bond_address: bpShared, bond: String(800_000 * 1e8) }
+          ]
+        }
+      },
+      {
+        node_address: 'thor1n12222222222222222222222222222222222222',
+        node_operator_address: op1,
+        status: 'Active',
+        version: '3.21.6',
+        total_bond: String(1_000_000 * 1e8),
+        slash_points: 60_000,
+        current_award: String(10_000 * 1e8),
+        bond_providers: {
+          node_operator_fee: '2500',
+          providers: [
+            { bond_address: bpShared, bond: String(700_000 * 1e8) },
+            { bond_address: bpOther, bond: String(300_000 * 1e8) },
+            { bond_address: 'thor1zero11111111111111111111111111111111111', bond: '0' }
+          ]
+        }
+      },
+      {
+        node_address: 'thor1n1stby1111111111111111111111111111111111',
+        node_operator_address: op1,
+        status: 'Standby',
+        preflight_status: { status: 'Ready' },
+        version: '3.21.6',
+        total_bond: String(500_000 * 1e8),
+        slash_points: 0,
+        bond_providers: {
+          node_operator_fee: '1500',
+          providers: [{ bond_address: op1, bond: String(500_000 * 1e8) }]
+        }
+      },
+      // op2: 1 active self-bonded legacy node (empty providers array -> 100% own bond)
+      {
+        node_address: 'thor1n21111111111111111111111111111111111111',
+        node_operator_address: op2,
+        status: 'Active',
+        version: '3.21.6',
+        total_bond: String(800_000 * 1e8),
+        slash_points: 20_000,
+        current_award: String(8_000 * 1e8),
+        bond_providers: { node_operator_fee: '1000', providers: [] }
+      },
+      // op3: 1 active jailed node with 0 own bond and no votes
+      {
+        node_address: 'thor1n31111111111111111111111111111111111111',
+        node_operator_address: op3,
+        status: 'Active',
+        version: '3.21.5',
+        total_bond: String(600_000 * 1e8),
+        slash_points: 120_000,
+        jail: { release_height: 29_020_000, reason: 'missed blocks' },
+        bond_providers: {
+          node_operator_fee: '9999',
+          providers: [{ bond_address: bpOther, bond: String(600_000 * 1e8) }]
+        }
+      }
+    ]
+  };
+
+  const consensusResponse = {
+    min_nodes: 10,
+    tracked_proposals: 10,
+    breakdown: { upgrade: 2, adr: 3, economic: 5 },
+    proposals: [
+      { id: 'UPGRADE-3.22.0', key: 'UPGRADE-3.22.0', label: 'UPGRADE-3.22.0', subtype: 'upgrade', passed: true, node_count: 71, first_vote_at: '2026-12-03T21:00:00Z' }
+    ],
+    by_operator: {
+      [op1]: {
+        avg_response_ms: 8 * 3_600_000,
+        median_response_ms: 6 * 3_600_000,
+        voted_proposals: 9,
+        tracked_proposals: 10,
+        participation_pct: 90,
+        by_subtype: {
+          upgrade: { count: 2, avg_ms: 4 * 3_600_000, median_ms: 4 * 3_600_000 },
+          adr: { count: 3, avg_ms: 10 * 3_600_000, median_ms: 8 * 3_600_000 },
+          economic: { count: 4, avg_ms: 8 * 3_600_000, median_ms: 6 * 3_600_000 }
+        },
+        proposals: {
+          'UPGRADE-3.22.0': { delay_ms: 2 * 3_600_000, nodes_voted: 2, voted_at: '2026-12-03T23:00:00Z', vote_value: 'approve' }
+        }
+      },
+      [op2]: {
+        avg_response_ms: 36 * 3_600_000,
+        median_response_ms: 24 * 3_600_000,
+        voted_proposals: 5,
+        tracked_proposals: 10,
+        participation_pct: 50,
+        by_subtype: {
+          upgrade: { count: 1, avg_ms: 24 * 3_600_000, median_ms: 24 * 3_600_000 },
+          adr: { count: 1, avg_ms: 48 * 3_600_000, median_ms: 48 * 3_600_000 },
+          economic: { count: 3, avg_ms: 36 * 3_600_000, median_ms: 24 * 3_600_000 }
+        },
+        proposals: {}
+      }
+    },
+    by_node: {
+      thor1n11111111111111111111111111111111111111: { avg_response_ms: 8 * 3_600_000, median_response_ms: 6 * 3_600_000, voted_proposals: 9, tracked_proposals: 10 }
+    }
+  };
+
+  const leaderboard = {
+    rows: [
+      { node_address: 'thor1n11111111111111111111111111111111111111', avg_per_churn: 12_000, participation: 10 },
+      { node_address: 'thor1n12222222222222222222222222222222222222', avg_per_churn: 18_000, participation: 10 }
+    ]
+  };
+
+  const activeModel = buildOperatorsModel(snapshot, { scope: 'active', consensusResponse, leaderboard });
+  assert.equal(activeModel.summary.operatorCount, 3);
+  assert.equal(activeModel.summary.nodeCount, 4);
+
+  const r1 = activeModel.operators.find((o) => o.operatorAddress === op1);
+  assert.equal(r1.scopedNodeCount, 2);
+  assert.equal(r1.standbyNodeCount, 1);
+  // Unique funded BPs across op1's 2 active nodes: op1, bpShared (deduplicated!), bpOther = 3
+  assert.equal(r1.uniqueBpCount, 3);
+  assert.equal(r1.uniqueExternalBpCount, 2);
+  assert.equal(r1.totalFundedPositions, 4);
+  assert.equal(r1.whitelistedZeroCount, 1);
+  assert.equal(r1.scopedBondRune, 2_000_000);
+  assert.equal(r1.ownBondRune, 200_000);
+  assert.equal(r1.ownBondPct, 10);
+  assert.equal(r1.wAvgFeePct, 20);
+  assert.equal(r1.totalSlashPoints, 100_000);
+  assert.equal(r1.avgSlashPerNode, 50_000);
+  assert.equal(r1.leaderboardAvgPerChurn, 15_000);
+  assert.equal(r1.voteAvgResponseMs, 8 * 3_600_000);
+  assert.equal(r1.isFastVoter, true);
+  assert.equal(r1.hasRunebond, true);
+  assert.equal(r1.runebondNodeCount, 1);
+  assert.equal(r1.runebondCapacityRune, 250_000);
+  assert.equal(
+    r1.nodes.find((n) => n.nodeAddress === 'thor1n11111111111111111111111111111111111111').runebond.url,
+    'https://app.runebond.com/nodes/thor1n11111111111111111111111111111111111111'
+  );
+
+  const r2 = activeModel.operators.find((o) => o.operatorAddress === op2);
+  assert.equal(r2.ownBondRune, 800_000);
+  assert.equal(r2.ownBondPct, 100);
+  assert.equal(r2.uniqueBpCount, 1);
+  assert.equal(r2.isLowSlash, true);
+
+  const r3 = activeModel.operators.find((o) => o.operatorAddress === op3);
+  assert.equal(r3.ownBondRune, 0);
+  assert.equal(r3.jailedCount, 1);
+  assert.equal(r3.isHighFeeFleet, true);
+  assert.equal(r3.isHighSlash, true);
+  assert.equal(r3.voteAvgResponseMs, null);
+
+  // Sorting by voteAvgResponseMs keeps null at the bottom for both asc and desc!
+  const ascVote = sortOperators(activeModel.operators, 'voteAvgResponseMs', 'asc');
+  assert.deepEqual(ascVote.map((o) => o.operatorAddress), [op1, op2, op3]);
+  const descVote = sortOperators(activeModel.operators, 'voteAvgResponseMs', 'desc');
+  assert.deepEqual(descVote.map((o) => o.operatorAddress), [op2, op1, op3]);
+
+  // Quick filters
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'multi-node' }).map((o) => o.operatorAddress), [op1]);
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'self-bonded' }).map((o) => o.operatorAddress), [op2]);
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'fast-voters' }).map((o) => o.operatorAddress), [op1]);
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'no-votes' }).map((o) => o.operatorAddress), [op3]);
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'high-slash' }).map((o) => o.operatorAddress), [op3]);
+  assert.deepEqual(filterOperators(activeModel.operators, { quickFilter: 'runebond' }).map((o) => o.operatorAddress), [op1]);
+  assert.deepEqual(filterOperators(activeModel.operators, { search: 'runebond' }).map((o) => o.operatorAddress), [op1]);
+
+  // Scope 'all' includes op1's standby node
+  const allModel = buildOperatorsModel(snapshot, { scope: 'all', consensusResponse });
+  const r1All = allModel.operators.find((o) => o.operatorAddress === op1);
+  assert.equal(r1All.scopedNodeCount, 3);
+  assert.equal(r1All.scopedBondRune, 2_500_000);
+  assert.equal(r1All.ownBondRune, 700_000);
+});

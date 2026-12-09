@@ -39,7 +39,8 @@ export function searchTools(apps, value) {
   if (!query) return [...apps];
   const terms = query.split(' ');
   return apps.map((app, order) => {
-    const names = [normalize(app.path), normalize(app.name), ...(app.keywords || []).map(normalize)];
+    const exactTitles = [normalize(app.path), normalize(app.name)];
+    const names = [...exactTitles, ...(app.keywords || []).map(normalize)];
     const primaryWords = names.flatMap(name => name.split(' '));
     const descriptionWords = normalize(app.description).split(' ');
     let score = terms.reduce((sum, term) => sum + Math.min(
@@ -47,7 +48,8 @@ export function searchTools(apps, value) {
       ...descriptionWords.map(word => wordScore(term, word, false) + 12)
     ), 0);
     // Exact names, route fragments, and initials rank ahead of incidental prose.
-    if (names.includes(query)) score = -30;
+    if (exactTitles.includes(query)) score = -35;
+    else if (names.includes(query)) score = -30;
     else if (names.some(name => name.startsWith(query))) score = Math.min(score, -20);
     else if (names.some(name => name.includes(query))) score = Math.min(score, -10);
     else if (terms.length === 1 && query.length > 1 && names.some(name => {

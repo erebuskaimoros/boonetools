@@ -1,0 +1,766 @@
+/**
+ * Pure THORChain Node Operators analytics model.
+ *
+ * Groups live validator nodes by `node_operator_address` from `/network-snapshot`,
+ * enriched with:
+ * - 2/3-consensus governance vote response times (economic Mimirs, ADRs, and
+ *   scheduled version upgrades) via `shared/node-votes/consensus-response.js`
+ * - Multi-churn slash-point history from `/nodeop-leaderboard`
+ */
+
+import {
+  BRUNE_CONTRACT_ADDRESS,
+  compareSemver,
+  resolveGovernanceParams,
+  shortAddress
+} from '../nodes/model.js';
+import {
+  computeGini,
+  computeHhi,
+  countForThreshold,
+  medianOf,
+  shortMiddleAddress
+} from '../bond-providers/model.js';
+import {
+  CONSENSUS_RESPONSE_METHODOLOGY_VERSION,
+  DEFAULT_SUPERMAJORITY_MIN_NODES,
+  buildConsensusVoteResponse,
+  formatVoteResponseDuration
+} from '../../../shared/node-votes/consensus-response.js';
+
+export { formatVoteResponseDuration };
+
+export const OPERATOR_SCOPES = Object.freeze([
+  { id: 'active', label: 'ACTIVE NODES' },
+  { id: 'all', label: 'ALL BONDED' }
+]);
+
+export const OPERATOR_QUICK_FILTERS = Object.freeze([
+  { id: 'all', label: 'ALL' },
+  { id: 'multi-node', label: 'MULTI-NODE (2+)' },
+  { id: 'self-bonded', label: 'OWN BOND ≥50%' },
+  { id: 'low-own-bond', label: 'OWN BOND <1%' },
+  { id: 'high-fee', label: 'FEE ≥20%' },
+  { id: 'runebond', label: 'RUNEBOND' },
+  { id: 'low-slash', label: 'LOW SLASH (≤MED)' },
+  { id: 'high-slash', label: 'HIGH SLASH' },
+  { id: 'fast-voters', label: 'FAST VOTERS (MED ≤12H)' },
+  { id: 'no-votes', label: 'NO 2/3 VOTES' }
+]);
+
+export const FLEET_SIZE_COHORTS = Object.freeze([
+  { id: 'solo', label: '1 Node (Solo)', min: 1, max: 1 },
+  { id: 'pair', label: '2 Nodes', min: 2, max: 2 },
+  { id: 'mid', label: '3 – 5 Nodes', min: 3, max: 5 },
+  { id: 'large', label: '6+ Nodes (Fleet)', min: 6, max: Infinity }
+]);
+
+export const OWN_BOND_TIERS = Object.freeze([
+  { id: 'zero', label: '0% (No Own Bond)', match: (pct) => pct <= 0.001 },
+  { id: 'dust', label: '< 1% (Hot Wallet)', match: (pct) => pct > 0.001 && pct < 1 },
+  { id: 'minor', label: '1% – 25%', match: (pct) => pct >= 1 && pct < 25 },
+  { id: 'shared', label: '25% – 99%', match: (pct) => pct >= 25 && pct < 99.9 },
+  { id: 'self', label: '≥ 99.9% (Self-Bonded)', match: (pct) => pct >= 99.9 }
+]);
+
+export const VOTE_SPEED_TIERS = Object.freeze([
+  { id: 'fast', label: '≤ 12h (Fast)', match: (ms) => ms != null && ms <= 12 * 3_600_000 },
+  { id: 'day', label: '12h – 24h', match: (ms) => ms != null && ms > 12 * 3_600_000 && ms <= 24 * 3_600_000 },
+  { id: 'two-days', label: '1d – 3d', match: (ms) => ms != null && ms > 24 * 3_600_000 && ms <= 72 * 3_600_000 },
+  { id: 'slow', label: '> 3d (Slow)', match: (ms) => ms != null && ms > 72 * 3_600_000 },
+  { id: 'none', label: 'No 2/3 Votes', match: (ms) => ms == null }
+]);
+
+function toNonNegInt(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+}
+
+function e8ToRune(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num / 1e8 : 0;
+}
+
+function safeDiv(num, den, fallback = 0) {
+  return den > 0 ? num / den : fallback;
+}
+
+function resolveSnapshotHeight(snapshot) {
+  const candidates = [
+    snapshot?.height,
+    snapshot?.current_height,
+    snapshot?.thorchain_height,
+    snapshot?.field_meta?.lastblock?.observed_source_height
+  ];
+  const lastblocks = Array.isArray(snapshot?.lastblock) ? snapshot.lastblock : [];
+  for (const row of lastblocks) {
+    if (row?.thorchain) candidates.push(row.thorchain);
+  }
+  return candidates.reduce((best, value) => Math.max(best, toNonNegInt(value)), 0);
+}
+
+function resolveHighestActiveVersion(nodes) {
+  let highest = '0.0.0';
+  for (const node of nodes) {
+    if (node.isActive && node.version && compareSemver(node.version, highest) > 0) {
+      highest = node.version;
+    }
+  }
+  return highest;
+}
+
+function normalizeOperatorNodes(rawNodes = [], {
+  bruneContract = BRUNE_CONTRACT_ADDRESS,
+  minBondRune = 300_000,
+  currentHeight = 0,
+  runebondByNode = new Map()
+} = {}) {
+  const normalized = [];
+
+  for (const raw of Array.isArray(rawNodes) ? rawNodes : []) {
+    const nodeAddress = String(raw?.node_address || '').trim();
+    const status = String(raw?.status || 'Unknown').trim();
+    const totalBondE8 = toNonNegInt(raw?.total_bond);
+    if (!nodeAddress || (status.toLowerCase() === 'unknown' && totalBondE8 === 0)) continue;
+
+    const operatorAddress = String(raw?.node_operator_address || '').trim();
+    if (!operatorAddress) continue;
+
+    const feeBps = toNonNegInt(raw?.bond_providers?.node_operator_fee);
+    const currentAwardRune = e8ToRune(raw?.current_award);
+    const slashPoints = toNonNegInt(raw?.slash_points);
+    const preflightStatus = String(raw?.preflight_status?.status || '').trim();
+    const version = String(raw?.version || '0.0.0').trim();
+    const jailReleaseHeight = toNonNegInt(raw?.jail?.release_height);
+    const isJailed = jailReleaseHeight > 0 && (currentHeight <= 0 || jailReleaseHeight > currentHeight);
+    const jailReason = String(raw?.jail?.reason || '').trim();
+    const requestedToLeave = Boolean(raw?.requested_to_leave);
+    const forcedToLeave = Boolean(raw?.forced_to_leave);
+    const rawProviders = Array.isArray(raw?.bond_providers?.providers) ? raw.bond_providers.providers : [];
+
+    const providers = [];
+    if (rawProviders.length === 0 && totalBondE8 > 0) {
+      providers.push({
+        bondAddress: operatorAddress,
+        bondE8: totalBondE8,
+        bondRune: totalBondE8 / 1e8,
+        isOwnOperator: true,
+        isBrune: operatorAddress === bruneContract
+      });
+    } else {
+      for (const p of rawProviders) {
+        const addr = String(p?.bond_address || '').trim();
+        if (!addr) continue;
+        const bondE8 = toNonNegInt(p?.bond);
+        providers.push({
+          bondAddress: addr,
+          bondE8,
+          bondRune: bondE8 / 1e8,
+          isOwnOperator: addr === operatorAddress,
+          isBrune: addr === bruneContract
+        });
+      }
+    }
+
+    const fundedProviders = providers.filter((p) => p.bondE8 > 0);
+    const whitelistedZeroCount = providers.length - fundedProviders.length;
+    const providerSumE8 = fundedProviders.reduce((sum, p) => sum + p.bondE8, 0);
+    const effectiveTotalBondE8 = providerSumE8 > 0 ? providerSumE8 : totalBondE8;
+    const totalBondRune = effectiveTotalBondE8 / 1e8;
+
+    const ownBondE8 = fundedProviders
+      .filter((p) => p.isOwnOperator)
+      .reduce((sum, p) => sum + p.bondE8, 0);
+    const ownBondRune = ownBondE8 / 1e8;
+    const bruneBondRune = fundedProviders
+      .filter((p) => p.isBrune)
+      .reduce((sum, p) => sum + p.bondRune, 0);
+
+    const feeFraction = Math.min(1, feeBps / 10_000);
+    const operatorFeeAwardRune = currentAwardRune * feeFraction;
+    const remainingAwardRune = Math.max(0, currentAwardRune - operatorFeeAwardRune);
+    const operatorOwnProRataAwardRune = effectiveTotalBondE8 > 0
+      ? remainingAwardRune * (ownBondE8 / effectiveTotalBondE8)
+      : 0;
+
+    const statusLower = status.toLowerCase();
+    const isActive = statusLower === 'active';
+    const isStandby = statusLower === 'standby';
+    const isReadyStandby = isStandby && preflightStatus.toLowerCase() === 'ready' && totalBondRune >= minBondRune;
+
+    const rbRaw = runebondByNode.get(nodeAddress) || null;
+    const runebond = rbRaw
+      ? {
+        available: true,
+        minRune: e8ToRune(rbRaw.min_rune ?? rbRaw.minRune),
+        capacityRune: e8ToRune(rbRaw.max_rune ?? rbRaw.maxRune),
+        description: String(rbRaw.description || '').trim(),
+        url: `https://app.runebond.com/nodes/${nodeAddress}`
+      }
+      : null;
+
+    normalized.push({
+      nodeAddress,
+      shortNode: shortAddress(nodeAddress),
+      operatorAddress,
+      shortOperator: shortAddress(operatorAddress),
+      status,
+      statusLower,
+      isActive,
+      isStandby,
+      isReadyStandby,
+      preflightStatus,
+      version,
+      slashPoints,
+      isJailed,
+      jailReleaseHeight,
+      jailReason,
+      requestedToLeave,
+      forcedToLeave,
+      isLeaving: requestedToLeave || forcedToLeave,
+      totalBondE8: effectiveTotalBondE8,
+      totalBondRune,
+      ownBondE8,
+      ownBondRune,
+      ownBondPct: effectiveTotalBondE8 > 0 ? (ownBondE8 / effectiveTotalBondE8) * 100 : 0,
+      bruneBondRune,
+      feeBps,
+      feePct: feeBps / 100,
+      isHighFee: feeBps >= 9999,
+      currentAwardRune,
+      operatorFeeAwardRune,
+      operatorOwnProRataAwardRune,
+      fundedProviders,
+      fundedBpCount: fundedProviders.length,
+      externalBpCount: fundedProviders.filter((p) => !p.isOwnOperator).length,
+      whitelistedZeroCount,
+      runebond
+    });
+  }
+
+  return normalized;
+}
+
+/**
+ * Resolve 2/3-consensus vote response data from either a precomputed v2 backend
+ * `consensus_response` object or a legacy `/node-votes` payload.
+ */
+function resolveConsensusVoteResponse({ consensusResponse, legacyVotes, rawNodes, nowMs }) {
+  if (
+    consensusResponse
+    && typeof consensusResponse === 'object'
+    && consensusResponse.by_operator
+    && Number(consensusResponse.methodology_version) >= CONSENSUS_RESPONSE_METHODOLOGY_VERSION
+  ) {
+    return consensusResponse;
+  }
+  if (legacyVotes && Array.isArray(legacyVotes.by_vote)) {
+    return buildConsensusVoteResponse({
+      byVote: legacyVotes.by_vote,
+      nodes: Array.isArray(rawNodes) ? rawNodes : [],
+      minNodes: DEFAULT_SUPERMAJORITY_MIN_NODES,
+      nowMs
+    });
+  }
+  if (consensusResponse && typeof consensusResponse === 'object' && consensusResponse.by_operator) {
+    return consensusResponse;
+  }
+  return null;
+}
+
+/**
+ * Build the complete live Operators dashboard model.
+ */
+export function buildOperatorsModel(snapshot = {}, {
+  scope = 'active',
+  consensusResponse = null,
+  legacyVotes = null,
+  leaderboard = null,
+  liveHeight = 0,
+  nowMs = Date.now()
+} = {}) {
+  const governance = resolveGovernanceParams(snapshot?.mimir, snapshot?.constants);
+  const bruneContract = String(snapshot?.brune_nodes?.contract || BRUNE_CONTRACT_ADDRESS).trim() || BRUNE_CONTRACT_ADDRESS;
+  const runePriceUsd = e8ToRune(snapshot?.network?.rune_price_in_tor);
+  const snapshotHeight = resolveSnapshotHeight(snapshot);
+  const currentHeight = Math.max(snapshotHeight, toNonNegInt(liveHeight));
+
+  const runebondByNode = new Map();
+  for (const entry of Array.isArray(snapshot?.runebond_nodes) ? snapshot.runebond_nodes : []) {
+    const addr = String(entry?.node_address || '').trim();
+    if (addr) runebondByNode.set(addr, entry);
+  }
+
+  const allNodes = normalizeOperatorNodes(snapshot?.nodes, {
+    bruneContract,
+    minBondRune: governance.minimumBondRune,
+    currentHeight,
+    runebondByNode
+  });
+  const highestActiveVersion = resolveHighestActiveVersion(allNodes);
+
+  const voteStats = resolveConsensusVoteResponse({
+    consensusResponse,
+    legacyVotes,
+    rawNodes: snapshot?.nodes,
+    nowMs
+  });
+  const voteProposalsCatalog = Array.isArray(voteStats?.proposals) ? voteStats.proposals : [];
+  const trackedProposalCount = Number(voteStats?.tracked_proposals) || voteProposalsCatalog.length;
+  const voteBreakdown = voteStats?.breakdown || { upgrade: 0, adr: 0, economic: 0 };
+
+  const leaderboardByNode = new Map();
+  for (const row of Array.isArray(leaderboard?.rows) ? leaderboard.rows : []) {
+    const addr = String(row?.node_address || '').trim();
+    if (addr) leaderboardByNode.set(addr, row);
+  }
+
+  // Track cross-operator bond (if an operator address also bonds on *another* operator's node).
+  const crossOpBondByAddr = new Map();
+  for (const node of allNodes) {
+    if (scope === 'active' && !node.isActive) continue;
+    for (const p of node.fundedProviders) {
+      if (!p.isOwnOperator) {
+        crossOpBondByAddr.set(p.bondAddress, (crossOpBondByAddr.get(p.bondAddress) || 0) + p.bondRune);
+      }
+    }
+  }
+
+  // Group all nodes by operator address.
+  const operatorMap = new Map();
+  for (const node of allNodes) {
+    if (!operatorMap.has(node.operatorAddress)) operatorMap.set(node.operatorAddress, []);
+    operatorMap.get(node.operatorAddress).push(node);
+  }
+
+  const scopedAllNodes = scope === 'all' ? allNodes : allNodes.filter((n) => n.isActive);
+  const totalScopedBondRune = scopedAllNodes.reduce((s, n) => s + n.totalBondRune, 0);
+  const totalScopedOwnBondRune = scopedAllNodes.reduce((s, n) => s + n.ownBondRune, 0);
+  const totalScopedSlashPoints = scopedAllNodes.reduce((s, n) => s + n.slashPoints, 0);
+
+  // Build raw operator rows before computing network median slash / ranks.
+  const rawOperators = [];
+
+  for (const [operatorAddress, opAllNodes] of operatorMap.entries()) {
+    const activeNodes = opAllNodes.filter((n) => n.isActive);
+    const standbyNodes = opAllNodes.filter((n) => n.isStandby);
+    const readyStandbyNodes = opAllNodes.filter((n) => n.isReadyStandby);
+    const otherNodes = opAllNodes.filter((n) => !n.isActive && !n.isStandby);
+    const scopedNodes = scope === 'all' ? opAllNodes : activeNodes;
+
+    if (scopedNodes.length === 0) continue;
+    const scopedBondRune = scopedNodes.reduce((s, n) => s + n.totalBondRune, 0);
+    if (scope === 'all' && scopedBondRune <= 0) continue;
+
+    const ownBondRune = scopedNodes.reduce((s, n) => s + n.ownBondRune, 0);
+    const externalBondRune = Math.max(0, scopedBondRune - ownBondRune);
+    const standbyBondRune = standbyNodes.reduce((s, n) => s + n.totalBondRune, 0);
+    const crossOpBondRune = crossOpBondByAddr.get(operatorAddress) || 0;
+    const bruneBondRune = scopedNodes.reduce((s, n) => s + n.bruneBondRune, 0);
+    const runebondScopedNodes = scopedNodes.filter((n) => n.runebond?.available);
+    const runebondAllNodes = opAllNodes.filter((n) => n.runebond?.available);
+    const runebondCapacityRune = runebondScopedNodes.reduce((s, n) => s + (n.runebond?.capacityRune || 0), 0);
+
+    const uniqueBpSet = new Set();
+    const uniqueExtBpSet = new Set();
+    let totalFundedPositions = 0;
+    let whitelistedZeroCount = 0;
+    let maxNodeBps = 0;
+    let feeWeightedNum = 0;
+    let estFeeCutRune = 0;
+    let estOwnProRataRune = 0;
+    let totalSlashPoints = 0;
+    let maxNodeSlashPoints = 0;
+    let minNodeSlashPoints = Infinity;
+    let jailedCount = 0;
+    let leavingCount = 0;
+    let outdatedVersionCount = 0;
+    let highFeeNodeCount = 0;
+    let lbAvgSum = 0;
+    let lbNodeCount = 0;
+    const versionSet = new Set();
+
+    const enrichedNodes = [...opAllNodes]
+      .sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.totalBondRune - a.totalBondRune)
+      .map((n) => {
+        const lb = leaderboardByNode.get(n.nodeAddress) || null;
+        const nodeVote = voteStats?.by_node?.[n.nodeAddress] || null;
+        const isOutdated = n.isActive && highestActiveVersion !== '0.0.0'
+          && compareSemver(n.version, highestActiveVersion) < 0;
+        return {
+          ...n,
+          isOutdated,
+          leaderboardAvgPerChurn: lb ? Number(lb.avg_per_churn) : null,
+          leaderboardParticipation: lb ? Number(lb.participation) : 0,
+          voteAvgResponseMs: nodeVote?.avg_response_ms ?? null,
+          voteMedianResponseMs: nodeVote?.median_response_ms ?? null,
+          votedProposals: nodeVote?.voted_proposals ?? 0,
+          missedProposals: nodeVote?.missed_proposals ?? 0,
+          eligibleProposals: nodeVote?.eligible_proposals ?? (nodeVote?.voted_proposals ?? 0)
+        };
+      });
+
+    for (const n of scopedNodes) {
+      totalFundedPositions += n.fundedBpCount;
+      whitelistedZeroCount += n.whitelistedZeroCount;
+      if (n.fundedBpCount > maxNodeBps) maxNodeBps = n.fundedBpCount;
+      for (const p of n.fundedProviders) {
+        uniqueBpSet.add(p.bondAddress);
+        if (!p.isOwnOperator) uniqueExtBpSet.add(p.bondAddress);
+      }
+      feeWeightedNum += n.totalBondRune * n.feePct;
+      estFeeCutRune += n.operatorFeeAwardRune;
+      estOwnProRataRune += n.operatorOwnProRataAwardRune;
+      totalSlashPoints += n.slashPoints;
+      if (n.slashPoints > maxNodeSlashPoints) maxNodeSlashPoints = n.slashPoints;
+      if (n.slashPoints < minNodeSlashPoints) minNodeSlashPoints = n.slashPoints;
+      if (n.isJailed) jailedCount += 1;
+      if (n.isLeaving) leavingCount += 1;
+      if (n.isHighFee) highFeeNodeCount += 1;
+      if (n.version && n.version !== '0.0.0') versionSet.add(n.version);
+      if (n.isActive && highestActiveVersion !== '0.0.0' && compareSemver(n.version, highestActiveVersion) < 0) {
+        outdatedVersionCount += 1;
+      }
+      const lb = leaderboardByNode.get(n.nodeAddress);
+      if (lb && Number.isFinite(Number(lb.avg_per_churn))) {
+        lbAvgSum += Number(lb.avg_per_churn);
+        lbNodeCount += 1;
+      }
+    }
+
+    const avgSlashPerNode = safeDiv(totalSlashPoints, scopedNodes.length);
+    const opVote = voteStats?.by_operator?.[operatorAddress] || null;
+    const opProposalsMap = opVote?.proposals || {};
+    const voteProposals = voteProposalsCatalog.map((prop) => {
+      const resp = opProposalsMap[prop.id] || null;
+      const status = resp?.status || (resp?.voted_at ? 'voted' : 'not-active');
+      const eligible = resp?.eligible ?? (status === 'voted' || status === 'missed');
+      return {
+        ...prop,
+        status,
+        eligible,
+        voted: status === 'voted' || status === 'pre-active-voted',
+        missed: status === 'missed',
+        delayMs: resp ? (resp.delay_ms ?? null) : null,
+        penaltyMs: resp ? (resp.penalty_ms ?? null) : null,
+        nodesVoted: resp ? (resp.nodes_voted || 0) : 0,
+        votedAt: resp ? (resp.voted_at || null) : null,
+        voteValue: resp ? (resp.vote_value || null) : null
+      };
+    });
+
+    const votedProposalCount = opVote?.voted_proposals ?? 0;
+    const missedProposalCount = opVote?.missed_proposals ?? 0;
+    const eligibleProposalCount = opVote?.eligible_proposals ?? (votedProposalCount + missedProposalCount);
+
+    rawOperators.push({
+      operatorAddress,
+      shortOperator: shortAddress(operatorAddress),
+      midOperator: shortMiddleAddress(operatorAddress),
+      scopedNodeCount: scopedNodes.length,
+      activeNodeCount: activeNodes.length,
+      standbyNodeCount: standbyNodes.length,
+      readyStandbyNodeCount: readyStandbyNodes.length,
+      otherNodeCount: otherNodes.length,
+      totalNodeCount: opAllNodes.length,
+      uniqueBpCount: uniqueBpSet.size,
+      uniqueExternalBpCount: uniqueExtBpSet.size,
+      totalFundedPositions,
+      whitelistedZeroCount,
+      maxNodeBps,
+      hasBrune: bruneBondRune > 0,
+      bruneBondRune,
+      hasRunebond: runebondScopedNodes.length > 0,
+      runebondNodeCount: runebondScopedNodes.length,
+      totalRunebondNodeCount: runebondAllNodes.length,
+      runebondCapacityRune,
+      scopedBondRune,
+      scopedBondUsd: scopedBondRune * runePriceUsd,
+      sharePct: safeDiv(scopedBondRune, totalScopedBondRune) * 100,
+      ownBondRune,
+      ownBondUsd: ownBondRune * runePriceUsd,
+      ownBondPct: safeDiv(ownBondRune, scopedBondRune) * 100,
+      externalBondRune,
+      standbyBondRune,
+      crossOpBondRune,
+      wAvgFeePct: safeDiv(feeWeightedNum, scopedBondRune),
+      isHighFeeFleet: highFeeNodeCount === scopedNodes.length && scopedNodes.length > 0,
+      estFeeCutRune,
+      estOwnProRataRune,
+      estTotalOpAwardRune: estFeeCutRune + estOwnProRataRune,
+      estTotalOpAwardUsd: (estFeeCutRune + estOwnProRataRune) * runePriceUsd,
+      totalSlashPoints,
+      avgSlashPerNode,
+      maxNodeSlashPoints,
+      minNodeSlashPoints: Number.isFinite(minNodeSlashPoints) ? minNodeSlashPoints : 0,
+      leaderboardAvgPerChurn: lbNodeCount > 0 ? lbAvgSum / lbNodeCount : null,
+      jailedCount,
+      leavingCount,
+      outdatedVersionCount,
+      versions: [...versionSet].sort((a, b) => compareSemver(b, a)),
+      voteAvgResponseMs: opVote?.avg_response_ms ?? null,
+      voteMedianResponseMs: opVote?.median_response_ms ?? null,
+      voteVotedOnlyAvgMs: opVote?.voted_only_avg_ms ?? null,
+      votedProposalCount,
+      missedProposalCount,
+      eligibleProposalCount,
+      trackedProposalCount,
+      voteParticipationPct: opVote?.participation_pct ?? (eligibleProposalCount > 0 ? (votedProposalCount / eligibleProposalCount) * 100 : 0),
+      voteBySubtype: opVote?.by_subtype || {
+        upgrade: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
+        adr: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
+        economic: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null }
+      },
+      voteProposals,
+      nodes: enrichedNodes
+    });
+  }
+
+  // Sort default by scopedBondRune desc and assign ranks + relative slash metrics.
+  const medianSlashPerNode = medianOf(scopedAllNodes.map((n) => n.slashPoints));
+  const meanSlashPerNode = safeDiv(totalScopedSlashPoints, scopedAllNodes.length);
+  const medianOpAvgSlash = medianOf(rawOperators.map((op) => op.avgSlashPerNode));
+
+  const operators = rawOperators
+    .sort((a, b) => b.scopedBondRune - a.scopedBondRune || a.operatorAddress.localeCompare(b.operatorAddress))
+    .map((op, index) => ({
+      ...op,
+      rank: index + 1,
+      slashRatioToMedian: medianOpAvgSlash > 0 ? op.avgSlashPerNode / medianOpAvgSlash : 0,
+      isLowSlash: op.jailedCount === 0 && op.avgSlashPerNode <= medianOpAvgSlash,
+      isHighSlash: op.jailedCount > 0 || (medianOpAvgSlash > 0
+        ? op.avgSlashPerNode > medianOpAvgSlash * 1.25
+        : op.avgSlashPerNode > 0),
+      isFastVoter: op.voteMedianResponseMs !== null
+        && op.voteMedianResponseMs <= 12 * 3_600_000
+        && op.votedProposalCount >= 3
+    }));
+
+  const bondVector = operators.map((op) => op.scopedBondRune);
+  const slotVector = [...operators].map((op) => op.scopedNodeCount).sort((a, b) => b - a);
+  const { hhi: opBondHhi, effectiveN: opEffectiveN } = computeHhi(bondVector);
+  const opBondGini = computeGini(bondVector);
+
+  const multiNodeOps = operators.filter((op) => op.scopedNodeCount >= 2);
+  const multiNodeSlots = multiNodeOps.reduce((s, op) => s + op.scopedNodeCount, 0);
+
+  const voteAvgs = operators.map((op) => op.voteAvgResponseMs).filter((v) => v !== null);
+  const voteMeds = operators.map((op) => op.voteMedianResponseMs).filter((v) => v !== null);
+  const medianVoteAvgMs = voteAvgs.length ? medianOf(voteAvgs) : null;
+  const meanVoteAvgMs = voteAvgs.length
+    ? Math.round(voteAvgs.reduce((s, v) => s + v, 0) / voteAvgs.length)
+    : null;
+  const medianVoteMedMs = voteMeds.length ? medianOf(voteMeds) : null;
+
+  const uniqueBpAllScoped = new Set();
+  for (const n of scopedAllNodes) {
+    for (const p of n.fundedProviders) uniqueBpAllScoped.add(p.bondAddress);
+  }
+
+  const wAvgFeeAll = safeDiv(
+    scopedAllNodes.reduce((s, n) => s + n.totalBondRune * n.feePct, 0),
+    totalScopedBondRune
+  );
+
+  // Breakdown distributions for the Breakdown tab.
+  const fleetCohorts = FLEET_SIZE_COHORTS.map((cohort) => {
+    const members = operators.filter((op) => op.scopedNodeCount >= cohort.min && op.scopedNodeCount <= cohort.max);
+    const nodeCount = members.reduce((s, op) => s + op.scopedNodeCount, 0);
+    const bondRune = members.reduce((s, op) => s + op.scopedBondRune, 0);
+    return {
+      ...cohort,
+      operatorCount: members.length,
+      operatorSharePct: safeDiv(members.length, operators.length) * 100,
+      nodeCount,
+      nodeSharePct: safeDiv(nodeCount, scopedAllNodes.length) * 100,
+      bondRune,
+      bondSharePct: safeDiv(bondRune, totalScopedBondRune) * 100
+    };
+  });
+
+  const ownBondTiers = OWN_BOND_TIERS.map((tier) => {
+    const members = operators.filter((op) => tier.match(op.ownBondPct));
+    const bondRune = members.reduce((s, op) => s + op.scopedBondRune, 0);
+    const ownRune = members.reduce((s, op) => s + op.ownBondRune, 0);
+    return {
+      id: tier.id,
+      label: tier.label,
+      operatorCount: members.length,
+      operatorSharePct: safeDiv(members.length, operators.length) * 100,
+      bondRune,
+      bondSharePct: safeDiv(bondRune, totalScopedBondRune) * 100,
+      ownRune
+    };
+  });
+
+  const slashTiers = [
+    { id: 'best', label: '≤ 0.85× Median', match: (op) => medianOpAvgSlash > 0 ? op.avgSlashPerNode <= medianOpAvgSlash * 0.85 : op.avgSlashPerNode === 0 },
+    { id: 'normal', label: '0.85× – 1.25× Med', match: (op) => medianOpAvgSlash > 0 && op.avgSlashPerNode > medianOpAvgSlash * 0.85 && op.avgSlashPerNode <= medianOpAvgSlash * 1.25 },
+    { id: 'elevated', label: '1.25× – 2.0× Med', match: (op) => medianOpAvgSlash > 0 && op.avgSlashPerNode > medianOpAvgSlash * 1.25 && op.avgSlashPerNode <= medianOpAvgSlash * 2 },
+    { id: 'high', label: '> 2.0× Median', match: (op) => medianOpAvgSlash > 0 && op.avgSlashPerNode > medianOpAvgSlash * 2 }
+  ].map((tier) => {
+    const members = operators.filter(tier.match);
+    const nodeCount = members.reduce((s, op) => s + op.scopedNodeCount, 0);
+    return {
+      id: tier.id,
+      label: tier.label,
+      operatorCount: members.length,
+      operatorSharePct: safeDiv(members.length, operators.length) * 100,
+      nodeCount
+    };
+  });
+
+  const voteSpeedTiers = VOTE_SPEED_TIERS.map((tier) => {
+    const members = operators.filter((op) => tier.match(op.voteAvgResponseMs));
+    const nodeCount = members.reduce((s, op) => s + op.scopedNodeCount, 0);
+    return {
+      id: tier.id,
+      label: tier.label,
+      operatorCount: members.length,
+      operatorSharePct: safeDiv(members.length, operators.length) * 100,
+      nodeCount
+    };
+  });
+
+  return {
+    scope,
+    currentHeight,
+    asOf: snapshot?.as_of || snapshot?.source_updated_at || null,
+    stale: Boolean(snapshot?.stale),
+    runePriceUsd,
+    highestActiveVersion,
+    governance,
+    votesAvailable: Boolean(voteStats),
+    leaderboardAvailable: leaderboardByNode.size > 0,
+    summary: {
+      operatorCount: operators.length,
+      multiNodeOpCount: multiNodeOps.length,
+      soloOpCount: operators.length - multiNodeOps.length,
+      multiNodeSlotCount: multiNodeSlots,
+      multiNodeSlotPct: safeDiv(multiNodeSlots, scopedAllNodes.length) * 100,
+      nodeCount: scopedAllNodes.length,
+      uniqueBpCount: uniqueBpAllScoped.size,
+      totalBondRune: totalScopedBondRune,
+      totalBondUsd: totalScopedBondRune * runePriceUsd,
+      totalOwnBondRune: totalScopedOwnBondRune,
+      totalOwnBondUsd: totalScopedOwnBondRune * runePriceUsd,
+      ownBondPct: safeDiv(totalScopedOwnBondRune, totalScopedBondRune) * 100,
+      wAvgFeePct: wAvgFeeAll,
+      totalSlashPoints: totalScopedSlashPoints,
+      meanSlashPerNode,
+      medianSlashPerNode,
+      medianOpAvgSlash,
+      jailedNodeCount: scopedAllNodes.filter((n) => n.isJailed).length,
+      opBondGini,
+      opBondHhi,
+      opEffectiveN,
+      opsFor33Slots: countForThreshold(slotVector, scopedAllNodes.length, 1 / 3),
+      opsFor50Slots: countForThreshold(slotVector, scopedAllNodes.length, 0.5),
+      opsFor667Slots: countForThreshold(slotVector, scopedAllNodes.length, 2 / 3),
+      opsFor667Bond: countForThreshold(bondVector, totalScopedBondRune, 2 / 3),
+      trackedProposalCount,
+      voteBreakdown,
+      votingOperatorCount: voteAvgs.length,
+      medianVoteAvgMs,
+      meanVoteAvgMs,
+      medianVoteMedMs
+    },
+    breakdown: {
+      fleetCohorts,
+      ownBondTiers,
+      slashTiers,
+      voteSpeedTiers
+    },
+    operators
+  };
+}
+
+export function filterOperators(operators = [], {
+  quickFilter = 'all',
+  search = ''
+} = {}) {
+  const q = String(search || '').trim().toLowerCase();
+
+  return operators.filter((op) => {
+    if (quickFilter === 'multi-node' && op.scopedNodeCount < 2) return false;
+    if (quickFilter === 'self-bonded' && op.ownBondPct < 50) return false;
+    if (quickFilter === 'low-own-bond' && op.ownBondPct >= 1) return false;
+    if (quickFilter === 'high-fee' && op.wAvgFeePct < 20) return false;
+    if (quickFilter === 'runebond' && !op.hasRunebond) return false;
+    if (quickFilter === 'low-slash' && !op.isLowSlash) return false;
+    if (quickFilter === 'high-slash' && !op.isHighSlash) return false;
+    if (quickFilter === 'fast-voters' && !op.isFastVoter) return false;
+    if (quickFilter === 'no-votes' && op.votedProposalCount > 0) return false;
+
+    if (q) {
+      const hay = [
+        op.operatorAddress,
+        op.shortOperator,
+        op.hasRunebond ? 'runebond' : '',
+        op.hasBrune ? 'brune' : '',
+        ...op.versions,
+        ...op.nodes.map((n) => `${n.nodeAddress} ${n.shortNode} ${n.status} ${n.version}`),
+        ...op.nodes.flatMap((n) => n.fundedProviders.map((p) => p.bondAddress))
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+
+    return true;
+  });
+}
+
+export function sortOperators(operators = [], field = 'scopedBondRune', direction = 'desc') {
+  const mult = direction === 'asc' ? 1 : -1;
+  return [...operators].sort((a, b) => {
+    // Keep missing (null) vote response times at the bottom regardless of sort direction.
+    if (field === 'voteAvgResponseMs' || field === 'voteMedianResponseMs') {
+      const av = a[field];
+      const bv = b[field];
+      if (av === null && bv === null) return b.scopedBondRune - a.scopedBondRune;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      const diff = av - bv;
+      if (diff !== 0) return diff * mult;
+      return b.votedProposalCount - a.votedProposalCount || b.scopedBondRune - a.scopedBondRune;
+    }
+
+    let diff = 0;
+    switch (field) {
+      case 'operatorAddress':
+        diff = a.operatorAddress.localeCompare(b.operatorAddress);
+        break;
+      case 'scopedNodeCount':
+        diff = a.scopedNodeCount - b.scopedNodeCount;
+        break;
+      case 'uniqueBpCount':
+        diff = a.uniqueBpCount - b.uniqueBpCount;
+        break;
+      case 'scopedBondRune':
+        diff = a.scopedBondRune - b.scopedBondRune;
+        break;
+      case 'ownBondRune':
+        diff = a.ownBondRune - b.ownBondRune;
+        break;
+      case 'ownBondPct':
+        diff = a.ownBondPct - b.ownBondPct;
+        break;
+      case 'wAvgFeePct':
+        diff = a.wAvgFeePct - b.wAvgFeePct;
+        break;
+      case 'avgSlashPerNode':
+        diff = a.avgSlashPerNode - b.avgSlashPerNode;
+        break;
+      case 'totalSlashPoints':
+        diff = a.totalSlashPoints - b.totalSlashPoints;
+        break;
+      case 'votedProposalCount':
+        diff = a.votedProposalCount - b.votedProposalCount;
+        break;
+      default:
+        diff = a.scopedBondRune - b.scopedBondRune;
+    }
+
+    if (diff !== 0) return diff * mult;
+    return b.scopedBondRune - a.scopedBondRune || a.operatorAddress.localeCompare(b.operatorAddress);
+  });
+}
