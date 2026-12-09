@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  aggregateHourlyStatsToDayInterval,
   fetchMidgardAffiliateStatsAdaptive,
   ingestAffiliatesHistory,
   mergeMidgardRouteIntervals,
@@ -216,4 +217,16 @@ test('fetchMidgardAffiliateStatsAdaptive automatically chunks heavy codes into 3
   assert.equal(res.complete, true);
   assert.equal(seen.length, 3);
   assert.ok(seen.every((p) => p.includes('from=') && p.includes('to=') && p.includes('thorname=t1')));
+});
+
+test('aggregateHourlyStatsToDayInterval sums hourly swap counts and BigInt volumeUSD accurately', () => {
+  const dayIntervals = aggregateHourlyStatsToDayInterval([
+    { affiliates: [{ affiliate: 'STO', count: '10', volumeUSD: '100000' }, { affiliate: '-_/t1', count: '5', volumeUSD: '25000' }] },
+    { affiliates: [{ affiliate: 'sto', count: '15', volumeUSD: '250000' }] }
+  ], DAY_1_TS);
+  assert.equal(dayIntervals.length, 1);
+  assert.equal(dayIntervals[0].startTime, String(DAY_1_TS));
+  const byKey = new Map(dayIntervals[0].affiliates.map((a) => [a.affiliate, a]));
+  assert.deepEqual(byKey.get('sto'), { affiliate: 'sto', count: '25', volumeUSD: '350000' });
+  assert.deepEqual(byKey.get('-_/t1'), { affiliate: '-_/t1', count: '5', volumeUSD: '25000' });
 });

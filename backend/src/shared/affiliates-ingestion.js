@@ -2,6 +2,7 @@ import { fetchMidgard } from './midgard.js';
 import {
   HEAVY_STATS_CODES,
   addDaysUtc,
+  aggregateHourlyStatsToDayInterval,
   fetchMidgardAffiliateStatsAdaptive,
   mergeMidgardRouteIntervals,
   parseMidgardAffiliateFeeRows,
@@ -18,6 +19,7 @@ import {
 
 export {
   HEAVY_STATS_CODES,
+  aggregateHourlyStatsToDayInterval,
   fetchMidgardAffiliateStatsAdaptive,
   mergeMidgardRouteIntervals,
   parseMidgardAffiliateFeeRows,
@@ -25,10 +27,11 @@ export {
 };
 
 const DAY_SECONDS = 86_400;
+const STATS_CHUNK_SECONDS = 6 * 3_600;
 const DEFAULT_HISTORY_DAYS = 365;
 const DEFAULT_SCHEDULED_DAY_BATCH = 4;
 const DEFAULT_BACKFILL_DAY_BATCH = 30;
-const MIDGARD_ROUTE_TIMEOUT_MS = 60_000;
+const MIDGARD_ROUTE_TIMEOUT_MS = 45_000;
 
 /**
  * Bounded per-day Midgard ingestion for Affiliates.
@@ -88,6 +91,8 @@ export async function ingestAffiliatesHistory(client, options = {}) {
   let routeRowsSaved = 0;
   const errors = [];
 
+  const nowCeilHour = Math.ceil(nowDate.getTime() / 3_600_000) * 3_600;
+
   for (const day of candidateDays) {
     const from = unixFromUtcDay(day);
     const to = from + DAY_SECONDS;
@@ -95,8 +100,6 @@ export async function ingestAffiliatesHistory(client, options = {}) {
     let stats = [];
     let dayHadError = false;
     try {
-      // Run earnings (~1-2s) and stats (~15-25s) sequentially so Midgard does
-      // not contend with two concurrent full-day affiliate scans.
       earnings = await fetcher(`/history/affiliate/earnings?interval=day&from=${from}&to=${to}`, {
         cooldownClient: client,
         timeoutMs: MIDGARD_ROUTE_TIMEOUT_MS,
@@ -107,11 +110,20 @@ export async function ingestAffiliatesHistory(client, options = {}) {
       errors.push(`${day} earnings: ${failure?.message || String(failure)}`);
     }
     try {
-      stats = await fetcher(`/history/affiliate/stats?interval=day&from=${from}&to=${to}`, {
-        cooldownClient: client,
-        timeoutMs: MIDGARD_ROUTE_TIMEOUT_MS,
-        validateResponse: (_path, data) => !Array.isArray(data)
-      });
+      // Fetch all-affiliate stats in 6-hour hourly chunks (~3-4s each) so busy
+      // days never hit Liquify's 60s upstream timeout on full-day scans.
+      const statsEnd = day >= todayUtc ? Math.min(to, Math.max(from + 3_600, nowCeilHour)) : to;
+      const hourlyBuckets = [];
+      for (let chunkFrom = from; chunkFrom < statsEnd; chunkFrom += STATS_CHUNK_SECONDS) {
+        const chunkTo = Math.min(statsEnd, chunkFrom + STATS_CHUNK_SECONDS);
+        const chunk = await fetcher(`/history/affiliate/stats?interval=hour&from=${chunkFrom}&to=${chunkTo}`, {
+          cooldownClient: client,
+          timeoutMs: MIDGARD_ROUTE_TIMEOUT_MS,
+          validateResponse: (_path, data) => !Array.isArray(data)
+        });
+        if (Array.isArray(chunk)) hourlyBuckets.push(...chunk);
+      }
+      stats = aggregateHourlyStatsToDayInterval(hourlyBuckets, from);
     } catch (failure) {
       dayHadError = true;
       errors.push(`${day} stats: ${failure?.message || String(failure)}`);

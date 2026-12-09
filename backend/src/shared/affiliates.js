@@ -96,10 +96,14 @@ export async function buildAffiliatesSeries(client, {
   const swapDays = await (options.loadNetwork || loadAffiliatesDailyNetwork)(client);
   const warnings = [];
 
-  const distinctRouteDays = new Set(routeRows.map((row) => String(row.day || '').slice(0, 10)));
+  const completeRouteDays = new Set(
+    routeRows
+      .filter((row) => row.volume_usd_e2 !== null && row.volume_usd_e2 !== undefined && row.tc_fees_rune_e8 !== null && row.tc_fees_rune_e8 !== undefined)
+      .map((row) => String(row.day || '').slice(0, 10))
+  );
   const wantedDays = range === '30d' ? 30 : range === '90d' ? 90 : 365;
 
-  if (hydrateMissing && distinctRouteDays.size < Math.min(wantedDays, 25)) {
+  if (hydrateMissing && completeRouteDays.size < Math.min(wantedDays, 25)) {
     try {
       const runePriceByDay = new Map(
         swapDays
@@ -113,7 +117,16 @@ export async function buildAffiliatesSeries(client, {
       });
       const routeMap = new Map(live.routeRows.map((row) => [`${row.day}::${row.route_key}`, row]));
       for (const row of routeRows) {
-        routeMap.set(`${String(row.day).slice(0, 10)}::${row.route_key}`, row);
+        const key = `${String(row.day).slice(0, 10)}::${row.route_key}`;
+        const prev = routeMap.get(key);
+        routeMap.set(key, prev ? {
+          ...prev,
+          ...row,
+          swap_count: Math.max(Number(prev.swap_count) || 0, Number(row.swap_count) || 0),
+          volume_usd_e2: row.volume_usd_e2 ?? prev.volume_usd_e2,
+          tc_fees_rune_e8: row.tc_fees_rune_e8 ?? prev.tc_fees_rune_e8,
+          rune_price_usd: row.rune_price_usd ?? prev.rune_price_usd
+        } : row);
       }
       routeRows = [...routeMap.values()];
 

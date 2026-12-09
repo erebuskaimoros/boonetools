@@ -142,6 +142,33 @@ export function mergeMidgardRouteIntervals({
 }
 
 /**
+ * Sums hourly `/history/affiliate/stats?interval=hour` buckets for one UTC day
+ * into a single canonical day interval accepted by `mergeMidgardRouteIntervals`.
+ */
+export function aggregateHourlyStatsToDayInterval(hourlyIntervals = [], dayStartUnix) {
+  const byAffiliate = new Map();
+  for (const iv of Array.isArray(hourlyIntervals) ? hourlyIntervals : []) {
+    for (const item of Array.isArray(iv?.affiliates) ? iv.affiliates : []) {
+      const routeKey = String(item?.affiliate ?? '').trim().toLowerCase();
+      const cur = byAffiliate.get(routeKey) || { count: 0, volumeUsdE2: 0n };
+      cur.count += Math.max(0, Math.trunc(Number(item?.count) || 0));
+      const rawVol = String(item?.volumeUSD ?? '').trim();
+      if (/^\d+$/.test(rawVol)) cur.volumeUsdE2 += BigInt(rawVol);
+      byAffiliate.set(routeKey, cur);
+    }
+  }
+  if (!byAffiliate.size) return [];
+  return [{
+    startTime: String(dayStartUnix),
+    affiliates: [...byAffiliate.entries()].map(([affiliate, stats]) => ({
+      affiliate,
+      count: String(stats.count),
+      volumeUSD: stats.volumeUsdE2.toString()
+    }))
+  }];
+}
+
+/**
  * Fetches `/history/affiliate/stats` for a single `thorname`, automatically
  * chunking into bounded 30-day windows for high-swap-count codes (or when a
  * full-range request times out on Midgard).
