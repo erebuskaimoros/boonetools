@@ -89,7 +89,7 @@
     devUpgradeAnchorMs = Date.now();
   }
   $: scheduledUpgrade = currentDashboard?.network?.scheduled_upgrade
-    || (devUpgradeProposals ? buildScheduledUpgrade(devUpgradeProposals, thorchainHeight, devUpgradeAnchorMs) : null);
+    || (devUpgradeProposals ? buildScheduledUpgrade(devUpgradeProposals, thorchainHeight, devUpgradeAnchorMs, { secondsPerBlock: currentDashboard?.churn?.secondsPerBlock }) : null);
   $: upgradeSecondsLeft = scheduledUpgrade
     ? Math.max(0, Math.floor((scheduledUpgrade.eta_ms - countdownNowMs) / 1_000))
     : 0;
@@ -577,7 +577,7 @@
           {#if scheduledUpgrade}
             <div
               class="metric-upgrade"
-              title="{scheduledUpgrade.display_version} scheduled at block #{number.format(scheduledUpgrade.height)} ({number.format(scheduledUpgrade.blocks_remaining)} blks · {scheduledUpgrade.approved_percent.toFixed(1)}% approved, {scheduledUpgrade.approver_count}/{activeNodeCount} nodes · ETA {formatDateTime(scheduledUpgrade.eta_ms)})"
+              title="{scheduledUpgrade.display_version} scheduled at block #{number.format(scheduledUpgrade.height)} ({number.format(scheduledUpgrade.blocks_remaining)} blks · ~{(scheduledUpgrade.seconds_per_block || 6).toFixed(2)}s/blk · {scheduledUpgrade.approved_percent.toFixed(1)}% approved, {scheduledUpgrade.approver_count}/{activeNodeCount} nodes · ETA {formatDateTime(scheduledUpgrade.eta_ms)})"
             >
               <div class="upgrade-line">
                 <span class="upgrade-dot"></span>

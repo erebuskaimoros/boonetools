@@ -9,9 +9,15 @@
 
 import { COUNTRY_EMOJI, getIspLogoPath } from '../constants/isp.js';
 import { normalizeAsset } from '../utils/blockchain.js';
+import {
+  DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS,
+  estimateTargetHeightCountdown,
+  formatCountdownTimer as sharedFormatCountdownTimer,
+  resolveObservedBlockTimeSeconds
+} from '../../../shared/thorchain-block-time.js';
 
 export const BLOCKS_PER_DAY = 14_400;
-export const DEFAULT_SECONDS_PER_BLOCK = 6;
+export const DEFAULT_SECONDS_PER_BLOCK = DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS;
 export const SECONDS_PER_YEAR = 365.25 * 86_400;
 export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
 
@@ -433,9 +439,14 @@ function computeChurnForecast({
   };
 }
 
-function resolveCurrentHeight(snapshot, statusLive, liveHead) {
+function resolveCurrentHead(snapshot, statusLive, liveHead, nowMs) {
   const headHeight = toPositiveInt(liveHead?.height);
+  const headTimeMs = toFiniteNumber(liveHead?.time_ms, 0)
+    || (liveHead?.time ? Date.parse(liveHead.time) : 0);
   const statusHeight = toPositiveInt(statusLive?.network?.height);
+  const statusTimeMs = statusLive?.network?.consensus?.last_block_at
+    ? Date.parse(statusLive.network.consensus.last_block_at)
+    : (statusLive?.as_of ? Date.parse(statusLive.as_of) : 0);
   const lastblockList = Array.isArray(snapshot?.lastblock) ? snapshot.lastblock : [];
   let snapshotHeight = 0;
   for (const row of lastblockList) {
@@ -443,19 +454,37 @@ function resolveCurrentHeight(snapshot, statusLive, liveHead) {
     if (h > snapshotHeight) snapshotHeight = h;
   }
   const metaHeight = toPositiveInt(snapshot?.field_meta?.lastblock?.observed_source_height);
-  return Math.max(headHeight, statusHeight, snapshotHeight, metaHeight, 0);
+  const bestSnapshotHeight = Math.max(snapshotHeight, metaHeight, 0);
+  const snapshotTimeMs = snapshot?.field_meta?.lastblock?.fetched_at
+    ? Date.parse(snapshot.field_meta.lastblock.fetched_at)
+    : (snapshot?.as_of ? Date.parse(snapshot.as_of) : 0);
+
+  const currentHeight = Math.max(headHeight, statusHeight, bestSnapshotHeight, 0);
+  let anchorTimeMs = nowMs;
+  if (currentHeight > 0) {
+    if (headHeight >= currentHeight && Number.isFinite(headTimeMs) && headTimeMs > 0) {
+      anchorTimeMs = headTimeMs;
+    } else if (statusHeight >= currentHeight && Number.isFinite(statusTimeMs) && statusTimeMs > 0) {
+      anchorTimeMs = statusTimeMs;
+    } else if (bestSnapshotHeight >= currentHeight && Number.isFinite(snapshotTimeMs) && snapshotTimeMs > 0) {
+      anchorTimeMs = snapshotTimeMs;
+    }
+  }
+  return { currentHeight, anchorTimeMs };
 }
 
-function resolveChurnSummary({ snapshot, statusLive, currentHeight, governance, nowMs }) {
+function resolveChurnSummary({ snapshot, statusLive, currentHeight, anchorTimeMs, governance, nowMs }) {
   const statusChurn = statusLive?.churn || null;
   const churns = Array.isArray(snapshot?.churns) ? snapshot.churns : [];
   const latestChurn = churns[0] || null;
+  const effectiveAnchorMs = toFiniteNumber(anchorTimeMs, 0) || nowMs;
 
   const lastChurnHeight = toPositiveInt(statusChurn?.lastChurnHeight)
     || toPositiveInt(latestChurn?.height)
     || 0;
   const lastChurnMs = toFiniteNumber(statusChurn?.lastChurnTimestampMs, 0)
     || (latestChurn?.date ? Math.floor(Number(latestChurn.date) / 1e6) : 0);
+  const churnTimestampEstimated = Boolean(statusChurn?.estimated && !latestChurn?.date);
 
   const churnInterval = toPositiveInt(statusChurn?.churnIntervalBlocks)
     || governance.churnInterval
@@ -471,21 +500,32 @@ function resolveChurnSummary({ snapshot, statusLive, currentHeight, governance, 
   const elapsedBlocks = lastChurnHeight > 0 && currentHeight > lastChurnHeight
     ? currentHeight - lastChurnHeight
     : 0;
-  const elapsedSeconds = lastChurnMs > 0 && nowMs > lastChurnMs
-    ? (nowMs - lastChurnMs) / 1000
+  const elapsedSeconds = lastChurnMs > 0 && effectiveAnchorMs > lastChurnMs
+    ? (effectiveAnchorMs - lastChurnMs) / 1000
     : elapsedBlocks * DEFAULT_SECONDS_PER_BLOCK;
 
-  const observedSecPerBlock = elapsedBlocks > 50 && elapsedSeconds > 0
-    ? Math.min(12, Math.max(3, elapsedSeconds / elapsedBlocks))
-    : DEFAULT_SECONDS_PER_BLOCK;
+  const observedSecPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight,
+    anchorTimeMs: effectiveAnchorMs,
+    lastChurnHeight,
+    lastChurnTimestampMs: lastChurnMs,
+    churnTimestampEstimated,
+    fallbackSeconds: toFiniteNumber(statusChurn?.secondsPerBlock, 0) || DEFAULT_SECONDS_PER_BLOCK
+  });
 
   const totalCycleBlocks = nextChurnHeight > lastChurnHeight
     ? nextChurnHeight - lastChurnHeight
     : churnInterval;
-  const blocksRemaining = nextChurnHeight > 0
-    ? Math.max(0, nextChurnHeight - currentHeight)
-    : 0;
-  const secondsRemaining = blocksRemaining * observedSecPerBlock;
+  const churnEstimate = nextChurnHeight > 0
+    ? estimateTargetHeightCountdown({
+      targetHeight: nextChurnHeight,
+      currentHeight,
+      anchorTimeMs: effectiveAnchorMs,
+      secondsPerBlock: observedSecPerBlock
+    })
+    : null;
+  const blocksRemaining = churnEstimate ? churnEstimate.blocksRemaining : 0;
+  const secondsRemaining = churnEstimate ? churnEstimate.secondsRemaining : 0;
   const percentComplete = totalCycleBlocks > 0
     ? Math.max(0, Math.min(100, Math.round((elapsedBlocks / totalCycleBlocks) * 100)))
     : 0;
@@ -507,7 +547,9 @@ function resolveChurnSummary({ snapshot, statusLive, currentHeight, governance, 
     secondsRemaining,
     percentComplete,
     secondsPerBlock: observedSecPerBlock,
-    nextChurnEtaMs: !isPaused && secondsRemaining > 0 ? nowMs + secondsRemaining * 1000 : null
+    nextChurnEtaMs: !isPaused && churnEstimate && churnEstimate.secondsRemaining > 0
+      ? churnEstimate.etaMs
+      : null
   };
 }
 
@@ -675,33 +717,37 @@ export function computeExogenousVaultSummary(vaultSnapshot = null, poolsFallback
 export function normalizeScheduledUpgrades(rawProposals = null, {
   currentHeight = 0,
   secondsPerBlock = DEFAULT_SECONDS_PER_BLOCK,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  anchorTimeMs = null
 } = {}) {
   const list = Array.isArray(rawProposals)
     ? rawProposals
     : (Array.isArray(rawProposals?.upgrade_proposals) ? rawProposals.upgrade_proposals : []);
   if (list.length === 0 || currentHeight <= 0) return [];
 
-  const spb = Number.isFinite(secondsPerBlock) && secondsPerBlock > 0
-    ? secondsPerBlock
-    : DEFAULT_SECONDS_PER_BLOCK;
+  const effectiveAnchorMs = toFiniteNumber(anchorTimeMs, 0) || nowMs;
 
   return list
     .filter((p) => p?.approved === true && toPositiveInt(p?.height, 0) > currentHeight)
     .map((p) => {
       const name = String(p.name || '').trim();
       const targetHeight = toPositiveInt(p.height, 0);
-      const blocksRemaining = Math.max(0, targetHeight - currentHeight);
-      const secondsRemaining = blocksRemaining * spb;
+      const estimate = estimateTargetHeightCountdown({
+        targetHeight,
+        currentHeight,
+        anchorTimeMs: effectiveAnchorMs,
+        secondsPerBlock
+      });
       const approvers = Array.isArray(p.approvers) ? p.approvers : [];
       const approvedPercent = toFiniteNumber(p.approved_percent, 0);
       return {
         name,
         displayVersion: name ? (/^v/i.test(name) ? name : `v${name}`) : 'Upgrade',
         height: targetHeight,
-        blocksRemaining,
-        secondsRemaining,
-        etaMs: nowMs + secondsRemaining * 1000,
+        blocksRemaining: estimate.blocksRemaining,
+        secondsRemaining: estimate.secondsRemaining,
+        secondsPerBlock: estimate.secondsPerBlock,
+        etaMs: estimate.etaMs,
         approvedPercent,
         approverCount: approvers.length,
         info: String(p.info || '').trim()
@@ -726,9 +772,9 @@ export function normalizeNodesDashboard({
   const rawNodes = (Array.isArray(snapshot?.nodes) ? snapshot.nodes : [])
     .filter((n) => String(n?.node_address || '').trim().length > 0);
   const governance = resolveGovernanceParams(snapshot?.mimir, snapshot?.constants);
-  const currentHeight = resolveCurrentHeight(snapshot, statusLive, liveHead);
+  const { currentHeight, anchorTimeMs } = resolveCurrentHead(snapshot, statusLive, liveHead, nowMs);
   const runePriceUsd = e8ToRune(snapshot?.network?.rune_price_in_tor);
-  const churn = resolveChurnSummary({ snapshot, statusLive, currentHeight, governance, nowMs });
+  const churn = resolveChurnSummary({ snapshot, statusLive, currentHeight, anchorTimeMs, governance, nowMs });
 
   // Index Vanaheimex Bifrost scanner health by node address
   const scannerByNode = new Map();
@@ -1230,6 +1276,7 @@ export function normalizeNodesDashboard({
   const scheduledUpgrades = normalizeScheduledUpgrades(rawUpgradeProposals, {
     currentHeight,
     secondsPerBlock: churn.secondsPerBlock,
+    anchorTimeMs,
     nowMs
   });
 
@@ -1504,14 +1551,4 @@ export function formatDurationShort(seconds) {
   return `${m}m`;
 }
 
-export function formatCountdownTimer(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  const days = Math.floor(total / 86_400);
-  const hours = Math.floor((total % 86_400) / 3_600);
-  const mins = Math.floor((total % 3_600) / 60);
-  const secs = total % 60;
-  const pad = (n) => String(n).padStart(2, '0');
-  if (days > 0) return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
-  if (hours > 0) return `${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
-  return `${pad(mins)}m ${pad(secs)}s`;
-}
+export const formatCountdownTimer = sharedFormatCountdownTimer;

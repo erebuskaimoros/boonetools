@@ -837,3 +837,69 @@ test('status network model and live head overlay track approved scheduled upgrad
   const reached = applyStatusHeadOverlay(live, { height: 29_048_000, time_ms: nextHeadMs }, nextHeadMs);
   assert.equal(reached.network.scheduled_upgrade, null);
 });
+
+test('status and nodes compute identical upgrade and churn ETAs from observed post-churn block time', async () => {
+  const { normalizeNodesDashboard } = await import('../src/lib/nodes/model.js');
+  const lastChurnHeight = 28_766_910;
+  const currentHeight = 29_014_383;
+  const elapsedBlocks = currentHeight - lastChurnHeight;
+  const observedSpb = 6.14;
+  const headTimeMs = Date.UTC(2026, 11, 9, 2, 0, 0);
+  const lastChurnMs = Math.round(headTimeMs - (elapsedBlocks * observedSpb * 1_000));
+  const upgradeProposals = [
+    { name: '3.22.0', height: 29_048_000, approved: true, approved_percent: '74.74', approvers: Array(71).fill('thor1x') }
+  ];
+  const churns = [{ height: String(lastChurnHeight), date: String(BigInt(lastChurnMs) * 1_000_000n) }];
+  const networkSnapshot = {
+    as_of: new Date(headTimeMs).toISOString(),
+    inbound_addresses: [{ chain: 'BTC', halted: false }],
+    lastblock: [{ chain: 'BTC', thorchain: currentHeight }],
+    nodes: [{ node_address: 'thor1a', status: 'Active', version: '3.21.6', total_bond: '100000000000000' }],
+    mimir: { HALTCHURNING: 0, CHURNINTERVAL: 43_200 },
+    midgard_network: { nextChurnHeight: String(currentHeight + 10_000) },
+    churns,
+    upgrade_proposals: upgradeProposals
+  };
+
+  const statusLive = buildStatusNetworkReadModel({
+    generatedAt: new Date(headTimeMs + 4_000).toISOString(),
+    latestBlock: { height: currentHeight, time: new Date(headTimeMs).toISOString(), verified_at: new Date(headTimeMs + 500).toISOString(), catching_up: false },
+    networkSnapshot
+  });
+
+  const liveHead = { height: currentHeight, time: new Date(headTimeMs).toISOString(), time_ms: headTimeMs };
+  const nodesModel = normalizeNodesDashboard({
+    snapshot: networkSnapshot,
+    statusLive,
+    liveHead,
+    nowMs: headTimeMs + 14_000
+  });
+
+  assert.ok(Math.abs(statusLive.churn.secondsPerBlock - observedSpb) < 1e-4);
+  assert.equal(statusLive.churn.secondsPerBlock, nodesModel.churn.secondsPerBlock);
+  assert.equal(statusLive.network.scheduled_upgrade.eta_ms, nodesModel.nextUpgrade.etaMs);
+  assert.equal(statusLive.churn.nextChurnTimestampMs, nodesModel.churn.nextChurnEtaMs);
+
+  // Advancing wall-clock nowMs between blocks must not shift Nodes' block-anchored ETA.
+  const nodesLaterWallClock = normalizeNodesDashboard({
+    snapshot: networkSnapshot,
+    statusLive,
+    liveHead,
+    nowMs: headTimeMs + 30_000
+  });
+  assert.equal(nodesLaterWallClock.nextUpgrade.etaMs, nodesModel.nextUpgrade.etaMs);
+  assert.equal(nodesLaterWallClock.churn.nextChurnEtaMs, nodesModel.churn.nextChurnEtaMs);
+
+  // Live head overlay preserves exact parity with Nodes on the next block.
+  const nextHeadMs = headTimeMs + 6_200;
+  const nextHead = { height: currentHeight + 1, time: new Date(nextHeadMs).toISOString(), time_ms: nextHeadMs };
+  const overlaidStatus = applyStatusHeadOverlay(statusLive, nextHead, nextHeadMs + 1_000);
+  const overlaidNodes = normalizeNodesDashboard({
+    snapshot: networkSnapshot,
+    statusLive: overlaidStatus,
+    liveHead: nextHead,
+    nowMs: nextHeadMs + 1_000
+  });
+  assert.equal(overlaidStatus.network.scheduled_upgrade.eta_ms, overlaidNodes.nextUpgrade.etaMs);
+  assert.equal(overlaidStatus.churn.nextChurnTimestampMs, overlaidNodes.churn.nextChurnEtaMs);
+});

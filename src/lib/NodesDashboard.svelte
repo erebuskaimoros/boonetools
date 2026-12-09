@@ -653,7 +653,7 @@
   function upgradeTooltip(upg, secsLeft, activeCount) {
     if (!upg) return null;
     const lines = [
-      `Target block: #${upg.height.toLocaleString('en-US')} (${upg.blocksRemaining.toLocaleString('en-US')} blks remaining)`,
+      `Target block: #${upg.height.toLocaleString('en-US')} (${upg.blocksRemaining.toLocaleString('en-US')} blks · ~${(upg.secondsPerBlock || 6).toFixed(2)}s/blk)`,
       `Countdown: ${formatCountdownTimer(secsLeft)} · ETA ${formatLocalDateTime(upg.etaMs)}`,
       `Consensus: ${upg.approvedPercent.toFixed(2)}% approved (${upg.approverCount} / ${activeCount} active validators)`
     ];

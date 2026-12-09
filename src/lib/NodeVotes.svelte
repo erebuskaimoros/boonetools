@@ -31,6 +31,13 @@
     invalidateCoreSnapshotFields,
     loadCoreSnapshotField
   } from './api/core-snapshot.js';
+  import { fetchStatusLive } from './status/api.js';
+  import {
+    DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS,
+    estimateTargetHeightCountdown,
+    formatCountdownTimer,
+    resolveObservedBlockTimeSeconds
+  } from '../../shared/thorchain-block-time.js';
   import { formatNumber } from '$lib/utils/formatting';
 
   const REFRESH_INTERVAL_MS = 60000;
@@ -81,6 +88,11 @@
   let infoTarget = null;
   let rolloutNodes = [];
   let networkVersion = '';
+  let liveHead = null;
+  let statusLiveFallback = null;
+  let statusLiveFallbackLoaded = false;
+  let tickMs = Date.now();
+  let countdownTimer = null;
   let destroyed = false;
 
   $: stats = dashboard?.stats || {};
@@ -104,6 +116,44 @@
   $: mimirValueCount = networkValueRows.filter((row) => row.source === 'mimir').length;
   $: constantValueCount = networkValueRows.length - mimirValueCount;
   $: upgradeProposals = currentUpgradeProposals(dashboard, voteRows);
+  $: chainState = dashboard?.chain_state || {};
+  $: fallbackChurn = statusLiveFallback?.churn || {};
+  $: fallbackHeight = Number(statusLiveFallback?.network?.height || 0);
+  $: fallbackBlockMs = statusLiveFallback?.network?.consensus?.last_block_at
+    ? Date.parse(statusLiveFallback.network.consensus.last_block_at)
+    : 0;
+  $: stateHeight = Number(chainState.current_height || 0);
+  $: stateBlockMs = Number(chainState.block_time_ms || 0);
+  $: currentChainHeight = Math.max(liveHead?.height || 0, stateHeight, fallbackHeight, 0);
+  $: currentAnchorTimeMs = (liveHead?.height >= currentChainHeight && liveHead?.time_ms > 0)
+    ? liveHead.time_ms
+    : (stateHeight >= currentChainHeight && stateBlockMs > 0)
+      ? stateBlockMs
+      : (fallbackHeight >= currentChainHeight && Number.isFinite(fallbackBlockMs) && fallbackBlockMs > 0)
+        ? fallbackBlockMs
+        : tickMs;
+  $: lastChurnHeight = Number(chainState.last_churn_height || fallbackChurn.lastChurnHeight || 0);
+  $: lastChurnTimestampMs = Number(chainState.last_churn_timestamp_ms || fallbackChurn.lastChurnTimestampMs || 0);
+  $: churnTimestampEstimated = !chainState.last_churn_timestamp_ms && Boolean(fallbackChurn.estimated);
+  $: observedSecondsPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight: currentChainHeight,
+    anchorTimeMs: currentAnchorTimeMs,
+    lastChurnHeight,
+    lastChurnTimestampMs,
+    churnTimestampEstimated,
+    fallbackSeconds: Number(
+      chainState.seconds_per_block
+      || fallbackChurn.secondsPerBlock
+      || DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS
+    )
+  });
+  $: if (
+    upgradeProposals.length > 0
+    && !statusLiveFallbackLoaded
+    && (!chainState.current_height || !chainState.last_churn_timestamp_ms)
+  ) {
+    loadStatusLiveFallback();
+  }
   $: filteredVoteRows = sortVoteRows(filterVoteRows(voteRows, searchTerm, categoryFilter), voteSortMode);
   // Releases rolling out without an on-chain proposal stay pinned above the votes.
   $: versionRows = buildVersionRolloutRows({ nodes: rolloutNodes, networkVersion });
@@ -322,6 +372,25 @@
     }
   }
 
+  function handleLiveHead(head) {
+    if (destroyed || !head || !(head.height > 0)) return;
+    if (head.height >= (liveHead?.height || 0)) {
+      liveHead = head;
+      tickMs = Date.now();
+    }
+  }
+
+  async function loadStatusLiveFallback() {
+    if (statusLiveFallbackLoaded || destroyed) return;
+    statusLiveFallbackLoaded = true;
+    try {
+      const live = await fetchStatusLive();
+      if (!destroyed && live) statusLiveFallback = live;
+    } catch {
+      // Non-blocking fallback for older backend snapshots.
+    }
+  }
+
   onMount(() => {
     searchTerm = voteTrackerKeyFilter(window.location.search);
     urlFilterReady = true;
@@ -329,6 +398,7 @@
     // Subscribe BEFORE initial HTTP fetch so hints arriving during bootstrap are never missed.
     liveStream = subscribeLiveStream({
       models: [NODE_VOTES_MODEL_KEY, THORNODE_CORE_MODEL_KEY],
+      onHead: handleLiveHead,
       onModelReady: handleModelReady,
       onReset: handleStreamReset,
       onStateChange: handleStreamStateChange
@@ -341,6 +411,9 @@
       loadDashboard({ silent: true });
       loadVersionRollout();
     }, { intervalMs: REFRESH_INTERVAL_MS, immediate: false });
+    countdownTimer = setInterval(() => {
+      if (upgradeProposals.length > 0) tickMs = Date.now();
+    }, 1000);
   });
 
   onDestroy(() => {
@@ -350,6 +423,10 @@
     voteDrawerController.invalidateAll();
     nodeDrawerController.invalidateAll();
     clearLiveTimers();
+    if (countdownTimer != null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
     liveStream?.close();
     liveStream = null;
     refreshTimer?.stop();
@@ -994,6 +1071,22 @@
     return proposal?.target_height ?? proposal?.height ?? 0;
   }
 
+  function proposalCountdown(proposal, currentHeight, anchorTimeMs, secondsPerBlock, nowMs) {
+    const targetHeight = Number(proposalHeight(proposal)) || 0;
+    if (targetHeight <= 0 || currentHeight <= 0) return null;
+    const estimate = estimateTargetHeightCountdown({
+      targetHeight,
+      currentHeight,
+      anchorTimeMs,
+      secondsPerBlock
+    });
+    if (estimate.blocksRemaining <= 0) {
+      return { ...estimate, reached: true, secondsLeft: 0 };
+    }
+    const secondsLeft = Math.max(0, Math.floor((estimate.etaMs - nowMs) / 1_000));
+    return { ...estimate, reached: false, secondsLeft };
+  }
+
   function isProposalApproved(proposal) {
     return Boolean(proposal?.approved);
   }
@@ -1096,6 +1189,7 @@
         <div class="block-title"><span></span> Live Upgrade Proposals <em>{upgradeProposals.length} active</em></div>
         <div class="upgrade-grid">
           {#each upgradeProposals as proposal (proposal.vote_key || proposal.mimir_key || proposal.name)}
+            {@const countdown = proposalCountdown(proposal, currentChainHeight, currentAnchorTimeMs, observedSecondsPerBlock, tickMs)}
             <article class="upgrade-proposal">
               <div class="upgrade-heading">
                 <div>
@@ -1110,6 +1204,20 @@
                 <div>
                   <span>Target Height</span>
                   <strong>{formatNumber(proposalHeight(proposal))}</strong>
+                  {#if countdown && !countdown.reached}
+                    <small class="upgrade-sub">{formatNumber(countdown.blocksRemaining)} blks left</small>
+                  {/if}
+                </div>
+                <div class="upgrade-countdown-cell">
+                  <span>Est. Countdown</span>
+                  {#if countdown?.reached}
+                    <strong class="ready">HEIGHT REACHED</strong>
+                  {:else if countdown}
+                    <strong class="countdown-timer" title={`ETA ${formatLocalDateTime(countdown.etaMs)} · ~${countdown.secondsPerBlock.toFixed(2)}s/blk`}>{formatCountdownTimer(countdown.secondsLeft)}</strong>
+                    <small class="upgrade-sub">ETA {formatLocalDateTime(countdown.etaMs, { year: undefined, second: undefined })} · ~{countdown.secondsPerBlock.toFixed(2)}s/blk</small>
+                  {:else}
+                    <strong>—</strong>
+                  {/if}
                 </div>
                 <div>
                   <span>Active Approvals</span>
@@ -2044,7 +2152,7 @@
 
   .upgrade-metrics {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
     border: 1px solid var(--border);
   }
 
@@ -2085,6 +2193,18 @@
 
   .upgrade-metrics .rejection-count {
     color: var(--err);
+  }
+
+  .upgrade-metrics .countdown-timer {
+    color: var(--amber);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .upgrade-metrics .upgrade-sub {
+    display: block;
+    margin-top: 4px;
+    color: var(--muted);
+    font: 500 10px/1.35 'JetBrains Mono', monospace;
   }
 
   .upgrade-info {
@@ -2913,11 +3033,20 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
-    .upgrade-metrics > div:nth-child(2) {
+    .upgrade-metrics .upgrade-countdown-cell {
+      order: -1;
+      grid-column: 1 / -1;
+      border-right: 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .upgrade-metrics > div:nth-child(3),
+    .upgrade-metrics > div:nth-child(5) {
       border-right: 0;
     }
 
-    .upgrade-metrics > div:nth-child(-n + 2) {
+    .upgrade-metrics > div:nth-child(1),
+    .upgrade-metrics > div:nth-child(3) {
       border-bottom: 1px solid var(--border);
     }
 

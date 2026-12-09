@@ -1263,3 +1263,37 @@ test('B5/H3: PostgreSQL handlers return canonical event_id DTO, max-age=5 must-r
   assert.equal(nodeRes.body.model_revision, published.revision);
   assert.equal(nodeRes.body.vote_history[0].event_id, 'node-vote:PGVOTE003:0');
 });
+
+test('loadCurrentNodeVoteChainState exposes observed block-time anchor fields from core snapshot', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { loadCurrentNodeVoteChainState } = await import('../src/handlers/node-votes.js');
+  const headMs = Date.UTC(2026, 11, 9, 2, 0, 0);
+  const lastChurnHeight = 28_766_910;
+  const currentHeight = 29_014_383;
+  const lastChurnMs = Math.round(headMs - ((currentHeight - lastChurnHeight) * 6.14 * 1_000));
+  const state = await loadCurrentNodeVoteChainState({
+    coreSnapshot: {
+      payload: {
+        mimir: { HALTCHURNING: 0 },
+        constants: {},
+        nodes: [{ node_address: 'thor1a', status: 'Active' }],
+        node_mimirs: { mimirs: [] },
+        upgrade_proposals: [{ name: '3.22.0', height: 29_048_000, approved: true, approved_percent: '74.74', approvers: ['thor1a'] }],
+        lastblock: [{ chain: 'BTC', thorchain: currentHeight }],
+        churns: [{ height: String(lastChurnHeight), date: String(BigInt(lastChurnMs) * 1_000_000n) }],
+        field_meta: {
+          lastblock: { fetched_at: new Date(headMs).toISOString(), status: 'ok' },
+          mimir: { fetched_at: new Date(headMs).toISOString(), status: 'ok' },
+          nodes: { fetched_at: new Date(headMs).toISOString(), status: 'ok' },
+          node_mimirs: { fetched_at: new Date(headMs).toISOString(), status: 'ok' },
+          upgrade_proposals: { fetched_at: new Date(headMs).toISOString(), status: 'ok' }
+        }
+      }
+    }
+  });
+  assert.equal(state.currentHeight, currentHeight);
+  assert.equal(state.blockTimeMs, headMs);
+  assert.equal(state.lastChurnHeight, lastChurnHeight);
+  assert.equal(state.lastChurnTimestampMs, lastChurnMs);
+  assert.ok(Math.abs(state.secondsPerBlock - 6.14) < 1e-4);
+});

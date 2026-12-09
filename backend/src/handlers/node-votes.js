@@ -13,6 +13,10 @@ import {
   getThorNodeCoreSnapshot,
   isThorNodeCoreSnapshotStale
 } from '../shared/thornode-core-snapshot.js';
+import {
+  resolveLatestChurnAnchor,
+  resolveObservedBlockTimeSeconds
+} from '../../../shared/thorchain-block-time.js';
 
 export const NODE_VOTES_READ_MODEL_KEY = ANALYTICS_READ_MODEL_KEYS.nodeVotes;
 export { buildNodeVotesModelRevision };
@@ -1156,6 +1160,26 @@ export async function loadCurrentNodeVoteChainState(options = {}) {
   const currentConstantsAvailable = (
     Object.keys(constants).length > 0 && !isThorNodeCoreSnapshotStale(model, ['constants'])
   );
+  const lastblockRows = Array.isArray(core?.lastblock) ? core.lastblock : [];
+  const currentHeight = Math.max(
+    0,
+    Number(core?.field_meta?.lastblock?.observed_source_height) || 0,
+    ...lastblockRows.map((row) => Math.trunc(Number(row?.thorchain) || 0))
+  );
+  const rawBlockTimeMs = Date.parse(
+    core?.field_meta?.lastblock?.fetched_at
+    || core?.source_updated_at
+    || model?.sourceUpdatedAt
+    || ''
+  );
+  const blockTimeMs = Number.isFinite(rawBlockTimeMs) && rawBlockTimeMs > 0 ? rawBlockTimeMs : 0;
+  const { lastChurnHeight, lastChurnTimestampMs } = resolveLatestChurnAnchor(core?.churns);
+  const secondsPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight,
+    anchorTimeMs: blockTimeMs || Date.now(),
+    lastChurnHeight,
+    lastChurnTimestampMs
+  });
 
   return {
     currentMimirValues,
@@ -1174,6 +1198,11 @@ export async function loadCurrentNodeVoteChainState(options = {}) {
     upgradeProposals: Object.values(upgradeState.proposalsByKey),
     activeNodeCount,
     activeNodes,
+    currentHeight,
+    blockTimeMs,
+    lastChurnHeight,
+    lastChurnTimestampMs,
+    secondsPerBlock,
     sourceUpdatedAt: core?.source_updated_at || model?.sourceUpdatedAt || null
   };
 }
@@ -1422,7 +1451,12 @@ async function buildNodeVotesPayload(client, options = {}) {
         complete: Boolean(chainState.currentNodeMimirsAvailable),
         upgrade_proposals_complete: Boolean(chainState.currentUpgradeVotesAvailable),
         current_mimir_values: chainState.currentMimirValues || {},
-        active_node_count: Number(chainState.activeNodeCount) || 0
+        active_node_count: Number(chainState.activeNodeCount) || 0,
+        current_height: Number(chainState.currentHeight) || 0,
+        block_time_ms: Number(chainState.blockTimeMs) || 0,
+        last_churn_height: Number(chainState.lastChurnHeight) || 0,
+        last_churn_timestamp_ms: Number(chainState.lastChurnTimestampMs) || 0,
+        seconds_per_block: Number(chainState.secondsPerBlock) || 6
       }
     },
     sourceUpdatedAt: rows[0]?.observed_at || rows[0]?.block_time || backend.sync?.updated_at || null,

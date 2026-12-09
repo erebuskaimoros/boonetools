@@ -1,3 +1,9 @@
+import {
+  DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS,
+  estimateTargetHeightCountdown,
+  resolveObservedBlockTimeSeconds
+} from '../thorchain-block-time.js';
+
 const STATUS_STATE_KEY = /^(HALT|PAUSELP|SOLVENCYHALT|NODEPAUSE)/i;
 export const MAX_STATUS_STUCK_TRANSACTIONS = 20;
 export const MAX_BLOCK_PRODUCTION_POINTS = 150;
@@ -284,8 +290,20 @@ export function buildChurnStatus(
   const blocksRemaining = nextChurnHeight > 0
     ? Math.max(0, nextChurnHeight - height)
     : 0;
+  const secondsPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight: height,
+    anchorTimeMs: nowMs,
+    lastChurnHeight,
+    lastChurnTimestampMs,
+    churnTimestampEstimated: estimated
+  });
   const nextChurnTimestampMs = nextChurnHeight > 0
-    ? nowMs + (blocksRemaining * 6_000)
+    ? estimateTargetHeightCountdown({
+      targetHeight: nextChurnHeight,
+      currentHeight: height,
+      anchorTimeMs: nowMs,
+      secondsPerBlock
+    }).etaMs
     : 0;
   const readyKeygenInProgress = lastChurnHeight > 0 && (Array.isArray(nodes) ? nodes : [])
     .some((node) => (
@@ -305,6 +323,7 @@ export function buildChurnStatus(
     nextChurnTimestampMs,
     nextChurnSource,
     blocksRemaining,
+    secondsPerBlock,
     estimated
   };
 }
@@ -392,7 +411,7 @@ function majorityVersion(nodes) {
   return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] || '';
 }
 
-export function buildScheduledUpgrade(upgradeProposals, currentHeight, nowMs = Date.now()) {
+export function buildScheduledUpgrade(upgradeProposals, currentHeight, nowMs = Date.now(), options = {}) {
   const height = Math.trunc(numberValue(currentHeight));
   const proposals = Array.isArray(upgradeProposals)
     ? upgradeProposals
@@ -400,19 +419,28 @@ export function buildScheduledUpgrade(upgradeProposals, currentHeight, nowMs = D
   if (height <= 0 || proposals.length === 0) return null;
 
   const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const secondsPerBlock = numberValue(options?.secondsPerBlock) > 0
+    ? numberValue(options.secondsPerBlock)
+    : DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS;
   const upcoming = proposals
     .filter((proposal) => proposal?.approved === true && Math.trunc(numberValue(proposal?.height)) > height)
     .map((proposal) => {
       const name = String(proposal.name || '').trim();
       const targetHeight = Math.trunc(numberValue(proposal.height));
-      const blocksRemaining = Math.max(0, targetHeight - height);
+      const estimate = estimateTargetHeightCountdown({
+        targetHeight,
+        currentHeight: height,
+        anchorTimeMs: effectiveNowMs,
+        secondsPerBlock
+      });
       const approvers = Array.isArray(proposal.approvers) ? proposal.approvers : [];
       return {
         name,
         display_version: name ? (/^v/i.test(name) ? name : `v${name}`) : 'Upgrade',
         height: targetHeight,
-        blocks_remaining: blocksRemaining,
-        eta_ms: effectiveNowMs + (blocksRemaining * 6_000),
+        blocks_remaining: estimate.blocksRemaining,
+        seconds_per_block: estimate.secondsPerBlock,
+        eta_ms: estimate.etaMs,
         approved_percent: numberValue(proposal.approved_percent),
         approver_count: approvers.length,
         info: String(proposal.info || '').trim()
@@ -485,6 +513,21 @@ export function buildStatusNetworkReadModel(input = {}) {
   );
 
   const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const consensusBlockMs = Date.parse(consensus?.last_block_at || '');
+  const anchorTimeMs = Number.isFinite(consensusBlockMs) && consensusBlockMs > 0
+    && numberValue(input.latestBlock?.height) >= thorchainHeight
+    ? consensusBlockMs
+    : effectiveNowMs;
+  const churn = buildChurnStatus(
+    mimir,
+    thorchainHeight,
+    networkSnapshot.churns,
+    activeNodes,
+    anchorTimeMs,
+    networkSnapshot.network,
+    networkSnapshot.midgard_network,
+    nodes
+  );
   return {
     schema_version: 2,
     as_of: generatedAt,
@@ -492,21 +535,17 @@ export function buildStatusNetworkReadModel(input = {}) {
       height: thorchainHeight,
       active_node_count: activeNodes.length,
       majority_version: majorityVersion(nodes),
-      scheduled_upgrade: buildScheduledUpgrade(networkSnapshot.upgrade_proposals, thorchainHeight, effectiveNowMs),
+      scheduled_upgrade: buildScheduledUpgrade(
+        networkSnapshot.upgrade_proposals,
+        thorchainHeight,
+        anchorTimeMs,
+        { secondsPerBlock: churn.secondsPerBlock }
+      ),
       summary,
       consensus
     },
     chains,
-    churn: buildChurnStatus(
-      mimir,
-      thorchainHeight,
-      networkSnapshot.churns,
-      activeNodes,
-      Number.isFinite(nowMs) ? nowMs : Date.now(),
-      networkSnapshot.network,
-      networkSnapshot.midgard_network,
-      nodes
-    ),
+    churn,
     source: {
       provider: networkSnapshot.source || {},
       as_of: timestamp(networkSnapshot.as_of)
@@ -684,35 +723,53 @@ export function applyStatusHeadOverlay(snapshot, head, options = {}) {
     nextSummary = summarizeNetwork(snapshot.chains);
   }
 
+  const observedSecondsPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight: headHeight,
+    anchorTimeMs: headTimeMs,
+    lastChurnHeight: numberValue(snapshot.churn?.lastChurnHeight),
+    lastChurnTimestampMs: numberValue(snapshot.churn?.lastChurnTimestampMs),
+    churnTimestampEstimated: Boolean(snapshot.churn?.estimated),
+    fallbackSeconds: numberValue(snapshot.churn?.secondsPerBlock) || DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS
+  });
+
   let nextChurn = snapshot.churn;
   if (snapshot.churn && typeof snapshot.churn === 'object') {
     const lastChurnHeight = numberValue(snapshot.churn.lastChurnHeight);
     const nextChurnHeight = numberValue(snapshot.churn.nextChurnHeight);
-    const blocksRemaining = nextChurnHeight > 0
-      ? Math.max(0, nextChurnHeight - headHeight)
-      : 0;
-    const nextChurnTimestampMs = nextChurnHeight > 0
-      ? headTimeMs + (blocksRemaining * 6_000)
-      : 0;
+    const churnEstimate = nextChurnHeight > 0
+      ? estimateTargetHeightCountdown({
+        targetHeight: nextChurnHeight,
+        currentHeight: headHeight,
+        anchorTimeMs: headTimeMs,
+        secondsPerBlock: observedSecondsPerBlock
+      })
+      : null;
     nextChurn = {
       ...snapshot.churn,
       blocksSince: lastChurnHeight > 0
         ? Math.max(0, headHeight - lastChurnHeight)
         : numberValue(snapshot.churn.blocksSince),
-      blocksRemaining,
-      nextChurnTimestampMs
+      blocksRemaining: churnEstimate ? churnEstimate.blocksRemaining : 0,
+      secondsPerBlock: observedSecondsPerBlock,
+      nextChurnTimestampMs: churnEstimate ? churnEstimate.etaMs : 0
     };
   }
 
   let nextScheduledUpgrade = snapshot.network?.scheduled_upgrade ?? null;
   if (nextScheduledUpgrade && typeof nextScheduledUpgrade === 'object') {
     const upgradeHeight = Math.trunc(numberValue(nextScheduledUpgrade.height));
-    const blocksRemaining = upgradeHeight > headHeight ? upgradeHeight - headHeight : 0;
-    nextScheduledUpgrade = blocksRemaining > 0
+    const upgradeEstimate = estimateTargetHeightCountdown({
+      targetHeight: upgradeHeight,
+      currentHeight: headHeight,
+      anchorTimeMs: headTimeMs,
+      secondsPerBlock: observedSecondsPerBlock
+    });
+    nextScheduledUpgrade = upgradeEstimate.blocksRemaining > 0
       ? {
         ...nextScheduledUpgrade,
-        blocks_remaining: blocksRemaining,
-        eta_ms: headTimeMs + (blocksRemaining * 6_000)
+        blocks_remaining: upgradeEstimate.blocksRemaining,
+        seconds_per_block: upgradeEstimate.secondsPerBlock,
+        eta_ms: upgradeEstimate.etaMs
       }
       : null;
   }
