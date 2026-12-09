@@ -32,10 +32,6 @@
   function dismissOutside(event) {
     if (!chartElement?.contains(event.target)) dismissTooltip();
   }
-
-  function pointLabel(point) {
-    return `${point.day} UTC: ${point.missingReason || polChartValue(point.value, unit)}${point.provisional ? ' · provisional' : ''}`;
-  }
 </script>
 
 <svelte:window on:pointerdown={dismissOutside} on:keydown={(event) => { if (event.key === 'Escape') dismissTooltip(); }} />
@@ -54,7 +50,7 @@
       <div class="chart">
         <TimeSeriesChart points={chart.points} {historyPoints} onGrainChange={value => { grain = value; dismissTooltip(); }} options={{ unit, selectedDay }} buildOption={buildSystemIncomePolFeeOption}
           hasData={chart.points.length > 0} onSelect={pinDay}
-          ariaLabel={`Daily estimated POL fees in ${unit.toUpperCase()}. Tap a day to pin details, or use the day selector below.`}
+          ariaLabel={`Daily estimated POL fees in ${unit.toUpperCase()}. Tap a day to pin details.`}
           height="240px" narrowHeight="240px">
           <div slot="controls" class="controls" role="group" aria-label="Daily fee plot controls">
             <div class="unit-controls" role="group" aria-label="Daily fee denomination">
@@ -79,24 +75,12 @@
           </svelte:fragment>
         </TimeSeriesChart>
       </div>
-      {#if grain === 'day'}
-      <div class="day-controls">
-        <label for="pol-fee-day">INSPECT DAY</label>
-        <select id="pol-fee-day" bind:value={selectedDay}
-          aria-describedby={selected ? 'daily-fees-tooltip' : undefined}
-          on:focus={() => { if (!selectedDay) selectedDay = chart.points[0]?.day || ''; }}>
-          <option value="">Choose a UTC day</option>
-          {#each chart.points as point}<option value={point.day}>{pointLabel(point)}</option>{/each}
-        </select>
-        <button type="button" disabled={!selected} on:click={dismissTooltip}>[DISMISS]</button>
-      </div>
-      {/if}
     </div>
     <footer>
       <span><i></i> DAILY EST. FEES · {unit.toUpperCase()}</span>
       <span><i class="provisional"></i> PARTIAL / PROVISIONAL</span>
       {#if chart.missingDays}<span>× {chart.missingDays} UNAVAILABLE {chart.missingDays === 1 ? 'DAY' : 'DAYS'}</span>{/if}
-<span>{grain === 'day' ? 'HOVER / CHOOSE DAY FOR DETAILS · TAP TO PIN · ESC TO DISMISS' : 'HOVER CALENDAR BUCKETS FOR TOTALS · D FOR DAILY DETAILS'}</span>
+<span>{grain === 'day' ? 'HOVER FOR DETAILS · TAP TO PIN · ESC TO DISMISS' : 'HOVER CALENDAR BUCKETS FOR TOTALS · D FOR DAILY DETAILS'}</span>
     </footer>
     {#if chart.points.every(point => point.value === null)}
       <p class="note">No {unit.toUpperCase()} fee estimates are available in this range. Unavailable days are not zero-fee days.</p>
@@ -133,12 +117,6 @@
   .tooltip-value b { color: var(--term-amber); font-size: 14px; }
   .tooltip-value i { display: inline-block; width: 12px; height: 12px; vertical-align: middle; }
   .fee-tooltip p { margin: 7px 0 0; font: inherit; }
-  .day-controls { display: flex; align-items: center; gap: 8px; padding: 8px 0 12px; }
-  .day-controls label { font-size: 11px; flex-shrink: 0; }
-  select { min-width: 0; max-width: 100%; border: 1px solid var(--term-border); border-radius: 0; background: var(--term-surface); color: var(--term-text-2); padding: 6px; font: 12px 'JetBrains Mono', monospace; }
-  select:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 2px; }
-  button:disabled { opacity: .45; cursor: default; }
-  @media (max-width: 560px) { .day-controls { flex-wrap: wrap; } .day-controls select { flex: 1; } }
   footer { display: flex; flex-wrap: wrap; gap: 10px 20px; padding: 10px 18px; border-top: 1px solid var(--term-border-faint); }
   footer span { display: flex; align-items: center; gap: 7px; }
   i { width: 12px; height: 8px; background: var(--term-amber); }

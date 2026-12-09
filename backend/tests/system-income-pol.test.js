@@ -842,3 +842,75 @@ test('SIPOL handler serves only the durable model plus chain-header overlay', as
   assert.equal(response.body.summary.total_funded_e8, '12');
   assert.equal(response.body.read_model.key, 'system-income-pol:v1');
 });
+
+test('SIPOL read model embeds fee_snapshot_race from thornode-core pools and mimir', async () => {
+  const { payload } = await buildSystemIncomePolReadModel({}, {
+    now: new Date('2026-12-09T06:00:00Z'),
+    loadDaily: async () => [],
+    loadPoolDaily: async () => [],
+    loadPoolHourly: async () => [],
+    loadPositions: async () => [],
+    loadState: async () => ({ rune_price_usd_e8: '46000000', last_event_height: '29016394' }),
+    getCoreSnapshot: async () => ({
+      generatedAt: '2026-12-09T05:59:00Z',
+      payload: {
+        lastblock: [{ chain: 'BTC', thorchain: 29_016_394 }],
+        constants: { int_64_values: { PoolCycle: 43_200 } },
+        mimir: {
+          POOLCYCLE: 43_200,
+          PAUSELP: 1,
+          'TORANCHOR-TRON-USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T': 1,
+          'PAUSELPDEPOSIT-BTC-BTC': 1
+        },
+        network: { rune_price_in_tor: '46258247' },
+        pools: [
+          {
+            asset: 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+            status: 'Available',
+            balance_rune: '100000000000000',
+            balance_asset: '50000000000000',
+            rolling_pool_liquidity_fee_rune: '26000000000000'
+          },
+          {
+            asset: 'SOL.SOL',
+            status: 'Available',
+            balance_rune: '10000000000000',
+            balance_asset: '1000000000000',
+            rolling_pool_liquidity_fee_rune: '600000000000'
+          },
+          {
+            asset: 'ZEC.ZEC',
+            status: 'Available',
+            balance_rune: '10000000000000',
+            balance_asset: '1000000000000',
+            rolling_pool_liquidity_fee_rune: '500000000000'
+          },
+          {
+            asset: 'BTC.BTC',
+            status: 'Available',
+            balance_rune: '10000000000000',
+            balance_asset: '1000000000000',
+            rolling_pool_liquidity_fee_rune: '9000000000000'
+          }
+        ]
+      }
+    })
+  });
+
+  assert.equal(payload.fee_snapshot_race.cycle_kind, 'pool_cycle');
+  assert.equal(payload.fee_snapshot_race.next_snapshot_height, 29_030_400);
+  assert.equal(payload.fee_snapshot_race.global_lp_paused, true);
+  assert.deepEqual(
+    payload.fee_snapshot_race.leaders.map((row) => row.short_label),
+    ['TRON.USDT', 'SOL.SOL', 'ZEC.ZEC']
+  );
+
+  // Live overlay preserves fee_snapshot_race untouched.
+  const overlaid = applySystemIncomePolLiveOverlay(payload, {
+    reward_e8: '100',
+    deployments: [],
+    through_height: 29_016_395,
+    through_time: '2026-12-09T06:00:06Z'
+  });
+  assert.deepEqual(overlaid.fee_snapshot_race, payload.fee_snapshot_race);
+});

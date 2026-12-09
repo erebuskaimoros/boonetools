@@ -289,6 +289,12 @@
     return Number.isFinite(ms) ? formatLocalTime(ms) : '—';
   }
 
+  function formatNodeAge(ageDays) {
+    if (!ageDays || ageDays <= 0) return '—';
+    if (ageDays < 1) return `${Math.max(1, Math.round(ageDays * 24))}h`;
+    return `${Math.round(ageDays)}d`;
+  }
+
   function barWidth(value, scale) {
     if (!(scale > 0) || !(value > 0)) return '0%';
     return `${Math.min(100, (value / scale) * 100).toFixed(1)}%`;
@@ -911,6 +917,7 @@
                                     <th>NODE</th>
                                     <th>STATUS</th>
                                     <th>VERSION</th>
+                                    <th class="num">AGE</th>
                                     <th class="num">TOTAL BOND</th>
                                     <th class="num">OWN BOND</th>
                                     <th class="num">BPs</th>
@@ -948,6 +955,12 @@
                                         </span>
                                       </td>
                                       <td class:amber={n.isOutdated}>{n.version}</td>
+                                      <td
+                                        class="num dim"
+                                        title={n.activeBlockHeight > 0 ? `Active since block #${n.activeBlockHeight.toLocaleString('en-US')}` : 'Not active'}
+                                      >
+                                        {formatNodeAge(n.ageDays)}
+                                      </td>
                                       <td class="num accent-col">{formatWhole(n.totalBondRune)}</td>
                                       <td class="num {ownBondTone(n.ownBondPct)}">
                                         {formatWhole(n.ownBondRune)} <span class="dim">({n.ownBondPct.toFixed(1)}%)</span>

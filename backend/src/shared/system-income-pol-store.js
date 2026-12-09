@@ -492,6 +492,21 @@ export async function loadSystemIncomePolPositions(client) {
   return rows;
 }
 
+export async function loadSystemIncomePolCycleFees(client, afterHeight) {
+  const baselineHeight = Math.max(0, Math.trunc(Number(afterHeight)) || 0);
+  const { rows } = await client.query(
+    `select item->>'asset' as asset,
+            sum(coalesce(item->>'feeE8', item->>'fee_e8')::numeric)::text as fee_e8
+     from system_income_pol_blocks blocks
+     cross join lateral jsonb_array_elements(coalesce(blocks.pool_fees, '[]'::jsonb)) item
+     where blocks.height > $1::bigint
+       and coalesce(item->>'asset', '') <> ''
+     group by item->>'asset'`,
+    [baselineHeight]
+  );
+  return Object.fromEntries(rows.map((row) => [row.asset, row.fee_e8]));
+}
+
 export async function getSystemIncomePolState(client) {
   const { rows } = await client.query(
     `select state_key, module_address, undeployed_rune_e8::text, rune_price_usd_e8::text,

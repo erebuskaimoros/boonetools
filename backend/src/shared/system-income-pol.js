@@ -1,7 +1,14 @@
 import { getReadModel } from './read-models.js';
+import { coreSnapshotValue, getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 import { mergePoolDeposits } from '../../../shared/system-income-pol/deposits.js';
 import {
+  computePolSnapshotRace,
+  extractThorHeightFromLastblock,
+  resolveSnapshotCycleConfig
+} from '../../../shared/system-income-pol/snapshot-race.js';
+import {
   getSystemIncomePolState,
+  loadSystemIncomePolCycleFees,
   loadSystemIncomePolDaily,
   loadSystemIncomePolPoolDaily,
   loadSystemIncomePolPoolHourly,
@@ -392,12 +399,64 @@ export async function buildSystemIncomePolReadModel(client, options = {}) {
   const lpRuneHeldE8 = add(...pools.map((row) => row.rune_held_e8));
   const totalRuneHeldE8 = add(lpRuneHeldE8, undeployedContributionE8);
   const totalAssetValueRuneE8 = add(...pools.map((row) => row.asset_value_rune_e8));
+  let feeSnapshotRace = null;
+  if (options.getCoreSnapshot || typeof client?.query === 'function') {
+    try {
+      const getCore = options.getCoreSnapshot || getThorNodeCoreSnapshot;
+      const core = await getCore({ client, allowStale: true });
+      const corePools = coreSnapshotValue(core, 'pools', []);
+      if (Array.isArray(corePools) && corePools.length) {
+        const coreMimir = coreSnapshotValue(core, 'mimir', {});
+        const coreConstants = coreSnapshotValue(core, 'constants', {});
+        const coreLastblock = coreSnapshotValue(core, 'lastblock', []);
+        const coreNetwork = coreSnapshotValue(core, 'network', {});
+        const raceHeight = extractThorHeightFromLastblock(coreLastblock)
+          || Number(state?.last_event_height)
+          || 0;
+        const cycle = resolveSnapshotCycleConfig({
+          mimir: coreMimir,
+          constants: coreConstants,
+          height: raceHeight
+        });
+        let polCycleFeesByAsset = null;
+        const hasPolCycleField = corePools.some(
+          (pool) => pool && pool.pol_cycle_liquidity_fee_rune !== undefined && pool.pol_cycle_liquidity_fee_rune !== null
+        );
+        if (
+          cycle.cycleKind === 'pol_cycle'
+          && !hasPolCycleField
+          && cycle.lastSnapshotHeight > 0
+          && (options.loadCycleFees || typeof client?.query === 'function')
+        ) {
+          polCycleFeesByAsset = await (options.loadCycleFees || loadSystemIncomePolCycleFees)(
+            client,
+            cycle.lastSnapshotHeight
+          );
+        }
+        feeSnapshotRace = computePolSnapshotRace({
+          pools: corePools,
+          mimir: coreMimir,
+          constants: coreConstants,
+          lastblock: coreLastblock,
+          network: coreNetwork,
+          height: raceHeight,
+          runePriceUsdE8: coreNetwork?.rune_price_in_tor ?? runePriceUsdE8,
+          polCycleFeesByAsset,
+          asOf: core?.payload?.field_meta?.pools?.fetched_at || core?.generatedAt || generatedAt
+        });
+      }
+    } catch {
+      // Snapshot race is supplemental live metadata; never block the SIPOL read model.
+      feeSnapshotRace = null;
+    }
+  }
   return {
     payload: {
       schema_version: SYSTEM_INCOME_POL_SCHEMA_VERSION,
       as_of: generatedAt,
       module_address: String(state?.module_address || ''),
       activation_height: Number(state?.activation_height) || null,
+      fee_snapshot_race: feeSnapshotRace,
       summary: {
         total_funded_e8: cumulativeFunded.toString(),
         total_system_income_e8: totalSystemIncome,

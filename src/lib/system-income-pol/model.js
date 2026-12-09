@@ -1,4 +1,9 @@
 import { mergePoolDeposits } from '../../../shared/system-income-pol/deposits.js';
+import {
+  computePolSnapshotRace,
+  formatSnapshotCountdown,
+  shortPoolLabel
+} from '../../../shared/system-income-pol/snapshot-race.js';
 
 const E8 = 100_000_000;
 
@@ -320,6 +325,94 @@ function normalizeDaily(row = {}) {
   };
 }
 
+function normalizeFeeSnapshotLeader(leader = {}, index = 0) {
+  const asset = String(leader?.asset || '').trim();
+  if (!asset) return null;
+  const feeToDepthBps = finite(leader.fee_to_depth_bps ?? leader.feeToDepthBps);
+  const feeToDepthPercent = finite(
+    leader.fee_to_depth_percent ?? leader.feeToDepthPercent,
+    feeToDepthBps === null ? null : feeToDepthBps / 100
+  );
+  return {
+    rank: Math.max(1, Math.trunc(finite(leader.rank, index + 1))),
+    asset,
+    shortLabel: String(leader.short_label ?? leader.shortLabel ?? shortPoolLabel(asset)),
+    ticker: String(leader.ticker || asset.split('.')[1]?.split('-')[0] || asset),
+    chain: String(leader.chain || asset.split('.')[0] || ''),
+    eligibilityReason: String(leader.eligibility_reason ?? leader.eligibilityReason ?? ''),
+    selectionReason: String(leader.selection_reason ?? leader.selectionReason ?? 'fees_per_depth'),
+    cycleFeesRuneE8: optionalBase(leader.cycle_fees_rune_e8 ?? leader.cycleFeesRuneE8),
+    balanceRuneE8: optionalBase(leader.balance_rune_e8 ?? leader.balanceRuneE8),
+    poolDepthUsdE8: optionalBase(leader.pool_depth_usd_e8 ?? leader.poolDepthUsdE8),
+    scoreE18: optionalBase(leader.score_e18 ?? leader.scoreE18),
+    feeToDepthBps,
+    feeToDepthPercent
+  };
+}
+
+export function normalizeFeeSnapshotRace(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const leaders = (Array.isArray(raw.leaders) ? raw.leaders : [])
+    .map(normalizeFeeSnapshotLeader)
+    .filter(Boolean);
+  const cycleBlocks = Math.max(1, Math.trunc(finite(raw.cycle_blocks ?? raw.cycleBlocks, 43_200)));
+  const height = Math.max(0, Math.trunc(finite(raw.height, 0)));
+  const lastSnapshotHeight = finite(raw.last_snapshot_height ?? raw.lastSnapshotHeight);
+  const nextSnapshotHeight = finite(raw.next_snapshot_height ?? raw.nextSnapshotHeight);
+  const elapsedBlocks = finite(raw.elapsed_blocks ?? raw.elapsedBlocks);
+  const blocksRemaining = finite(raw.blocks_remaining ?? raw.blocksRemaining);
+  const progressPercent = finite(raw.progress_percent ?? raw.progressPercent);
+  return {
+    height,
+    cycleKind: String(raw.cycle_kind ?? raw.cycleKind ?? 'pool_cycle'),
+    cycleBlocks,
+    lastSnapshotHeight: lastSnapshotHeight === null ? null : Math.trunc(lastSnapshotHeight),
+    nextSnapshotHeight: nextSnapshotHeight === null ? null : Math.trunc(nextSnapshotHeight),
+    elapsedBlocks: elapsedBlocks === null ? null : Math.max(0, Math.trunc(elapsedBlocks)),
+    blocksRemaining: blocksRemaining === null ? null : Math.max(0, Math.trunc(blocksRemaining)),
+    progressPercent,
+    eligiblePoolCount: Math.max(0, Math.trunc(finite(raw.eligible_pool_count ?? raw.eligiblePoolCount, 0))),
+    scoredPoolCount: Math.max(0, Math.trunc(finite(raw.scored_pool_count ?? raw.scoredPoolCount, leaders.length))),
+    globalLpPaused: Boolean(raw.global_lp_paused ?? raw.globalLpPaused),
+    globalTradingHalted: Boolean(raw.global_trading_halted ?? raw.globalTradingHalted),
+    minPolDepthUsdE8: optionalBase(raw.min_pol_depth_usd_e8 ?? raw.minPolDepthUsdE8),
+    feeSource: String(raw.fee_source ?? raw.feeSource ?? ''),
+    asOf: timestamp(raw.as_of ?? raw.asOf),
+    leaders
+  };
+}
+
+export function buildFeeSnapshotRaceFromCore(coreSnapshot) {
+  if (!coreSnapshot || typeof coreSnapshot !== 'object') return null;
+  const computed = computePolSnapshotRace(coreSnapshot);
+  return computed ? normalizeFeeSnapshotRace(computed) : null;
+}
+
+export function resolveLiveFeeSnapshotRace(race, liveHeight = 0) {
+  if (!race) return null;
+  const currentHeight = Math.trunc(finite(liveHeight, 0));
+  if (
+    currentHeight > race.height
+    && race.lastSnapshotHeight !== null
+    && race.nextSnapshotHeight !== null
+    && currentHeight < race.nextSnapshotHeight
+    && race.cycleBlocks > 0
+  ) {
+    const elapsedBlocks = currentHeight - race.lastSnapshotHeight;
+    const blocksRemaining = race.nextSnapshotHeight - currentHeight;
+    return {
+      ...race,
+      height: currentHeight,
+      elapsedBlocks,
+      blocksRemaining,
+      progressPercent: Math.round((elapsedBlocks / race.cycleBlocks) * 10_000) / 100
+    };
+  }
+  return race;
+}
+
+export { formatSnapshotCountdown, shortPoolLabel };
+
 export function normalizeSystemIncomePolPayload(payload = {}) {
   const pools = (Array.isArray(payload.pools) ? payload.pools : [])
     .map(normalizePool)
@@ -346,6 +439,7 @@ export function normalizeSystemIncomePolPayload(payload = {}) {
     moduleAddress: String(payload.module_address || ''),
     config: payload.config && typeof payload.config === 'object' ? payload.config : {},
     summary: normalizeSummary(payload.summary, schemaVersion),
+    feeSnapshotRace: normalizeFeeSnapshotRace(payload.fee_snapshot_race),
     pools,
     daily,
     coverage: payload.coverage && typeof payload.coverage === 'object' ? payload.coverage : {},

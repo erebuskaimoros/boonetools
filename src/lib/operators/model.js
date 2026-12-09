@@ -27,6 +27,10 @@ import {
   buildConsensusVoteResponse,
   formatVoteResponseDuration
 } from '../../../shared/node-votes/consensus-response.js';
+import {
+  resolveLatestChurnAnchor,
+  resolveObservedBlockTimeSeconds
+} from '../../../shared/thorchain-block-time.js';
 
 export { formatVoteResponseDuration };
 
@@ -113,6 +117,7 @@ function normalizeOperatorNodes(rawNodes = [], {
   bruneContract = BRUNE_CONTRACT_ADDRESS,
   minBondRune = 300_000,
   currentHeight = 0,
+  secondsPerBlock = 6,
   runebondByNode = new Map()
 } = {}) {
   const normalized = [];
@@ -188,6 +193,13 @@ function normalizeOperatorNodes(rawNodes = [], {
     const isStandby = statusLower === 'standby';
     const isReadyStandby = isStandby && preflightStatus.toLowerCase() === 'ready' && totalBondRune >= minBondRune;
 
+    const activeBlockHeight = toNonNegInt(raw?.active_block_height);
+    const statusSince = toNonNegInt(raw?.status_since);
+    const ageBlocks = isActive && activeBlockHeight > 0 && currentHeight >= activeBlockHeight
+      ? currentHeight - activeBlockHeight
+      : 0;
+    const ageDays = (ageBlocks * secondsPerBlock) / 86_400;
+
     const rbRaw = runebondByNode.get(nodeAddress) || null;
     const runebond = rbRaw
       ? {
@@ -211,6 +223,10 @@ function normalizeOperatorNodes(rawNodes = [], {
       isReadyStandby,
       preflightStatus,
       version,
+      activeBlockHeight,
+      statusSince,
+      ageBlocks,
+      ageDays,
       slashPoints,
       isJailed,
       jailReleaseHeight,
@@ -291,10 +307,20 @@ export function buildOperatorsModel(snapshot = {}, {
     if (addr) runebondByNode.set(addr, entry);
   }
 
+  const snapshotTimeMs = Date.parse(snapshot?.as_of || snapshot?.source_updated_at || '') || nowMs;
+  const { lastChurnHeight, lastChurnTimestampMs } = resolveLatestChurnAnchor(snapshot?.churns);
+  const secondsPerBlock = resolveObservedBlockTimeSeconds({
+    currentHeight,
+    anchorTimeMs: snapshotTimeMs,
+    lastChurnHeight,
+    lastChurnTimestampMs
+  });
+
   const allNodes = normalizeOperatorNodes(snapshot?.nodes, {
     bruneContract,
     minBondRune: governance.minimumBondRune,
     currentHeight,
+    secondsPerBlock,
     runebondByNode
   });
   const highestActiveVersion = resolveHighestActiveVersion(allNodes);

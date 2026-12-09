@@ -5,6 +5,7 @@ import { buildSystemIncomePolDepositOption } from '../src/lib/system-income-pol/
 import {
   SYSTEM_INCOME_POL_RANGES,
   applySystemIncomePolHead,
+  buildFeeSnapshotRaceFromCore,
   buildSystemIncomePolAssetInventory,
   buildSystemIncomePolChart,
   buildSystemIncomePolFeeChart,
@@ -12,9 +13,12 @@ import {
   formatE8Rune,
   formatE8Usd,
   formatPercent,
+  formatSnapshotCountdown,
   normalizeSystemIncomePolPayload,
+  resolveLiveFeeSnapshotRace,
   selectSystemIncomePolRange
 } from '../src/lib/system-income-pol/model.js';
+import { computePolSnapshotRace } from '../shared/system-income-pol/snapshot-race.js';
 
 test('POL pool-depth share uses current two-sided position value and renders one decimal', () => {
   const summary = normalizeSystemIncomePolPayload({ summary: {
@@ -534,4 +538,196 @@ test('POL fallback cumulative RUNE is calculated before range selection', () => 
   assert.equal(selected[0].cumulativeDepositedValue, 22);
   assert.equal(selected.at(-1).cumulativeDepositedValue, 80);
   assert.equal(selected[0].depositedPlotValue, 2);
+});
+
+test('POL snapshot race mirrors ThorNode PoolCycle eligibility, exclusions, and fee-per-depth ranking', () => {
+  const race = computePolSnapshotRace({
+    height: 29_016_394,
+    constants: { int_64_values: { PoolCycle: 43_200 } },
+    mimir: {
+      POOLCYCLE: 43_200,
+      PAUSELP: 1,
+      'TORANCHOR-TRON-USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T': 1,
+      'TORANCHOR-BSC-USDC-0X8AC76A51CC950D9822D68B83FE1AD97B32CD580D': 1,
+      'POLRESERVEWHITELIST-BSC-BTCB-0X7130': 1,
+      'POLRESERVEBLACKLIST-DOGE-DOGE': 1,
+      'PAUSELPDEPOSIT-BTC-BTC': 1,
+      HALTETHTRADING: 28_956_940,
+      'RAGNAROK-LTC-LTC': 1
+    },
+    network: { rune_price_in_tor: '50000000' },
+    pools: [
+      // #1: TOR anchor with highest fee/depth (25%)
+      {
+        asset: 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+        status: 'Available',
+        balance_rune: '100000000000000',
+        balance_asset: '50000000000000',
+        rolling_pool_liquidity_fee_rune: '25000000000000'
+      },
+      // #2: Gas asset with 10% fee/depth
+      {
+        asset: 'SOL.SOL',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '1000000000000'
+      },
+      // #3: Whitelisted non-gas non-anchor token with 8% fee/depth
+      {
+        asset: 'BSC.BTCB-0X7130',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '800000000000'
+      },
+      // #4: Eligible gas asset behind top 3 (5%)
+      {
+        asset: 'ZEC.ZEC',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '500000000000'
+      },
+      // Disqualified: deposit paused
+      {
+        asset: 'BTC.BTC',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      },
+      // Disqualified: blacklisted gas asset
+      {
+        asset: 'DOGE.DOGE',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      },
+      // Disqualified: chain trading halted
+      {
+        asset: 'ETH.ETH',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      },
+      // Disqualified: ragnarok
+      {
+        asset: 'LTC.LTC',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      },
+      // Disqualified: non-gas, non-anchor, non-whitelisted
+      {
+        asset: 'BSC.FOO-0X999',
+        status: 'Available',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      },
+      // Disqualified: Staged
+      {
+        asset: 'XRP.XRP',
+        status: 'Staged',
+        balance_rune: '10000000000000',
+        balance_asset: '1000000000000',
+        rolling_pool_liquidity_fee_rune: '9000000000000'
+      }
+    ]
+  });
+
+  assert.equal(race.cycle_kind, 'pool_cycle');
+  assert.equal(race.cycle_blocks, 43_200);
+  assert.equal(race.last_snapshot_height, 28_987_200);
+  assert.equal(race.next_snapshot_height, 29_030_400);
+  assert.equal(race.elapsed_blocks, 29_194);
+  assert.equal(race.blocks_remaining, 14_006);
+  assert.equal(race.global_lp_paused, true);
+  assert.equal(race.global_trading_halted, false);
+  assert.equal(race.eligible_pool_count, 4);
+  assert.deepEqual(
+    race.leaders.map((item) => [item.rank, item.short_label, item.fee_to_depth_percent, item.eligibility_reason]),
+    [
+      [1, 'TRON.USDT', 25, 'tor_anchor'],
+      [2, 'SOL.SOL', 10, 'gas'],
+      [3, 'BSC.BTCB', 8, 'whitelisted']
+    ]
+  );
+});
+
+test('POL snapshot race supports POLCycle, MinPOLDepth floor priority, drain exclusion, and LUVI overhang', () => {
+  const race = computePolSnapshotRace({
+    height: 29_050_000,
+    constants: { int_64_values: { POLCycle: 14_400, MinPOLDepth: 100_000_00000000, LUVIOverhangGuard: 1 } },
+    mimir: {
+      DRAINPOLON: 1,
+      'DRAINPOLPOOL-XRP-XRP': 1
+    },
+    network: { rune_price_in_tor: '50000000' }, // $0.50/RUNE -> $100k depth = 100k RUNE balance_rune
+    polCycleFeesByAsset: {
+      'TRON.TRX': '5000000000000', // 50k RUNE fees on 200k RUNE depth = 25%
+      'SOL.SOL': '0', // 0 fees, but depth = 2 * 60k * $0.50 = $60k < $100k floor!
+      'ZEC.ZEC': '100000000000', // depth = 2 * 80k * $0.50 = $80k < $100k floor!
+      'BCH.BCH': '9000000000000', // LUVI overhang: synth_supply >= 2 * balance_asset -> excluded
+      'XRP.XRP': '9000000000000' // Draining -> excluded
+    },
+    pools: [
+      { asset: 'TRON.TRX', status: 'Available', balance_rune: '20000000000000', balance_asset: '1000000000000', synth_supply: '0' },
+      { asset: 'SOL.SOL', status: 'Available', balance_rune: '6000000000000', balance_asset: '1000000000000', synth_supply: '0' },
+      { asset: 'ZEC.ZEC', status: 'Available', balance_rune: '8000000000000', balance_asset: '1000000000000', synth_supply: '0' },
+      { asset: 'BCH.BCH', status: 'Available', balance_rune: '20000000000000', balance_asset: '1000000000000', synth_supply: '2000000000000' },
+      { asset: 'XRP.XRP', status: 'Available', balance_rune: '20000000000000', balance_asset: '1000000000000', synth_supply: '0' }
+    ]
+  });
+
+  assert.equal(race.cycle_kind, 'pol_cycle');
+  assert.equal(race.cycle_blocks, 14_400);
+  assert.equal(race.fee_source, 'block-pool-fees');
+  assert.equal(race.eligible_pool_count, 3);
+  assert.deepEqual(
+    race.leaders.map((item) => [item.short_label, item.selection_reason]),
+    [
+      ['SOL.SOL', 'min_pol_depth'],
+      ['ZEC.ZEC', 'min_pol_depth'],
+      ['TRON.TRX', 'fees_per_depth']
+    ]
+  );
+});
+
+test('POL snapshot race normalizes payload, advances live countdown height, and formats ETA', () => {
+  const normalized = normalizeSystemIncomePolPayload({
+    fee_snapshot_race: computePolSnapshotRace({
+      height: 29_016_000,
+      constants: { int_64_values: { PoolCycle: 43_200 } },
+      pools: [
+        { asset: 'SOL.SOL', status: 'Available', balance_rune: '100000000000', balance_asset: '10000000000', rolling_pool_liquidity_fee_rune: '5000000000' }
+      ]
+    })
+  });
+  assert.equal(normalized.feeSnapshotRace.leaders.length, 1);
+  assert.equal(normalized.feeSnapshotRace.leaders[0].shortLabel, 'SOL.SOL');
+  assert.equal(normalized.feeSnapshotRace.blocksRemaining, 14_400);
+
+  const live = resolveLiveFeeSnapshotRace(normalized.feeSnapshotRace, 29_017_000);
+  assert.equal(live.height, 29_017_000);
+  assert.equal(live.blocksRemaining, 13_400);
+  assert.equal(live.elapsedBlocks, 29_800);
+
+  assert.equal(formatSnapshotCountdown(0), 'NOW');
+  assert.equal(formatSnapshotCountdown(300), '~30m');
+  assert.equal(formatSnapshotCountdown(14_006), '~23.3h');
+  assert.equal(formatSnapshotCountdown(28_800), '~2d');
+
+  const fromCore = buildFeeSnapshotRaceFromCore({
+    lastblock: [{ chain: 'BTC', thorchain: 29_016_000 }],
+    constants: { int_64_values: { PoolCycle: 43_200 } },
+    pools: [
+      { asset: 'ZEC.ZEC', status: 'Available', balance_rune: '100000000000', balance_asset: '10000000000', rolling_pool_liquidity_fee_rune: '2000000000' }
+    ]
+  });
+  assert.equal(fromCore.leaders[0].shortLabel, 'ZEC.ZEC');
 });

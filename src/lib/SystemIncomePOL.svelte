@@ -7,12 +7,12 @@
   import RangeSummary from './charts/RangeSummary.svelte';
   import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { buildSystemIncomePolDepositOption } from './system-income-pol/charts.js';
-  import DepositInspector from './system-income-pol/DepositInspector.svelte';
   import DailyFeeChart from './system-income-pol/DailyFeeChart.svelte';
   import AssetAllocation from './system-income-pol/AssetAllocation.svelte';
+  import SnapshotRaceCard from './system-income-pol/SnapshotRaceCard.svelte';
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { getAssetLogo } from './constants/assets.js';
-  import { fetchSystemIncomePol } from './system-income-pol/api.js';
+  import { fetchSystemIncomePol, fetchSystemIncomePolRaceFallback } from './system-income-pol/api.js';
   import {
     acceptSystemIncomePolSnapshot,
     bufferSystemIncomePolHead,
@@ -22,6 +22,7 @@
   } from './system-income-pol/live.js';
   import {
     SYSTEM_INCOME_POL_RANGES,
+    buildFeeSnapshotRaceFromCore,
     buildSystemIncomePolAssetInventory,
     buildSystemIncomePolChart,
     formatE8Asset,
@@ -29,7 +30,8 @@
     formatE8Usd,
     formatPercent,
     normalizeSystemIncomePolPayload,
-    selectSystemIncomePolRange
+    selectSystemIncomePolRange,
+    shortPoolLabel
   } from './system-income-pol/model.js';
 
   const REFRESH_MS = 2 * 60 * 1000;
@@ -38,12 +40,12 @@
   const REDUNDANT_FEE_WARNING = 'Estimated fees exclude hours without an ownership seed';
   let payload = null;
   let snapshotPayload = null;
+  let fallbackFeeSnapshotRace = null;
   let loading = true;
   let refreshing = false;
   let loadError = '';
   let rangeId = '30d';
   let chartUnit = 'rune';
-  let depositGrain = 'day';
   let feesExpanded = false;
   let depositChart;
   let zoomWindow = null;
@@ -62,6 +64,7 @@
   $: deploymentPulseDetails = deploymentPulse
     ? `${formatE8Rune(deploymentPulse.runeE8)} RUNE to ${deploymentPulse.asset}` : '';
   $: dashboard = normalizeSystemIncomePolPayload(payload || {});
+  $: feeSnapshotRace = dashboard.feeSnapshotRace || fallbackFeeSnapshotRace;
   $: chart = buildSystemIncomePolChart(dashboard.daily, { unit: chartUnit });
   $: rangeRows = selectSystemIncomePolRange(chart.points, rangeId);
   $: rows = zoomWindow
@@ -109,6 +112,17 @@
       const baselineHeight = Math.max(0, Math.trunc(Number(snapshotPayload?.live?.through_height) || 0));
       recentHeads = recentHeads.filter((candidate) => Number(candidate.height) > baselineHeight);
       payload = replaySystemIncomePolHeads(snapshotPayload, recentHeads, payload);
+      if (snapshotPayload?.fee_snapshot_race) {
+        fallbackFeeSnapshotRace = null;
+      } else {
+        fetchSystemIncomePolRaceFallback({ forceRefresh })
+          .then((core) => {
+            if (generation !== loadGeneration || snapshotPayload?.fee_snapshot_race) return;
+            const computed = buildFeeSnapshotRaceFromCore(core);
+            if (computed) fallbackFeeSnapshotRace = computed;
+          })
+          .catch(() => {});
+      }
       loadError = '';
     } catch (error) {
       if (generation !== loadGeneration) return;
@@ -454,10 +468,11 @@
                   href={thorchainPoolUrl(pool.asset)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  title={pool.asset}
                   aria-label={`View ${pool.asset} pool on thorchain.net (opens in a new tab)`}
                 >
                   <img class="table-token-icon" src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />
-                  <strong>{pool.asset}</strong>
+                  <strong>{shortPoolLabel(pool.asset)}</strong>
                   <span class="external-mark" aria-hidden="true">↗</span>
                 </a>
                 <small>{pool.status || 'UNKNOWN'}</small>
@@ -477,27 +492,28 @@
     </div>
   </section>
 
-  <section class="panel history-panel" aria-labelledby="history-title">
-    <div class="panel-heading">
-      <div>
-        <span class="section-index">[02]</span>
-        <h2 id="history-title">DAILY + CUMULATIVE POL DEPOSITS</h2>
-        <p>
-          Daily gross POL deployments stacked by recipient pool, with the all-time total overlaid. Translucent dashed bars show undeployed RUNE waiting in the POL module (excluded from cumulative POL deposited). Hover or tap for amounts and shares; drag to zoom. Total cards and the cumulative line include all deployed pools, even when a pool is hidden.
-          {#if chartUnit === 'usd'}USD deposits use each UTC day's closing RUNE price; the cumulative line sums those daily dollar values. Today's estimate is provisional.{/if}
-        </p>
-      </div>
-    </div>
-
+  <section class="panel history-panel" aria-label="Daily and cumulative POL deposits">
     {#if rangeRows.length}
-      <RangeSummary rows={rangeRows} window={zoomWindow} metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]} />
+      <RangeSummary
+        rows={rangeRows}
+        window={zoomWindow}
+        extraCards={1}
+        metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]}
+      >
+        <svelte:fragment slot="extra-card">
+          <SnapshotRaceCard
+            race={feeSnapshotRace}
+            liveHeight={dashboard.liveHeight}
+            {loading}
+          />
+        </svelte:fragment>
+      </RangeSummary>
       <div class="chart-wrap">
         <TimeSeriesChart bind:this={depositChart} points={rangeRows} historyPoints={chart.points}
           options={{ unit: chartUnit }} buildOption={buildSystemIncomePolDepositOption}
           {zoomWindow} onZoom={(window) => zoomWindow = window}
-          onGrainChange={value => depositGrain = value}
           hasData={rangeRows.length > 0} loading={refreshing}
-          ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; use the bucket selector below for keyboard details. Drag to zoom; double-click to reset.`}
+          ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
           height="280px" narrowHeight="240px">
           <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">
             <div class="unit-group" role="group" aria-label="Chart denomination">
@@ -516,7 +532,6 @@
             </div>
           </div>
         </TimeSeriesChart>
-        <DepositInspector {rows} unit={chartUnit} grain={depositGrain} />
       </div>
       <div class="legend">
 
@@ -555,6 +570,7 @@
       <p><b>Pool-depth share:</b> current deployed POL LP position value divided by total two-sided THORChain pool depth, including staged pools. Both use pool exchange rates from the position reconciliation; undeployed module RUNE is excluded.</p>
       <p><b>Fee estimate:</b> pool liquidity fees are multiplied by SIPOL’s time-weighted pool share. This is not position P&amp;L.</p>
       <p><b>Estimated APR:</b> completed hourly fee estimates are divided by matching average SIPOL position-value hours and annualized without compounding. Seeded hours are labeled until measured values replace them.</p>
+      <p><b>Snapshot race:</b> ranks currently eligible Available L1 pools by cycle liquidity fees divided by pool RUNE depth, matching THORNode’s snapshot selection rules (gas assets and TOR anchors, excluding halted, deposit-paused, or blacklisted pools).</p>
       <span class="source-line">SOURCE · THORNODE BLOCK EVENTS + CORE POOL SNAPSHOT + POOL ANALYSIS READ MODEL</span>
     </article>
   </section>
@@ -783,6 +799,9 @@
   .range-group .zoom-reset { color: var(--term-accent); border-color: var(--term-accent-edge); }
   .range-group button:disabled { color: var(--term-text-5); border-color: var(--term-border); opacity: .45; cursor: default; }
   .chart-wrap { padding: 8px 14px 0; }
+  .history-panel :global(.range-summary) { margin-top: 0; }
+  .history-panel :global(.range-summary > dl) { border-top: 0; border-left: 0; }
+  .history-panel :global(.range-summary > p) { padding: 0 12px; }
   .legend { display: flex; align-items: center; gap: 18px; padding: 11px 18px; border-top: 1px solid var(--term-border-faint); color: var(--term-text-2); font-size: 12px; }
   .legend small { margin-left: auto; color: var(--term-text-3); }
   .chart-price-note { margin: 0; padding: 12px 18px; color: var(--term-text-2); font-size: 13px; }

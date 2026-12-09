@@ -194,6 +194,7 @@ test('buildOperatorsModel aggregates fleet nodes, unique BPs, total vs own bond,
         node_operator_address: op1,
         status: 'Active',
         version: '3.21.6',
+        active_block_height: 29_015_000 - 144_000, // 10d at 6s/blk
         total_bond: String(1_000_000 * 1e8),
         slash_points: 40_000,
         current_award: String(10_000 * 1e8),
@@ -336,10 +337,12 @@ test('buildOperatorsModel aggregates fleet nodes, unique BPs, total vs own bond,
   assert.equal(r1.hasRunebond, true);
   assert.equal(r1.runebondNodeCount, 1);
   assert.equal(r1.runebondCapacityRune, 250_000);
-  assert.equal(
-    r1.nodes.find((n) => n.nodeAddress === 'thor1n11111111111111111111111111111111111111').runebond.url,
-    'https://app.runebond.com/nodes/thor1n11111111111111111111111111111111111111'
-  );
+  const n11 = r1.nodes.find((n) => n.nodeAddress === 'thor1n11111111111111111111111111111111111111');
+  assert.equal(n11.runebond.url, 'https://app.runebond.com/nodes/thor1n11111111111111111111111111111111111111');
+  assert.equal(n11.ageBlocks, 144_000);
+  assert.equal(Math.round(n11.ageDays), 10);
+  const n1stby = r1.nodes.find((n) => n.nodeAddress === 'thor1n1stby1111111111111111111111111111111111');
+  assert.equal(n1stby.ageDays, 0);
 
   const r2 = activeModel.operators.find((o) => o.operatorAddress === op2);
   assert.equal(r2.ownBondRune, 800_000);
