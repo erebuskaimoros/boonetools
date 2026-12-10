@@ -165,6 +165,7 @@ test('buildAffiliatesReadModel and buildAffiliatesSeries assemble payloads and h
     viewMode: 'brand',
     range: 'all'
   }, {
+    now: new Date('2026-12-09T12:00:00Z'),
     loadAffiliateRoutes: async () => [],
     loadAffiliateFees: async () => [],
     loadNetwork: async () => [{ day: '2026-12-08', rune_price_usd: 0.8 }, { day: '2026-12-09', rune_price_usd: 0.5 }],
