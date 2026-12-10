@@ -7,7 +7,7 @@
   import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { toggleHiddenChartTrend } from './charts/terminal.js';
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
-  import { getAssetLogo } from './constants/assets.js';
+  import { getAssetLogo, getChainLogo } from './constants/assets.js';
   import { fetchPoolAnalysis, fetchPoolAnalysisSeries } from './pool-analysis/api.js';
   import { buildPoolAnalysisOption, poolAnalysisChartSeries } from './pool-analysis/charts.js';
   import DayDetail from './financials/DayDetail.svelte';
@@ -16,7 +16,9 @@
   import {
     POOL_ANALYSIS_RANGES,
     POOL_ANALYSIS_TABLE_PERIODS,
+    aggregatePoolsByChain,
     baseToNumber,
+    combinePoolAnalysisSeries,
     filterPoolAnalysisRows,
     formatPoolAnalysisNumber,
     formatPoolAnalysisPercent,
@@ -62,6 +64,7 @@
   let tablePeriodId = '24h';
   let search = '';
   let statusFilter = 'available';
+  let groupBy = 'asset';
   let sort = { column: 'depthUsd', direction: 'desc' };
   let loading = true;
   let refreshing = false;
@@ -106,9 +109,9 @@
     }, Math.max(50, remainingMs));
   }
 
-  function orderTablePools(rows, currentSort, periodId, query, status, _epoch) {
+  function orderTablePools(rows, currentSort, periodId, query, status, mode, _epoch) {
     const filtered = filterPoolAnalysisRows(rows, { search: query, status });
-    const signature = `${currentSort.column}:${currentSort.direction}:${periodId}:${String(query || '').trim().toUpperCase()}:${status}`;
+    const signature = `${mode}:${currentSort.column}:${currentSort.direction}:${periodId}:${String(query || '').trim().toUpperCase()}:${status}`;
     const now = Date.now();
     const shouldSortNow = !pinnedAssetOrder.length
       || signature !== lastSortSignature
@@ -167,9 +170,21 @@
   $: rollingPeriods = dashboard.period.mode === 'rolling';
   $: bucketedPeriods = dashboard.period.mode === 'bucketed';
   $: timedPeriods = rollingPeriods || bucketedPeriods;
-  $: tableColumns = poolAnalysisColumns(tablePeriodId);
+  $: tableColumns = poolAnalysisColumns(tablePeriodId, groupBy);
   $: tablePools = dashboard.pools.map((pool) => selectPoolAnalysisPeriod(pool, tablePeriodId));
-  $: filteredPools = orderTablePools(tablePools, sort, tablePeriodId, search, statusFilter, resortEpoch);
+  $: statusPools = filterPoolAnalysisRows(tablePools, { status: statusFilter });
+  $: sourceRows = groupBy === 'chain'
+    ? aggregatePoolsByChain(statusPools, tablePeriodId)
+    : tablePools;
+  $: filteredPools = orderTablePools(
+    sourceRows,
+    sort,
+    tablePeriodId,
+    search,
+    groupBy === 'chain' ? 'all' : statusFilter,
+    groupBy,
+    resortEpoch
+  );
   $: fallbackCount = filteredPools.filter((pool) => poolAnalysisActivityStatus(pool, dashboard.period) === 'FALLBACK').length;
   $: displayedPoints = selectedSeries?.asset === selectedAsset ? selectedSeries.points : [];
   $: lineMetric = poolAnalysisLineMetric(lineMetricId);
@@ -292,12 +307,16 @@
     }
   }
 
-  function cacheKey(asset, range, revision = currentBaseRevision) {
-    return `${asset}|${range}|${revision || 'init'}`;
+  function cacheKey(asset, range, revision = currentBaseRevision, mode = groupBy, status = statusFilter) {
+    return mode === 'chain'
+      ? `chain:${asset}|${status}|${range}|${revision || 'init'}`
+      : `${asset}|${range}|${revision || 'init'}`;
   }
 
-  function setSeriesCache(asset, range, revision, value) {
-    const prefix = `${asset}|${range}|`;
+  function setSeriesCache(asset, range, revision, value, mode = groupBy, status = statusFilter) {
+    const prefix = mode === 'chain'
+      ? `chain:${asset}|${status}|${range}|`
+      : `${asset}|${range}|`;
     for (const existingKey of seriesCache.keys()) {
       if (existingKey.startsWith(prefix)) seriesCache.delete(existingKey);
     }
@@ -305,13 +324,47 @@
       const oldestKey = seriesCache.keys().next().value;
       if (oldestKey) seriesCache.delete(oldestKey);
     }
-    seriesCache.set(cacheKey(asset, range, revision), value);
+    seriesCache.set(cacheKey(asset, range, revision, mode, status), value);
+  }
+
+  async function fetchMemberAssetSeries(memberAsset, range, { forceRefresh, signal, revision }) {
+    const memberKey = cacheKey(memberAsset, range, revision, 'asset');
+    const cached = !forceRefresh ? seriesCache.get(memberKey) : null;
+    if (cached) return { result: cached, resolvedRevision: revision };
+    const raw = await fetchPoolAnalysisSeries(memberAsset, range, { forceRefresh, signal });
+    const result = normalizePoolAnalysisSeries(raw);
+    const resolvedRevision = raw?.model_revision || revision || currentBaseRevision;
+    setSeriesCache(memberAsset, range, resolvedRevision, result, 'asset');
+    return { result, resolvedRevision };
+  }
+
+  async function fetchChainAggregatedSeries(chain, range, { forceRefresh, signal, revision }) {
+    const chainRow = sourceRows.find((row) => row.asset === chain) || filteredPools.find((row) => row.asset === chain);
+    const members = Array.isArray(chainRow?.memberAssets) ? chainRow.memberAssets : [];
+    if (!members.length) {
+      return { result: combinePoolAnalysisSeries(chain, [], range), resolvedRevision: revision };
+    }
+    const results = new Array(members.length);
+    let cursor = 0;
+    const concurrency = Math.min(4, members.length);
+    async function worker() {
+      while (cursor < members.length) {
+        const idx = cursor++;
+        results[idx] = await fetchMemberAssetSeries(members[idx], range, { forceRefresh, signal, revision });
+      }
+    }
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    const memberSeries = results.map((entry) => entry?.result).filter(Boolean);
+    const resolvedRevision = results.find((entry) => entry?.resolvedRevision)?.resolvedRevision || revision || currentBaseRevision;
+    return { result: combinePoolAnalysisSeries(chain, memberSeries, range), resolvedRevision };
   }
 
   async function loadSelectedSeries(asset, range, forceRefresh = false, options = {}) {
+    const mode = options.mode ?? groupBy;
+    const status = options.status ?? statusFilter;
     const revision = options.revision ?? currentBaseRevision;
     const silent = Boolean(options.silent);
-    const key = cacheKey(asset, range, revision);
+    const key = cacheKey(asset, range, revision, mode, status);
     const cached = !forceRefresh ? seriesCache.get(key) : null;
     if (cached) {
       selectedSeries = cached;
@@ -324,23 +377,59 @@
     if (!silent || selectedSeries?.asset !== asset) seriesLoading = true;
     if (!silent) seriesError = '';
     try {
-      const raw = await fetchPoolAnalysisSeries(asset, range, {
-        forceRefresh,
-        signal: seriesController.signal
-      });
-      const result = normalizePoolAnalysisSeries(raw);
-      if (sequence !== seriesSequence || asset !== selectedAsset || range !== rangeId) return;
-      const resolvedRevision = raw?.model_revision || revision || currentBaseRevision;
-      setSeriesCache(asset, range, resolvedRevision, result);
+      const { result, resolvedRevision } = mode === 'chain'
+        ? await fetchChainAggregatedSeries(asset, range, { forceRefresh, signal: seriesController.signal, revision })
+        : await fetchMemberAssetSeries(asset, range, { forceRefresh, signal: seriesController.signal, revision });
+      if (sequence !== seriesSequence || asset !== selectedAsset || range !== rangeId || mode !== groupBy) return;
+      setSeriesCache(asset, range, resolvedRevision, result, mode, status);
       selectedSeries = result;
       seriesError = '';
     } catch (error) {
       if (error?.name !== 'AbortError' && sequence === seriesSequence) {
-        seriesError = error?.message || 'Pool daily history could not be loaded';
+        seriesError = error?.message || (mode === 'chain' ? 'Chain daily history could not be loaded' : 'Pool daily history could not be loaded');
       }
     } finally {
       if (sequence === seriesSequence) seriesLoading = false;
     }
+  }
+
+  function setGroupBy(nextMode) {
+    if (nextMode === groupBy) return;
+    groupBy = nextMode;
+    selectedDay = '';
+    chartGrain = 'day';
+    seriesController?.abort();
+    selectedAsset = '';
+    selectedSeries = null;
+    seriesError = '';
+    zoomWindow = null;
+    cancelRollingHistory();
+    rollingHistory = null;
+    pinnedAssetOrder = [];
+    lastResortAt = 0;
+    if (nextMode === 'chain' && (sort.column === 'priceUsd' || sort.column === 'oraclePriceUsd')) {
+      sort = { column: 'depthUsd', direction: 'desc' };
+    }
+  }
+
+  function setStatusFilter(nextStatus) {
+    if (nextStatus === statusFilter) return;
+    statusFilter = nextStatus;
+    if (groupBy === 'chain' && selectedAsset) {
+      selectedDay = '';
+      zoomWindow = null;
+      cancelRollingHistory();
+      rollingHistory = null;
+      void loadSelectedSeries(selectedAsset, rangeId, false, { mode: 'chain', status: nextStatus });
+    }
+  }
+
+  async function inspectMemberPool(memberAsset) {
+    if (!memberAsset) return;
+    setGroupBy('asset');
+    selectedAsset = memberAsset;
+    rangeId = '30d';
+    await loadSelectedSeries(memberAsset, rangeId, false, { mode: 'asset' });
   }
 
   async function togglePool(asset) {
@@ -391,31 +480,31 @@
   }
 
   async function loadRollingHistory(asset, currentSeries, forceRefresh = false, options = {}) {
+    const mode = options.mode ?? groupBy;
+    const status = options.status ?? statusFilter;
     const revision = options.revision ?? currentBaseRevision;
     const cached = !forceRefresh && currentSeries?.range === 'all'
       ? currentSeries
       : !forceRefresh
-        ? seriesCache.get(cacheKey(asset, 'all', revision))
+        ? seriesCache.get(cacheKey(asset, 'all', revision, mode, status))
         : null;
     if (cached) {
       cancelRollingHistory();
       rollingHistory = cached;
       return;
     }
-    if (!forceRefresh && rollingLoading && rollingAsset === asset) return;
+    if (!forceRefresh && rollingLoading && rollingAsset === `${mode}:${asset}`) return;
     cancelRollingHistory();
     const sequence = rollingSequence;
-    rollingAsset = asset;
+    rollingAsset = `${mode}:${asset}`;
     rollingController = new AbortController();
     rollingLoading = true;
     try {
-      const raw = await fetchPoolAnalysisSeries(asset, 'all', {
-        forceRefresh, signal: rollingController.signal
-      });
-      const result = normalizePoolAnalysisSeries(raw);
-      if (sequence !== rollingSequence || asset !== selectedAsset) return;
-      const resolvedRevision = raw?.model_revision || revision || currentBaseRevision;
-      setSeriesCache(asset, 'all', resolvedRevision, result);
+      const { result, resolvedRevision } = mode === 'chain'
+        ? await fetchChainAggregatedSeries(asset, 'all', { forceRefresh, signal: rollingController.signal, revision })
+        : await fetchMemberAssetSeries(asset, 'all', { forceRefresh, signal: rollingController.signal, revision });
+      if (sequence !== rollingSequence || asset !== selectedAsset || mode !== groupBy) return;
+      setSeriesCache(asset, 'all', resolvedRevision, result, mode, status);
       rollingHistory = result;
     } catch (error) {
       if (error?.name !== 'AbortError' && sequence === rollingSequence) {
@@ -471,12 +560,24 @@
 
   function periodBounds(pool) {
     if (!timedPeriods) return '';
-    const rawPeriod = rawPeriodByAsset.get(pool.asset);
-    const label = rawPeriod?.live_overlay
+    const rawPeriod = pool.isChainGroup ? null : rawPeriodByAsset.get(pool.asset);
+    const label = (rawPeriod?.live_overlay || pool.liveOverlay)
       ? 'LIVE ROLLING'
       : poolAnalysisWindowLabel(pool, dashboard.period);
     const state = pool.periodIncomplete ? 'INCOMPLETE · ' : pool.periodStale ? 'STALE · ' : '';
     return `${label} · ${state}${displayTimestamp(pool.windowStart)} → ${displayTimestamp(pool.windowEnd)}`;
+  }
+
+  function chainMemberPreview(chainRow) {
+    const members = Array.isArray(chainRow?.memberPools) ? chainRow.memberPools : [];
+    if (!members.length) return '';
+    if (members.length === 1) return members[0].asset;
+    const shown = members.slice(0, 3).map((m) => m.symbol).join(' · ');
+    return members.length > 3 ? `${shown} +${members.length - 3}` : shown;
+  }
+
+  function chainLogo(chain) {
+    return getChainLogo(chain) || FALLBACK_LOGO;
   }
 
   function displayDay(value) {
@@ -561,40 +662,58 @@
       <div>
         <span class="section-index">[01]</span>
         <h2 id="pool-table-title">POOL PERFORMANCE MATRIX</h2>
-        <p>Activity covers {poolAnalysisPeriodDescription(dashboard.period, tablePeriodId)}{rollingPeriods ? ' through each pool’s reported cutoff' : ''}. Pricing and two-sided depth are current.</p>
+        <p>Activity covers {poolAnalysisPeriodDescription(dashboard.period, tablePeriodId, { liveActive: liveOverlayActive })}{rollingPeriods ? ' through each pool’s reported cutoff' : ''}. Pricing and two-sided depth are current.</p>
       </div>
       <div class="table-controls">
-        <div class="period-picker">
-          <span>WINDOW</span>
-          <div class="period-control" role="group" aria-label="Table activity period">
-            {#each POOL_ANALYSIS_TABLE_PERIODS as period}
-              <button
-                class:active={tablePeriodId === period.id}
-                aria-pressed={tablePeriodId === period.id}
-                on:click={() => tablePeriodId = period.id}
-              >[{period.label}]</button>
-            {/each}
+        <div class="controls-row">
+          <div class="group-control" role="group" aria-label="Group by asset or chain">
+            <button
+              type="button"
+              class="line-metric-switch"
+              role="switch"
+              aria-label="Group by chain instead of asset"
+              aria-checked={groupBy === 'chain'}
+              on:click={() => setGroupBy(groupBy === 'chain' ? 'asset' : 'chain')}
+            >
+              <span class:active={groupBy === 'asset'}>ASSET</span>
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span class:active={groupBy === 'chain'}>CHAIN</span>
+            </button>
+          </div>
+          <div class="period-picker">
+            <span>WINDOW</span>
+            <div class="period-control" role="group" aria-label="Table activity period">
+              {#each POOL_ANALYSIS_TABLE_PERIODS as period}
+                <button
+                  class:active={tablePeriodId === period.id}
+                  aria-pressed={tablePeriodId === period.id}
+                  on:click={() => tablePeriodId = period.id}
+                >[{period.label}]</button>
+              {/each}
+            </div>
           </div>
         </div>
-        <label class="search-control">
-          <span>FILTER</span>
-          <input bind:value={search} type="search" placeholder="BTC.BTC" aria-label="Filter pools" />
-        </label>
-        <div class="status-control" role="group" aria-label="Pool status">
-          {#each ['available', 'staged', 'all'] as status}
-            <button
-              class:active={statusFilter === status}
-              aria-pressed={statusFilter === status}
-              on:click={() => statusFilter = status}
-            >[{status.toUpperCase()}]</button>
-          {/each}
+        <div class="controls-row">
+          <label class="search-control">
+            <span>FILTER</span>
+            <input bind:value={search} type="search" placeholder={groupBy === 'chain' ? 'ETH / BTC' : 'BTC.BTC'} aria-label={groupBy === 'chain' ? 'Filter chains' : 'Filter pools'} />
+          </label>
+          <div class="status-control" role="group" aria-label="Pool status">
+            {#each ['available', 'staged', 'all'] as status}
+              <button
+                class:active={statusFilter === status}
+                aria-pressed={statusFilter === status}
+                on:click={() => setStatusFilter(status)}
+              >[{status.toUpperCase()}]</button>
+            {/each}
+          </div>
         </div>
       </div>
     </div>
 
     {#if fallbackCount > 0}
       <TerminalAlert tone="warn" tag="FALLBACK">
-        The trailing {tablePeriod.label} window is unavailable for {fallbackCount} displayed {fallbackCount === 1 ? 'pool' : 'pools'}.
+        The trailing {tablePeriod.label} window is unavailable for {fallbackCount} displayed {groupBy === 'chain' ? (fallbackCount === 1 ? 'chain' : 'chains') : (fallbackCount === 1 ? 'pool' : 'pools')}.
         Marked rows use completed UTC {tablePeriod.days === 1 ? 'day totals' : 'days'}. Expand a row for the exact dates.
       </TerminalAlert>
     {/if}
@@ -603,11 +722,13 @@
       <div class="loading-state" aria-live="polite">▓░░░░ SYNCING POOL SNAPSHOT<span>_</span></div>
     {:else}
       <div class="table-scroll">
-        <table>
+        <table class:chain-mode={groupBy === 'chain'}>
           <thead>
             <tr class="group-row">
-              <th colspan="1">POOL</th>
-              <th colspan="2">PRICING</th>
+              <th colspan="1">{groupBy === 'chain' ? 'CHAIN' : 'POOL'}</th>
+              {#if groupBy === 'asset'}
+                <th colspan="2">PRICING</th>
+              {/if}
               <th colspan="2">LIQUIDITY</th>
               <th colspan="5">ACTIVITY · {rollingPeriods ? 'ROLLING ' : ''}{tablePeriod.label}</th>
               <th colspan="1">ANNUALIZED</th>
@@ -632,10 +753,10 @@
             </tr>
           </thead>
           <tbody>
-            {#each filteredPools as pool, index (pool.asset)}
+            {#each filteredPools as pool, index (`${groupBy}:${pool.asset}`)}
               {@const activityStatus = poolAnalysisActivityStatus(pool, dashboard.period)}
               <tr class="pool-row" class:expanded={selectedAsset === pool.asset}>
-                <td class="pool-cell" data-label="POOL">
+                <td class="pool-cell" data-label={groupBy === 'chain' ? 'CHAIN' : 'POOL'}>
                   <button
                     class="pool-toggle"
                     aria-expanded={selectedAsset === pool.asset}
@@ -644,25 +765,36 @@
                   >
                     <span class="row-number">{String(index + 1).padStart(2, '0')}</span>
                     <span class="chevron">{selectedAsset === pool.asset ? '▾' : '▸'}</span>
-                    <img src={poolLogo(pool.asset)} alt="" on:error={useFallbackLogo} />
+                    <img src={groupBy === 'chain' ? chainLogo(pool.chain) : poolLogo(pool.asset)} alt="" on:error={useFallbackLogo} />
                     <span class="pool-name">
                       <strong>{pool.symbol}</strong>
-                      <small>{pool.asset}</small>
+                      {#if pool.isChainGroup}
+                        <small>{pool.poolCount} {pool.poolCount === 1 ? 'POOL' : 'POOLS'} · {chainMemberPreview(pool)}</small>
+                      {:else}
+                        <small>{pool.asset}</small>
+                      {/if}
                     </span>
-                    {#if pool.status.toLowerCase() === 'staged'}<em>STAGED</em>{/if}
+                    {#if !pool.isChainGroup && pool.status.toLowerCase() === 'staged'}<em>STAGED</em>{/if}
                   </button>
                 </td>
-                <td class="number" data-label="USD PRICE" title={formatPoolAnalysisUsd(pool.priceUsd)}>{formatPoolAnalysisUsd(pool.priceUsd)}</td>
-                <td class="number oracle-cell" data-label="ORACLE">
-                  <span>{formatPoolAnalysisUsd(pool.oraclePriceUsd)}</span>
-                  <small class:positive={pool.oracleDeviationPercent > 0} class:negative={pool.oracleDeviationPercent < 0}>
-                    {formatPoolAnalysisPercent(pool.oracleDeviationPercent)}
-                  </small>
-                </td>
+                {#if groupBy === 'asset'}
+                  <td class="number" data-label="USD PRICE" title={formatPoolAnalysisUsd(pool.priceUsd)}>{formatPoolAnalysisUsd(pool.priceUsd)}</td>
+                  <td class="number oracle-cell" data-label="ORACLE">
+                    <span>{formatPoolAnalysisUsd(pool.oraclePriceUsd)}</span>
+                    <small class:positive={pool.oracleDeviationPercent > 0} class:negative={pool.oracleDeviationPercent < 0}>
+                      {formatPoolAnalysisPercent(pool.oracleDeviationPercent)}
+                    </small>
+                  </td>
+                {/if}
                 <td class="number" data-label="DEPTH">{formatPoolAnalysisUsd(pool.depthUsd, { compact: true })}</td>
                 <td class="balance-cell number" data-label="BALANCES">
-                  <span>{balanceLabel(pool.balanceAssetBase, pool.symbol)}</span>
-                  <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
+                  {#if pool.isChainGroup && pool.balanceAssetBase === null}
+                    <span>{pool.poolCount} POOLS</span>
+                    <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
+                  {:else}
+                    <span>{balanceLabel(pool.balanceAssetBase, pool.singleSymbol || pool.symbol)}</span>
+                    <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
+                  {/if}
                 </td>
                 <td class="number" data-label="VOLUME" title={periodBounds(pool)}>{formatPoolAnalysisUsd(pool.periodVolumeUsd, { compact: true })}</td>
                 <td class="number" data-label="FEES" title={`${periodBounds(pool)}${pool.usdFeeEstimate ? ' · USD fees use each source interval’s mean RUNE price' : ''}`} class:coverage-warning={Boolean(activityStatus) || pool.coverage.missingDays > 0}>
@@ -678,12 +810,15 @@
                 <td class="number" data-label="EST APR" title={periodBounds(pool)}>{formatPoolAnalysisPercent(pool.annualizedFeeRatePercent)}</td>
               </tr>
               {#if selectedAsset === pool.asset}
+                {@const detailSwapAsset = pool.isChainGroup ? (pool.poolCount === 1 ? pool.memberAssets[0] : '') : pool.asset}
                 <tr class="detail-row">
                   <td colspan={tableColumns.length}>
                     <section id={detailId(pool.asset)} class="detail-panel" aria-label={`${pool.asset} daily volume and fees`}>
                       <div class="detail-heading">
                         <div>
-                          <span class="detail-kicker">{pool.asset} · DAILY HISTORY</span>
+                          <span class="detail-kicker">
+                            {pool.isChainGroup ? `${pool.chain} CHAIN · ${pool.poolCount} ${pool.poolCount === 1 ? 'POOL' : 'POOLS'} · DAILY HISTORY` : `${pool.asset} · DAILY HISTORY`}
+                          </span>
                           {#if timedPeriods}<p class="period-bounds">TABLE · {tablePeriod.label} · {periodBounds(pool)}</p>{/if}
                           <h3>VOLUME + POOL-GENERATED LIQUIDITY FEES</h3>
                         </div>
@@ -743,7 +878,7 @@
                       <div class="chart-frame">
                         <TimeSeriesChart points={displayedPoints}
                           options={{ lineMetric: lineMetricId, hidden, selectWithZoom: true }} historyPoints={rollingPoints}
-                          onSelect={(day) => { if (chartGrain === 'day') selectDay(day, 'chart'); }} onGrainChange={(grain) => chartGrain = grain}
+                          onSelect={(day) => { if (chartGrain === 'day' && detailSwapAsset) selectDay(day, 'chart'); }} onGrainChange={(grain) => chartGrain = grain}
                           onRollingChange={(ids) => rollingAverages = ids} onHiddenChange={(ids) => hidden = ids} buildOption={buildPoolAnalysisOption}
                           {zoomWindow} onZoom={(window) => zoomWindow = window}
                           loading={seriesLoading} hasData={displayedPoints.length > 0}
@@ -752,16 +887,42 @@
                           ariaLabel={`${pool.asset} daily volume, daily pool-generated liquidity fees, and ${lineMetricId === 'depth' ? 'two-sided pool depth' : 'cumulative pool-generated liquidity fees'} in US dollars${rollingAverages.length ? ', with selected rolling averages' : ''}`} />
                       </div>
 
-                      <div class="swap-day-picker">
-                        <span>Chart: UTC days</span>
-                        <label for="pool-swap-day">Click a daily bar or choose a local day</label>
-                        <input id="pool-swap-day" type="date" value={selectedDay} min={dayPicker.min} max={dayPicker.max}
-                          on:change={(event) => selectDay(event.currentTarget.value)} />
-                        <span>Top swaps by pool fees · {detailTimeZone}</span>
-                      </div>
-                      {#if selectedDay}{#key `${pool.asset}:${selectedDay}:${detailTimeZone}`}
-                        <DayDetail day={selectedDay} poolAsset={pool.asset} timeZone={detailTimeZone} onClose={() => selectedDay = ''} />
-                      {/key}{/if}
+                      {#if pool.isChainGroup && pool.memberPools?.length > 1}
+                        <div class="chain-members" aria-label={`${pool.chain} constituent pools`}>
+                          <div class="chain-members-head">
+                            <span>{pool.chain} POOLS ({pool.memberPools.length})</span>
+                            <span>CLICK ANY ASSET TO INSPECT INDIVIDUAL POOL</span>
+                          </div>
+                          <div class="chain-members-grid">
+                            {#each pool.memberPools as member (member.asset)}
+                              <button type="button" class="chain-member-chip" on:click={() => inspectMemberPool(member.asset)}>
+                                <img src={poolLogo(member.asset)} alt="" on:error={useFallbackLogo} />
+                                <span class="member-name">
+                                  <strong>{member.symbol}</strong>
+                                  <small>DEPTH {formatPoolAnalysisUsd(member.depthUsd, { compact: true })}</small>
+                                </span>
+                                <span class="member-metrics">
+                                  <span>VOL {formatPoolAnalysisUsd(member.periodVolumeUsd, { compact: true })}</span>
+                                  <small>FEES {formatPoolAnalysisUsd(member.periodFeesUsd, { compact: true })} · {formatPoolAnalysisPercent(member.annualizedFeeRatePercent)}</small>
+                                </span>
+                              </button>
+                            {/each}
+                          </div>
+                        </div>
+                      {/if}
+
+                      {#if detailSwapAsset}
+                        <div class="swap-day-picker">
+                          <span>Chart: UTC days</span>
+                          <label for="pool-swap-day">Click a daily bar or choose a local day</label>
+                          <input id="pool-swap-day" type="date" value={selectedDay} min={dayPicker.min} max={dayPicker.max}
+                            on:change={(event) => selectDay(event.currentTarget.value)} />
+                          <span>Top swaps by pool fees · {detailTimeZone}</span>
+                        </div>
+                        {#if selectedDay}{#key `${detailSwapAsset}:${selectedDay}:${detailTimeZone}`}
+                          <DayDetail day={selectedDay} poolAsset={detailSwapAsset} timeZone={detailTimeZone} onClose={() => selectedDay = ''} />
+                        {/key}{/if}
+                      {/if}
 
                       {#if selectedSeries?.asset === pool.asset}
                         {#if lineMetricId === 'depth' && selectedSeries.coverage.depthMissingDays.length}
@@ -785,13 +946,17 @@
                 </tr>
               {/if}
             {:else}
-              <tr><td class="empty-row" colspan={tableColumns.length}>NO POOLS MATCH CURRENT FILTERS</td></tr>
+              <tr><td class="empty-row" colspan={tableColumns.length}>{groupBy === 'chain' ? 'NO CHAINS MATCH CURRENT FILTERS' : 'NO POOLS MATCH CURRENT FILTERS'}</td></tr>
             {/each}
           </tbody>
         </table>
       </div>
       <footer class="table-foot">
-        <span>{filteredPools.length} / {dashboard.pools.length} POOLS</span>
+        {#if groupBy === 'chain'}
+          <span>{filteredPools.length} CHAINS ({statusPools.length} / {dashboard.pools.length} POOLS)</span>
+        {:else}
+          <span>{filteredPools.length} / {dashboard.pools.length} POOLS</span>
+        {/if}
         <span>RUNE / USD · {formatPoolAnalysisUsd(dashboard.runePriceUsd)}</span>
         <span>{liveOverlayActive ? 'LIVE OVERLAY THROUGH' : bucketedPeriods ? 'SNAPSHOTS THROUGH' : `${tablePeriod.label} ${timedPeriods ? 'OLDEST CUTOFF' : 'THROUGH'}`} · {timedPeriods ? displayTimestamp(liveThroughTime) : dashboard.period?.through_day || '—'}</span>
         {#if liveOverlayActive && liveBaseCutoff}
@@ -846,15 +1011,32 @@
 
   .table-panel { margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
   .panel-heading { justify-content: space-between; gap: 24px; min-height: 66px; padding: 13px 16px 13px 18px; border-bottom: 1px solid var(--term-border, #1a1a1a); }
+  .panel-heading > div:first-child { flex: 1 1 280px; min-width: 0; }
   .section-index { margin-right: 8px; color: var(--term-accent, #00cc66); font-size: 11px; }
   h2 { display: inline; margin: 0; color: var(--term-text, #e8e8e8); font-size: 12px; letter-spacing: .1em; }
   .panel-heading p { margin: 7px 0 0; color: var(--term-text-5, #444); font-size: 11px; }
-  .table-controls { flex-wrap: wrap; justify-content: flex-end; gap: 8px 14px; }
+  .table-controls { flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .controls-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px 14px; }
   .period-picker, .search-control { gap: 7px; color: var(--term-text-5, #444); font: 11px var(--term-font-mono, 'JetBrains Mono', monospace); letter-spacing: .1em; }
   .search-control { display: flex; align-items: center; }
   .search-control input { width: 160px; min-height: 34px; padding: 7px 9px; border: 1px solid var(--term-border, #1a1a1a); border-radius: 0; outline: none; background: var(--term-surface-deep, #050505); color: var(--term-text-2, #888); font-size: 11px; text-transform: uppercase; }
   .search-control input:focus { border-color: rgba(0, 204, 102, .5); }
   .period-control, .status-control { gap: 3px; }
+  .group-control { padding-right: 12px; border-right: 1px solid var(--term-border, #1a1a1a); }
+  table.chain-mode { min-width: 820px; }
+  .chain-members { margin-top: 14px; border: 1px solid var(--term-border-faint, #111); background: var(--term-surface, #0a0a0a); }
+  .chain-members-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--term-border-faint, #111); color: var(--term-text-5, #555); font: 10px var(--term-font-mono, 'JetBrains Mono', monospace); letter-spacing: .08em; }
+  .chain-members-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 1px; background: var(--term-border-faint, #111); }
+  .chain-member-chip { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 10px; border: 0; background: var(--term-surface, #0a0a0a); color: var(--term-text-2, #888); text-align: left; cursor: pointer; font-variant-numeric: tabular-nums; }
+  .chain-member-chip:hover { background: var(--term-surface-hover, #0d0d0d); }
+  .chain-member-chip:hover .member-name strong { color: var(--term-accent, #00cc66); }
+  .chain-member-chip img { width: 18px; height: 18px; object-fit: contain; }
+  .member-name, .member-metrics { min-width: 0; }
+  .member-name strong, .member-name small, .member-metrics span, .member-metrics small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member-name strong { color: var(--term-text, #e8e8e8); font-size: 11px; }
+  .member-name small, .member-metrics small { margin-top: 2px; color: var(--term-text-5, #555); font-size: 10px; }
+  .member-metrics { text-align: right; }
+  .member-metrics span { color: var(--term-text-2, #bbb); font-size: 10px; }
   .period-control button, .status-control button, .range-buttons button, .zoom-buttons button { min-height: 34px; padding: 6px 8px; border: 1px solid transparent; background: transparent; color: var(--term-text-4, #555); font-size: 11px; cursor: pointer; }
   .period-control button:hover, .period-control button.active, .status-control button:hover, .status-control button.active, .range-buttons button:hover, .range-buttons button.active, .zoom-buttons button:hover:not(:disabled) { border-color: var(--term-border, #1a1a1a); color: var(--term-accent, #00cc66); }
   button:focus-visible, input:focus-visible { outline: 1px solid var(--term-accent, #00cc66); outline-offset: 2px; }
@@ -953,11 +1135,16 @@
     .empty-row { display: block; width: auto; }
   }
 
+  @media (max-width: 1080px) {
+    .panel-heading { align-items: flex-start; flex-direction: column; }
+    .panel-heading > div:first-child { flex: 0 1 auto; }
+    .table-controls { flex: 0 1 auto; align-items: flex-start; }
+    .controls-row { justify-content: flex-start; }
+  }
   @media (max-width: 900px) {
-    .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
+    .terminal-header { align-items: flex-start; flex-direction: column; }
     .header-telemetry { align-items: flex-start; }
     .status-pills, .freshness-meta { justify-content: flex-start; }
-    .table-controls { justify-content: flex-start; }
     .detail-panel { padding: 13px 10px; }
     .zoom-hint { width: 100%; margin-left: 0; }
   }
@@ -966,6 +1153,7 @@
     .terminal-header { padding-top: 15px; }
     .panel-heading { padding: 12px; }
     .search-control input { width: 132px; }
+    .group-control { padding-right: 0; border-right: 0; }
     .period-picker { align-items: flex-start; flex-direction: column; }
     .period-control button, .status-control button, .range-buttons button, .zoom-buttons button { min-height: 40px; }
     .group-row th:first-child, .column-row th:first-child, .pool-cell { width: 146px; min-width: 146px; max-width: 146px; }

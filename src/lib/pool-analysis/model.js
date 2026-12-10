@@ -21,13 +21,18 @@ export const POOL_ANALYSIS_TABLE_PERIODS = Object.freeze([
   { id: '1y', label: '1Y', days: 365 }
 ]);
 
-export function poolAnalysisPeriodDescription(metadata = {}, periodId = '30d') {
+export function poolAnalysisPeriodDescription(metadata = {}, periodId = '30d', options = {}) {
   const period = POOL_ANALYSIS_TABLE_PERIODS.find((candidate) => candidate.id === periodId)
     || POOL_ANALYSIS_TABLE_PERIODS[2];
   const rolling = period.id === '24h' ? 'the preceding 24 hours' : `the preceding ${period.days} days`;
   const daily = period.id === '24h' ? 'the latest completed UTC day' : `${period.days} completed UTC days`;
+  const liveActive = Boolean(options?.liveActive ?? metadata?.liveActive);
   if (metadata.mode === 'rolling') return rolling;
   if (metadata.mode === 'bucketed') {
+    if (liveActive) {
+      const liveWindow = period.id === '24h' ? 'a live rolling 24-hour window' : `a live rolling ${period.days}-day window`;
+      return `${liveWindow} updated from finalized blocks (falling back to 15-minute snapshots or ${daily} when warming)`;
+    }
     return `${rolling} as 15-minute history becomes available; until then, ${daily}`;
   }
   return daily;
@@ -36,6 +41,7 @@ export function poolAnalysisPeriodDescription(metadata = {}, periodId = '30d') {
 export function poolAnalysisWindowLabel(pool = {}, metadata = {}) {
   if (metadata.mode === 'bucketed') {
     if (pool.windowMode === 'rolling' && pool.snapshotReady) {
+      if (pool.liveOverlay) return 'LIVE ROLLING';
       return `ROLLING · ${Math.round((pool.snapshotResolutionSeconds || 900) / 60)}M`;
     }
     if (pool.windowMode === 'completed-days') {
@@ -69,8 +75,20 @@ export const POOL_ANALYSIS_COLUMNS = Object.freeze([
   { id: 'annualizedFeeRatePercent', label: 'EST APR', defaultDirection: 'desc', description: 'Selected-period fees annualized over the requested window / current two-sided depth, using RUNE amounts' }
 ]);
 
-export function poolAnalysisColumns(_periodId = '30d') {
-  return POOL_ANALYSIS_COLUMNS;
+export const POOL_ANALYSIS_CHAIN_COLUMNS = Object.freeze([
+  { id: 'asset', label: 'CHAIN', defaultDirection: 'asc' },
+  { id: 'depthUsd', label: 'DEPTH', defaultDirection: 'desc' },
+  { id: 'balanceRuneBase', label: 'BALANCES', defaultDirection: 'desc', description: 'Total RUNE pooled across this chain’s assets; sorted by the RUNE balance' },
+  { id: 'periodVolumeUsd', label: 'VOLUME', defaultDirection: 'desc' },
+  { id: 'periodFeesUsd', label: 'FEES', defaultDirection: 'desc' },
+  { id: 'volumeDepthPercent', label: 'VOLUME / DEPTH', defaultDirection: 'desc', description: 'Full selected-period chain volume in RUNE / current two-sided chain depth in RUNE' },
+  { id: 'feeDepthPercent', label: 'FEES / DEPTH', defaultDirection: 'desc', description: 'Selected-period chain fees in RUNE / current two-sided chain depth in RUNE' },
+  { id: 'feeVolumePercent', label: 'FEES / VOLUME', defaultDirection: 'desc', description: 'Selected-period chain fees / volume using matching RUNE amounts' },
+  { id: 'annualizedFeeRatePercent', label: 'EST APR', defaultDirection: 'desc', description: 'Selected-period chain fees annualized over the requested window / current two-sided chain depth, using RUNE amounts' }
+]);
+
+export function poolAnalysisColumns(_periodId = '30d', groupBy = 'asset') {
+  return groupBy === 'chain' ? POOL_ANALYSIS_CHAIN_COLUMNS : POOL_ANALYSIS_COLUMNS;
 }
 
 function finite(value) {
@@ -119,6 +137,7 @@ function normalizePeriodMetric(value = {}, period, volumeDepthScale = 1, balance
     days: period.days,
     windowMode: value.window_mode || null,
     snapshotReady: Boolean(value.snapshot_ready),
+    liveOverlay: Boolean(value.live_overlay),
     snapshotResolutionSeconds: finite(value.snapshot_resolution_seconds),
     windowStart: value.window_start || null,
     windowEnd: value.window_end || null,
@@ -239,11 +258,255 @@ export function filterPoolAnalysisRows(rows = [], options = {}) {
   const query = String(options.search || '').trim().toUpperCase();
   const status = String(options.status || 'available').toLowerCase();
   return rows.filter((pool) => {
-    const matchesQuery = !query || `${pool.asset} ${pool.symbol} ${pool.chain}`.includes(query);
-    const poolStatus = pool.status.toLowerCase();
+    const memberTokens = Array.isArray(pool.memberPools)
+      ? pool.memberPools.map((member) => `${member.asset} ${member.symbol}`).join(' ')
+      : '';
+    const matchesQuery = !query || `${pool.asset} ${pool.symbol} ${pool.chain} ${memberTokens}`.includes(query);
+    const poolStatus = String(pool.status || '').toLowerCase();
     const matchesStatus = status === 'all' || poolStatus === status;
     return matchesQuery && matchesStatus;
   });
+}
+
+function sumBaseStrings(values) {
+  let total = 0n;
+  let count = 0;
+  for (const raw of values) {
+    const valid = baseString(raw);
+    if (valid === null) continue;
+    total += BigInt(valid);
+    count += 1;
+  }
+  return count > 0 ? total.toString() : null;
+}
+
+function sumFiniteNumbers(values) {
+  let total = 0;
+  let count = 0;
+  for (const raw of values) {
+    const numeric = finite(raw);
+    if (numeric === null) continue;
+    total += numeric;
+    count += 1;
+  }
+  return count > 0 ? total : null;
+}
+
+export function aggregatePoolsByChain(pools = [], periodId = '30d') {
+  const period = POOL_ANALYSIS_TABLE_PERIODS.find((candidate) => candidate.id === periodId)
+    || POOL_ANALYSIS_TABLE_PERIODS[2];
+  const byChain = new Map();
+  for (const pool of Array.isArray(pools) ? pools : []) {
+    const chain = String(pool?.chain || pool?.asset?.split('.')[0] || '').trim().toUpperCase();
+    if (!chain) continue;
+    let list = byChain.get(chain);
+    if (!list) {
+      list = [];
+      byChain.set(chain, list);
+    }
+    list.push(pool);
+  }
+
+  const rows = [];
+  for (const [chain, members] of byChain.entries()) {
+    const memberPools = [...members].sort((a, b) => (
+      (finite(b.depthUsd) ?? -1) - (finite(a.depthUsd) ?? -1)
+      || String(a.asset || '').localeCompare(String(b.asset || ''))
+    ));
+    const single = memberPools.length === 1 ? memberPools[0] : null;
+    const balanceRuneBase = sumBaseStrings(memberPools.map((p) => p.balanceRuneBase));
+    const depthUsd = sumFiniteNumbers(memberPools.map((p) => p.depthUsd));
+    const periodVolumeBase = sumBaseStrings(memberPools.map((p) => p.periodVolumeBase));
+    const periodVolumeUsd = sumFiniteNumbers(memberPools.map((p) => p.periodVolumeUsd));
+    const periodFeesBase = sumBaseStrings(memberPools.map((p) => p.periodFeesBase));
+    const periodFeesUsd = sumFiniteNumbers(memberPools.map((p) => p.periodFeesUsd));
+    const annualizedFeesRune = sumFiniteNumbers(memberPools.map((p) => p.annualizedFeesRune));
+    const annualizedFeesUsd = sumFiniteNumbers(memberPools.map((p) => p.annualizedFeesUsd));
+
+    const totalRune = baseToNumber(balanceRuneBase);
+    const annualizedFeeRatePercent = annualizedFeesRune !== null && totalRune !== null && totalRune > 0
+      ? (annualizedFeesRune / (totalRune * 2)) * 100
+      : null;
+
+    const starts = memberPools.map((p) => p.windowStart).filter((v) => v && Number.isFinite(Date.parse(v))).sort();
+    const ends = memberPools.map((p) => p.windowEnd).filter((v) => v && Number.isFinite(Date.parse(v))).sort();
+    const firstDays = memberPools.map((p) => p.coverage?.firstDay).filter(Boolean).sort();
+    const lastDays = memberPools.map((p) => p.coverage?.lastDay).filter(Boolean).sort();
+    const allCompletedDays = memberPools.every((p) => p.windowMode === 'completed-days');
+    const anyRolling = memberPools.some((p) => p.windowMode === 'rolling');
+    const anyAvailable = memberPools.some((p) => String(p.status || '').toLowerCase() === 'available');
+    const fallbackMembers = memberPools.filter((p) => p.windowMode === 'completed-days').length;
+
+    rows.push({
+      asset: chain,
+      chain,
+      symbol: chain,
+      isChainGroup: true,
+      poolCount: memberPools.length,
+      memberPools,
+      memberAssets: memberPools.map((p) => p.asset),
+      singleSymbol: single ? single.symbol : null,
+      status: anyAvailable ? 'Available' : (memberPools[0]?.status || 'Staged'),
+      tradingHalted: memberPools.every((p) => Boolean(p.tradingHalted)),
+      priceUsd: null,
+      oracleSymbol: null,
+      oraclePriceUsd: null,
+      oracleDeviationPercent: null,
+      depthUsd,
+      balanceAssetBase: single ? single.balanceAssetBase : null,
+      balanceRuneBase,
+      id: period.id,
+      days: period.days,
+      selectedPeriodId: period.id,
+      selectedPeriodDays: period.days,
+      windowMode: allCompletedDays ? 'completed-days' : (anyRolling ? 'rolling' : (memberPools[0]?.windowMode || null)),
+      snapshotReady: memberPools.every((p) => Boolean(p.snapshotReady)),
+      liveOverlay: memberPools.some((p) => Boolean(p.liveOverlay)),
+      fallbackPoolCount: fallbackMembers,
+      snapshotResolutionSeconds: memberPools.find((p) => finite(p.snapshotResolutionSeconds) !== null)?.snapshotResolutionSeconds ?? 900,
+      windowStart: starts[0] || null,
+      windowEnd: ends.at(-1) || null,
+      periodStale: memberPools.some((p) => Boolean(p.periodStale)),
+      periodIncomplete: memberPools.some((p) => Boolean(p.periodIncomplete)),
+      usdFeeEstimate: memberPools.some((p) => Boolean(p.usdFeeEstimate)),
+      periodVolumeBase,
+      periodVolumeUsd,
+      periodFeesBase,
+      periodFeesUsd,
+      volumeDepthPercent: baseRatioPercent(periodVolumeBase, balanceRuneBase, 50),
+      feeDepthPercent: baseRatioPercent(periodFeesBase, balanceRuneBase, 50),
+      feeVolumePercent: baseRatioPercent(periodFeesBase, periodVolumeBase, 100),
+      annualizedFeesRune,
+      annualizedFeesUsd,
+      annualizedFeeRatePercent,
+      coverage: {
+        firstDay: firstDays[0] || '',
+        lastDay: lastDays.at(-1) || '',
+        observedDays: Math.max(0, ...memberPools.map((p) => Number(p.coverage?.observedDays) || 0)),
+        expectedDays: period.days,
+        missingDays: Math.max(0, ...memberPools.map((p) => Number(p.coverage?.missingDays) || 0))
+      }
+    });
+  }
+
+  return rows;
+}
+
+export function combinePoolAnalysisSeries(chain, memberSeriesList = [], range = '30d') {
+  const normalizedChain = String(chain || '').trim().toUpperCase();
+  const validSeries = (Array.isArray(memberSeriesList) ? memberSeriesList : []).filter(
+    (series) => series && Array.isArray(series.points) && series.points.length > 0
+  );
+  const allDays = [...new Set(validSeries.flatMap((series) => series.points.map((pt) => pt.day).filter(Boolean)))].sort();
+  const bySeriesDay = validSeries.map((series) => new Map(series.points.map((pt) => [pt.day, pt])));
+  const lastCumUsd = new Array(validSeries.length).fill(0);
+  const lastCumRuneBase = new Array(validSeries.length).fill(0n);
+  let hasAnyCumUsd = false;
+  let hasAnyCumRune = false;
+
+  const points = allDays.map((day) => {
+    let volumeRuneBase = 0n;
+    let hasVolRune = false;
+    let volumeUsd = 0;
+    let hasVolUsd = false;
+    let feesRuneBase = 0n;
+    let hasFeesRune = false;
+    let feesUsd = 0;
+    let hasFeesUsd = false;
+    let depthUsd = 0;
+    let hasDepthUsd = false;
+    let partial = false;
+    let depthPartial = false;
+    let runePriceUsd = null;
+    let depthUpdatedAt = null;
+
+    for (let i = 0; i < validSeries.length; i += 1) {
+      const pt = bySeriesDay[i].get(day);
+      if (!pt) continue;
+      if (pt.volumeRuneBase !== null) {
+        volumeRuneBase += BigInt(pt.volumeRuneBase);
+        hasVolRune = true;
+      }
+      if (pt.volumeUsd !== null) {
+        volumeUsd += pt.volumeUsd;
+        hasVolUsd = true;
+      }
+      if (pt.feesRuneBase !== null) {
+        feesRuneBase += BigInt(pt.feesRuneBase);
+        hasFeesRune = true;
+      }
+      if (pt.feesUsd !== null) {
+        feesUsd += pt.feesUsd;
+        hasFeesUsd = true;
+      }
+      if (pt.depthUsd !== null) {
+        depthUsd += pt.depthUsd;
+        hasDepthUsd = true;
+      }
+      if (pt.cumulativeFeesUsd !== null) {
+        lastCumUsd[i] = pt.cumulativeFeesUsd;
+        hasAnyCumUsd = true;
+      }
+      if (pt.cumulativeFeesRuneBase !== null) {
+        lastCumRuneBase[i] = BigInt(pt.cumulativeFeesRuneBase);
+        hasAnyCumRune = true;
+      }
+      if (pt.partial) partial = true;
+      if (pt.depthPartial) depthPartial = true;
+      if (runePriceUsd === null && pt.runePriceUsd !== null) runePriceUsd = pt.runePriceUsd;
+      if (pt.depthUpdatedAt && (!depthUpdatedAt || pt.depthUpdatedAt > depthUpdatedAt)) {
+        depthUpdatedAt = pt.depthUpdatedAt;
+      }
+    }
+
+    const totalCumUsd = hasAnyCumUsd ? lastCumUsd.reduce((sum, val) => sum + val, 0) : null;
+    const totalCumRuneBase = hasAnyCumRune ? lastCumRuneBase.reduce((sum, val) => sum + val, 0n) : null;
+
+    return {
+      day,
+      volumeRuneBase: hasVolRune ? volumeRuneBase.toString() : null,
+      volumeRune: hasVolRune ? Number(volumeRuneBase) / 1e8 : null,
+      volumeUsd: hasVolUsd ? Math.round(volumeUsd * 100) / 100 : null,
+      feesRuneBase: hasFeesRune ? feesRuneBase.toString() : null,
+      feesRune: hasFeesRune ? Number(feesRuneBase) / 1e8 : null,
+      feesUsd: hasFeesUsd ? Math.round(feesUsd * 100) / 100 : null,
+      cumulativeFeesRuneBase: totalCumRuneBase !== null ? totalCumRuneBase.toString() : null,
+      cumulativeFeesRune: totalCumRuneBase !== null ? Number(totalCumRuneBase) / 1e8 : null,
+      cumulativeFeesUsd: totalCumUsd !== null ? Math.round(totalCumUsd * 100) / 100 : null,
+      depthUsd: hasDepthUsd ? Math.round(depthUsd * 100) / 100 : null,
+      depthPartial,
+      depthUpdatedAt,
+      runePriceUsd,
+      partial,
+      source: 'chain-aggregate'
+    };
+  });
+
+  const firstIndexedDays = validSeries.map((s) => s.coverage?.firstIndexedDay).filter(Boolean).sort();
+  const missingDays = [...new Set(validSeries.flatMap((s) => s.coverage?.missingDays || []))].sort();
+  const depthMissingDays = [...new Set(validSeries.flatMap((s) => s.coverage?.depthMissingDays || []))].sort();
+  const warnings = [...new Set(validSeries.flatMap((s) => s.warnings || []))];
+  const asOfDates = validSeries.map((s) => s.asOf).filter(Boolean).sort();
+
+  return {
+    asset: normalizedChain,
+    symbol: normalizedChain,
+    isChainGroup: true,
+    poolCount: validSeries.length,
+    range: range === 'all' ? 'all' : '30d',
+    asOf: asOfDates.at(-1) || null,
+    stale: validSeries.some((s) => Boolean(s.stale)),
+    points,
+    coverage: {
+      firstIndexedDay: firstIndexedDays[0] || points[0]?.day || '',
+      firstDisplayedDay: points[0]?.day || '',
+      lastDay: points.at(-1)?.day || '',
+      observedDays: points.length,
+      missingDays,
+      depthMissingDays
+    },
+    warnings
+  };
 }
 
 export function normalizePoolAnalysisSeries(payload = {}) {
