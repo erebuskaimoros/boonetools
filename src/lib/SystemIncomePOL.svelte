@@ -437,6 +437,59 @@
     <AssetAllocation inventory={assetInventory} {loading} />
   </section>
 
+  <section class="panel history-panel" aria-label="Daily and cumulative POL deposits">
+    {#if rangeRows.length}
+      <RangeSummary
+        rows={rangeRows}
+        window={zoomWindow}
+        extraCards={1}
+        metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]}
+      >
+        <svelte:fragment slot="extra-card">
+          <SnapshotRaceCard
+            race={feeSnapshotRace}
+            liveHeight={dashboard.liveHeight}
+            {loading}
+          />
+        </svelte:fragment>
+      </RangeSummary>
+      <div class="chart-wrap">
+        <TimeSeriesChart bind:this={depositChart} points={rangeRows} historyPoints={chart.points}
+          options={{ unit: chartUnit }} buildOption={buildSystemIncomePolDepositOption}
+          {zoomWindow} onZoom={(window) => zoomWindow = window}
+          hasData={rangeRows.length > 0} loading={refreshing}
+          ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
+          height="280px" narrowHeight="240px">
+          <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">
+            <div class="unit-group" role="group" aria-label="Chart denomination">
+              <CurrencySwitch unit={chartUnit} usdAvailable={usdChartAvailable}
+                ariaLabel="POL deposits in US dollars"
+                title={usdChartAvailable ? 'Use each UTC day’s closing RUNE/USD price' : 'Historical daily RUNE/USD prices unavailable'}
+                onChange={setChartUnit} />
+            </div>
+            <div class="range-group" role="group" aria-label="History range">
+              {#each SYSTEM_INCOME_POL_RANGES as range}
+                <button class:active={rangeId === range.id} aria-pressed={rangeId === range.id} on:click={() => setChartRange(range.id)}>[{range.label}]</button>
+              {/each}
+              <button aria-label="Zoom in on POL deposits" on:click={() => depositChart?.zoomBy(0.5)}>[+]</button>
+              <button aria-label="Zoom out on POL deposits" disabled={!isChartZoomed} on:click={() => depositChart?.zoomBy(2)}>[−]</button>
+              <button class="zoom-reset" disabled={!isChartZoomed} on:click={resetChartZoom}>[RESET]</button>
+            </div>
+          </div>
+        </TimeSeriesChart>
+      </div>
+      <div class="legend">
+
+        <small>{displayDay(rows[0]?.day)} → {displayDay(rows.at(-1)?.day)} · {chartUnitLabel}{chartUnit === 'usd' ? ' · HISTORICAL DAILY PRICE' : ''}</small>
+      </div>
+      {#if chartUnit === 'usd' && rows.some(point => point.cumulativeDepositedValue === null)}
+        <p class="chart-price-note">Missing daily prices are shown as unavailable. The cumulative USD line stops where historical pricing is incomplete.</p>
+      {/if}
+    {:else}
+      <div class="empty-chart">NO DAILY HISTORY AVAILABLE</div>
+    {/if}
+  </section>
+
   <section class="panel" aria-labelledby="positions-title">
     <div class="panel-heading">
       <div>
@@ -492,63 +545,10 @@
     </div>
   </section>
 
-  <section class="panel history-panel" aria-label="Daily and cumulative POL deposits">
-    {#if rangeRows.length}
-      <RangeSummary
-        rows={rangeRows}
-        window={zoomWindow}
-        extraCards={1}
-        metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]}
-      >
-        <svelte:fragment slot="extra-card">
-          <SnapshotRaceCard
-            race={feeSnapshotRace}
-            liveHeight={dashboard.liveHeight}
-            {loading}
-          />
-        </svelte:fragment>
-      </RangeSummary>
-      <div class="chart-wrap">
-        <TimeSeriesChart bind:this={depositChart} points={rangeRows} historyPoints={chart.points}
-          options={{ unit: chartUnit }} buildOption={buildSystemIncomePolDepositOption}
-          {zoomWindow} onZoom={(window) => zoomWindow = window}
-          hasData={rangeRows.length > 0} loading={refreshing}
-          ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
-          height="280px" narrowHeight="240px">
-          <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">
-            <div class="unit-group" role="group" aria-label="Chart denomination">
-              <CurrencySwitch unit={chartUnit} usdAvailable={usdChartAvailable}
-                ariaLabel="POL deposits in US dollars"
-                title={usdChartAvailable ? 'Use each UTC day’s closing RUNE/USD price' : 'Historical daily RUNE/USD prices unavailable'}
-                onChange={setChartUnit} />
-            </div>
-            <div class="range-group" role="group" aria-label="History range">
-              {#each SYSTEM_INCOME_POL_RANGES as range}
-                <button class:active={rangeId === range.id} aria-pressed={rangeId === range.id} on:click={() => setChartRange(range.id)}>[{range.label}]</button>
-              {/each}
-              <button aria-label="Zoom in on POL deposits" on:click={() => depositChart?.zoomBy(0.5)}>[+]</button>
-              <button aria-label="Zoom out on POL deposits" disabled={!isChartZoomed} on:click={() => depositChart?.zoomBy(2)}>[−]</button>
-              <button class="zoom-reset" disabled={!isChartZoomed} on:click={resetChartZoom}>[RESET]</button>
-            </div>
-          </div>
-        </TimeSeriesChart>
-      </div>
-      <div class="legend">
-
-        <small>{displayDay(rows[0]?.day)} → {displayDay(rows.at(-1)?.day)} · {chartUnitLabel}{chartUnit === 'usd' ? ' · HISTORICAL DAILY PRICE' : ''}</small>
-      </div>
-      {#if chartUnit === 'usd' && rows.some(point => point.cumulativeDepositedValue === null)}
-        <p class="chart-price-note">Missing daily prices are shown as unavailable. The cumulative USD line stops where historical pricing is incomplete.</p>
-      {/if}
-    {:else}
-      <div class="empty-chart">NO DAILY HISTORY AVAILABLE</div>
-    {/if}
-  </section>
-
   <section class="coverage-grid" aria-label="DATA COVERAGE">
     <article class="panel coverage-panel">
       <div class="panel-heading compact">
-        <div><span class="section-index">[03]</span><h2>DATA COVERAGE</h2></div>
+        <div><span class="section-index">[02]</span><h2>DATA COVERAGE</h2></div>
       </div>
       <dl>
         <div><dt>EVENT HEIGHT RANGE</dt><dd>{coverageValue(coverage, 'first_height', 'start_height')} → {coverageValue(coverage, 'last_height', 'end_height')}</dd></div>
@@ -563,7 +563,7 @@
     </article>
     <article class="panel method-panel">
       <div class="panel-heading compact">
-        <div><span class="section-index">[04]</span><h2>ACCOUNTING NOTES</h2></div>
+        <div><span class="section-index">[03]</span><h2>ACCOUNTING NOTES</h2></div>
       </div>
       <p><b>Exact flows:</b> system income funding and deployments are read from finalized block events and replayed after stream gaps.</p>
       <p><b>Current holdings:</b> LP units, pool ownership, LP RUNE held, and external assets reconcile against THORNode pool state. POL TVL, THOR.RUNE held, and RUNE “burned” also include undeployed RUNE waiting in the <code>pol_reserve</code> module.</p>
