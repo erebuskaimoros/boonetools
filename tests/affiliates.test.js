@@ -44,6 +44,15 @@ test('catalog splits composite routes, groups multi-code brands, and formats unk
   assert.equal(sto.brandId, 'thorchain-org');
   assert.equal(sto.name, 'swap.THORChain.org');
 
+  // Vultisig owns only v0/va/vi; independent codes like v7 and v stay standalone.
+  for (const code of ['v0', 'va', 'vi']) {
+    assert.equal(resolveAffiliateCodeMeta(code).brandId, 'vultisig');
+  }
+  assert.equal(resolveAffiliateCodeMeta('v7').brandId, 'v7');
+  assert.equal(resolveAffiliateCodeMeta('v7').known, false);
+  assert.equal(resolveAffiliateCodeMeta('v').brandId, 'v');
+  assert.equal(resolveAffiliateCodeMeta('v').known, false);
+
   const raw = resolveAffiliateCodeMeta('thor1upuw8abcd1234567890kyzarc');
   assert.equal(raw.known, false);
   assert.match(raw.name, /^thor1upuw…zarc$/);

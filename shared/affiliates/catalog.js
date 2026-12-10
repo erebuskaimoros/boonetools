@@ -15,7 +15,7 @@ export const AFFILIATE_BRANDS = Object.freeze([
   { id: 'ledger', name: 'Ledger Live', codes: ['ll', 'l1', 'ls'], logo: '/assets/services/ledger.svg', color: '#e5e7eb' },
   { id: 'lifi', name: 'Li.Fi', codes: ['lifi'], logo: '/assets/services/lifi.svg', color: '#e879f9' },
   { id: 'asgardex', name: 'ASGARDEX', codes: ['dx', 'asgardex'], logo: '/assets/services/asgardex.png', color: '#2dd4bf' },
-  { id: 'vultisig', name: 'Vultisig', codes: ['v0', 'v7', 'va', 'vi', 'v'], logo: '/assets/services/vultisig.svg', color: '#60a5fa' },
+  { id: 'vultisig', name: 'Vultisig', codes: ['v0', 'va', 'vi'], logo: '/assets/services/vultisig.svg', color: '#60a5fa' },
   { id: 'tangem', name: 'Tangem', codes: ['tan'], logo: '/assets/services/tangem.png', color: '#f59e0b' },
   { id: 'gem-wallet', name: 'Gem Wallet', codes: ['g1'], logo: '/assets/services/gemwallet.png', color: '#34d399' },
   { id: 'edge', name: 'Edge Wallet', codes: ['ej'], logo: '/assets/services/edge.svg', color: '#0ea5e9' },

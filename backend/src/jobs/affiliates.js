@@ -4,7 +4,8 @@ import { buildAndPublishReadModel } from '../shared/read-models.js';
 import { ingestAffiliatesHistory } from '../shared/affiliates-ingestion.js';
 import {
   pruneAffiliatesWsBlocks,
-  repairAffiliatesWsDayGaps
+  repairAffiliatesWsDayGaps,
+  repairAffiliatesWsRolling24hGaps
 } from '../shared/affiliates-block-events.js';
 import {
   AFFILIATES_MODEL_KEY,
@@ -72,26 +73,71 @@ async function publishAndNotify(client, options = {}) {
   };
 }
 
+async function runWsGapRepairs(client, {
+  day,
+  maxBlocks,
+  repairWsGaps = repairAffiliatesWsDayGaps,
+  repairRollingGaps = repairAffiliatesWsRolling24hGaps,
+  log = (msg) => console.warn(msg)
+} = {}) {
+  const totalBudget = Math.max(1, Math.min(20_000, Math.trunc(Number(maxBlocks) || 300)));
+  let dayRepair = null;
+  let rollingRepair = null;
+  let error = null;
+
+  try {
+    dayRepair = await repairWsGaps(client, {
+      day,
+      maxBlocks: totalBudget,
+      log
+    });
+  } catch (err) {
+    error = err?.message || String(err);
+    log(`Affiliates WS day gap repair failed for ${day}: ${error}`);
+  }
+
+  const remainingBudget = totalBudget - Math.max(0, Number(dayRepair?.repaired || 0));
+  if (!error && dayRepair?.ok !== false && Number(dayRepair?.remaining || 0) === 0 && remainingBudget > 0) {
+    try {
+      rollingRepair = await repairRollingGaps(client, {
+        maxBlocks: remainingBudget,
+        log
+      });
+    } catch (err) {
+      error = err?.message || String(err);
+      log(`Affiliates WS rolling-24h gap repair failed: ${error}`);
+    }
+  }
+
+  return {
+    ok: !error && dayRepair?.ok !== false && rollingRepair?.ok !== false,
+    day: dayRepair,
+    rolling24h: rollingRepair,
+    repaired: Math.max(0, Number(dayRepair?.repaired || 0)) + Math.max(0, Number(rollingRepair?.repaired || 0)),
+    ...(error ? { error } : {})
+  };
+}
+
 async function ingestAndPublish(client, options = {}) {
   const ingestion = await (options.ingest || ingestAffiliatesHistory)(client, options);
   const todayUtc = resolveNowDate(options.now).toISOString().slice(0, 10);
+  const log = typeof options.log === 'function' ? options.log : (msg) => console.warn(msg);
 
   let wsRepair = null;
   if (options.repairWs !== false && client && typeof client.query === 'function') {
-    try {
-      wsRepair = await (options.repairWsGaps || repairAffiliatesWsDayGaps)(client, {
-        day: todayUtc,
-        maxBlocks: options.wsRepairMaxBlocks ?? (options.full ? 2000 : 300)
-      });
-    } catch {
-      // Best-effort WS gap repair never blocks Midgard ingestion.
-    }
+    wsRepair = await runWsGapRepairs(client, {
+      day: todayUtc,
+      maxBlocks: options.wsRepairMaxBlocks ?? (options.full ? 2000 : 400),
+      repairWsGaps: options.repairWsGaps || repairAffiliatesWsDayGaps,
+      repairRollingGaps: options.repairRollingGaps || repairAffiliatesWsRolling24hGaps,
+      log
+    });
     try {
       await (options.pruneWsBlocks || pruneAffiliatesWsBlocks)(client, {
         now: () => resolveNowDate(options.now).getTime()
       });
-    } catch {
-      // Best-effort 48h pruning.
+    } catch (err) {
+      log(`Affiliates WS block pruning failed: ${err?.message || err}`);
     }
   }
 
@@ -137,13 +183,17 @@ export async function runAffiliatesScheduler(options = {}) {
   const repairWsOnly = options.repairWsOnly === true
     || (options.repairWsOnly !== false && argv.includes('--repair-ws'));
   if (repairWsOnly) {
+    const log = typeof options.log === 'function' ? options.log : (msg) => console.warn(msg);
     return withAdvisoryLockRetry(
       AFFILIATES_LOCK_KEY,
       async (client) => {
         const todayUtc = resolveNowDate(options.now).toISOString().slice(0, 10);
-        const wsRepair = await (options.repairWsGaps || repairAffiliatesWsDayGaps)(client, {
+        const wsRepair = await runWsGapRepairs(client, {
           day: todayUtc,
-          maxBlocks: options.wsRepairMaxBlocks ?? 20_000
+          maxBlocks: options.wsRepairMaxBlocks ?? 20_000,
+          repairWsGaps: options.repairWsGaps || repairAffiliatesWsDayGaps,
+          repairRollingGaps: options.repairRollingGaps || repairAffiliatesWsRolling24hGaps,
+          log
         });
         const pub = await publishAndNotify(client, options);
         return { ok: Boolean(wsRepair?.ok), mode: 'repair-ws', wsRepair, ...pub };

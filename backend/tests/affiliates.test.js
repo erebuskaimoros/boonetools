@@ -25,7 +25,9 @@ import {
   isAffiliateFeeConversionMemo,
   normalizeAssetToPoolKey,
   parseAffiliatesBlock,
-  parseSwapMemoAffiliateRoute
+  parseSwapMemoAffiliateRoute,
+  repairAffiliatesWsDayGaps,
+  repairAffiliatesWsRolling24hGaps
 } from '../src/shared/affiliates-block-events.js';
 import {
   refreshAffiliatesReadModelOnly,
@@ -594,4 +596,129 @@ test('buildAffiliatesReadModel, buildAffiliatesSeries, and refreshAffiliatesRead
   });
   assert.equal(cliRefresh.mode, 'read-model-only');
   assert.ok(getEnabledLiveModels().includes('affiliates:v1'));
+});
+
+test('WS gap repair queries chain_block_headers, repairs day and rolling-24h gaps, and logs failures', async () => {
+  const executedSql = [];
+  const savedBatches = [];
+  const mockClient = {
+    query: async (sql) => {
+      executedSql.push(sql);
+      assert.doesNotMatch(sql, /\bchain_headers\b/, 'must query chain_block_headers, never chain_headers');
+      if (sql.includes('as prev_height')) {
+        return { rows: [{ prev_height: '29030000', tip_height: '29030002' }] };
+      }
+      if (sql.includes('generate_series')) {
+        return {
+          rows: [{
+            height: '29030001',
+            block_time: new Date('2026-12-10T07:30:00.000Z'),
+            block_time_ns: null,
+            rune_price_usd_e8: '50000000',
+            rune_price_source: 'pool-analysis-block-swaps'
+          }]
+        };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const dayRes = await repairAffiliatesWsDayGaps(mockClient, {
+    day: '2026-12-10',
+    maxBlocks: 50,
+    fetchBlockBatch: async (_client, chunk) => chunk.map((h) => ({
+      id: String(h),
+      result: {
+        height: String(h),
+        txs_results: [],
+        finalize_block_events: [
+          evt('swap', {
+            pool: 'BTC.BTC',
+            coin: '10000000000 THOR.RUNE',
+            emit_asset: '100000 BTC.BTC',
+            liquidity_fee_in_rune: '100000000',
+            id: 'TX_REPAIRED',
+            memo: '=:BTC.BTC:bc1q:0:v7:50'
+          }),
+          evt('affiliate_fee', {
+            tx_id: 'TX_REPAIRED',
+            thorname: 'v7',
+            rune_address: 'thor1xry00a2y7z6vrcyzcvvcuvfz4udu2f86pmvltn',
+            asset: 'THOR.RUNE',
+            fee_bps: '50',
+            gross_amount: '10000000000',
+            fee_amount: '50000000'
+          })
+        ]
+      }
+    })),
+    getCoreSnapshot: async () => null,
+    saveBlocks: async (_client, blocks) => {
+      savedBatches.push(...blocks);
+    }
+  });
+
+  assert.equal(dayRes.ok, true);
+  assert.equal(dayRes.repaired, 1);
+  assert.equal(dayRes.remaining, 0);
+  assert.equal(savedBatches.length, 1);
+  assert.equal(savedBatches[0].height, 29030001);
+  assert.equal(savedBatches[0].blockTime, '2026-12-10T07:30:00.000Z');
+  assert.equal(savedBatches[0].swaps[0].routeKey, 'v7');
+  assert.equal(savedBatches[0].swaps[0].volumeUsdE2, '5000');
+  assert.equal(savedBatches[0].affiliateFees[0].feeUsdE2, '25');
+  assert.ok(executedSql.some((s) => s.includes('chain_block_headers')));
+
+  const rollingRes = await repairAffiliatesWsRolling24hGaps(mockClient, {
+    maxBlocks: 50,
+    fetchBlockBatch: async (_client, chunk) => chunk.map((h) => ({
+      id: String(h),
+      result: { height: String(h), txs_results: [], finalize_block_events: [] }
+    })),
+    getCoreSnapshot: async () => null,
+    saveBlocks: async () => {}
+  });
+  assert.equal(rollingRes.ok, true);
+  assert.equal(rollingRes.repaired, 1);
+
+  // --repair-ws runs day repair first, then rolling-24h repair with remaining budget, and logs errors.
+  const calls = [];
+  const logs = [];
+  const repairRun = await runAffiliatesScheduler({
+    argv: ['node', 'run-job.js', 'affiliates', '--repair-ws'],
+    now: new Date('2026-12-10T12:00:00Z'),
+    wsRepairMaxBlocks: 500,
+    lockRunner: async (_key, fn) => fn({ query: async () => ({ rows: [] }) }),
+    repairWsGaps: async (_client, opts) => {
+      calls.push({ stage: 'day', day: opts.day, maxBlocks: opts.maxBlocks });
+      return { ok: true, repaired: 74, remaining: 0 };
+    },
+    repairRollingGaps: async (_client, opts) => {
+      calls.push({ stage: 'rolling24h', maxBlocks: opts.maxBlocks });
+      return { ok: true, repaired: 120, remaining: 0 };
+    },
+    publish: async () => ({ ok: true, model: { payload: { model_revision: 'rev-1', live: { active: true, through_height: 29030002 } } } }),
+    notify: async () => ({ ok: true, notified: true }),
+    log: (msg) => logs.push(msg)
+  });
+  assert.equal(repairRun.ok, true);
+  assert.equal(repairRun.wsRepair.repaired, 194);
+  assert.deepEqual(calls, [
+    { stage: 'day', day: '2026-12-10', maxBlocks: 500 },
+    { stage: 'rolling24h', maxBlocks: 426 }
+  ]);
+  assert.equal(logs.length, 0);
+
+  const failedRun = await runAffiliatesScheduler({
+    argv: ['node', 'run-job.js', 'affiliates', '--repair-ws'],
+    now: new Date('2026-12-10T12:00:00Z'),
+    lockRunner: async (_key, fn) => fn({ query: async () => ({ rows: [] }) }),
+    repairWsGaps: async () => { throw new Error('simulated repair db error'); },
+    publish: async () => ({ ok: true, model: { payload: { model_revision: 'rev-2', live: { active: false } } } }),
+    notify: async () => ({ ok: true, notified: true }),
+    log: (msg) => logs.push(msg)
+  });
+  assert.equal(failedRun.ok, false);
+  assert.match(failedRun.wsRepair.error, /simulated repair db error/);
+  assert.equal(logs.length, 1);
 });

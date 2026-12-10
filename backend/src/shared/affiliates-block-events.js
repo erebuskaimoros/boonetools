@@ -1497,15 +1497,9 @@ export async function loadAffiliatesWsRolling24hOverlay(client, {
   };
 }
 
-/**
- * Bounded RPC gap repair / same-day cold-start catch-up for `affiliates_ws_blocks`.
- * Uses `pool_analysis_swap_blocks` and `chain_headers` (already indexed in
- * Postgres) to identify the exact UTC midnight boundary height, timestamps,
- * and historical block RUNE/USD prices, then batch-fetches missing blocks via
- * Tendermint JSON-RPC `block_results`.
- */
-export async function repairAffiliatesWsDayGaps(client, {
-  day,
+async function repairAffiliatesWsRangeGaps(client, {
+  prevHeight,
+  tipHeight,
   maxBlocks = 250,
   batchSize = RPC_MAX_BATCH_SIZE,
   fetchBlockBatch = fetchPoolAnalysisSwapBlockBatch,
@@ -1513,71 +1507,11 @@ export async function repairAffiliatesWsDayGaps(client, {
   saveBlocks = saveAffiliatesWsBlocks,
   log = () => {}
 } = {}) {
-  if (typeof client?.query !== 'function') {
-    return { ok: false, repaired: 0, remaining: 0, reason: 'no_db_client' };
-  }
-  const bounds = utcDayBoundsNs(day);
-  if (!bounds) {
-    return { ok: false, repaired: 0, remaining: 0, reason: 'invalid_day' };
-  }
   const budget = Math.max(1, Math.min(20_000, Math.trunc(Number(maxBlocks) || 250)));
   const chunkSize = Math.max(1, Math.min(RPC_MAX_BATCH_SIZE, Math.trunc(Number(batchSize) || RPC_MAX_BATCH_SIZE)));
 
-  // Determine exact midnight boundary height and target tip from existing
-  // Postgres ledgers (`pool_analysis_swap_blocks` or `chain_headers`).
-  const boundsRes = await client.query(
-    `with prev_ref as (
-       select height, block_time, block_time_ns, rune_price_usd_e8
-       from pool_analysis_swap_blocks
-       where block_time_ns < $1::bigint and complete
-       order by height desc
-       limit 1
-     ),
-     prev_hdr as (
-       select height, block_time,
-              (extract(epoch from block_time)::numeric * 1000000000)::bigint as block_time_ns,
-              null::numeric as rune_price_usd_e8
-       from chain_headers
-       where block_time < to_timestamp($3::double precision)
-       order by height desc
-       limit 1
-     ),
-     tip_aff as (
-       select max(height) as h from affiliates_ws_blocks
-       where block_time_ns >= $1::bigint and block_time_ns < $2::bigint and complete
-     ),
-     tip_swap as (
-       select max(height) as h from pool_analysis_swap_blocks
-       where block_time_ns >= $1::bigint and block_time_ns < $2::bigint and complete
-     ),
-     tip_hdr as (
-       select max(height) as h from chain_headers
-       where block_time >= to_timestamp($3::double precision)
-         and block_time < to_timestamp($4::double precision)
-     )
-     select
-       coalesce((select height from prev_ref), (select height from prev_hdr))::text as prev_height,
-       greatest(
-         coalesce((select h from tip_aff), 0),
-         coalesce((select h from tip_swap), 0),
-         coalesce((select h from tip_hdr), 0)
-       )::text as tip_height`,
-    [
-      bounds.startNs.toString(),
-      bounds.endNs.toString(),
-      bounds.startMs / 1000,
-      bounds.endMs / 1000
-    ]
-  );
-
-  const prevHeight = positiveHeight(boundsRes?.rows?.[0]?.prev_height);
-  const tipHeight = positiveHeight(boundsRes?.rows?.[0]?.tip_height);
-  if (prevHeight === null || tipHeight === null || tipHeight < prevHeight) {
-    return { ok: false, repaired: 0, remaining: 0, reason: 'missing_reference_bounds' };
-  }
-
   // Find missing, incomplete, or unpriced heights in [prevHeight, tipHeight]
-  // (inclusive of prevHeight so the midnight boundary block is also present).
+  // (inclusive of prevHeight so the window boundary block is also present).
   const missingRes = await client.query(
     `select
        h::bigint as height,
@@ -1588,10 +1522,14 @@ export async function repairAffiliatesWsDayGaps(client, {
      from generate_series($1::bigint, $2::bigint) as h
      left join affiliates_ws_blocks ab on ab.height = h
      left join pool_analysis_swap_blocks ps on ps.height = h
-     left join chain_headers ch on ch.height = h
+     left join chain_block_headers ch on ch.height = h
      where ab.height is null
         or not ab.complete
         or ((ab.swap_event_count > 0 or ab.affiliate_fee_event_count > 0) and ab.rune_price_usd_e8 is null)
+        or exists (
+          select 1 from affiliates_ws_block_fees f
+          where f.height = h and (f.fee_rune_e8 is null or f.fee_usd_e2 is null)
+        )
      order by h desc
      limit $3::integer`,
     [prevHeight, tipHeight, budget + 1]
@@ -1599,7 +1537,7 @@ export async function repairAffiliatesWsDayGaps(client, {
 
   const allMissing = missingRes?.rows || [];
   if (!allMissing.length) {
-    return { ok: true, repaired: 0, remaining: 0, prevHeight, tipHeight };
+    return { ok: true, repaired: 0, failed: 0, remaining: 0, prevHeight, tipHeight };
   }
   const hasMore = allMissing.length > budget;
   const toRepair = hasMore ? allMissing.slice(0, budget) : allMissing;
@@ -1635,10 +1573,13 @@ export async function repairAffiliatesWsDayGaps(client, {
       const refMeta = metaByHeight.get(h);
       try {
         const parsed = parseAffiliatesBlock(item, h);
+        const rawRefTime = refMeta?.block_time instanceof Date
+          ? refMeta.block_time.toISOString()
+          : refMeta?.block_time;
         const blockTimeNs = positiveBigInt(parsed.blockTimeNs)
           ?? positiveBigInt(refMeta?.block_time_ns)
-          ?? parseIsoTimestampNs(refMeta?.block_time);
-        const blockTime = isoFromTimeOrNs(parsed.blockTime ?? refMeta?.block_time, blockTimeNs);
+          ?? parseIsoTimestampNs(rawRefTime);
+        const blockTime = isoFromTimeOrNs(parsed.blockTime ?? rawRefTime, blockTimeNs);
         if (!blockTime || blockTimeNs === null) {
           failed += 1;
           continue;
@@ -1676,10 +1617,179 @@ export async function repairAffiliatesWsDayGaps(client, {
     ok: failed === 0,
     repaired,
     failed,
-    remaining: hasMore ? Math.max(1, (tipHeight - prevHeight + 1) - repaired) : failed,
+    remaining: hasMore ? Math.max(1, (allMissing.length - repaired) + failed) : failed,
     prevHeight,
     tipHeight
   };
+}
+
+/**
+ * Bounded RPC gap repair / same-day cold-start catch-up for `affiliates_ws_blocks`.
+ * Uses `pool_analysis_swap_blocks` and `chain_block_headers` (already indexed in
+ * Postgres) to identify the exact UTC midnight boundary height, timestamps,
+ * and historical block RUNE/USD prices, then batch-fetches missing blocks via
+ * Tendermint JSON-RPC `block_results`.
+ */
+export async function repairAffiliatesWsDayGaps(client, {
+  day,
+  maxBlocks = 250,
+  batchSize = RPC_MAX_BATCH_SIZE,
+  fetchBlockBatch = fetchPoolAnalysisSwapBlockBatch,
+  getCoreSnapshot = getThorNodeCoreSnapshot,
+  saveBlocks = saveAffiliatesWsBlocks,
+  log = () => {}
+} = {}) {
+  if (typeof client?.query !== 'function') {
+    return { ok: false, repaired: 0, remaining: 0, reason: 'no_db_client' };
+  }
+  const bounds = utcDayBoundsNs(day);
+  if (!bounds) {
+    return { ok: false, repaired: 0, remaining: 0, reason: 'invalid_day' };
+  }
+
+  // Determine exact midnight boundary height and target tip from existing
+  // Postgres ledgers (`pool_analysis_swap_blocks` or `chain_block_headers`).
+  const boundsRes = await client.query(
+    `with prev_ref as (
+       select height, block_time, block_time_ns, rune_price_usd_e8
+       from pool_analysis_swap_blocks
+       where block_time_ns < $1::bigint and complete
+       order by height desc
+       limit 1
+     ),
+     prev_hdr as (
+       select height, block_time,
+              (extract(epoch from block_time)::numeric * 1000000000)::bigint as block_time_ns,
+              null::numeric as rune_price_usd_e8
+       from chain_block_headers
+       where block_time < to_timestamp($3::double precision)
+       order by height desc
+       limit 1
+     ),
+     tip_aff as (
+       select max(height) as h from affiliates_ws_blocks
+       where block_time_ns >= $1::bigint and block_time_ns < $2::bigint and complete
+     ),
+     tip_swap as (
+       select max(height) as h from pool_analysis_swap_blocks
+       where block_time_ns >= $1::bigint and block_time_ns < $2::bigint and complete
+     ),
+     tip_hdr as (
+       select max(height) as h from chain_block_headers
+       where block_time >= to_timestamp($3::double precision)
+         and block_time < to_timestamp($4::double precision)
+     )
+     select
+       coalesce((select height from prev_ref), (select height from prev_hdr))::text as prev_height,
+       greatest(
+         coalesce((select h from tip_aff), 0),
+         coalesce((select h from tip_swap), 0),
+         coalesce((select h from tip_hdr), 0)
+       )::text as tip_height`,
+    [
+      bounds.startNs.toString(),
+      bounds.endNs.toString(),
+      bounds.startMs / 1000,
+      bounds.endMs / 1000
+    ]
+  );
+
+  const prevHeight = positiveHeight(boundsRes?.rows?.[0]?.prev_height);
+  const tipHeight = positiveHeight(boundsRes?.rows?.[0]?.tip_height);
+  if (prevHeight === null || tipHeight === null || tipHeight < prevHeight) {
+    return { ok: false, repaired: 0, remaining: 0, reason: 'missing_reference_bounds' };
+  }
+
+  return repairAffiliatesWsRangeGaps(client, {
+    prevHeight,
+    tipHeight,
+    maxBlocks,
+    batchSize,
+    fetchBlockBatch,
+    getCoreSnapshot,
+    saveBlocks,
+    log
+  });
+}
+
+/**
+ * Bounded RPC gap repair for the trailing 24-hour rolling window
+ * `[prev_boundary_at_or_before(tip - 86400s), tip]` so `rolling_24h_active`
+ * self-heals across UTC midnight and cold starts.
+ */
+export async function repairAffiliatesWsRolling24hGaps(client, {
+  maxBlocks = 250,
+  batchSize = RPC_MAX_BATCH_SIZE,
+  fetchBlockBatch = fetchPoolAnalysisSwapBlockBatch,
+  getCoreSnapshot = getThorNodeCoreSnapshot,
+  saveBlocks = saveAffiliatesWsBlocks,
+  log = () => {}
+} = {}) {
+  if (typeof client?.query !== 'function') {
+    return { ok: false, repaired: 0, remaining: 0, reason: 'no_db_client' };
+  }
+  const windowNs = (BigInt(DAY_SECONDS) * NS_PER_SECOND).toString();
+  const boundsRes = await client.query(
+    `with tip_candidates as (
+       (select height, block_time_ns
+        from pool_analysis_swap_blocks
+        where complete
+        order by height desc
+        limit 1)
+       union all
+       (select height, block_time_ns
+        from affiliates_ws_blocks
+        where complete
+        order by height desc
+        limit 1)
+       union all
+       (select height, (extract(epoch from block_time)::numeric * 1000000000)::bigint as block_time_ns
+        from chain_block_headers
+        order by height desc
+        limit 1)
+     ),
+     tip as (
+       select height, block_time_ns
+       from tip_candidates
+       order by height desc
+       limit 1
+     ),
+     prev_ref as (
+       select ps.height
+       from pool_analysis_swap_blocks ps, tip t
+       where ps.block_time_ns <= (t.block_time_ns - $1::bigint) and ps.complete
+       order by ps.height desc
+       limit 1
+     ),
+     prev_hdr as (
+       select ch.height
+       from chain_block_headers ch, tip t
+       where ch.block_time <= to_timestamp(((t.block_time_ns - $1::bigint)::numeric / 1000000000)::double precision)
+       order by ch.height desc
+       limit 1
+     )
+     select
+       coalesce((select height from prev_ref), (select height from prev_hdr))::text as prev_height,
+       (select height from tip)::text as tip_height`,
+    [windowNs]
+  );
+
+  const prevHeight = positiveHeight(boundsRes?.rows?.[0]?.prev_height);
+  const tipHeight = positiveHeight(boundsRes?.rows?.[0]?.tip_height);
+  if (prevHeight === null || tipHeight === null || tipHeight < prevHeight) {
+    return { ok: false, repaired: 0, remaining: 0, reason: 'missing_reference_bounds' };
+  }
+
+  return repairAffiliatesWsRangeGaps(client, {
+    prevHeight,
+    tipHeight,
+    maxBlocks,
+    batchSize,
+    fetchBlockBatch,
+    getCoreSnapshot,
+    saveBlocks,
+    log
+  });
 }
 
 /**
