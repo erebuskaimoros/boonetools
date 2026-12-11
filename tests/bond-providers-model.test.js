@@ -10,7 +10,12 @@ import {
   sortBondProviders,
   sortOperatorFleets
 } from '../src/lib/bond-providers/model.js';
-import { buildConcentrationCurveOption } from '../src/lib/bond-providers/charts.js';
+import {
+  buildBondHistoryOption,
+  buildConcentrationCurveOption,
+  normalizeBondHistoryPoints,
+  sliceBondHistoryRange
+} from '../src/lib/bond-providers/charts.js';
 import {
   buildBondSources,
   buildConcentration,
@@ -370,4 +375,56 @@ test('known BP labels tag Treasury in role and match search queries', () => {
   const matches = filterBondProviders(model.providers, { search: 'treasury' });
   assert.equal(matches.length, 1);
   assert.equal(matches[0].address, treasuryAddr);
+});
+
+test('bond history normalizer, range slicer, and dual-axis chart builder track RUNE and USD without interpolating gaps', () => {
+  const normalized = normalizeBondHistoryPoints([
+    { day: '2026-04-14', activeBondRune: null, runePriceUsd: 0.4 },
+    { day: '2026-04-15', activeBondRune: 80_000_000, runePriceUsd: 0.5 },
+    { day: '2026-04-16', activeBondRune: null, runePriceUsd: 0.5 },
+    { day: '2026-12-10', activeBondRune: 88_000_000, runePriceUsd: 0.45 },
+    { day: '2026-12-11', activeBondRune: 87_000_000, runePriceUsd: 0.44, partial: true }
+  ], {
+    liveActiveBondRune: 87_500_000,
+    liveRunePriceUsd: 0.46,
+    liveDay: '2026-12-11'
+  });
+
+  // Leading null day trimmed; interior null gap preserved; live day updated.
+  assert.deepEqual(normalized.map((p) => p.day), ['2026-04-15', '2026-04-16', '2026-12-10', '2026-12-11']);
+  assert.equal(normalized[1].bondRune, null);
+  assert.equal(normalized[1].bondUsd, null);
+  assert.equal(normalized[0].bondUsd, 40_000_000);
+  assert.equal(normalized[3].bondRune, 87_500_000);
+  assert.equal(normalized[3].bondUsd, 40_250_000);
+  assert.equal(normalized[3].partial, true);
+
+  const slice1y = sliceBondHistoryRange(normalized, '1y');
+  assert.equal(slice1y.observedDays, 3);
+  assert.equal(slice1y.startDay, '2026-04-15');
+  assert.equal(slice1y.endDay, '2026-12-11');
+  assert.ok(Math.abs(slice1y.deltaRunePct - 9.375) < 1e-6);
+
+  const slice30d = sliceBondHistoryRange(normalized, '30d');
+  assert.deepEqual(slice30d.points.map((p) => p.day), ['2026-12-10', '2026-12-11']);
+
+  const bothOption = buildBondHistoryOption(slice1y.points, { showRune: true, showUsd: true });
+  assert.equal(bothOption.animation, false);
+  assert.equal(bothOption.yAxis.length, 2);
+  assert.equal(bothOption.series.length, 2);
+  assert.equal(bothOption.series[0].id, 'bondRune');
+  assert.equal(bothOption.series[0].connectNulls, false);
+  assert.equal(bothOption.series[1].id, 'bondUsd');
+  assert.equal(bothOption.series[1].yAxisIndex, 1);
+
+  const tooltipHtml = bothOption.tooltip.formatter([{ dataIndex: 3 }]);
+  assert.match(tooltipHtml, /ACTIVE BOND \(RUNE\): 87,500,000/);
+  assert.match(tooltipHtml, /ACTIVE BOND \(USD\): \$40,250,000/);
+  assert.match(tooltipHtml, /RUNE PRICE: \$0\.4600/);
+
+  const usdOnly = buildBondHistoryOption(slice1y.points, { showRune: false, showUsd: true });
+  assert.equal(usdOnly.series.length, 1);
+  assert.equal(usdOnly.series[0].id, 'bondUsd');
+  assert.equal(usdOnly.yAxis[0].show, false);
+  assert.equal(usdOnly.yAxis[1].show, true);
 });

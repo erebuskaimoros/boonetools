@@ -16,7 +16,14 @@
     filterBondProviders,
     sortBondProviders
   } from './bond-providers/model.js';
-  import { buildConcentrationCurveOption } from './bond-providers/charts.js';
+  import {
+    BOND_HISTORY_RANGES,
+    buildBondHistoryOption,
+    buildConcentrationCurveOption,
+    normalizeBondHistoryPoints,
+    sliceBondHistoryRange
+  } from './bond-providers/charts.js';
+  import { fetchBondHistory } from './bond-providers/api.js';
   import {
     buildBondSources,
     buildConcentration,
@@ -61,6 +68,18 @@
   let requestSeq = 0;
   let destroyed = false;
 
+  // Compact historical active bond chart state (default 1Y)
+  let bondHistoryRaw = [];
+  let bondHistoryLoadedAll = false;
+  let bondHistoryLoading = true;
+  let bondHistoryError = '';
+  let bondHistoryRange = '1y';
+  let bondHistoryShowRune = true;
+  let bondHistoryShowUsd = true;
+  let bondHistoryCollapsed = false;
+  let bondHistoryController = null;
+  let bondHistorySeq = 0;
+
   function readStorage(key) {
     if (typeof window === 'undefined') return null;
     try {
@@ -87,6 +106,7 @@
       if (parsed?.scope === 'active' || parsed?.scope === 'all') scope = parsed.scope;
       if (typeof parsed?.excludeBrune === 'boolean') excludeBrune = parsed.excludeBrune;
       if (parsed?.currencyMode === 'rune' || parsed?.currencyMode === 'usd') currencyMode = parsed.currencyMode;
+      if (typeof parsed?.bondHistoryCollapsed === 'boolean') bondHistoryCollapsed = parsed.bondHistoryCollapsed;
     } catch {
       // Ignore malformed prefs.
     }
@@ -94,7 +114,7 @@
   loadPrefs();
 
   function savePrefs() {
-    writeStorage(PREFS_STORAGE_KEY, JSON.stringify({ scope, excludeBrune, currencyMode }));
+    writeStorage(PREFS_STORAGE_KEY, JSON.stringify({ scope, excludeBrune, currencyMode, bondHistoryCollapsed }));
   }
 
   /**
@@ -294,8 +314,75 @@
     }
   }
 
+  async function loadBondHistory(range = bondHistoryRange, { forceRefresh = false } = {}) {
+    if (destroyed) return;
+    if (!forceRefresh && bondHistoryRaw.length && (range !== 'all' || bondHistoryLoadedAll)) return;
+    const seq = ++bondHistorySeq;
+    bondHistoryController?.abort();
+    bondHistoryController = new AbortController();
+    if (!bondHistoryRaw.length) bondHistoryLoading = true;
+    bondHistoryError = '';
+    const fetchRange = range === 'all' ? 'all' : '1y';
+    try {
+      const data = await fetchBondHistory(fetchRange, {
+        signal: bondHistoryController.signal,
+        forceRefresh
+      });
+      if (destroyed || seq !== bondHistorySeq) return;
+      if (Array.isArray(data?.points)) {
+        bondHistoryRaw = data.points;
+        if (fetchRange === 'all') bondHistoryLoadedAll = true;
+        bondHistoryError = '';
+      } else if (!bondHistoryRaw.length) {
+        bondHistoryError = 'Bond history response was empty';
+      }
+    } catch (err) {
+      if (destroyed || seq !== bondHistorySeq || err?.name === 'AbortError') return;
+      if (!bondHistoryRaw.length) bondHistoryError = err?.message || 'Failed to load bond history';
+    } finally {
+      if (!destroyed && seq === bondHistorySeq) bondHistoryLoading = false;
+    }
+  }
+
+  function selectBondHistoryRange(nextRange) {
+    bondHistoryRange = nextRange;
+    if (nextRange === 'all' && !bondHistoryLoadedAll) {
+      void loadBondHistory('all');
+    }
+  }
+
+  function toggleBondHistorySeries(seriesId) {
+    if (seriesId === 'rune') {
+      if (bondHistoryShowRune && !bondHistoryShowUsd) return;
+      bondHistoryShowRune = !bondHistoryShowRune;
+    } else if (seriesId === 'usd') {
+      if (bondHistoryShowUsd && !bondHistoryShowRune) return;
+      bondHistoryShowUsd = !bondHistoryShowUsd;
+    }
+  }
+
+  function toggleBondHistoryCollapsed() {
+    bondHistoryCollapsed = !bondHistoryCollapsed;
+    savePrefs();
+  }
+
+  function formatSignedPct(value) {
+    if (value == null || !Number.isFinite(value)) return '';
+    const sign = value >= 0 ? '+' : '';
+    return `${sign}${value.toFixed(1)}%`;
+  }
+
+  function formatShortUtcDay(day) {
+    if (!day) return '—';
+    const ms = Date.parse(`${day}T00:00:00Z`);
+    return Number.isFinite(ms)
+      ? new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+      : day;
+  }
+
   onMount(() => {
     loadData();
+    void loadBondHistory(bondHistoryRange);
     refreshPoll = createVisiblePoll(() => {
       if (!paused) loadData({ silent: true, forceRefresh: true });
     }, { intervalMs: POLL_INTERVAL_MS, immediate: false });
@@ -321,6 +408,7 @@
     destroyed = true;
     refreshPoll?.stop();
     liveStream?.close();
+    bondHistoryController?.abort();
     if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
   });
@@ -380,6 +468,24 @@
 
   $: model = snapshot
     ? buildBondProvidersModel(snapshot, { scope, excludeBrune, liveHeight })
+    : null;
+
+  $: liveActiveBondTotalRune = Array.isArray(snapshot?.nodes)
+    ? snapshot.nodes
+      .filter((n) => n?.status === 'Active')
+      .reduce((sum, n) => sum + ((Number(n.total_bond) || 0) / 1e8), 0)
+    : null;
+  $: normalizedBondHistory = normalizeBondHistoryPoints(bondHistoryRaw, {
+    liveActiveBondRune: liveActiveBondTotalRune > 0 ? liveActiveBondTotalRune : null,
+    liveRunePriceUsd: model?.runePriceUsd > 0 ? model.runePriceUsd : null,
+    liveDay: model?.asOf ? String(model.asOf).slice(0, 10) : ''
+  });
+  $: bondHistorySlice = sliceBondHistoryRange(normalizedBondHistory, bondHistoryRange);
+  $: bondHistoryOption = bondHistorySlice.points.length
+    ? buildBondHistoryOption(bondHistorySlice.points, {
+      showRune: bondHistoryShowRune,
+      showUsd: bondHistoryShowUsd
+    })
     : null;
 
   $: scopeLabel = scope === 'all' ? 'All Bonded' : 'Active';
@@ -686,6 +792,117 @@
           {model.operatorSummary.multiNodeOpCount} multi-node ({model.operatorSummary.multiNodeSlotCount} nodes)
         </div>
       </div>
+    </section>
+
+    <!-- Compact Active Bond Over Time Chart (RUNE + USD, default 1Y) -->
+    <section
+      class="block bond-history-block"
+      class:collapsed={bondHistoryCollapsed}
+      aria-label="Active bond over time in RUNE and USD"
+    >
+      <div class="bond-history-head">
+        <div class="bond-history-title-wrap">
+          <h2 class="bond-history-title">
+            <button
+              type="button"
+              class="bond-history-toggle"
+              aria-expanded={!bondHistoryCollapsed}
+              aria-controls="bond-history-body"
+              on:click={toggleBondHistoryCollapsed}
+              title={bondHistoryCollapsed ? 'Expand active bond chart' : 'Collapse active bond chart'}
+            >
+              <span class="marker">▌</span>
+              <span class="bh-caret" aria-hidden="true">{bondHistoryCollapsed ? '▸' : '▾'}</span>
+              <span>ACTIVE BOND OVER TIME</span>
+            </button>
+          </h2>
+          {#if bondHistorySlice.observedDays > 0}
+            <div class="bond-history-stats">
+              <span class="bh-stat rune">
+                <strong>{formatCompact(bondHistorySlice.lastRune)} ᚱ</strong>
+                {#if bondHistorySlice.deltaRunePct != null}
+                  <small class:pos={bondHistorySlice.deltaRunePct >= 0} class:neg={bondHistorySlice.deltaRunePct < 0}>
+                    {formatSignedPct(bondHistorySlice.deltaRunePct)}
+                  </small>
+                {/if}
+              </span>
+              <span class="sep">·</span>
+              <span class="bh-stat usd">
+                <strong>{formatCompactUsd(bondHistorySlice.lastUsd)}</strong>
+                {#if bondHistorySlice.deltaUsdPct != null}
+                  <small class:pos={bondHistorySlice.deltaUsdPct >= 0} class:neg={bondHistorySlice.deltaUsdPct < 0}>
+                    {formatSignedPct(bondHistorySlice.deltaUsdPct)}
+                  </small>
+                {/if}
+              </span>
+              <span class="bh-span">
+                {formatShortUtcDay(bondHistorySlice.startDay)} → {formatShortUtcDay(bondHistorySlice.endDay)} ({bondHistorySlice.observedDays}d)
+              </span>
+            </div>
+          {/if}
+        </div>
+        {#if !bondHistoryCollapsed}
+          <div class="bond-history-controls">
+            <div class="bh-legend" role="group" aria-label="Toggle bond chart series">
+              <button
+                type="button"
+                class="bh-series-btn rune"
+                class:off={!bondHistoryShowRune}
+                aria-pressed={bondHistoryShowRune}
+                on:click={() => toggleBondHistorySeries('rune')}
+                title="Toggle Active Bond (RUNE) line"
+              >
+                <span class="bh-swatch rune"></span>RUNE
+              </button>
+              <button
+                type="button"
+                class="bh-series-btn usd"
+                class:off={!bondHistoryShowUsd}
+                aria-pressed={bondHistoryShowUsd}
+                on:click={() => toggleBondHistorySeries('usd')}
+                title="Toggle Active Bond (USD) line"
+              >
+                <span class="bh-swatch usd"></span>USD
+              </button>
+            </div>
+            <div class="bh-ranges" role="group" aria-label="Bond history range">
+              {#each BOND_HISTORY_RANGES as r}
+                <button
+                  type="button"
+                  class="bh-range-btn"
+                  class:active={bondHistoryRange === r.id}
+                  aria-pressed={bondHistoryRange === r.id}
+                  on:click={() => selectBondHistoryRange(r.id)}
+                >[{r.label}]</button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      {#if !bondHistoryCollapsed}
+        <div id="bond-history-body">
+          {#if bondHistoryError && !bondHistoryOption}
+            <div class="bond-history-state err">
+              <span>ERR · {bondHistoryError}</span>
+              <button type="button" class="bracket-btn" on:click={() => loadBondHistory(bondHistoryRange, { forceRefresh: true })}>
+                <span class="b-char">[</span><span class="b-key">R</span><span class="b-char">]</span> retry
+              </button>
+            </div>
+          {:else if bondHistoryLoading && !bondHistoryOption}
+            <div class="bond-history-state" aria-live="polite">▓░░░░ LOADING BOND HISTORY…</div>
+          {:else if bondHistoryOption}
+            <div
+              class="bond-history-canvas"
+              role="img"
+              aria-label={`Daily THORChain active bond in RUNE and US dollars from ${bondHistorySlice.startDay} to ${bondHistorySlice.endDay}`}
+              use:echartsPlot={{ option: bondHistoryOption }}
+            ></div>
+          {:else}
+            <div class="bond-history-state">NO BOND HISTORY OBSERVATIONS AVAILABLE</div>
+          {/if}
+        </div>
+      {/if}
     </section>
 
     <!-- Main Multi-Tab Explorer Block -->
@@ -1816,6 +2033,167 @@
     margin-bottom: 24px;
   }
   .marker { color: var(--term-accent); font-family: var(--term-font-mono); }
+
+  /* Compact Active Bond Over Time chart block */
+  .bond-history-block {
+    padding: 12px 16px 10px;
+    margin-bottom: 18px;
+  }
+  .bond-history-block.collapsed {
+    padding: 10px 16px;
+  }
+  .bond-history-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 6px;
+  }
+  .bond-history-block.collapsed .bond-history-head {
+    margin-bottom: 0;
+  }
+  .bond-history-title-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 14px;
+    min-width: 0;
+  }
+  .bond-history-title {
+    margin: 0;
+    white-space: nowrap;
+  }
+  .bond-history-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-family: var(--term-font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--term-text);
+    cursor: pointer;
+    transition: color var(--term-transition);
+  }
+  .bond-history-toggle:hover {
+    color: var(--term-info);
+  }
+  .bond-history-toggle:focus-visible {
+    outline: 1px solid var(--term-info);
+    outline-offset: 3px;
+  }
+  .bh-caret {
+    color: var(--term-text-3);
+    font-size: 11px;
+    width: 10px;
+    text-align: center;
+  }
+  .bond-history-toggle:hover .bh-caret {
+    color: var(--term-info);
+  }
+  .bond-history-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    font-family: var(--term-font-mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bh-stat strong { font-weight: 700; }
+  .bh-stat.rune strong { color: var(--term-info); }
+  .bh-stat.usd strong { color: var(--term-amber); }
+  .bh-stat small { margin-left: 4px; font-size: 11px; color: var(--term-text-3); }
+  .bh-stat small.pos { color: var(--term-accent); }
+  .bh-stat small.neg { color: var(--term-error); }
+  .bh-span {
+    margin-left: 4px;
+    font-size: 10.5px;
+    color: var(--term-text-4);
+    letter-spacing: 0.04em;
+  }
+  .bond-history-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+  }
+  .bh-legend, .bh-ranges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .bh-legend {
+    padding-right: 10px;
+    border-right: 1px solid var(--term-border);
+  }
+  .bh-series-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    padding: 3px 7px;
+    border: 1px solid var(--term-border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--term-text-2);
+    font-family: var(--term-font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+  }
+  .bh-series-btn.rune:not(.off) { color: var(--term-info); border-color: rgba(120, 176, 255, 0.42); }
+  .bh-series-btn.usd:not(.off) { color: var(--term-amber); border-color: rgba(242, 190, 54, 0.35); }
+  .bh-series-btn.off { opacity: 0.4; }
+  .bh-swatch {
+    width: 8px;
+    height: 2px;
+    display: inline-block;
+  }
+  .bh-swatch.rune { background: var(--term-info); }
+  .bh-swatch.usd { background: var(--term-amber); }
+  .bh-range-btn {
+    min-height: 26px;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--term-text-4);
+    font-family: var(--term-font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .bh-range-btn:hover,
+  .bh-range-btn.active {
+    border-color: var(--term-border);
+    color: var(--term-accent);
+  }
+  .bond-history-canvas {
+    width: 100%;
+    height: 185px;
+  }
+  .bond-history-state {
+    height: 185px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-family: var(--term-font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--term-text-3);
+  }
+  .bond-history-state.err { color: var(--term-error); }
+  @media (max-width: 640px) {
+    .bond-history-canvas, .bond-history-state { height: 155px; }
+    .bh-legend { padding-right: 0; border-right: 0; }
+  }
 
   /* Breakdown tab */
   .chart-canvas { width: 100%; height: 250px; }

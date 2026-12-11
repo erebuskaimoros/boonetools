@@ -5,9 +5,348 @@
  */
 
 import { TERMINAL_CHART_PALETTE as palette } from '../charts/terminal.js';
-import { TIME_SERIES_FONT, timeSeriesTooltip } from '../charts/time-series.js';
+import { TIME_SERIES_FONT, timeSeriesTooltip, utcDayLabel } from '../charts/time-series.js';
 
 const CURVE_COLOR = '#18e078';
+const BOND_RUNE_COLOR = '#78b0ff';
+const BOND_USD_COLOR = '#f2be36';
+const DAY_MS = 86_400_000;
+
+export const BOND_HISTORY_RANGES = Object.freeze([
+  { id: '30d', label: '30D', days: 30 },
+  { id: '90d', label: '90D', days: 90 },
+  { id: '180d', label: '180D', days: 180 },
+  { id: '1y', label: '1Y', days: 365 },
+  { id: 'all', label: 'ALL', days: null }
+]);
+
+const COMPACT_NUMBER = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1
+});
+
+const COMPACT_USD = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  notation: 'compact',
+  maximumFractionDigits: 1
+});
+
+function positive(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function formatRuneAxis(value) {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return `${COMPACT_NUMBER.format(value)} ᚱ`;
+}
+
+function formatUsdAxis(value) {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return COMPACT_USD.format(value);
+}
+
+function formatExactRune(value) {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return `${Math.round(value).toLocaleString('en-US')} ᚱ`;
+}
+
+function formatExactUsd(value) {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return `$${Math.round(value).toLocaleString('en-US')}`;
+}
+
+function paddedBounds(values) {
+  const finite = values.filter((v) => v != null && Number.isFinite(v));
+  if (!finite.length) return { min: undefined, max: undefined, interval: undefined };
+  let lo = finite[0];
+  let hi = finite[0];
+  for (const v of finite) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  const span = hi - lo;
+  const pad = span > 0 ? span * 0.06 : Math.max(hi * 0.05, 1);
+  const loPadded = Math.max(0, lo - pad);
+  const hiPadded = hi + pad;
+  const targetSpan = Math.max(hiPadded - loPadded, 1e-6);
+  const mag = 10 ** Math.floor(Math.log10(targetSpan / 4));
+  const candidates = [1, 2, 2.5, 5, 10, 20, 25, 50];
+  for (const mult of candidates) {
+    const step = mult * mag;
+    const min = Math.max(0, Math.floor(loPadded / step) * step);
+    const max = Math.ceil(hiPadded / step) * step;
+    const count = Math.round((max - min) / step);
+    if (count >= 2 && count <= 4) {
+      return { min, max, interval: step };
+    }
+  }
+  return { min: loPadded, max: hiPadded, interval: undefined };
+}
+
+/**
+ * Normalizes `/financials` daily points into `{ day, bondRune, bondUsd, runePriceUsd, partial }`
+ * rows, trimming leading days before active bond tracking started while preserving
+ * any interior gaps as `null`. Optionally refreshes today's live point from the
+ * active Bond Providers network snapshot so chart and summary KPIs stay aligned.
+ */
+export function normalizeBondHistoryPoints(rawPoints = [], {
+  liveActiveBondRune = null,
+  liveRunePriceUsd = null,
+  liveDay = ''
+} = {}) {
+  const sorted = (Array.isArray(rawPoints) ? rawPoints : [])
+    .filter((row) => typeof row?.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.day))
+    .map((row) => {
+      const bondRune = positive(row.activeBondRune);
+      const runePriceUsd = positive(row.runePriceUsd);
+      const bondUsd = bondRune != null && runePriceUsd != null ? bondRune * runePriceUsd : null;
+      return {
+        day: row.day,
+        bondRune,
+        bondUsd,
+        runePriceUsd,
+        partial: Boolean(row.partial)
+      };
+    })
+    .sort((a, b) => a.day.localeCompare(b.day));
+
+  const liveBond = positive(liveActiveBondRune);
+  const livePrice = positive(liveRunePriceUsd);
+  const resolvedLiveDay = /^\d{4}-\d{2}-\d{2}$/.test(String(liveDay || ''))
+    ? String(liveDay)
+    : (sorted.at(-1)?.partial ? sorted.at(-1).day : new Date().toISOString().slice(0, 10));
+
+  if (liveBond != null) {
+    const last = sorted.at(-1);
+    const liveUsd = livePrice != null ? liveBond * livePrice : (last?.runePriceUsd != null ? liveBond * last.runePriceUsd : null);
+    const price = livePrice ?? last?.runePriceUsd ?? null;
+    if (last && last.day === resolvedLiveDay) {
+      sorted[sorted.length - 1] = {
+        ...last,
+        bondRune: liveBond,
+        bondUsd: liveUsd,
+        runePriceUsd: price,
+        partial: true
+      };
+    } else if (!last || resolvedLiveDay > last.day) {
+      sorted.push({
+        day: resolvedLiveDay,
+        bondRune: liveBond,
+        bondUsd: liveUsd,
+        runePriceUsd: price,
+        partial: true
+      });
+    }
+  }
+
+  const firstIdx = sorted.findIndex((row) => row.bondRune != null);
+  return firstIdx >= 0 ? sorted.slice(firstIdx) : [];
+}
+
+/**
+ * Slices normalized bond history to the selected range (`30d`, `90d`, `180d`, `1y`, `all`)
+ * and returns period summary stats for the compact chart header.
+ */
+export function sliceBondHistoryRange(points = [], rangeId = '1y') {
+  const list = Array.isArray(points) ? points : [];
+  if (!list.length) {
+    return {
+      points: [],
+      observedDays: 0,
+      startDay: '',
+      endDay: '',
+      firstRune: null,
+      lastRune: null,
+      deltaRunePct: null,
+      firstUsd: null,
+      lastUsd: null,
+      deltaUsdPct: null
+    };
+  }
+
+  const range = BOND_HISTORY_RANGES.find((r) => r.id === rangeId) || BOND_HISTORY_RANGES[3];
+  let sliced = list;
+  if (range.days != null) {
+    const endMs = Date.parse(`${list.at(-1).day}T00:00:00Z`);
+    if (Number.isFinite(endMs)) {
+      const cutoffDay = new Date(endMs - (range.days - 1) * DAY_MS).toISOString().slice(0, 10);
+      sliced = list.filter((row) => row.day >= cutoffDay);
+    }
+  }
+  const firstValidIdx = sliced.findIndex((row) => row.bondRune != null);
+  sliced = firstValidIdx >= 0 ? sliced.slice(firstValidIdx) : [];
+
+  const withRune = sliced.filter((row) => row.bondRune != null);
+  const withUsd = sliced.filter((row) => row.bondUsd != null);
+  const firstRune = withRune[0]?.bondRune ?? null;
+  const lastRune = withRune.at(-1)?.bondRune ?? null;
+  const firstUsd = withUsd[0]?.bondUsd ?? null;
+  const lastUsd = withUsd.at(-1)?.bondUsd ?? null;
+
+  return {
+    points: sliced,
+    observedDays: withRune.length,
+    startDay: sliced[0]?.day || '',
+    endDay: sliced.at(-1)?.day || '',
+    firstRune,
+    lastRune,
+    deltaRunePct: firstRune > 0 && lastRune != null ? ((lastRune - firstRune) / firstRune) * 100 : null,
+    firstUsd,
+    lastUsd,
+    deltaUsdPct: firstUsd > 0 && lastUsd != null ? ((lastUsd - firstUsd) / firstUsd) * 100 : null
+  };
+}
+
+/**
+ * Compact dual-axis ECharts option plotting daily Active Bond in RUNE (left axis,
+ * terminal blue) and USD (right axis, terminal amber) over time.
+ */
+export function buildBondHistoryOption(points = [], {
+  showRune = true,
+  showUsd = true
+} = {}) {
+  const list = Array.isArray(points) ? points : [];
+  const days = list.map((pt) => pt.day);
+  const runeValues = list.map((pt) => pt.bondRune);
+  const usdValues = list.map((pt) => pt.bondUsd);
+  const runeBounds = paddedBounds(runeValues);
+  const usdBounds = paddedBounds(usdValues);
+
+  return {
+    animation: false,
+    backgroundColor: 'transparent',
+    textStyle: { fontFamily: TIME_SERIES_FONT },
+    grid: {
+      left: showRune ? 66 : 16,
+      right: showUsd ? 62 : 16,
+      top: 14,
+      bottom: 24
+    },
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      backgroundColor: palette.surface,
+      borderColor: palette.borderStrong,
+      borderWidth: 1,
+      padding: 10,
+      textStyle: { color: palette.text, fontFamily: TIME_SERIES_FONT, fontSize: 12, lineHeight: 18 },
+      extraCssText: 'border-radius:0;box-shadow:none;',
+      axisPointer: { type: 'line', lineStyle: { color: palette.muted, type: 'dashed', width: 1 } },
+      formatter: (items) => {
+        const first = Array.isArray(items) ? items[0] : items;
+        const pt = list[first?.dataIndex];
+        if (!pt) return '';
+        /** @type {Array<string | { id: string, color: string, text: string }>} */
+        const lines = [
+          `${utcDayLabel(pt.day)} · UTC${pt.partial ? ' · LIVE' : ''}`
+        ];
+        if (showRune) {
+          lines.push({
+            id: 'bondRune',
+            color: BOND_RUNE_COLOR,
+            text: `ACTIVE BOND (RUNE): ${formatExactRune(pt.bondRune)}`
+          });
+        }
+        if (showUsd) {
+          lines.push({
+            id: 'bondUsd',
+            color: BOND_USD_COLOR,
+            text: `ACTIVE BOND (USD): ${formatExactUsd(pt.bondUsd)}`
+          });
+        }
+        if (pt.runePriceUsd != null) {
+          lines.push(`RUNE PRICE: $${pt.runePriceUsd.toFixed(4)}`);
+        }
+        return timeSeriesTooltip(lines);
+      }
+    },
+    xAxis: {
+      type: 'category',
+      data: days,
+      boundaryGap: false,
+      axisLine: { lineStyle: { color: palette.borderStrong } },
+      axisTick: { show: false },
+      splitLine: { show: false },
+      axisLabel: {
+        color: palette.muted,
+        fontFamily: TIME_SERIES_FONT,
+        fontSize: 11,
+        hideOverlap: true,
+        formatter: (value) => utcDayLabel(value)
+      }
+    },
+    yAxis: [
+      {
+        type: 'value',
+        show: showRune,
+        position: 'left',
+        min: runeBounds.min,
+        max: runeBounds.max,
+        interval: runeBounds.interval,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { show: showRune, lineStyle: { color: palette.border, type: 'solid', width: 1 } },
+        axisLabel: {
+          color: BOND_RUNE_COLOR,
+          fontFamily: TIME_SERIES_FONT,
+          fontSize: 11,
+          formatter: formatRuneAxis
+        }
+      },
+      {
+        type: 'value',
+        show: showUsd,
+        position: 'right',
+        min: usdBounds.min,
+        max: usdBounds.max,
+        interval: usdBounds.interval,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { show: !showRune && showUsd, lineStyle: { color: palette.border, type: 'solid', width: 1 } },
+        axisLabel: {
+          color: BOND_USD_COLOR,
+          fontFamily: TIME_SERIES_FONT,
+          fontSize: 11,
+          formatter: formatUsdAxis
+        }
+      }
+    ],
+    series: [
+      ...(showRune ? [{
+        id: 'bondRune',
+        name: 'Active Bond (RUNE)',
+        type: 'line',
+        yAxisIndex: 0,
+        data: runeValues,
+        showSymbol: false,
+        symbol: 'circle',
+        symbolSize: 5,
+        smooth: false,
+        connectNulls: false,
+        itemStyle: { color: BOND_RUNE_COLOR },
+        lineStyle: { color: BOND_RUNE_COLOR, width: 2 },
+        areaStyle: { color: 'rgba(120, 176, 255, 0.09)' }
+      }] : []),
+      ...(showUsd ? [{
+        id: 'bondUsd',
+        name: 'Active Bond (USD)',
+        type: 'line',
+        yAxisIndex: 1,
+        data: usdValues,
+        showSymbol: false,
+        symbol: 'circle',
+        symbolSize: 5,
+        smooth: false,
+        connectNulls: false,
+        itemStyle: { color: BOND_USD_COLOR },
+        lineStyle: { color: BOND_USD_COLOR, width: 1.75 },
+        areaStyle: { color: showRune ? 'rgba(242, 190, 54, 0.03)' : 'rgba(242, 190, 54, 0.08)' }
+      }] : [])
+    ]
+  };
+}
 
 /**
  * Cumulative share of bond held by the largest N addresses. `concentration`
