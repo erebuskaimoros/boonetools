@@ -301,6 +301,15 @@
     resetCurrentBond();
     noCurrentBonds = false;
     bondDataError = null;
+    const directExposure = findActiveCensorBondExposure(requestedBondAddress, []);
+    if (directExposure) {
+      censorExposure = directExposure;
+      resetBondHistory();
+      showData = false;
+      showContent = false;
+      isLoading = false;
+      return;
+    }
     try {
       isLoading = true;
       showContent = false;

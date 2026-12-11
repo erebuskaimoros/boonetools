@@ -282,6 +282,15 @@
     loading = true;
     const nextErrors = [];
     const hasThorAddress = list.some(isThorAddress);
+    const directExposure = hasThorAddress ? findActiveCensorBondExposure(list, []) : null;
+    if (directExposure) {
+      censorExposure = directExposure;
+      censorChecking = false;
+      censorCheckCompleted = true;
+      clearPortfolioData();
+      loading = false;
+      return;
+    }
     if (hasThorAddress) {
       censorChecking = true;
       try {

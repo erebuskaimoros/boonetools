@@ -72,11 +72,12 @@ export function getOperatorCensorFlag(operatorAddress) {
 }
 
 /**
- * Checks whether any supplied THOR address is currently an active non-dust
- * bond provider (or active operator) on a censor-flagged node.
+ * Checks whether any supplied THOR address is a censor-flagged operator
+ * address (blocked unconditionally, regardless of node status) or an active
+ * non-dust bond provider on a censor-flagged node.
  *
  * Standby/Disabled nodes and sub-threshold leftover unbond dust (< 10 RUNE)
- * are ignored so ex-BPs and dust wallets are not blocked.
+ * are ignored for non-operator BPs so ex-BPs and dust wallets are not blocked.
  */
 export function findActiveCensorBondExposure(addresses, nodes = [], { minBondRune = CENSOR_BP_DUST_THRESHOLD_RUNE } = {}) {
   const rawList = Array.isArray(addresses) ? addresses : [addresses];
@@ -87,7 +88,7 @@ export function findActiveCensorBondExposure(addresses, nodes = [], { minBondRun
     const lower = trimmed.toLowerCase();
     if (!targetByLower.has(lower)) targetByLower.set(lower, trimmed);
   }
-  if (!targetByLower.size || !Array.isArray(nodes) || !nodes.length) return null;
+  if (!targetByLower.size) return null;
 
   const minRune = Number.isFinite(Number(minBondRune)) && Number(minBondRune) >= 0
     ? Number(minBondRune)
@@ -110,7 +111,22 @@ export function findActiveCensorBondExposure(addresses, nodes = [], { minBondRun
     return entry;
   };
 
-  for (const node of nodes) {
+  // Flagged censor operator addresses are always blocked, even if their nodes
+  // are Standby/Disabled or the node list has not been loaded yet.
+  for (const lower of targetByLower.keys()) {
+    const directFlag = getOperatorCensorFlag(lower);
+    if (!directFlag) continue;
+    const entry = ensureEntry(lower);
+    entry.isCensorOperator = true;
+    entry.operatorsMap.set(lower, {
+      operatorAddress: lower,
+      shortOp: directFlag.shortOp,
+      flag: directFlag,
+      nodes: []
+    });
+  }
+
+  for (const node of Array.isArray(nodes) ? nodes : []) {
     if (String(node?.status || '').toLowerCase() !== 'active') continue;
     const opAddress = String(node?.node_operator_address || '').trim();
     const flag = getOperatorCensorFlag(opAddress);
@@ -203,6 +219,8 @@ export function findActiveCensorBondExposure(addresses, nodes = [], { minBondRun
 
   return {
     minBondRune: minRune,
+    hasDirectCensorOperator: blockedAddresses.some((a) => a.isCensorOperator),
+    isOperatorOnly: blockedAddresses.every((a) => a.isCensorOperator),
     blockedAddresses,
     operators: [...uniqueOps.values()]
       .map((op) => ({

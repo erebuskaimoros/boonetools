@@ -253,3 +253,17 @@ test('an active non-dust BP of a censor node is blocked without serving bond dat
   tracker.switchAddress();
   assert.equal(tracker.state().censorExposure, null);
 });
+
+test('a flagged censor operator address is blocked immediately with zero network requests', async () => {
+  const censorOp = 'thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt';
+  const { tracker, calls, storage } = createTracker();
+  tracker.submit(censorOp);
+  await new Promise((resolve) => setImmediate(resolve));
+  const state = tracker.state();
+  assert.equal(state.isLoading, false);
+  assert.equal(state.showData, false);
+  assert.equal(state.censorExposure?.isOperatorOnly, true);
+  assert.equal(state.censorExposure?.operators?.[0]?.shortOp, 'k6jt');
+  assert.equal(storage.has('bond_tracker_address'), false);
+  assert.deepEqual(calls, []);
+});

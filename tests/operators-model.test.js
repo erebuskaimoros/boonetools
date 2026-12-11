@@ -504,4 +504,12 @@ test('findActiveCensorBondExposure blocks active non-dust censor BPs and ignores
   const blockedOp = findActiveCensorBondExposure(n8ln, nodes);
   assert.ok(blockedOp);
   assert.equal(blockedOp.blockedAddresses[0].isCensorOperator, true);
+  assert.equal(blockedOp.isOperatorOnly, true);
+
+  // Flagged censor operator addresses stay blocked even without active nodes or loaded node lists.
+  const blockedOpNoNodes = findActiveCensorBondExposure(k6jt.toUpperCase(), []);
+  assert.ok(blockedOpNoNodes);
+  assert.equal(blockedOpNoNodes.isOperatorOnly, true);
+  assert.equal(blockedOpNoNodes.hasDirectCensorOperator, true);
+  assert.deepEqual(blockedOpNoNodes.operators.map((o) => o.shortOp), ['k6jt']);
 });

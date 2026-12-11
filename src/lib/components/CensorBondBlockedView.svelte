@@ -11,6 +11,7 @@
 
   $: operators = exposure?.operators || [];
   $: blockedAddresses = exposure?.blockedAddresses || [];
+  $: isOperatorOnly = Boolean(exposure?.isOperatorOnly);
 </script>
 
 <section class="censor-block-page" role="alert" aria-live="polite">
@@ -23,21 +24,37 @@
 
     <div class="censor-block-card">
       <div class="censor-block-head">
-        <span class="censor-badge">⚑ CENSORIOUS NODE BOND DETECTED</span>
+        <span class="censor-badge">
+          {isOperatorOnly ? '⚑ CENSORIOUS OPERATOR BLOCKED' : '⚑ CENSORIOUS NODE BOND DETECTED'}
+        </span>
         <span class="censor-tool-tag">{tool.toUpperCase()} UNAVAILABLE</span>
       </div>
 
-      <h1 class="censor-block-title">BONDED TO A CENSORIOUS NODE<span class="cursor">_</span></h1>
+      <h1 class="censor-block-title">
+        {isOperatorOnly ? 'CENSORIOUS NODE OPERATOR' : 'BONDED TO A CENSORIOUS NODE'}<span class="cursor">_</span>
+      </h1>
 
-      <p class="censor-block-lead">
-        {blockedAddresses.length > 1 ? 'One or more of your tracked addresses are' : 'This address is'} currently an
-        active bond provider to a THORChain node operated by a validator that voted against permissionless trading.
-      </p>
+      {#if isOperatorOnly}
+        <p class="censor-block-lead">
+          {blockedAddresses.length > 1 ? 'These addresses belong to flagged THORChain node operators' : 'This address is a flagged THORChain node operator'}
+          that voted against permissionless trading.
+        </p>
 
-      <p class="censor-block-body">
-        BooneTools does not serve Thorfolio or Bond Tracker information to active bond providers of censoring nodes.
-        Please consider unbonding and moving your bond to a node operator that does not censor THORChain.
-      </p>
+        <p class="censor-block-body">
+          BooneTools does not serve Thorfolio or Bond Tracker information to node operators that voted to censor
+          THORChain.
+        </p>
+      {:else}
+        <p class="censor-block-lead">
+          {blockedAddresses.length > 1 ? 'One or more of your tracked addresses are' : 'This address is'} currently an
+          active bond provider to a THORChain node operated by a validator that voted against permissionless trading.
+        </p>
+
+        <p class="censor-block-body">
+          BooneTools does not serve Thorfolio or Bond Tracker information to active bond providers of censoring nodes.
+          Please consider unbonding and moving your bond to a node operator that does not censor THORChain.
+        </p>
+      {/if}
 
       {#if operators.length}
         <div class="censor-details">
@@ -74,16 +91,18 @@
       <div class="censor-actions">
         <a class="censor-btn accent" href="/operators">
           <span class="bracket">[</span><span class="key">O</span><span class="bracket">]</span>
-          find a non-censoring operator
+          {isOperatorOnly ? 'view operators' : 'find a non-censoring operator'}
         </a>
         <a class="censor-btn" href="/nodes">
           <span class="bracket">[</span><span class="key">N</span><span class="bracket">]</span>
           view nodes
         </a>
-        <button class="censor-btn" type="button" disabled={checking} on:click={() => dispatch('recheck')}>
-          <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
-          {checking ? 'rechecking…' : 'recheck status'}
-        </button>
+        {#if !isOperatorOnly}
+          <button class="censor-btn" type="button" disabled={checking} on:click={() => dispatch('recheck')}>
+            <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
+            {checking ? 'rechecking…' : 'recheck status'}
+          </button>
+        {/if}
         <button class="censor-btn" type="button" on:click={() => dispatch('reset')}>
           <span class="bracket">[</span><span class="key">X</span><span class="bracket">]</span>
           {resetLabel}
