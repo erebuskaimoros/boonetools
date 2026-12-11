@@ -15,6 +15,7 @@
   import { fmtAmount, poolTicker, shortAddr, txUrl } from './format.js';
   import { bondYieldAssetOptions, loadBondYieldReview, recheckBondYieldBeforeSigning, requireBondYieldName } from './bond-yield.js';
   import { bondYieldNameFields, connectedBondYieldOwner, createBondYieldNameLookup, loadBondYieldName } from './bond-yield-names.js';
+  import { findCensorBondTarget } from './model.js';
   import { midgard, thornode } from '../api/index.js';
 
   export let spec;
@@ -63,6 +64,10 @@
   // ---------- form state ----------
   let nodeAddress = spec.nodeAddress || '';
   let amount = '';
+  let fallbackNodes = [];
+  let censorChecked = false;
+  let censorConfirmedNode = '';
+  let lastCensorNodeKey = '';
   let assetAmount = '';
   let percent = kind === 'tcy-unstake' || kind === 'lp-withdraw' ? 100 : 50;
   let pool = spec.pool || '';
@@ -94,6 +99,11 @@
   let payoutNameRequest = 0;
 
   onMount(() => {
+    if (kind === 'bond' && (!Array.isArray(nodes) || !nodes.length)) {
+      thornode.getNodes().then((list) => {
+        if (Array.isArray(list) && list.length) fallbackNodes = list;
+      }).catch(() => {});
+    }
     if (kind !== 'bond-yield') return;
     nameLookup = createBondYieldNameLookup(midgard, thornode, (value) => nameState = value);
     if (payoutTarget) void loadPayoutName();
@@ -231,6 +241,21 @@
     }
   }
 
+  $: effectiveNodes = Array.isArray(nodes) && nodes.length ? nodes : fallbackNodes;
+  $: normalizedBondNode = kind === 'bond' ? nodeAddress.trim().toLowerCase() : '';
+  $: censorTarget = kind === 'bond' ? findCensorBondTarget(nodeAddress, effectiveNodes) : null;
+  $: if (normalizedBondNode !== lastCensorNodeKey) {
+    lastCensorNodeKey = normalizedBondNode;
+    censorChecked = false;
+    censorConfirmedNode = '';
+  }
+  $: censorConfirmed = !censorTarget || (censorChecked && censorConfirmedNode === normalizedBondNode);
+
+  function confirmCensorBond() {
+    if (!censorTarget || !censorChecked) return;
+    censorConfirmedNode = normalizedBondNode;
+  }
+
   // ---------- review checks ----------
   $: yieldCheckKey = kind === 'bond-yield' && plans[0]
     ? `${plans[0].memo}|${signerFor(plans[0], signerKeys, accounts)?.address || ''}|${payoutMode}|${payoutAsset}|${payoutAddress}` : '';
@@ -254,12 +279,16 @@
       else warnings.push(`Signing from …${signer.address.slice(-4)}, not the tracked …${owner.slice(-4)}.`);
     }
     if (plan.action === 'bond' && signer) {
-      const node = nodes.find((item) => item.node_address === plan.memo.split(':')[1]);
+      const targetAddr = plan.memo.split(':')[1]?.toLowerCase() || '';
+      const node = effectiveNodes.find((item) => String(item.node_address || '').toLowerCase() === targetAddr);
       const listed = node?.bond_providers?.providers?.some((provider) => provider.bond_address === signer.address);
       if (!node) warnings.push('This node is not in the current node list; double-check the address.');
       else if (!listed && node.node_operator_address !== signer.address) {
         warnings.push('This address is not a whitelisted bond provider on the node. THORChain will refund the bond unless the operator adds it first.');
       }
+    }
+    if (plan.action === 'bond' && censorTarget && !censorConfirmed) {
+      blocked = 'Check the box and click the confirmation button acknowledging this node operator voted against permissionless THORChain before signing.';
     }
     if (plan.action === 'unbond' && spec.nodeStatus === 'Active') {
       warnings.push('The node is Active. THORChain only releases bond from Standby nodes, so this will likely be refunded until the node churns out.');
@@ -281,7 +310,7 @@
     if (plan.route !== 'thor-deposit') warnings.push('Your wallet will add the network fee for this chain.');
     return { plan, signer, options, warnings, blocked };
   });
-  $: canSign = phase === 'form' && reviews.length > 0 && reviews.every((review) => !review.blocked);
+  $: canSign = phase === 'form' && reviews.length > 0 && reviews.every((review) => !review.blocked) && (!censorTarget || censorConfirmed);
 
   async function checkYield() {
     const plan = plans[0];
@@ -410,6 +439,41 @@
               {#if spec.max}<button class="row-btn" type="button" on:click={setMax}>max</button>{/if}
             </div>
           </label>
+          {#if kind === 'bond' && censorTarget}
+            <div class="censor-bond-gate" class:confirmed={censorConfirmed} role="alert">
+              <div class="censor-gate-head">
+                <span class="censor-gate-badge">⚑ CENSOR OPERATOR</span>
+                <span class="censor-gate-op" title={censorTarget.operatorAddress}>.{censorTarget.flag.shortOp}</span>
+              </div>
+              <p class="censor-gate-copy">
+                This node is operated by <strong>.{censorTarget.flag.shortOp}</strong>, who voted against permissionless THORChain.
+                {censorTarget.flag.detail}
+              </p>
+              <label class="censor-confirm-check">
+                <input
+                  type="checkbox"
+                  bind:checked={censorChecked}
+                  on:change={() => { if (!censorChecked) censorConfirmedNode = ''; }}
+                />
+                <span>I understand that this node operator voted against permissionless THORChain.</span>
+              </label>
+              {#if censorConfirmed}
+                <div class="censor-gate-acked">
+                  ✓ Confirmed — you acknowledged this NO voted against permissionless THORChain.
+                </div>
+              {:else}
+                <button
+                  type="button"
+                  class="bracket-btn censor-confirm-btn"
+                  disabled={!censorChecked}
+                  on:click={confirmCensorBond}
+                >
+                  <span class="bracket">[</span><span class="key">!</span><span class="bracket">]</span>
+                  I understand this NO voted against permissionless
+                </button>
+              {/if}
+            </div>
+          {/if}
         {/if}
 
         {#if kind === 'bond-yield'}

@@ -29,6 +29,7 @@ export const CENSOR_FLAGGED_OPERATORS = Object.freeze({
     timeUtc: '13:58 UTC',
     mimirKey: 'HALTETHTRADING',
     nodesVoted: 6,
+    detail: 'Coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (6 nodes at 13:58 UTC).',
     tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (6 nodes at 13:58 UTC)'
   }),
   thor169wy974lr2c8gsesgv4jjf7z6czgge5pfa75l6: Object.freeze({
@@ -38,6 +39,7 @@ export const CENSOR_FLAGGED_OPERATORS = Object.freeze({
     timeUtc: '13:58 UTC',
     mimirKey: 'HALTETHTRADING',
     nodesVoted: 1,
+    detail: 'Coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:58 UTC).',
     tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:58 UTC)'
   }),
   thor16sa3k77lffrdqm854djjr9lgzv777sadrhpgtt: Object.freeze({
@@ -47,7 +49,18 @@ export const CENSOR_FLAGGED_OPERATORS = Object.freeze({
     timeUtc: '13:59 UTC',
     mimirKey: 'HALTETHTRADING',
     nodesVoted: 1,
+    detail: 'Coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:59 UTC).',
     tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:59 UTC)'
+  }),
+  thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln: Object.freeze({
+    label: 'CENSOR',
+    shortOp: 'n8ln',
+    date: '2026-11-11',
+    timeUtc: '00:09 UTC',
+    mimirKey: 'HALTETHTRADING',
+    nodesVoted: 1,
+    detail: 'Voted HALTTRADING=1, HALTETHTRADING=1, and multi-chain halt mimirs across Nov 11–23, 2026 (1 node).',
+    tooltip: 'Voted against permissionless THORChain — voted HALTTRADING=1, HALTETHTRADING=1, and multi-chain halt mimirs across Nov 11–23, 2026 (1 node)'
   })
 });
 

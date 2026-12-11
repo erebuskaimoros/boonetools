@@ -304,6 +304,90 @@
 .ptrack-modal .review-grid dd { margin: 0; font-family: var(--pt-mono); color: var(--pt-body); word-break: break-all; }
 .ptrack-modal .name-update-confirm { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; }
 .ptrack-modal .name-update-confirm input { flex-shrink: 0; margin-top: 4px; accent-color: var(--pt-accent); }
+.ptrack-modal .censor-bond-gate {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #ff3b4e;
+  background: rgba(220, 38, 38, 0.14);
+  box-shadow: 0 0 14px rgba(255, 59, 78, 0.18);
+}
+.ptrack-modal .censor-bond-gate.confirmed {
+  border-color: rgba(255, 59, 78, 0.55);
+  background: rgba(220, 38, 38, 0.08);
+  box-shadow: none;
+}
+.ptrack-modal .censor-gate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ptrack-modal .censor-gate-badge {
+  display: inline-block;
+  font-family: var(--pt-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 7px;
+  color: #ffe4e6;
+  border: 1px solid #ff3b4e;
+  background: rgba(220, 38, 38, 0.36);
+}
+.ptrack-modal .censor-gate-op {
+  font-family: var(--pt-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #ff6b78;
+}
+.ptrack-modal .censor-gate-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--pt-body);
+}
+.ptrack-modal .censor-gate-copy strong { color: #ff6b78; font-family: var(--pt-mono); }
+.ptrack-modal .censor-confirm-check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-family: var(--pt-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pt-text);
+  cursor: pointer;
+}
+.ptrack-modal .censor-confirm-check input {
+  flex-shrink: 0;
+  margin-top: 3px;
+  accent-color: #ff3b4e;
+  cursor: pointer;
+}
+.ptrack-modal .censor-confirm-btn {
+  align-self: flex-start;
+  border-color: #ff3b4e;
+  color: #ffe4e6;
+  background: rgba(220, 38, 38, 0.28);
+  font-weight: 700;
+  text-transform: none;
+}
+.ptrack-modal .censor-confirm-btn .key { color: #ff6b78; }
+.ptrack-modal .censor-confirm-btn:hover:not(:disabled) {
+  border-color: #ff6b78;
+  background: rgba(220, 38, 38, 0.45);
+  color: #ffffff;
+}
+.ptrack-modal .censor-confirm-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.ptrack-modal .censor-gate-acked {
+  font-family: var(--pt-mono);
+  font-size: 11px;
+  color: #ff8a95;
+  letter-spacing: 0.03em;
+}
 .ptrack-modal .inline-code { font-family: var(--pt-mono); background: var(--pt-border-faint); color: var(--pt-accent); border: 1px solid var(--pt-border); padding: 1px 5px; }
 
 @media (max-width: 860px) {

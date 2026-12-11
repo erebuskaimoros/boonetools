@@ -604,7 +604,7 @@
       pillTone: 'err',
       lines: [
         'Voted against permissionless THORChain.',
-        `Coordinated ${flag.mimirKey}=1 vote on Nov 18, 2026 (${flag.nodesVoted} node${flag.nodesVoted === 1 ? '' : 's'} at ${flag.timeUtc}).`
+        flag.detail || `${flag.mimirKey}=1 vote on ${flag.date} (${flag.nodesVoted} node${flag.nodesVoted === 1 ? '' : 's'} at ${flag.timeUtc}).`
       ],
       footer: node.operatorAddress
     };

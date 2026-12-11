@@ -7,6 +7,7 @@ import { estimateCurrentChurnYields } from '../bond-tracker/apy.js';
 import { currentChurnRewardFraction } from './bond-rewards.js';
 import { readBondYieldConfig } from './bond-yield.js';
 import { isThorAddress } from './addresses.js';
+import { getOperatorCensorFlag } from '../nodes/model.js';
 
 const BASE = 1e8;
 const num = (value) => {
@@ -370,4 +371,22 @@ export function summarizeByAddress({ addresses = [], bondRows = [], lpRows = [],
     });
     return { address, bondUsd, lpUsd, tcyUsd, tcyBalanceMissing, runeUsd, runeHeld, runeBalanceMissing, totalUsd };
   });
+}
+
+/**
+ * Resolves whether a target bond `nodeAddress` belongs to a censor-flagged
+ * operator (`.k6jt`, `.75l6`, `.pgtt`, `.n8ln`) using the loaded THORNode list.
+ */
+export function findCensorBondTarget(nodeAddress, nodes = []) {
+  const target = lower(String(nodeAddress || '').trim());
+  if (!target || !Array.isArray(nodes) || !nodes.length) return null;
+  const match = nodes.find((item) => lower(item?.node_address) === target);
+  if (!match) return null;
+  const flag = getOperatorCensorFlag(match.node_operator_address);
+  if (!flag) return null;
+  return {
+    nodeAddress: match.node_address,
+    operatorAddress: match.node_operator_address,
+    flag
+  };
 }

@@ -28,6 +28,7 @@ import {
   buildLpRows,
   buildTcyClaimRows,
   buildTcyRows,
+  findCensorBondTarget,
   mergePayoutSeries,
   rowsFor,
   summarize,
@@ -462,4 +463,28 @@ test('signer selection prefers the address that owns the position', () => {
   assert.equal(pickSigner(accounts, { chain: 'THOR' }, THOR_A).provider, 'VULTISIG');
   assert.equal(pickSigner(accounts, { chain: 'THOR' }).provider, 'KEPLR');
   assert.equal(pickSigner(accounts, { chain: 'BTC' }), null);
+});
+
+test('findCensorBondTarget flags nodes operated by censor operators and ignores others', () => {
+  const censorNode = 'thor1xd4j3gk9frpxh8r22runntnqy34lwzrdkazldh';
+  const censorOp = 'thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt';
+  const n8lnNode = 'thor19uyg2vvsja9cfpejdj0c6pm7exfk87envj5s5h';
+  const n8lnOp = 'thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln';
+  const nodes = [
+    { node_address: censorNode, node_operator_address: censorOp },
+    { node_address: n8lnNode, node_operator_address: n8lnOp },
+    { node_address: NODE, node_operator_address: THOR_B }
+  ];
+
+  const hit = findCensorBondTarget(`  ${censorNode.toUpperCase()} `, nodes);
+  assert.equal(hit?.nodeAddress, censorNode);
+  assert.equal(hit?.operatorAddress, censorOp);
+  assert.equal(hit?.flag?.label, 'CENSOR');
+  assert.equal(hit?.flag?.shortOp, 'k6jt');
+  const hitN8ln = findCensorBondTarget(n8lnNode, nodes);
+  assert.equal(hitN8ln?.operatorAddress, n8lnOp);
+  assert.equal(hitN8ln?.flag?.shortOp, 'n8ln');
+  assert.equal(findCensorBondTarget(NODE, nodes), null);
+  assert.equal(findCensorBondTarget('thor1unknown', nodes), null);
+  assert.equal(findCensorBondTarget('', nodes), null);
 });
