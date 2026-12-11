@@ -14,8 +14,13 @@ import {
 } from '../src/shared/affiliates.js';
 import {
   handleAffiliates,
-  handleAffiliatesSeries
+  handleAffiliatesSeries,
+  handleAffiliatesSwaps
 } from '../src/handlers/affiliates.js';
+import {
+  buildAffiliateBucketSwaps,
+  clearAffiliateSwapsCache
+} from '../src/shared/affiliates-swaps.js';
 import {
   AFFILIATES_WS_WRITE_STATUS,
   attachAffiliatesBlockPricing,
@@ -721,4 +726,124 @@ test('WS gap repair queries chain_block_headers, repairs day and rolling-24h gap
   assert.equal(failedRun.ok, false);
   assert.match(failedRun.wsRepair.error, /simulated repair db error/);
   assert.equal(logs.length, 1);
+});
+
+test('buildAffiliateBucketSwaps uses local WS fast-path, hybrid WS+Midgard, and handleAffiliatesSwaps validates params', async () => {
+  clearAffiliateSwapsCache();
+  let midgardCalls = 0;
+
+  // Full WS coverage path makes 0 Midgard calls when asset pairs are already present.
+  const wsRes = await buildAffiliateBucketSwaps({}, {
+    affiliate: 'v7',
+    viewMode: 'brand',
+    period: 'day',
+    start: '2026-12-10'
+  }, {
+    now: Date.parse('2026-12-10T18:00:00Z'),
+    cache: false,
+    loadNetwork: async () => [{ day: '2026-12-10', rune_price_usd: 0.5 }],
+    loadExpectedSwaps: async () => 2,
+    probeWs: async () => ({
+      full: true,
+      tailStartSec: Date.parse('2026-12-10T00:00:00Z') / 1000,
+      throughTime: '2026-12-10T17:59:50.000Z',
+      throughHeight: 29040000
+    }),
+    queryWsSwaps: async () => ({
+      scannedSwaps: 2,
+      swaps: [
+        {
+          tx_id: 'TX_BIG',
+          timestamp: '2026-12-10T13:25:06.000Z',
+          day: '2026-12-10',
+          input_asset: 'TRON.USDT-TR7',
+          output_asset: 'BTC.BTC',
+          volume_usd: 1_825_000,
+          tc_fee_usd: 3_650,
+          tc_fee_rune: 7_300,
+          tc_fee_bps: 20,
+          affiliate_fee_usd: 9_125,
+          affiliate_fee_rune: 18_250,
+          affiliate_fee_bps: 50,
+          affiliate_route: 'v7',
+          streaming: true,
+          source: 'thorchain-block-swaps'
+        }
+      ]
+    }),
+    fetchMidgard: async () => {
+      midgardCalls += 1;
+      return { actions: [] };
+    }
+  });
+  assert.equal(midgardCalls, 0);
+  assert.equal(wsRes.source, 'thorchain-block-swaps');
+  assert.equal(wsRes.partial, true);
+  assert.equal(wsRes.swaps[0].tx_id, 'TX_BIG');
+
+  // Hybrid WS + Midgard week merges and ranks top swaps by TC fee across both sources.
+  const hybridRes = await buildAffiliateBucketSwaps({}, {
+    affiliate: 'v7',
+    viewMode: 'brand',
+    period: 'week',
+    start: '2026-12-10'
+  }, {
+    now: Date.parse('2026-12-10T18:00:00Z'),
+    cache: false,
+    loadNetwork: async () => [
+      { day: '2026-12-08', rune_price_usd: 0.5 },
+      { day: '2026-12-10', rune_price_usd: 0.5 }
+    ],
+    loadExpectedSwaps: async () => 2,
+    probeWs: async () => ({
+      full: false,
+      tailStartSec: Date.parse('2026-12-10T00:00:00Z') / 1000,
+      throughTime: '2026-12-10T17:59:50.000Z',
+      throughHeight: 29040000
+    }),
+    queryWsSwaps: async () => ({
+      scannedSwaps: 1,
+      swaps: [{ tx_id: 'TX_TODAY', input_asset: 'BTC.BTC', output_asset: 'ETH.ETH', tc_fee_usd: 200, tc_fee_rune: 400, volume_usd: 100_000, source: 'thorchain-block-swaps' }]
+    }),
+    fetchMidgard: async () => ({
+      meta: {},
+      actions: [{
+        type: 'swap',
+        status: 'success',
+        date: String(BigInt(Date.parse('2026-12-08T10:00:00Z')) * 1_000_000n),
+        in: [{ txID: 'TX_HIST', coins: [{ asset: 'BTC.BTC', amount: '500000000' }] }],
+        out: [{ coins: [{ asset: 'ETH.USDC-0X1', amount: '30000000000000' }] }],
+        metadata: {
+          swap: {
+            affiliateAddress: 'v7',
+            affiliateFee: '50',
+            inPriceUSD: '60000',
+            liquidityFee: '100000000000',
+            isStreamingSwap: true
+          }
+        }
+      }]
+    })
+  });
+  assert.equal(hybridRes.source, 'hybrid-ws+midgard');
+  assert.deepEqual(hybridRes.swaps.map((s) => s.tx_id), ['TX_HIST', 'TX_TODAY']);
+  assert.equal(hybridRes.swaps[0].tc_fee_usd, 500);
+
+  // HTTP handler validates params and sets tighter Cache-Control for partial buckets.
+  const badPeriod = await handleAffiliatesSwaps({}, new URL('https://api.boone.tools/affiliates-swaps?affiliate=v7&period=hour&start=2026-12-10'));
+  assert.equal(badPeriod.status, 400);
+  const missingStart = await handleAffiliatesSwaps({}, new URL('https://api.boone.tools/affiliates-swaps?affiliate=v7&period=day'));
+  assert.equal(missingStart.status, 400);
+
+  const okClosed = await handleAffiliatesSwaps({}, new URL('https://api.boone.tools/affiliates-swaps?affiliate=v7&mode=brand&period=day&start=2026-12-03'), {
+    buildSwaps: async (params) => ({ ...params, partial: false, partial_scan: false, swaps: [] })
+  });
+  assert.equal(okClosed.status, 200);
+  assert.match(okClosed.headers['Cache-Control'], /max-age=1800/);
+
+  const okPartial = await handleAffiliatesSwaps({}, new URL('https://api.boone.tools/affiliates-swaps?affiliate=v7&mode=brand&period=day&start=2026-12-10'), {
+    buildSwaps: async (params) => ({ ...params, partial: true, partial_scan: false, swaps: [] })
+  });
+  assert.equal(okPartial.status, 200);
+  assert.match(okPartial.headers['Cache-Control'], /max-age=15/);
 });

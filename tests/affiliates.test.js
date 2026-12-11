@@ -13,6 +13,12 @@ import {
   tcFeesUsdFromRuneBase
 } from '../shared/affiliates/model.js';
 import {
+  fetchMidgardAffiliateSwapsInWindow,
+  parseMidgardAffiliateSwapAction,
+  rankTopAffiliateSwaps,
+  resolveAffiliateSwapWindow
+} from '../shared/affiliates/swaps.js';
+import {
   buildMarketOverviewView,
   computeTcFeesSummary,
   filterAffiliateRows,
@@ -313,4 +319,104 @@ test('frontend model and chart builders normalize, sort, filter, and construct v
   assert.equal(tcExSto.tcFeesRune, 920);
   assert.equal(tcExSto.avgTcFeePercent, 0.23);
   assert.equal(tcExSto.avgTcFeeBps, 23);
+});
+
+test('affiliate bucket swap windowing, Midgard action parser, and top-10 TC fee ranker handle D/W/M buckets', async () => {
+  const now = Date.parse('2026-12-10T18:00:00Z');
+  const dayWin = resolveAffiliateSwapWindow('day', '2026-12-03', now);
+  assert.equal(dayWin.start, '2026-12-03');
+  assert.equal(dayWin.endDay, '2026-12-03');
+  assert.equal(dayWin.partial, false);
+
+  const weekWin = resolveAffiliateSwapWindow('week', '2026-12-10', now);
+  assert.equal(weekWin.start, '2026-12-07');
+  assert.equal(weekWin.endDay, '2026-12-13');
+  assert.equal(weekWin.partial, true);
+
+  const monthWin = resolveAffiliateSwapWindow('month', '2026-12-03', now);
+  assert.equal(monthWin.start, '2026-12');
+  assert.equal(monthWin.endDay, '2026-12-31');
+  assert.equal(monthWin.partial, true);
+
+  assert.throws(() => resolveAffiliateSwapWindow('hour', '2026-12-10', now), /day, week, or month/i);
+
+  const runePriceByDay = new Map([['2026-12-03', 0.55]]);
+  const parsed = parseMidgardAffiliateSwapAction({
+    type: 'swap',
+    status: 'success',
+    date: String(BigInt(Date.parse('2026-12-03T12:00:00Z')) * 1_000_000n),
+    in: [{ txID: 'abc123', coins: [{ asset: 'BTC.BTC', amount: '100000000' }] }],
+    out: [
+      { affiliate: true, coins: [{ asset: 'THOR.RUNE', amount: '50000000000' }] },
+      { coins: [{ asset: 'ETH.USDC-0XA0B8', amount: '5900000000000' }] }
+    ],
+    metadata: {
+      swap: {
+        affiliateAddress: '-_/t1',
+        affiliateFee: '50',
+        inPriceUSD: '60000',
+        liquidityFee: '20000000000',
+        isStreamingSwap: true
+      }
+    }
+  }, { runePriceByDay, targetCodes: new Set(['t1']) });
+
+  assert.equal(parsed.tx_id, 'ABC123');
+  assert.equal(parsed.input_asset, 'BTC.BTC');
+  assert.equal(parsed.output_asset, 'ETH.USDC-0XA0B8');
+  assert.equal(parsed.volume_usd, 60000);
+  assert.equal(parsed.tc_fee_rune, 200);
+  assert.equal(parsed.tc_fee_usd, 110);
+  assert.equal(parsed.affiliate_fee_rune, 500);
+  assert.equal(parsed.affiliate_fee_usd, 275);
+  assert.equal(parsed.affiliate_route, '-_/t1');
+  assert.equal(parsed.streaming, true);
+
+  const ranked = rankTopAffiliateSwaps([
+    { tx_id: 'TX1', tc_fee_usd: 10, volume_usd: 1000 },
+    { tx_id: 'TX2', tc_fee_usd: 500, volume_usd: 200000 },
+    { tx_id: 'tx2', tc_fee_usd: 500, volume_usd: 200000, input_asset: 'BTC.BTC', output_asset: 'ETH.ETH' },
+    { tx_id: 'TX3', tc_fee_usd: 150, volume_usd: 80000 }
+  ], 2);
+  assert.deepEqual(ranked.map((r) => r.tx_id), ['TX2', 'TX3']);
+  assert.equal(ranked[0].input_asset, 'BTC.BTC');
+
+  // Paginated scan stops cleanly at maxPages and reports partialScan.
+  let callCount = 0;
+  const scanned = await fetchMidgardAffiliateSwapsInWindow({
+    fetchMidgard: async () => {
+      callCount += 1;
+      return {
+        meta: { nextPageToken: `tok-${callCount}` },
+        actions: Array.from({ length: 50 }, (_, idx) => ({
+          type: 'swap',
+          status: 'success',
+          date: String(BigInt(Date.parse('2026-12-03T12:00:00Z') - (callCount * 50 + idx) * 1000) * 1_000_000n),
+          in: [{ txID: `TX_${callCount}_${idx}`, coins: [{ asset: 'BTC.BTC', amount: '10000000' }] }],
+          out: [{ coins: [{ asset: 'ETH.ETH', amount: '100000000' }] }],
+          metadata: {
+            swap: {
+              affiliateAddress: 'v7',
+              affiliateFee: '50',
+              inPriceUSD: '60000',
+              liquidityFee: String((callCount * 100 + idx) * 1e8),
+              isStreamingSwap: false
+            }
+          }
+        }))
+      };
+    },
+    codes: ['v7'],
+    fromSec: dayWin.from,
+    toSec: dayWin.to,
+    runePriceByDay,
+    limit: 5,
+    maxPages: 2
+  });
+  assert.equal(scanned.pages, 2);
+  assert.equal(scanned.scannedSwaps, 100);
+  assert.equal(scanned.complete, false);
+  assert.equal(scanned.partialScan, true);
+  assert.equal(scanned.swaps.length, 5);
+  assert.equal(scanned.swaps[0].tx_id, 'TX_2_49');
 });

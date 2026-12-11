@@ -49,3 +49,32 @@ export async function fetchAffiliateSeries(affiliate, { mode = 'brand', range = 
     challengeMessage: 'Affiliate history backend returned a challenge response'
   });
 }
+
+export async function fetchAffiliateBucketSwaps(affiliate, {
+  mode = 'brand',
+  period = 'day',
+  start = '',
+  forceRefresh = false,
+  signal = undefined
+} = {}) {
+  if (import.meta.env?.DEV) {
+    const qs = new URLSearchParams({
+      affiliate: String(affiliate || ''),
+      mode: String(mode || 'brand'),
+      period: String(period || 'day'),
+      start: String(start || ''),
+      ...(forceRefresh ? { refresh: '1' } : {})
+    });
+    return fetchLocalDevJson(`/__dev/affiliates-swaps?${qs.toString()}`, {
+      signal,
+      errorMessage: 'Local Affiliate swaps drilldown failed'
+    });
+  }
+  return booneToolsApi.get('/affiliates-swaps', {
+    query: { affiliate, mode, period, start },
+    cache: forceRefresh ? 'no-cache' : undefined,
+    signal,
+    errorMessage: ({ response }) => `Affiliate swaps drilldown failed (${response.status})`,
+    challengeMessage: 'Affiliate swaps backend returned a challenge response'
+  });
+}

@@ -17,6 +17,12 @@ import {
   parseMidgardAffiliateFeeRows,
   parseMidgardSwapsNetworkRows
 } from '../shared/affiliates/ingestion.js';
+import {
+  DEFAULT_MAX_MIDGARD_PAGES,
+  DEFAULT_TOP_SWAPS_LIMIT,
+  fetchMidgardAffiliateSwapsInWindow,
+  resolveAffiliateSwapWindow
+} from '../shared/affiliates/swaps.js';
 import { createDevDataCache } from './dev-data-cache.mjs';
 
 const REFRESH_TTL_MS = 10 * 60_000;
@@ -47,6 +53,7 @@ export function createAffiliatesDevPlugin() {
   let state = null;
   let summaryInflight = null;
   const codeInflight = new Map();
+  const swapsCache = new Map();
 
   function fetchMidgardJson(routePath, timeoutMs = 30_000) {
     return request('midgard', routePath, {
@@ -278,6 +285,76 @@ export function createAffiliatesDevPlugin() {
     });
   }
 
+  async function ensureSwaps({ affiliate, mode = 'brand', period = 'day', start = '', force = false }) {
+    await ensureSummary(false);
+    const isBrand = mode !== 'code';
+    const normalized = String(affiliate || '').trim().toLowerCase();
+    const brandMeta = isBrand ? resolveAffiliateBrandMeta(normalized) : null;
+    const codes = isBrand && brandMeta ? brandMeta.codes : [normalized];
+    const window = resolveAffiliateSwapWindow(period, start, Date.now());
+    const key = `${isBrand ? 'brand' : 'code'}|${normalized}|${window.period}|${window.start}`;
+    const cached = !force ? swapsCache.get(key) : null;
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+    const runePriceByDay = new Map();
+    let fallbackRunePriceUsd = null;
+    for (const row of state?.swapDays || []) {
+      const price = Number(row?.rune_price_usd);
+      if (Number.isFinite(price) && price > 0) {
+        runePriceByDay.set(row.day, price);
+        fallbackRunePriceUsd = price;
+      }
+    }
+
+    const codeSet = new Set(codes);
+    const daySet = new Set(window.utcDays);
+    let expectedSwaps = 0;
+    for (const row of state?.routeRows || []) {
+      if (!daySet.has(row.day)) continue;
+      const parts = String(row.route_key || '').split('/').map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (parts.some((c) => codeSet.has(c))) expectedSwaps += Number(row.swap_count) || 0;
+    }
+
+    const scanned = await fetchMidgardAffiliateSwapsInWindow({
+      fetchMidgard: (routePath) => fetchMidgardJson(routePath, 20_000),
+      codes,
+      fromSec: window.from,
+      toSec: window.to,
+      runePriceByDay,
+      fallbackRunePriceUsd,
+      limit: DEFAULT_TOP_SWAPS_LIMIT,
+      maxPages: DEFAULT_MAX_MIDGARD_PAGES
+    });
+
+    const result = {
+      affiliate: normalized,
+      view_mode: isBrand ? 'brand' : 'code',
+      codes,
+      period: window.period,
+      start: window.start,
+      end_day: window.endDay,
+      window_from: window.windowFrom,
+      window_to: window.windowTo,
+      partial: window.partial,
+      source: 'midgard-actions',
+      complete: scanned.complete,
+      partial_scan: scanned.partialScan,
+      scanned_swaps: scanned.scannedSwaps,
+      expected_swaps: Math.max(expectedSwaps, scanned.scannedSwaps),
+      pages: scanned.pages,
+      earliest_scanned_at: scanned.earliestScannedAt,
+      as_of: new Date().toISOString(),
+      through_height: null,
+      swaps: scanned.swaps
+    };
+
+    swapsCache.set(key, {
+      value: result,
+      expiresAt: Date.now() + (window.partial || scanned.partialScan ? 20_000 : 15 * 60_000)
+    });
+    return result;
+  }
+
   return {
     name: 'boonetools-affiliates-dev',
     configureServer(server) {
@@ -294,6 +371,14 @@ export function createAffiliatesDevPlugin() {
               affiliate: parsedUrl.searchParams.get('affiliate') || '',
               mode: parsedUrl.searchParams.get('mode') || 'brand',
               range: parsedUrl.searchParams.get('range') || '90d',
+              force
+            });
+          } else if (parsedUrl.pathname === '/__dev/affiliates-swaps') {
+            data = await ensureSwaps({
+              affiliate: parsedUrl.searchParams.get('affiliate') || '',
+              mode: parsedUrl.searchParams.get('mode') || 'brand',
+              period: parsedUrl.searchParams.get('period') || 'day',
+              start: parsedUrl.searchParams.get('start') || parsedUrl.searchParams.get('day') || '',
               force
             });
           } else {

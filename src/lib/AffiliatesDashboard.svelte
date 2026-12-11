@@ -8,6 +8,8 @@
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
   import { fetchAffiliateSeries, fetchAffiliatesSummary } from './affiliates/api.js';
   import { buildAffiliateHistoryOption } from './affiliates/charts.js';
+  import SwapDrilldown from './affiliates/SwapDrilldown.svelte';
+  import { resolveAffiliateSwapWindow } from '../../shared/affiliates/swaps.js';
   import {
     AFFILIATES_CHART_RANGES,
     AFFILIATES_COLUMNS,
@@ -66,6 +68,8 @@
   let detailHidden = [];
   let detailRolling = [];
   let detailZoomWindow = null;
+  let detailGrain = 'day';
+  let selectedBucket = null;
   let rollingHistory = null;
   let rollingLoading = false;
   let rollingError = '';
@@ -302,6 +306,8 @@
       selectedSeries = null;
       seriesError = '';
       detailZoomWindow = null;
+      detailGrain = 'day';
+      selectedBucket = null;
       return;
     }
     selectedId = id;
@@ -309,7 +315,23 @@
     selectedSeries = null;
     seriesError = '';
     detailZoomWindow = null;
+    detailGrain = 'day';
+    selectedBucket = null;
     await loadSelectedSeries(id, mode, rangeId);
+  }
+
+  function selectBucket(clickedDay, grain = detailGrain) {
+    if (!clickedDay || !selectedId) return;
+    try {
+      const win = resolveAffiliateSwapWindow(grain, clickedDay);
+      selectedBucket = {
+        period: win.period,
+        start: win.start,
+        endDay: win.endDay
+      };
+    } catch {
+      // Ignore out-of-range clicks.
+    }
   }
 
   async function selectRange(nextRange) {
@@ -326,6 +348,8 @@
     selectedSeries = null;
     seriesError = '';
     detailZoomWindow = null;
+    detailGrain = 'day';
+    selectedBucket = null;
     cancelRollingHistory();
     rollingHistory = null;
     showAllRows = false;
@@ -749,7 +773,7 @@
                         <div class="zoom-buttons">
                           <button class="reset" disabled={!detailZoomWindow} on:click={() => detailZoomWindow = null}>[RESET ZOOM]</button>
                         </div>
-                        <span class="zoom-hint">DRAG TO ZOOM · DOUBLE-CLICK TO RESET</span>
+                        <span class="zoom-hint">CLICK BAR FOR TOP SWAPS · DRAG TO ZOOM · DOUBLE-CLICK TO RESET</span>
                       </div>
 
                       {#if seriesError}
@@ -774,11 +798,16 @@
                       <div class="chart-frame">
                         <TimeSeriesChart
                           points={displayedPoints}
-                          options={{ lineMetric: lineMetricId, hidden: detailHidden }}
+                          options={{ lineMetric: lineMetricId, hidden: detailHidden, selectWithZoom: true }}
                           historyPoints={rollingPoints}
                           buildOption={buildAffiliateHistoryOption}
                           zoomWindow={detailZoomWindow}
                           onZoom={(win) => detailZoomWindow = win}
+                          onSelect={(clickedDay) => selectBucket(clickedDay, detailGrain)}
+                          onGrainChange={(nextGrain) => {
+                            detailGrain = nextGrain;
+                            selectedBucket = null;
+                          }}
                           onRollingChange={(ids) => detailRolling = ids}
                           onHiddenChange={(ids) => detailHidden = ids}
                           loading={seriesLoading}
@@ -787,9 +816,24 @@
                           narrowHeight="360px"
                           loadingText={`LOADING ${row.name.toUpperCase()} DAILY HISTORY`}
                           emptyText="NO DAILY HISTORY AVAILABLE FOR THIS AFFILIATE"
-                          ariaLabel={`${row.name} daily swap volume, THORChain liquidity fees, and affiliate fees in US dollars`}
+                          ariaLabel={`${row.name} daily swap volume, THORChain liquidity fees, and affiliate fees in US dollars. Click any bar to inspect the top 10 swaps by TC fee.`}
                         />
                       </div>
+
+                      {#if selectedBucket}
+                        {#key `${row.id}:${viewMode}:${selectedBucket.period}:${selectedBucket.start}`}
+                          <SwapDrilldown
+                            affiliateId={row.id}
+                            affiliateName={row.name}
+                            mode={viewMode}
+                            period={selectedBucket.period}
+                            start={selectedBucket.start}
+                            endDay={selectedBucket.endDay}
+                            refreshKey={currentRevision}
+                            onClose={() => selectedBucket = null}
+                          />
+                        {/key}
+                      {/if}
 
                       {#if selectedSeries && selectedSeries.affiliate === row.id}
                         {#each selectedSeries.warnings as warning}

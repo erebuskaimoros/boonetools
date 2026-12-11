@@ -42,7 +42,7 @@ import {
   handleNodeVotesSummary
 } from './handlers/node-votes.js';
 import { handleNetworkSnapshot } from './handlers/network-snapshot.js';
-import { handleAffiliates, handleAffiliatesSeries } from './handlers/affiliates.js';
+import { handleAffiliates, handleAffiliatesSeries, handleAffiliatesSwaps } from './handlers/affiliates.js';
 import { handlePoolDislocation, handlePoolDislocationSeries } from './handlers/pool-dislocation.js';
 import { handlePoolAnalysis, handlePoolAnalysisSeries, handlePoolAnalysisSwaps } from './handlers/pool-analysis.js';
 import { handlePolTracker } from './handlers/pol-tracker.js';
@@ -85,6 +85,7 @@ const routes = new Map([
   ['/pool-analysis-swaps', route(handlePoolAnalysisSwaps, 2, 16)],
   ['/affiliates', route(handleAffiliates, 1, 64)],
   ['/affiliates-series', route(handleAffiliatesSeries, 2, 16)],
+  ['/affiliates-swaps', route(handleAffiliatesSwaps, 2, 12)],
   ['/financials', route(handleFinancials, 1, 64)],
   ['/protocol-fee-comparison', route(handleProtocolFeeComparison, 1, 64)],
   ['/pol-tracker', route(handleSystemIncomePol, 1, 64)],
