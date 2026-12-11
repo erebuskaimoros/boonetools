@@ -323,3 +323,40 @@ test('M4: createSpecMemoizer avoids redundant buildOption calls when rows/units 
   assert.equal(calls, 3, 'new rows reference recomputes _spec');
   assert.notEqual(spec5, spec4);
 });
+
+test('M4: deferOnHover: false renders live tail updates immediately while hovering, while still deferring during pointer drag', () => {
+  const { chart, zr, setOptionCalls } = createFakeChart({ inGrid: () => true });
+  const win = createFakeWindow();
+  const clock = createFakeClock();
+
+  const controller = createTimeSeriesController(
+    chart,
+    { points: makeRows(1000), options: { currency: 'usd', hidden: [] }, window: null },
+    {
+      buildOption: buildFinancialEChartsOption,
+      width: () => 1000,
+      deferOnHover: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      window: win
+    }
+  );
+  assert.equal(setOptionCalls.length, 1);
+
+  // Hovering inside the grid should NOT defer live per-block updates.
+  zr.emit('mousemove', { offsetX: 200, offsetY: 120 });
+  controller.update({ points: makeRows(1100), options: { currency: 'usd', hidden: [] } });
+  assert.equal(setOptionCalls.length, 2, 'live update renders immediately during hover');
+  assert.equal(setOptionCalls.at(-1).option.series[0].data.at(-1), 1100);
+
+  // Active pointer drag (mousedown) still defers until release so drag-zoom stays intact.
+  zr.emit('mousedown', { offsetX: 200, offsetY: 120 });
+  controller.update({ points: makeRows(1200), options: { currency: 'usd', hidden: [] } });
+  assert.equal(setOptionCalls.length, 2, 'still defers while dragging');
+  zr.emit('mouseup', { offsetX: 240, offsetY: 120 });
+  assert.equal(setOptionCalls.length, 3, 'flushes deferred update immediately on mouseup');
+  assert.equal(setOptionCalls.at(-1).option.series[0].data.at(-1), 1200);
+
+  controller.destroy();
+});

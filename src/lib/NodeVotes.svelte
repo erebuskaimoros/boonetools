@@ -26,6 +26,14 @@
   import VoteKeyInfo from './node-votes/VoteKeyInfo.svelte';
   import VoteKeyInfoPanel from './node-votes/VoteKeyInfoPanel.svelte';
   import { buildAdrPreferences } from './node-votes/adr-preference.js';
+  import {
+    bondedStancesForVoteRow,
+    filterNodeRowsByQuery,
+    filterVoteHistoryForBondProvider,
+    filterVoteRowsByQuery,
+    isThorBondProviderAddress,
+    resolveBondProviderNodes
+  } from './node-votes/bond-provider-filter.js';
   import { buildVersionRolloutRows } from './node-votes/version-rollout.js';
   import {
     invalidateCoreSnapshotFields,
@@ -87,6 +95,13 @@
   const flashTimers = new Map();
   let infoTarget = null;
   let rolloutNodes = [];
+  let bpNodes = [];
+  let bpNodesLoaded = false;
+  let bpNodesLoading = false;
+  let bpNodesError = '';
+  let bpNodesRequestId = 0;
+  let bpHistoryOnlyBonded = true;
+  let lastBpQueryAddress = '';
   let networkVersion = '';
   let liveHead = null;
   let statusLiveFallback = null;
@@ -154,11 +169,30 @@
   ) {
     loadStatusLiveFallback();
   }
-  $: filteredVoteRows = sortVoteRows(filterVoteRows(voteRows, searchTerm, categoryFilter), voteSortMode);
+  $: bpQueryAddress = activeTab !== 'network' ? isThorBondProviderAddress(searchTerm) : '';
+  $: if (bpQueryAddress !== lastBpQueryAddress) {
+    lastBpQueryAddress = bpQueryAddress;
+    bpHistoryOnlyBonded = true;
+    if (bpNodesError) bpNodesError = '';
+  }
+  $: if (bpQueryAddress && !bpNodesLoaded && !bpNodesLoading && !bpNodesError) {
+    loadBondProviderNodes();
+  }
+  $: bpMatch = bpQueryAddress && bpNodesLoaded
+    ? resolveBondProviderNodes(bpQueryAddress, bpNodes)
+    : null;
+  $: showBpContext = Boolean(
+    bpQueryAddress && (
+      bpNodesLoading
+      || bpNodesError
+      || (bpMatch && (bpMatch.nodes.length > 0 || (!bpMatch.isDirectNode && !bpMatch.isDirectOperator)))
+    )
+  );
+  $: filteredVoteRows = sortVoteRows(filterVoteRows(voteRows, searchTerm, categoryFilter, bpMatch), voteSortMode);
   // Releases rolling out without an on-chain proposal stay pinned above the votes.
   $: versionRows = buildVersionRolloutRows({ nodes: rolloutNodes, networkVersion });
-  $: tableVoteRows = [...filterVoteRows(versionRows, searchTerm, categoryFilter), ...filteredVoteRows];
-  $: filteredNodeRows = sortNodeRows(filterNodeRows(nodeRows, searchTerm, categoryFilter), nodeSortMode);
+  $: tableVoteRows = [...filterVoteRows(versionRows, searchTerm, categoryFilter, bpMatch), ...filteredVoteRows];
+  $: filteredNodeRows = sortNodeRows(filterNodeRows(nodeRows, searchTerm, categoryFilter, bpMatch), nodeSortMode);
   $: avgResponseSortLabel = nodeSortMode === 'avg-response-asc'
     ? 'FASTEST'
     : nodeSortMode === 'avg-response-desc'
@@ -280,6 +314,7 @@
       if (destroyed) return;
       invalidateCoreSnapshotFields(['nodes', 'version']);
       loadVersionRollout({ forceRefresh: true, revision: targetRevision });
+      refreshBondProviderNodesIfActive({ forceRefresh: true, revision: targetRevision });
     }, jitterMs);
   }
 
@@ -338,6 +373,10 @@
           forceRefresh: true,
           revision: hint.coreNodesRevision || hint.revision
         });
+        refreshBondProviderNodesIfActive({
+          forceRefresh: true,
+          revision: hint.coreNodesRevision || hint.revision
+        });
       }
     }, jitterMs);
   }
@@ -357,6 +396,7 @@
         hintMeta: { truncated: true }
       });
       loadVersionRollout({ forceRefresh: true });
+      refreshBondProviderNodesIfActive({ forceRefresh: true });
     }, jitterMs);
   }
 
@@ -364,6 +404,7 @@
     invalidateCoreSnapshotFields(['nodes', 'version']);
     loadDashboard({ silent: false, forceRefresh: true });
     loadVersionRollout({ forceRefresh: true });
+    refreshBondProviderNodesIfActive({ forceRefresh: true });
     if (expandedVoteKey) {
       loadVoteDetails(expandedVoteKey, false, { silent: true, forceRefresh: true });
     }
@@ -420,6 +461,7 @@
     destroyed = true;
     dashboardRequestId += 1;
     versionRolloutRequestId += 1;
+    bpNodesRequestId += 1;
     voteDrawerController.invalidateAll();
     nodeDrawerController.invalidateAll();
     clearLiveTimers();
@@ -431,6 +473,52 @@
     liveStream = null;
     refreshTimer?.stop();
   });
+
+  // Lazy-load bond_providers only when a THOR address is entered in the filter
+  // so default Vote Tracker page loads stay small and fast.
+  async function loadBondProviderNodes(options = {}) {
+    const requestId = ++bpNodesRequestId;
+    const silent = Boolean(options.silent);
+    if (!silent) {
+      bpNodesLoading = true;
+    }
+    bpNodesError = '';
+    const requestOptions = {
+      forceRefresh: Boolean(options.forceRefresh),
+      revision: options.revision
+    };
+    try {
+      const nodes = await loadCoreSnapshotField(
+        'nodes',
+        { fields: 'node_address,node_operator_address,status,total_bond,bond_providers' },
+        requestOptions
+      );
+      if (destroyed || requestId !== bpNodesRequestId) return;
+      if (Array.isArray(nodes)) {
+        bpNodes = nodes;
+        bpNodesLoaded = true;
+      } else {
+        bpNodesError = 'Unable to load node bond providers.';
+      }
+    } catch (loadError) {
+      if (destroyed || requestId !== bpNodesRequestId) return;
+      if (!bpNodesLoaded) {
+        bpNodesError = loadError?.message || 'Unable to load node bond providers.';
+      }
+    } finally {
+      if (!destroyed && requestId === bpNodesRequestId) {
+        bpNodesLoading = false;
+      }
+    }
+  }
+
+  function refreshBondProviderNodesIfActive(options = {}) {
+    if (bpQueryAddress) {
+      loadBondProviderNodes({ ...options, silent: bpNodesLoaded });
+    } else if (bpNodesLoaded) {
+      bpNodesLoaded = false;
+    }
+  }
 
   // Node versions come from the cached core snapshot; a failed refresh keeps
   // the last known rollout rather than hiding the row.
@@ -575,22 +663,13 @@
     return (row?.category_counts?.[category] || 0) > 0;
   }
 
-  function filterVoteRows(rows, term, category) {
-    const q = term.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (!matchesCategory(row, category)) return false;
-      if (!q) return true;
-      return (
-        String(row.mimir_key || row.vote_key || '').toLowerCase().includes(q) ||
-        voteCategory(row).includes(q) ||
-        String(row.consensus_model || '').toLowerCase().includes(q) ||
-        String(row.leader_value || '').toLowerCase().includes(q) ||
-        (row.values || []).some((value) => (
-          String(value.value).toLowerCase().includes(q) ||
-          (value.nodes || []).some((node) => node.toLowerCase().includes(q)) ||
-          (value.operators || []).some((operator) => operator.toLowerCase().includes(q))
-        ))
-      );
+  function filterVoteRows(rows, term, category, match = null) {
+    return filterVoteRowsByQuery(rows, {
+      term,
+      category,
+      bpMatch: match,
+      matchesCategory,
+      getCategory: voteCategory
     });
   }
 
@@ -625,17 +704,48 @@
     });
   }
 
-  function filterNodeRows(rows, term, category) {
-    const q = term.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (!nodeMatchesCategory(row, category)) return false;
-      if (!q) return true;
-      return (
-        String(row.node_address || '').toLowerCase().includes(q) ||
-        String(row.operator_address || '').toLowerCase().includes(q) ||
-        String(row.node_status || '').toLowerCase().includes(q)
-      );
+  function filterNodeRows(rows, term, category, match = null) {
+    return filterNodeRowsByQuery(rows, {
+      term,
+      category,
+      bpMatch: match,
+      matchesCategory: nodeMatchesCategory
     });
+  }
+
+  function orderedActiveVoters(voters, match) {
+    const list = Array.isArray(voters) ? voters : [];
+    const bonded = match?.nodeAddressSet;
+    if (!bonded || bonded.size === 0) return list;
+    const pinned = [];
+    const rest = [];
+    for (const voter of list) {
+      if (bonded.has(String(voter?.node_address || '').toLowerCase())) {
+        pinned.push(voter);
+      } else {
+        rest.push(voter);
+      }
+    }
+    return [...pinned, ...rest];
+  }
+
+  function formatBpRune(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return '0';
+    if (numeric < 10) return numeric.toFixed(1);
+    return formatNumber(Math.round(numeric));
+  }
+
+  function formatBpStanceNodes(nodes) {
+    if (!Array.isArray(nodes) || nodes.length === 0) return '';
+    if (nodes.length <= 3) return nodes.map((item) => item.shortNode).join(', ');
+    return `${formatNumber(nodes.length)} nodes`;
+  }
+
+  function formatBpStanceTooltip(nodes) {
+    return (Array.isArray(nodes) ? nodes : [])
+      .map((item) => `${item.shortNode} (op ${item.shortOperator}, ${formatBpRune(item.bondRune)} RUNE)`)
+      .join('\n');
   }
 
   function sortNodeRowsByLastVote(rows) {
@@ -1260,7 +1370,7 @@
       {/if}
       <input
         bind:value={searchTerm}
-        placeholder={activeTab === 'network' ? 'filter key / value / source / type' : 'filter key / operator / node / type'}
+        placeholder={activeTab === 'network' ? 'filter key / value / source / type' : 'filter key / operator / node / bp / type'}
         aria-label={activeTab === 'network' ? 'Filter Mimirs and constants' : 'Filter vote tracker rows'}
       />
       <div class="window-meta">
@@ -1271,6 +1381,56 @@
         {/if}
       </div>
     </section>
+
+    {#if showBpContext}
+      <section class="bp-context-bar" aria-label="Bond provider filter summary">
+        <span class="bp-tag">BP FILTER</span>
+        <code class="bp-address" title={bpQueryAddress}>{bpMatch?.shortBpAddress || `${bpQueryAddress.slice(0, 9)}…${bpQueryAddress.slice(-6)}`}</code>
+        {#if bpNodesLoading && !bpNodesLoaded}
+          <span class="bp-status">Resolving bonded nodes...</span>
+        {:else if bpNodesError}
+          <span class="bp-status err">{bpNodesError}</span>
+          <button class="bp-action-btn" on:click={() => loadBondProviderNodes({ forceRefresh: true })}>[RETRY]</button>
+        {:else if bpMatch?.nodes?.length}
+          <span class="bp-status">
+            <strong>{formatNumber(bpMatch.nodes.length)}</strong> {bpMatch.nodes.length === 1 ? 'bonded node' : 'bonded nodes'}
+            {#if bpMatch.standbyCount > 0}
+              ({formatNumber(bpMatch.activeCount)} active · {formatNumber(bpMatch.standbyCount)} standby)
+            {:else}
+              (active)
+            {/if}
+            · {formatBpRune(bpMatch.totalBondRune)} RUNE
+          </span>
+          <div class="bp-node-chips">
+            {#each bpMatch.nodes.slice(0, 6) as item (item.nodeAddress)}
+              <button
+                type="button"
+                class="bp-node-chip"
+                class:standby={!item.isActive}
+                title="Node {item.nodeAddress} · Operator {item.operatorAddress || '-'} · {item.status || 'Unknown'} · {formatBpRune(item.bondRune)} RUNE — click to filter to this node"
+                on:click={() => searchTerm = item.nodeAddress}
+              >{item.shortNode}{#if !item.isActive}<em>{item.status || 'STBY'}</em>{/if}</button>
+            {/each}
+            {#if bpMatch.nodes.length > 6}
+              <span class="bp-more-chip" title={formatBpStanceTooltip(bpMatch.nodes.slice(6))}>+{formatNumber(bpMatch.nodes.length - 6)} more</span>
+            {/if}
+          </div>
+          <div class="bp-context-actions">
+            {#if activeTab === 'vote'}
+              <button type="button" class="bp-action-btn" on:click={() => activeTab = 'node'}>[BY NODE]</button>
+            {:else if activeTab === 'node'}
+              <button type="button" class="bp-action-btn" on:click={() => activeTab = 'vote'}>[BY VOTE]</button>
+            {/if}
+            <button type="button" class="bp-action-btn clear" on:click={() => searchTerm = ''}>[CLEAR]</button>
+          </div>
+        {:else}
+          <span class="bp-status muted">No funded node bonds (≥1 RUNE) found for this address.</span>
+          <div class="bp-context-actions">
+            <button type="button" class="bp-action-btn clear" on:click={() => searchTerm = ''}>[CLEAR]</button>
+          </div>
+        {/if}
+      </section>
+    {/if}
 
     {#if activeTab === 'vote'}
       <section class="table-block">
@@ -1301,6 +1461,7 @@
               {#each tableVoteRows as row (row.mimir_key)}
                 {@const versionRow = isVersionRow(row)}
                 {@const rowOpen = versionRow ? activeVotesKey === row.mimir_key : expandedVoteKey === row.mimir_key}
+                {@const bpRowStances = bpMatch?.nodes?.length ? bondedStancesForVoteRow(row, bpMatch) : null}
                 <tr class:expanded={rowOpen} class:live-flash={flashedVoteKeys.has(row.mimir_key)}>
                   <td class="key-cell">
                     <div class="vote-key-line">
@@ -1348,6 +1509,20 @@
                         <b>{value.count}</b>
                       </div>
                     {/each}
+                    {#if bpRowStances?.stances?.length}
+                      <div class="bp-stance-strip">
+                        <span class="bp-stance-label">BONDED</span>
+                        {#each bpRowStances.stances as stance}
+                          <span class="bp-stance-pill" title={formatBpStanceTooltip(stance.nodes)}>
+                            <b>{displayActiveVoteValue(row, stance.value)}</b>
+                            <em>{formatBpStanceNodes(stance.nodes)}</em>
+                          </span>
+                        {/each}
+                        {#if bpRowStances.missingActiveCount > 0}
+                          <span class="bp-stance-missing">{formatNumber(bpRowStances.missingActiveCount)} active not voted</span>
+                        {/if}
+                      </div>
+                    {/if}
                   </td>
                   <td>
                     {#if versionRow}
@@ -1438,8 +1613,12 @@
                                 <strong>{formatNumber(group.count)}</strong>
                               </div>
                               <div class="active-voter-list">
-                                {#each group.voters as voter}
-                                  <span class="active-voter" title="Operator {voter.operator_address} · Node {voter.node_address}">
+                                {#each orderedActiveVoters(group.voters, bpMatch) as voter}
+                                  <span
+                                    class="active-voter"
+                                    class:bp-bonded={Boolean(bpMatch?.nodeAddressSet?.has(String(voter.node_address || '').toLowerCase()))}
+                                    title="Operator {voter.operator_address} · Node {voter.node_address}"
+                                  >
                                     <span>OP</span>
                                     <a
                                       href="https://thorchain.net/address/{voter.operator_address}"
@@ -1466,6 +1645,7 @@
                   </tr>
                 {/if}
                 {#if expandedVoteKey === row.mimir_key}
+                  {@const historyView = filterVoteHistoryForBondProvider(row.vote_history, bpMatch, { onlyBonded: bpHistoryOnlyBonded })}
                   <tr class="detail-row">
                     <td colspan="6">
                       <div class="detail-grid">
@@ -1477,9 +1657,28 @@
                         <section class="detail-panel">
                           <div class="detail-title">
                             <span>{isUpgradeVote(row) ? 'Validator Upgrade Votes' : 'Node Votes'}</span>
-                            <em>{formatNumber(row.vote_history?.length || 0)} events</em>
+                            <div class="detail-title-right">
+                              {#if bpMatch?.nodes?.length && row.vote_history?.length}
+                                <div class="bp-history-toggle" role="group" aria-label="Filter vote events by bonded nodes">
+                                  <button
+                                    type="button"
+                                    class:active={historyView.filtered}
+                                    disabled={historyView.bondedCount === 0}
+                                    on:click={() => bpHistoryOnlyBonded = true}
+                                    title={historyView.bondedCount === 0 ? 'No bonded-node events in loaded page' : 'Show only events from bonded nodes'}
+                                  >BONDED ({formatNumber(historyView.bondedCount)})</button>
+                                  <button
+                                    type="button"
+                                    class:active={!historyView.filtered}
+                                    on:click={() => bpHistoryOnlyBonded = false}
+                                  >ALL ({formatNumber(historyView.totalCount)})</button>
+                                </div>
+                              {:else}
+                                <em>{formatNumber(row.vote_history?.length || 0)} events</em>
+                              {/if}
+                            </div>
                           </div>
-                          {#if row.vote_history?.length}
+                          {#if historyView.rows.length}
                             <div class="mini-table-wrap">
                               <table class="mini-table vote-history-table">
                                 <thead>
@@ -1493,8 +1692,12 @@
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {#each row.vote_history as vote (voteHistoryEventId(vote))}
-                                    <tr class:removed={vote.vote_removed} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
+                                  {#each historyView.rows as vote (voteHistoryEventId(vote))}
+                                    <tr
+                                      class:removed={vote.vote_removed}
+                                      class:bp-bonded-row={Boolean(bpMatch?.nodeAddressSet?.has(String(vote.node_address || '').toLowerCase()))}
+                                      class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}
+                                    >
                                       <td title={vote.node_address}>
                                         {#if vote.node_address}
                                           <a
@@ -1630,6 +1833,18 @@
                     </td>
                   </tr>
                 {/if}
+              {:else}
+                <tr>
+                  <td colspan="6" class="empty-detail">
+                    {#if bpQueryAddress && bpNodesLoading && !bpNodesLoaded}
+                      Resolving bonded nodes for {bpQueryAddress}...
+                    {:else if bpMatch?.nodes?.length}
+                      None of this bond provider's bonded nodes hold a current vote stance matching these filters.
+                    {:else}
+                      No vote keys match this filter.
+                    {/if}
+                  </td>
+                </tr>
               {/each}
             </tbody>
           </table>
@@ -1773,6 +1988,18 @@
                     </td>
                   </tr>
                 {/if}
+              {:else}
+                <tr>
+                  <td colspan="6" class="empty-detail">
+                    {#if bpQueryAddress && bpNodesLoading && !bpNodesLoaded}
+                      Resolving bonded nodes for {bpQueryAddress}...
+                    {:else if bpMatch?.nodes?.length}
+                      None of this bond provider's bonded nodes have recorded votes in this window.
+                    {:else}
+                      No nodes match this filter.
+                    {/if}
+                  </td>
+                </tr>
               {/each}
             </tbody>
           </table>
@@ -2278,6 +2505,171 @@
     font-size: 11px;
   }
 
+  .bp-context-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 10px 14px;
+    margin: -8px 0 18px;
+    background: var(--surface);
+    border: 1px solid rgba(0, 204, 102, 0.35);
+    font: 700 11px/1.3 'JetBrains Mono', monospace;
+  }
+
+  .bp-tag {
+    padding: 2px 6px;
+    border: 1px solid rgba(0, 204, 102, 0.5);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+  }
+
+  .bp-address {
+    color: var(--text);
+    font-family: 'JetBrains Mono', monospace;
+    font-weight: 800;
+  }
+
+  .bp-status {
+    color: var(--muted);
+  }
+
+  .bp-status strong {
+    color: var(--text);
+  }
+
+  .bp-status.err {
+    color: var(--err);
+  }
+
+  .bp-status.muted {
+    color: var(--dim);
+  }
+
+  .bp-node-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .bp-node-chip,
+  .bp-more-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border: 1px solid rgba(0, 204, 102, 0.4);
+    background: rgba(0, 204, 102, 0.06);
+    color: var(--accent);
+    font: 800 11px/1 'JetBrains Mono', monospace;
+  }
+
+  .bp-node-chip {
+    cursor: pointer;
+  }
+
+  .bp-node-chip:hover,
+  .bp-node-chip:focus-visible {
+    border-color: var(--accent);
+    background: rgba(0, 204, 102, 0.14);
+    outline: none;
+  }
+
+  .bp-node-chip.standby {
+    border-color: rgba(212, 160, 23, 0.45);
+    background: rgba(212, 160, 23, 0.06);
+    color: var(--amber);
+  }
+
+  .bp-node-chip em {
+    font-style: normal;
+    font-size: 9px;
+    color: var(--dim);
+    text-transform: uppercase;
+  }
+
+  .bp-more-chip {
+    border-color: var(--border);
+    background: #060606;
+    color: var(--muted);
+  }
+
+  .bp-context-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+  }
+
+  .bp-action-btn {
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    background: #060606;
+    color: var(--accent);
+    font: 800 10px/1 'JetBrains Mono', monospace;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+  }
+
+  .bp-action-btn:hover,
+  .bp-action-btn:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .bp-action-btn.clear {
+    color: var(--muted);
+  }
+
+  .bp-action-btn.clear:hover,
+  .bp-action-btn.clear:focus-visible {
+    border-color: var(--muted);
+    color: var(--text);
+  }
+
+  .bp-stance-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 6px;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--faint);
+    font: 700 10px/1.2 'JetBrains Mono', monospace;
+  }
+
+  .bp-stance-label {
+    color: var(--dim);
+    letter-spacing: 0.1em;
+  }
+
+  .bp-stance-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    border: 1px solid rgba(0, 204, 102, 0.45);
+    background: rgba(0, 204, 102, 0.07);
+  }
+
+  .bp-stance-pill b {
+    color: var(--accent);
+    font-weight: 800;
+  }
+
+  .bp-stance-pill em {
+    color: var(--body);
+    font-style: normal;
+  }
+
+  .bp-stance-missing {
+    color: var(--amber);
+    font-weight: 700;
+  }
+
   .table-block {
     margin-bottom: 18px;
   }
@@ -2747,6 +3139,15 @@
     font: 800 11px/1 'JetBrains Mono', monospace;
   }
 
+  .active-voter.bp-bonded {
+    border-color: rgba(0, 204, 102, 0.65);
+    background: rgba(0, 204, 102, 0.09);
+  }
+
+  .active-voter.bp-bonded a {
+    color: var(--accent);
+  }
+
   .active-voter > span,
   .active-voter > i {
     color: var(--dim);
@@ -2804,6 +3205,42 @@
   .detail-title em {
     color: var(--dim);
     font-style: normal;
+  }
+
+  .detail-title-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .bp-history-toggle {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .bp-history-toggle button {
+    padding: 3px 7px;
+    border: 1px solid var(--border);
+    background: #060606;
+    color: var(--dim);
+    font: 800 10px/1 'JetBrains Mono', monospace;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+  }
+
+  .bp-history-toggle button.active {
+    border-color: rgba(0, 204, 102, 0.55);
+    color: var(--accent);
+    background: rgba(0, 204, 102, 0.08);
+  }
+
+  .bp-history-toggle button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .vote-history-table tr.bp-bonded-row td {
+    background: rgba(0, 204, 102, 0.055);
   }
 
   .mini-table-wrap {

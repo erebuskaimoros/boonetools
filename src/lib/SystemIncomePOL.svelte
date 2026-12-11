@@ -458,6 +458,7 @@
           options={{ unit: chartUnit }} buildOption={buildSystemIncomePolDepositOption}
           {zoomWindow} onZoom={(window) => zoomWindow = window}
           hasData={rangeRows.length > 0} loading={refreshing}
+          deferOnHover={false}
           ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
           height="280px" narrowHeight="240px">
           <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">

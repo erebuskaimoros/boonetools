@@ -34,6 +34,7 @@
   export let showRollingControls = true;
   export let interactiveLegend = true;
   export let liveThrottleMs = 0;
+  export let deferOnHover = true;
   let hidden = [], rolling = [], grain = 'day', previousHidden = '', previousSource = '';
   const memoBaseSpec = createSpecMemoizer();
   const memoHistorySpec = createSpecMemoizer();
@@ -55,12 +56,12 @@
   let chart;
   let renderError = '';
 
-  function update(points, options, window, resetWindow, liveThrottleMs) {
+  function update(points, options, window, resetWindow, liveThrottleMs, deferOnHover) {
     if (!chart) return;
-    try { chart.update({ points, options, window, resetWindow, liveThrottleMs }); renderError = ''; }
+    try { chart.update({ points, options, window, resetWindow, liveThrottleMs, deferOnHover }); renderError = ''; }
     catch (failure) { renderError = failure.message || 'Chart could not be updated.'; }
   }
-  $: update(points, plotOptions, zoomWindow, resetWindow, liveThrottleMs);
+  $: update(points, plotOptions, zoomWindow, resetWindow, liveThrottleMs, deferOnHover);
   export function resetZoom() { chart?.resetZoom(); }
   export function zoomBy(factor) { chart?.zoomBy(factor); }
 
@@ -69,7 +70,7 @@
     let frame;
     try {
       chart = createTimeSeriesChart(container, { points, options: plotOptions, window: zoomWindow, resetWindow }, {
-        buildOption, liveThrottleMs, onZoom: (window) => onZoom(window),
+        buildOption, liveThrottleMs, deferOnHover, onZoom: (window) => onZoom(window),
         onSelect: onSelect ? (day) => onSelect?.(day) : null,
         onHover: onHover ? (day) => onHover?.(day) : null
       });

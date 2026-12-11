@@ -155,6 +155,7 @@ export function createTimeSeriesController(chart, initial, {
   onSelect = null,
   onHover = null,
   liveThrottleMs = 0,
+  deferOnHover = true,
   interactionCapMs = DEFAULT_INTERACTION_CAP_MS,
   now = Date.now,
   setTimeout: setTimeoutFn = null,
@@ -183,11 +184,12 @@ export function createTimeSeriesController(chart, initial, {
   let throttleTimer = null;
   let lastRenderAt = -Infinity;
   let currentThrottleMs = Math.max(0, Number(liveThrottleMs) || 0);
+  let currentDeferOnHover = deferOnHover !== false;
   const capMs = Math.max(0, Number(interactionCapMs) || 0);
   let lastStructureKey = null;
   let lastSeriesData = null;
 
-  const isInteracting = () => pointerInGrid || pointerDown;
+  const isInteracting = () => pointerDown || (currentDeferOnHover && pointerInGrid);
 
   function clearDeferSafetyTimer() {
     if (deferSafetyTimer !== null) {
@@ -418,6 +420,9 @@ export function createTimeSeriesController(chart, initial, {
       if (disposed) return;
       if (next?.liveThrottleMs !== undefined) {
         currentThrottleMs = Math.max(0, Number(next.liveThrottleMs) || 0);
+      }
+      if (next?.deferOnHover !== undefined) {
+        currentDeferOnHover = next.deferOnHover !== false;
       }
       const base = deferredState || state;
       let nextState = { ...next, window: next.window === undefined ? base.window : next.window };

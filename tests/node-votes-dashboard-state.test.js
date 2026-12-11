@@ -8,6 +8,14 @@ import {
   mergeNodeVotesDashboard,
   voteHistoryEventId
 } from '../src/lib/node-votes/dashboard-state.js';
+import {
+  bondedStancesForVoteRow,
+  filterNodeRowsByQuery,
+  filterVoteHistoryForBondProvider,
+  filterVoteRowsByQuery,
+  isThorBondProviderAddress,
+  resolveBondProviderNodes
+} from '../src/lib/node-votes/bond-provider-filter.js';
 
 process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 const { voteEventHistoryRows } = await import('../backend/src/handlers/node-votes.js');
@@ -342,4 +350,175 @@ test('B5: closed drawers invalidate when detail.event_count or latest_height cha
   assert.deepEqual(merged.by_vote[2].vote_history, current.by_vote[2].vote_history);
   // Closed node drawer with changed event_count/latest_height is evicted!
   assert.equal(Object.hasOwn(merged.by_node[0], 'vote_history'), false);
+});
+
+test('bond-provider filter recognizes valid THOR account and contract addresses only', () => {
+  const accountAddr = 'thor120mpler6mkgdszaz6pah65crjenmjr74futj97';
+  const contractAddr = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
+  assert.equal(isThorBondProviderAddress(`  ${accountAddr.toUpperCase()}  `), accountAddr);
+  assert.equal(isThorBondProviderAddress(contractAddr), contractAddr);
+  assert.equal(isThorBondProviderAddress('ADR030'), '');
+  assert.equal(isThorBondProviderAddress('futj97'), '');
+  assert.equal(isThorBondProviderAddress('thor1short'), '');
+  assert.equal(isThorBondProviderAddress('thor1b0mpler6mkgdszaz6pah65crjenmjr74futj97'), '');
+});
+
+test('bond-provider filter resolves funded nodes, ignores dust/zero slots, and filters By Vote and By Node', () => {
+  const bpAddr = 'thor120mpler6mkgdszaz6pah65crjenmjr74futj97';
+  const opA = 'thor1qpaaaa22222222222222222222222222222222';
+  const opB = 'thor1qpcccc33333333333333333333333333333333';
+  const nodeActiveBig = 'thor1nqdeaa2222222222222222222222222222c3aj';
+  const nodeActiveSmall = 'thor1nqdecc3333333333333333333333333333jnlg';
+  const nodeStandby = 'thor1nqdedd4444444444444444444444444444stqy';
+  const nodeZeroSlot = 'thor1nqdeee5555555555555555555555555555zerq';
+  const nodeDustSlot = 'thor1nqdeff6666666666666666666666666666dust';
+  const nodeOther = 'thor1nqdegg7777777777777777777777777777qthr';
+
+  const snapshotNodes = [
+    {
+      node_address: nodeActiveSmall,
+      node_operator_address: opA,
+      status: 'Active',
+      bond_providers: {
+        providers: [{ bond_address: bpAddr, bond: String(10_000 * 1e8) }]
+      }
+    },
+    {
+      node_address: nodeActiveBig,
+      node_operator_address: opA,
+      status: 'Active',
+      bond_providers: {
+        providers: [{ bond_address: bpAddr, bond: String(250_000 * 1e8) }]
+      }
+    },
+    {
+      node_address: nodeStandby,
+      node_operator_address: opB,
+      status: 'Standby',
+      bond_providers: {
+        providers: [{ bond_address: bpAddr, bond: String(500_000 * 1e8) }]
+      }
+    },
+    {
+      node_address: nodeZeroSlot,
+      node_operator_address: opB,
+      status: 'Active',
+      bond_providers: {
+        providers: [{ bond_address: bpAddr, bond: '0' }]
+      }
+    },
+    {
+      node_address: nodeDustSlot,
+      node_operator_address: opB,
+      status: 'Active',
+      bond_providers: {
+        providers: [{ bond_address: bpAddr, bond: String(0.5 * 1e8) }]
+      }
+    },
+    {
+      node_address: nodeOther,
+      node_operator_address: opB,
+      status: 'Active',
+      bond_providers: {
+        providers: [{ bond_address: 'thor1other222222222222222222222222222222222', bond: String(100_000 * 1e8) }]
+      }
+    }
+  ];
+
+  const match = resolveBondProviderNodes(bpAddr, snapshotNodes);
+  assert.ok(match);
+  assert.equal(match.isDirectNode, false);
+  assert.equal(match.isDirectOperator, false);
+  assert.equal(match.activeCount, 2);
+  assert.equal(match.standbyCount, 1);
+  assert.equal(match.totalBondRune, 760_000);
+  // Active nodes sorted before Standby, then highest bond descending.
+  assert.deepEqual(
+    match.nodes.map((item) => item.nodeAddress),
+    [nodeActiveBig, nodeActiveSmall, nodeStandby]
+  );
+
+  // Legacy node with empty providers falls back to node_operator_address.
+  const legacyMatch = resolveBondProviderNodes(opA, [{
+    node_address: nodeActiveBig,
+    node_operator_address: opA,
+    status: 'Active',
+    total_bond: String(300_000 * 1e8),
+    bond_providers: { providers: [] }
+  }]);
+  assert.equal(legacyMatch.isDirectOperator, true);
+  assert.deepEqual(legacyMatch.nodes.map((item) => item.nodeAddress), [nodeActiveBig]);
+
+  const voteRows = [
+    {
+      mimir_key: 'UPGRADE-3.22.0',
+      mimir_category: 'upgrade',
+      values: [
+        { value: 'approve', nodes: [nodeActiveBig, nodeOther], operators: [opA, opB] }
+      ]
+    },
+    {
+      mimir_key: 'ADR030',
+      mimir_category: 'economic',
+      values: [
+        { value: '1', nodes: [nodeActiveBig, nodeActiveSmall], operators: [opA] }
+      ]
+    },
+    {
+      mimir_key: 'UNRELATEDKEY',
+      mimir_category: 'operational',
+      values: [
+        { value: '1', nodes: [nodeOther, nodeZeroSlot, nodeDustSlot], operators: [opB] }
+      ]
+    }
+  ];
+
+  const filteredVotes = filterVoteRowsByQuery(voteRows, {
+    term: bpAddr,
+    category: 'all',
+    bpMatch: match,
+    getCategory: (row) => row.mimir_category
+  });
+  assert.deepEqual(filteredVotes.map((row) => row.mimir_key), ['UPGRADE-3.22.0', 'ADR030']);
+
+  // Stance summary tracks voted vs missing active bonded nodes (ignoring standby).
+  const upgradeStances = bondedStancesForVoteRow(voteRows[0], match);
+  assert.equal(upgradeStances.stances.length, 1);
+  assert.equal(upgradeStances.stances[0].value, 'approve');
+  assert.deepEqual(upgradeStances.stances[0].nodes.map((item) => item.shortNode), ['.c3aj']);
+  assert.equal(upgradeStances.votedActiveCount, 1);
+  assert.equal(upgradeStances.missingActiveCount, 1);
+
+  const nodeRows = [
+    { node_address: nodeActiveBig, operator_address: opA, node_status: 'Active', category_counts: { upgrade: 1, economic: 1 } },
+    { node_address: nodeStandby, operator_address: opB, node_status: 'Standby', category_counts: { economic: 1 } },
+    { node_address: nodeZeroSlot, operator_address: opB, node_status: 'Active', category_counts: { operational: 1 } },
+    { node_address: nodeOther, operator_address: opB, node_status: 'Active', category_counts: { upgrade: 1 } }
+  ];
+
+  const filteredNodes = filterNodeRowsByQuery(nodeRows, {
+    term: bpAddr,
+    category: 'all',
+    bpMatch: match
+  });
+  assert.deepEqual(filteredNodes.map((row) => row.node_address), [nodeActiveBig, nodeStandby]);
+
+  // Expanded vote history filters to bonded nodes by default and falls back when 0 match.
+  const history = [
+    { event_id: 'e1', node_address: nodeOther, vote_value: 'approve' },
+    { event_id: 'e2', node_address: nodeActiveBig, vote_value: 'approve' }
+  ];
+  const bondedOnly = filterVoteHistoryForBondProvider(history, match, { onlyBonded: true });
+  assert.equal(bondedOnly.filtered, true);
+  assert.equal(bondedOnly.bondedCount, 1);
+  assert.deepEqual(bondedOnly.rows.map((row) => row.event_id), ['e2']);
+
+  const allShown = filterVoteHistoryForBondProvider(history, match, { onlyBonded: false });
+  assert.equal(allShown.filtered, false);
+  assert.equal(allShown.rows.length, 2);
+
+  const emptyBondedPage = filterVoteHistoryForBondProvider([history[0]], match, { onlyBonded: true });
+  assert.equal(emptyBondedPage.filtered, false);
+  assert.equal(emptyBondedPage.bondedCount, 0);
+  assert.equal(emptyBondedPage.rows.length, 1);
 });
