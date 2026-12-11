@@ -6,7 +6,7 @@
  * frontend Operators dashboard (as a seamless fallback when reading legacy
  * `/node-votes` payloads).
  *
- * Scope & Methodology (v2 — active-at-launch eligibility + missed-vote penalty):
+ * Scope & Methodology (v3 — active-at-launch eligibility + pass-time / uncapped missed penalty):
  * - Includes ONLY votes requiring 2/3 validator consensus:
  *   `economic` Mimirs, ADRs (`ADR*`), and scheduled `upgrade` proposals (`UPGRADE-*`).
  *   Excludes 3-vote `operational` Mimirs.
@@ -29,10 +29,11 @@
  *     `earliestNodeVoteMs - proposal.firstVoteMs` (weighting every proposal
  *     equally per operator regardless of fleet size).
  *   - If an eligible active node/operator **did not vote**, the missed vote
- *     counts against its average & median with penalty
- *     `max(proposalVotingSpanMs, min(proposalAgeMs, 14d))`, ensuring abstainers
- *     always score worse than actual voters without letting a single 5-month-old
- *     miss dominate indefinitely.
+ *     counts against its average & median:
+ *     - If the proposal **succeeded (passed)**, penalty is `passedAtMs - firstVoteMs`
+ *       (how long the vote took to reach consensus).
+ *     - If the proposal **never succeeded**, penalty is uncapped: `nowMs - firstVoteMs`
+ *       (full elapsed time since the proposal went live).
  *   - Proposals that went live *before* a newly-activated node existed do not
  *     penalize that node (and late helpful votes on pre-existing proposals are
  *     marked `pre-active` rather than distorting the operator's average).
@@ -40,9 +41,8 @@
 
 import { adrNumber } from './keys.js';
 
-export const CONSENSUS_RESPONSE_METHODOLOGY_VERSION = 2;
+export const CONSENSUS_RESPONSE_METHODOLOGY_VERSION = 3;
 export const DEFAULT_SUPERMAJORITY_MIN_NODES = 10;
-export const MISSED_VOTE_ELAPSED_CAP_MS = 14 * 86_400_000;
 
 const REMOVAL_VALUES = new Set(['-1', 'remove', 'removed', 'unset', 'clear']);
 
@@ -159,7 +159,7 @@ function buildNodeDirectory({ nodes = [], nodeToOperator = null } = {}) {
  * (to distinguish veteran re-churned nodes from brand-new nodes).
  */
 function extractCandidateEvents({ rows = [], byVote = [] } = {}) {
-  const passedByKey = new Map();
+  const groupMetaByKey = new Map();
   const earliestVoteHeightByNode = new Map();
   const events = [];
 
@@ -174,9 +174,21 @@ function extractCandidateEvents({ rows = [], byVote = [] } = {}) {
   for (const group of Array.isArray(byVote) ? byVote : []) {
     const key = normalizeKey(group?.mimir_key || group?.vote_key);
     if (!key) continue;
-    if (group?.passed_at || group?.consensus_ready || group?.proposal?.approved) {
-      passedByKey.set(key, true);
-    }
+    const effectiveHistory = (Array.isArray(group?.effective_history) ? group.effective_history : [])
+      .map((entry) => ({
+        effectiveValue: entry?.effective_value != null ? String(entry.effective_value).trim() : '',
+        timeMs: parseTimeMs(entry?.block_time),
+        changeSource: String(entry?.change_source || '').trim().toLowerCase()
+      }))
+      .filter((entry) => entry.timeMs > 0);
+    groupMetaByKey.set(key, {
+      effectiveHistory,
+      currentValue: group?.current_value != null ? String(group.current_value).trim() : null,
+      consensusThreshold: toPosInt(group?.consensus_threshold),
+      passedAtMs: parseTimeMs(group?.passed_at),
+      consensusReady: Boolean(group?.consensus_ready),
+      proposalApproved: Boolean(group?.proposal?.approved)
+    });
     if (rows.length === 0 && Array.isArray(group?.vote_history)) {
       const cat = group.mimir_category || group.vote_category || '';
       for (const evt of group.vote_history) {
@@ -202,7 +214,95 @@ function extractCandidateEvents({ rows = [], byVote = [] } = {}) {
     }
   }
 
-  return { events, passedByKey, earliestVoteHeightByNode };
+  return { events, groupMetaByKey, earliestVoteHeightByNode };
+}
+
+/**
+ * Resolve whether and when a 2/3-consensus proposal succeeded (`passedAtMs`).
+ *
+ * Priority:
+ * 1. Authoritative on-chain consensus event (`effective_history`, preferring
+ *    `validator_consensus` over synthetic threshold crossings) matching this
+ *    campaign (`effectiveValue === value` for economic Mimirs, any approval /
+ *    effective value for upgrades and ADRs) at or after `firstVoteMs`.
+ * 2. Group-level `passed_at` fallback (for upgrades/ADRs, or economic Mimirs
+ *    whose `current_value` still matches `proposal.value`).
+ * 3. Pre-`protocol_mimir_changes` adopted Mimirs/ADRs (where `current_value`
+ *    matches on-chain, or a superseded earlier economic campaign crossed the
+ *    2/3 threshold before a later campaign overwrote it): use the threshold-th
+ *    distinct voter's timestamp if available, otherwise `lastVoteMs`.
+ * 4. Otherwise the proposal never succeeded (`passed: false, passedAtMs: null`).
+ */
+function resolveProposalPass(proposal, meta, firstVoteMs, lastVoteMs) {
+  const effectiveHistory = meta?.effectiveHistory || [];
+  const matches = [];
+  for (const entry of effectiveHistory) {
+    if (entry.timeMs < firstVoteMs) continue;
+    if (proposal.subtype === 'economic') {
+      if (entry.effectiveValue === String(proposal.value ?? '')) {
+        matches.push(entry);
+      }
+    } else if (proposal.subtype === 'upgrade') {
+      if (entry.effectiveValue.toLowerCase() === 'approve' || entry.effectiveValue !== '') {
+        matches.push(entry);
+      }
+    } else if (proposal.subtype === 'adr') {
+      if (entry.effectiveValue !== '') {
+        matches.push(entry);
+      }
+    }
+  }
+
+  if (matches.length > 0) {
+    const authoritative = matches.filter((entry) => entry.changeSource === 'validator_consensus');
+    const pool = authoritative.length > 0 ? authoritative : matches;
+    pool.sort((a, b) => a.timeMs - b.timeMs);
+    return { passed: true, passedAtMs: pool[0].timeMs };
+  }
+
+  if (meta?.passedAtMs && meta.passedAtMs >= firstVoteMs) {
+    const economicMatchesCurrent = proposal.subtype !== 'economic'
+      || (meta.currentValue !== null && meta.currentValue === String(proposal.value ?? ''));
+    if (economicMatchesCurrent) {
+      return { passed: true, passedAtMs: meta.passedAtMs };
+    }
+  }
+
+  const threshold = meta?.consensusThreshold || 0;
+  const adoptedCurrent = (
+    (proposal.subtype === 'economic' && meta?.currentValue !== null && meta?.currentValue === String(proposal.value ?? ''))
+    || (proposal.subtype === 'adr' && meta?.currentValue !== null && meta?.currentValue !== '')
+    || (proposal.subtype === 'upgrade' && Boolean(meta?.proposalApproved))
+  );
+  const supersededPassed = (
+    proposal.subtype === 'economic'
+    && threshold > 0
+    && proposal.firstByNode.size >= threshold
+    && meta?.currentValue !== null
+    && meta?.currentValue !== String(proposal.value ?? '')
+    && effectiveHistory.some((entry) => entry.timeMs > lastVoteMs)
+  );
+
+  if (adoptedCurrent || supersededPassed) {
+    let thresholdMs = null;
+    if (threshold > 0 && proposal.firstByNode.size >= threshold) {
+      const countsByVal = new Map();
+      const sortedEntries = [...proposal.firstByNode.values()].sort((a, b) => a.timeMs - b.timeMs);
+      for (const entry of sortedEntries) {
+        const val = proposal.subtype === 'economic' ? String(proposal.value ?? '') : String(entry.voteValue || '');
+        if (!val) continue;
+        const nextCount = (countsByVal.get(val) || 0) + 1;
+        countsByVal.set(val, nextCount);
+        if (nextCount === threshold) {
+          thresholdMs = entry.timeMs;
+          break;
+        }
+      }
+    }
+    return { passed: true, passedAtMs: thresholdMs ?? lastVoteMs };
+  }
+
+  return { passed: false, passedAtMs: null };
 }
 
 function summarizeDelays(delays, votedDelays, votedCount, missedCount, eligibleCount, trackedProposals, extra = {}) {
@@ -231,7 +331,6 @@ function summarizeDelays(delays, votedDelays, votedCount, missedCount, eligibleC
  * @param {Map<string, string>|Record<string, string>|Array<object>} [input.nodeToOperator] Optional node -> operator fallback mapping.
  * @param {number} [input.minNodes] Minimum distinct voting nodes required for a proposal to qualify.
  * @param {number} [input.nowMs] Reference wall-clock timestamp in ms (defaults to `Date.now()`).
- * @param {number} [input.missedElapsedCapMs] Cap on elapsed-age floor for missed votes (default: 14 days).
  * @param {boolean} [input.includeProposalDetails] Include per-proposal operator responses in each operator entry (default true).
  */
 export function buildConsensusVoteResponse({
@@ -241,15 +340,13 @@ export function buildConsensusVoteResponse({
   nodeToOperator = null,
   minNodes = DEFAULT_SUPERMAJORITY_MIN_NODES,
   nowMs = Date.now(),
-  missedElapsedCapMs = MISSED_VOTE_ELAPSED_CAP_MS,
   includeProposalDetails = true
 } = {}) {
   const safeMinNodes = Math.max(1, Number(minNodes) || DEFAULT_SUPERMAJORITY_MIN_NODES);
   const refNowMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
-  const safeElapsedCapMs = Math.max(0, Number(missedElapsedCapMs) || MISSED_VOTE_ELAPSED_CAP_MS);
 
   const nodeDirectory = buildNodeDirectory({ nodes, nodeToOperator });
-  const { events, passedByKey, earliestVoteHeightByNode } = extractCandidateEvents({ rows, byVote });
+  const { events, groupMetaByKey, earliestVoteHeightByNode } = extractCandidateEvents({ rows, byVote });
 
   const proposalsById = new Map();
 
@@ -270,7 +367,6 @@ export function buildConsensusVoteResponse({
     if (!proposal) {
       proposal = {
         ...descriptor,
-        passed: Boolean(passedByKey.get(key)),
         firstByNode: new Map(),
         firstVoteHeight: Infinity
       };
@@ -312,10 +408,17 @@ export function buildConsensusVoteResponse({
       }
       const spanMs = Math.max(0, lastVoteMs - firstVoteMs);
       const ageMs = Math.max(0, refNowMs - firstVoteMs);
-      const missedPenaltyMs = Math.round(Math.max(spanMs, Math.min(ageMs, safeElapsedCapMs)));
+      const meta = groupMetaByKey.get(proposal.key) || null;
+      const { passed, passedAtMs } = resolveProposalPass(proposal, meta, firstVoteMs, lastVoteMs);
+      const missedPenaltyMs = passed && passedAtMs !== null
+        ? Math.round(Math.max(0, passedAtMs - firstVoteMs))
+        : Math.round(ageMs);
 
       return {
         ...proposal,
+        passed,
+        passedAtMs,
+        passedAt: passedAtMs ? new Date(passedAtMs).toISOString() : null,
         nodeCount: proposal.firstByNode.size,
         firstVoteMs,
         lastVoteMs,
@@ -571,6 +674,7 @@ export function buildConsensusVoteResponse({
     value: proposal.value,
     node_count: proposal.nodeCount,
     passed: proposal.passed,
+    passed_at: proposal.passedAt,
     first_vote_height: proposal.firstVoteHeight,
     first_vote_at: proposal.firstVoteAt,
     last_vote_at: proposal.lastVoteAt,
@@ -580,7 +684,7 @@ export function buildConsensusVoteResponse({
   return {
     methodology_version: CONSENSUS_RESPONSE_METHODOLOGY_VERSION,
     min_nodes: safeMinNodes,
-    missed_elapsed_cap_ms: safeElapsedCapMs,
+    missed_penalty_rule: 'until-passed-or-uncapped',
     tracked_proposals: trackedProposals,
     breakdown,
     proposals,

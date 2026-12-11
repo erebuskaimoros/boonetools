@@ -5,6 +5,7 @@
   import { formatLocalDateTime, formatLocalTime } from './utils/datetime.js';
   import { fetchOperatorsBundle } from './operators/api.js';
   import {
+    OPERATOR_BP_DUST_THRESHOLD_RUNE,
     OPERATOR_QUICK_FILTERS,
     OPERATOR_SCOPES,
     buildOperatorsModel,
@@ -376,7 +377,7 @@
       `Eligible 2/3 proposals while active: ${op.votedProposalCount} voted, ${op.missedProposalCount} missed of ${op.eligibleProposalCount} (${op.voteParticipationPct.toFixed(0)}%)`
     ];
     if (op.missedProposalCount > 0 && op.voteVotedOnlyAvgMs !== null) {
-      parts.push(`Voted-only avg: ${formatVoteResponseDuration(op.voteVotedOnlyAvgMs)} (missed votes penalized by proposal span, min 14d cap)`);
+      parts.push(`Voted-only avg: ${formatVoteResponseDuration(op.voteVotedOnlyAvgMs)} (missed votes count until vote passed, or uncapped if never passed)`);
     }
     const sub = op.voteBySubtype;
     if ((sub.upgrade.eligible ?? sub.upgrade.count) > 0) {
@@ -694,7 +695,7 @@
                 <th class="num sortable" on:click={() => handleSort('scopedNodeCount')}>
                   NODES{sortArrow('scopedNodeCount', sortField, sortDirection)}
                 </th>
-                <th class="num sortable" on:click={() => handleSort('uniqueBpCount')} title="Unique funded bond provider addresses across scoped nodes">
+                <th class="num sortable" on:click={() => handleSort('uniqueBpCount')} title="Unique bond provider addresses across scoped nodes (operator always counted; external dust < {OPERATOR_BP_DUST_THRESHOLD_RUNE} RUNE excluded)">
                   BPs{sortArrow('uniqueBpCount', sortField, sortDirection)}
                 </th>
                 <th class="num sortable" on:click={() => handleSort('scopedBondRune')}>
@@ -800,7 +801,7 @@
 
                     <td
                       class="num"
-                      title="{op.uniqueBpCount} unique funded BPs ({op.uniqueExternalBpCount} external) · {op.totalFundedPositions} total positions{op.whitelistedZeroCount > 0 ? ` · ${op.whitelistedZeroCount} whitelisted (0 bond)` : ''}"
+                      title="{op.uniqueBpCount} unique BPs ({op.uniqueExternalBpCount} external + operator) · {op.totalFundedPositions} positions{op.uniqueDustBpCount > 0 ? ` · ${op.uniqueDustBpCount} dust (<${OPERATOR_BP_DUST_THRESHOLD_RUNE} RUNE) excluded` : ''}{op.whitelistedZeroCount > 0 ? ` · ${op.whitelistedZeroCount} whitelisted (0 bond)` : ''}"
                     >
                       <div class="cell-primary">{op.uniqueBpCount}</div>
                       {#if op.scopedNodeCount > 1 && op.totalFundedPositions !== op.uniqueBpCount}
@@ -1016,7 +1017,10 @@
                                       <td class="num {ownBondTone(n.ownBondPct)}">
                                         {formatWhole(n.ownBondRune)} <span class="dim">({n.ownBondPct.toFixed(1)}%)</span>
                                       </td>
-                                      <td class="num">{n.fundedBpCount}</td>
+                                      <td
+                                        class="num"
+                                        title="{n.fundedBpCount} BPs (operator always counted; external ≥ {OPERATOR_BP_DUST_THRESHOLD_RUNE} RUNE){n.dustBpCount > 0 ? ` · ${n.dustBpCount} dust excluded` : ''}{n.whitelistedZeroCount > 0 ? ` · ${n.whitelistedZeroCount} whitelisted (0 bond)` : ''}"
+                                      >{n.fundedBpCount}</td>
                                       <td class="num" class:amber={n.feePct >= 20}>{n.feePct.toFixed(2)}%</td>
                                       <td class="num">{formatWhole(n.slashPoints)}</td>
                                       <td class="num dim">{n.leaderboardAvgPerChurn !== null ? formatWhole(n.leaderboardAvgPerChurn) : '—'}</td>
@@ -1258,7 +1262,7 @@
         <p><strong>Own Bond:</strong> Measures RUNE bonded directly by each node's <code>node_operator_address</code> across its own scoped nodes. Operators frequently use a hot operator wallet paired with separate cold bond wallets, which appear as external BPs on-chain.</p>
         <p><strong># of BPs:</strong> Counts unique funded bond provider addresses across an operator's scoped nodes (deduplicated across multi-node fleets). Hover the cell for total funded positions and whitelisted 0-bond slots.</p>
         <p><strong>Slash Points:</strong> Displays average live slash points per scoped node so large fleets compare fairly against solo nodes, with fleet totals and 10-churn <code>nodeop-leaderboard</code> averages available in hover tooltips and the row inspector.</p>
-        <p><strong>2/3 Consensus Vote Response:</strong> Tracks only 2/3-supermajority governance votes over the 6-month window — scheduled <code>UPGRADE-*</code> proposals, <code>ADR*</code> votes, and economic Mimirs with ≥10 distinct voting nodes (3-vote operational Mimirs excluded). Separate economic value campaigns (<code>key=value</code>) anchor to each campaign's first vote. Any proposal that went live while an operator had an active node counts toward its eligible set; not voting on an eligible proposal adds a missed-vote penalty of <code>max(proposal voting span, min(proposal age, 14d))</code> to the operator's average and median.</p>
+        <p><strong>2/3 Consensus Vote Response:</strong> Tracks only 2/3-supermajority governance votes over the 6-month window — scheduled <code>UPGRADE-*</code> proposals, <code>ADR*</code> votes, and economic Mimirs with ≥10 distinct voting nodes (3-vote operational Mimirs excluded). Separate economic value campaigns (<code>key=value</code>) anchor to each campaign's first vote. Any proposal that went live while an operator had an active node counts toward its eligible set; not voting on an eligible proposal adds the time until the vote succeeded (passed), or uncapped elapsed time since launch if the vote never succeeded.</p>
       </div>
     </section>
   {/if}

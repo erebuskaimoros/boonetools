@@ -1379,14 +1379,14 @@ test('buildNodeVotesSummaryPayload publishes 2/3-consensus operator response met
 
   const cr = result.payload.consensus_response;
   assert.ok(cr);
-  assert.equal(cr.methodology_version, 2);
+  assert.equal(cr.methodology_version, 3);
   assert.equal(cr.tracked_proposals, 1);
   assert.deepEqual(cr.breakdown, { upgrade: 1, adr: 0, economic: 0 });
   assert.equal(cr.by_operator.thor1op0.avg_response_ms, 0);
   assert.equal(cr.by_operator.thor1op5.avg_response_ms, 5 * 3_600_000);
-  // thor1op10 was active at launch (28,900,000 <= 29,000,000) and abstained -> penalized (20h elapsed > 9h span).
+  // thor1op10 was active at launch (28,900,000 <= 29,000,000) and abstained -> penalized until UPGRADE-3.22.0 passed (8/11 votes = 7h).
   assert.equal(cr.by_operator.thor1op10.voted_proposals, 0);
   assert.equal(cr.by_operator.thor1op10.missed_proposals, 1);
   assert.equal(cr.by_operator.thor1op10.eligible_proposals, 1);
-  assert.equal(cr.by_operator.thor1op10.avg_response_ms, 20 * 3_600_000);
+  assert.equal(cr.by_operator.thor1op10.avg_response_ms, 7 * 3_600_000);
 });
