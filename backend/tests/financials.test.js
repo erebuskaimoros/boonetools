@@ -9,9 +9,11 @@ import {
   FINANCIALS_START_DAY, summarizeFinancials
 } from '../../shared/financials/model.js';
 import {
-  createFinancialLiveBucketStore, decodeActiveBond, fetchFinancialBondDay, fetchFinancialHistory, fetchFinancialLiveTotals, findFinancialClosingBlock
+  createFinancialLiveBucketStore, decodeActiveBond, decodeBondModuleRuneE8, fetchFinancialBondDay, fetchFinancialHistory,
+  fetchFinancialLiveTotals, fetchFinancialTotalBondAtHeight, findFinancialClosingBlock
 } from '../src/shared/financials-history.js';
 import { createFinancialsService, shouldRefreshCompletedFinancialDay } from '../src/shared/financials-service.js';
+import { loadTotalBondSeed } from '../src/shared/total-bond-seed.js';
 
 const DAY = 86400;
 const from = daySeconds('2026-08-01');
@@ -675,6 +677,98 @@ test('Financials bond backfill respects RPC archive floor, preserves cached bond
     const afterPrune = await service.getSnapshot('30d');
     assert.equal(afterPrune.bonding.pending, 0);
     assert.equal(afterPrune.bonding.error, '');
+  } finally {
+    await service.stop();
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('total bond seed, bond module decoder, and financials service stitch 2021+ seed into live on-chain bond module balance', async () => {
+  const seed = loadTotalBondSeed();
+  assert.equal(seed.firstDay, '2021-04-13');
+  assert.equal(seed.lastDay, '2026-11-29');
+  assert.equal(Object.keys(seed.days).length, 2057);
+  assert.equal(seed.days['2026-11-29'], '9894472932771730');
+
+  assert.equal(
+    decodeBondModuleRuneE8({ coins: [{ denom: 'btc/btc', amount: '10' }, { denom: 'rune', amount: '9921649018000000' }] }),
+    '9921649018000000'
+  );
+  assert.throws(() => decodeBondModuleRuneE8({ coins: [] }), /unavailable/i);
+
+  const fetched = await fetchFinancialTotalBondAtHeight(28900117, {
+    getJson: async (route, opts) => {
+      assert.equal(route, '/thorchain/balance/module/bond?height=28900117');
+      assert.equal(opts.service, 'thornode');
+      return { coins: [{ denom: 'rune', amount: '9921649018000000' }] };
+    }
+  });
+  assert.equal(fetched.totalBondE8, '9921649018000000');
+  assert.equal(fetched.height, 28900117);
+
+  // Service stitches seed (<= 2026-11-29) + post-seed on-chain height (2026-11-30) + live today (2026-12-01)
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'financials-total-bond-'));
+  const clock = Date.parse('2026-12-01T12:00:00Z');
+  const dayNov29 = daySeconds('2026-11-29');
+  const dayNov30 = daySeconds('2026-11-30');
+  const dayDec01 = daySeconds('2026-12-01');
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(path.join(cacheDir, 'history-v1.json'), JSON.stringify({
+    version: 1,
+    swaps: {
+      [dayNov29]: { row: { startTime: String(dayNov29), endTime: String(dayNov30), totalVolume: '100', totalVolumeUSD: '100' }, fetchedAt: clock },
+      [dayNov30]: { row: { startTime: String(dayNov30), endTime: String(dayDec01), totalVolume: '100', totalVolumeUSD: '100' }, fetchedAt: clock }
+    },
+    earnings: {
+      [dayNov29]: { row: { startTime: String(dayNov29), endTime: String(dayNov30), earnings: '100', liquidityFees: '50', blockRewards: '50', bondingEarnings: '40', runePriceUSD: '0.50' }, fetchedAt: clock },
+      [dayNov30]: { row: { startTime: String(dayNov30), endTime: String(dayDec01), earnings: '100', liquidityFees: '50', blockRewards: '50', bondingEarnings: '40', runePriceUSD: '0.55' }, fetchedAt: clock }
+    },
+    bonds: {
+      '2026-11-29': { activeBondE8: '8772003400000000', activeNodes: 95, height: 28886462, timestamp: dayNov30 - 3 },
+      '2026-11-30': { activeBondE8: '8772003300000000', activeNodes: 95, height: 28900117, timestamp: dayDec01 - 3 }
+    }
+  }));
+
+  const queriedHeights = [];
+  const service = createFinancialsService({
+    cacheDir,
+    now: () => clock,
+    requestSpacingMs: 0,
+    totalBondSeed: { firstDay: '2026-11-29', lastDay: '2026-11-29', days: { '2026-11-29': '9894472932771730' } },
+    readTotalBondAtHeight: async (height) => {
+      queriedHeights.push(height);
+      return { totalBondE8: '9921649018000000', height, source: 'thorchain-api:balance/module/bond' };
+    },
+    readLiveBond: async () => ({ activeBondE8: '8750000000000000', activeNodes: 95, fetchedAt: new Date(clock).toISOString() }),
+    readLiveTotalBond: async () => ({ totalBondE8: '10010000000000000', source: 'thorchain-api:balance/module/bond' }),
+    readWsLive: async () => ({
+      from: dayDec01,
+      through: dayDec01 + 3600,
+      headSec: dayDec01 + 3600,
+      throughHeight: 28905000,
+      swaps: { totalVolume: '100', totalVolumeUSD: '100' },
+      earnings: { earnings: '100', liquidityFees: '50', blockRewards: '50', bondingEarnings: '40', runePriceUSD: '0.56' }
+    }),
+    requestJson: async (route) => {
+      if (route === '/health') return { inSync: true, lastAggregated: { height: 28905000, timestamp: dayDec01 + 3600 } };
+      return { intervals: [] };
+    }
+  });
+
+  try {
+    await service.refreshHistory('30d');
+    await service.refreshLive();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const snap = await service.getSnapshot('30d');
+    assert.deepEqual(queriedHeights, [28900117], 'only post-seed day 2026-11-30 should query bond module height');
+    const p29 = snap.points.find((p) => p.day === '2026-11-29');
+    const p30 = snap.points.find((p) => p.day === '2026-11-30');
+    const p01 = snap.points.find((p) => p.day === '2026-12-01');
+    assert.ok(Math.abs(p29.totalBondRune - 98_944_729.3277173) < 0.01);
+    assert.ok(Math.abs(p29.activeBondRune - 87_720_034) < 0.01);
+    assert.ok(Math.abs(p30.totalBondRune - 99_216_490.18) < 0.01);
+    assert.ok(Math.abs(p01.totalBondRune - 100_100_000) < 0.01);
+    assert.ok(Math.abs(p01.activeBondRune - 87_500_000) < 0.01);
   } finally {
     await service.stop();
     await rm(cacheDir, { recursive: true, force: true });

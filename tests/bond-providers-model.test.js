@@ -377,52 +377,75 @@ test('known BP labels tag Treasury in role and match search queries', () => {
   assert.equal(matches[0].address, treasuryAddr);
 });
 
-test('bond history normalizer, range slicer, and dual-axis chart builder track RUNE and USD without interpolating gaps', () => {
-  const normalized = normalizeBondHistoryPoints([
-    { day: '2026-04-14', activeBondRune: null, runePriceUsd: 0.4 },
-    { day: '2026-04-15', activeBondRune: 80_000_000, runePriceUsd: 0.5 },
-    { day: '2026-04-16', activeBondRune: null, runePriceUsd: 0.5 },
-    { day: '2026-12-10', activeBondRune: 88_000_000, runePriceUsd: 0.45 },
-    { day: '2026-12-11', activeBondRune: 87_000_000, runePriceUsd: 0.44, partial: true }
-  ], {
-    liveActiveBondRune: 87_500_000,
+test('bond history normalizer, range slicer, and dual-axis chart builder track Total and Active bond without interpolating gaps', () => {
+  const sampleRaw = [
+    { day: '2025-12-12', totalBondRune: 92_000_000, activeBondRune: null, runePriceUsd: 0.6 },
+    { day: '2026-04-14', totalBondRune: 95_000_000, activeBondRune: null, runePriceUsd: 0.4 },
+    { day: '2026-04-15', totalBondRune: 96_000_000, activeBondRune: 80_000_000, runePriceUsd: 0.5 },
+    { day: '2026-04-16', totalBondRune: null, activeBondRune: null, runePriceUsd: 0.5 },
+    { day: '2026-12-10', totalBondRune: 99_500_000, activeBondRune: 88_000_000, runePriceUsd: 0.45 },
+    { day: '2026-12-11', totalBondRune: 100_000_000, activeBondRune: 87_000_000, runePriceUsd: 0.44, partial: true }
+  ];
+
+  // Active mode trims pre-Apr 15 nulls, preserves interior gap, updates live day.
+  const activePoints = normalizeBondHistoryPoints(sampleRaw, {
+    mode: 'active',
+    liveBondRune: 87_500_000,
     liveRunePriceUsd: 0.46,
     liveDay: '2026-12-11'
   });
+  assert.deepEqual(activePoints.map((p) => p.day), ['2026-04-15', '2026-04-16', '2026-12-10', '2026-12-11']);
+  assert.equal(activePoints[1].bondRune, null);
+  assert.equal(activePoints[1].bondUsd, null);
+  assert.equal(activePoints[0].bondUsd, 40_000_000);
+  assert.equal(activePoints[3].bondRune, 87_500_000);
+  assert.equal(activePoints[3].bondUsd, 40_250_000);
+  assert.equal(activePoints[3].partial, true);
 
-  // Leading null day trimmed; interior null gap preserved; live day updated.
-  assert.deepEqual(normalized.map((p) => p.day), ['2026-04-15', '2026-04-16', '2026-12-10', '2026-12-11']);
-  assert.equal(normalized[1].bondRune, null);
-  assert.equal(normalized[1].bondUsd, null);
-  assert.equal(normalized[0].bondUsd, 40_000_000);
-  assert.equal(normalized[3].bondRune, 87_500_000);
-  assert.equal(normalized[3].bondUsd, 40_250_000);
-  assert.equal(normalized[3].partial, true);
+  // Total mode keeps full 1Y+ history back to 2025-12-12 and updates live total bond.
+  const totalPoints = normalizeBondHistoryPoints(sampleRaw, {
+    mode: 'total',
+    liveBondRune: 100_400_000,
+    liveRunePriceUsd: 0.46,
+    liveDay: '2026-12-11'
+  });
+  assert.equal(totalPoints[0].day, '2025-12-12');
+  assert.equal(totalPoints[0].bondRune, 92_000_000);
+  assert.equal(totalPoints.at(-1).bondRune, 100_400_000);
 
-  const slice1y = sliceBondHistoryRange(normalized, '1y');
-  assert.equal(slice1y.observedDays, 3);
-  assert.equal(slice1y.startDay, '2026-04-15');
-  assert.equal(slice1y.endDay, '2026-12-11');
-  assert.ok(Math.abs(slice1y.deltaRunePct - 9.375) < 1e-6);
+  const slice1yActive = sliceBondHistoryRange(activePoints, '1y');
+  assert.equal(slice1yActive.observedDays, 3);
+  assert.equal(slice1yActive.startDay, '2026-04-15');
+  assert.equal(slice1yActive.endDay, '2026-12-11');
+  assert.ok(Math.abs(slice1yActive.deltaRunePct - 9.375) < 1e-6);
 
-  const slice30d = sliceBondHistoryRange(normalized, '30d');
+  const slice1yTotal = sliceBondHistoryRange(totalPoints, '1y');
+  assert.equal(slice1yTotal.startDay, '2025-12-12');
+  assert.equal(slice1yTotal.observedDays, 5);
+
+  const slice30d = sliceBondHistoryRange(activePoints, '30d');
   assert.deepEqual(slice30d.points.map((p) => p.day), ['2026-12-10', '2026-12-11']);
 
-  const bothOption = buildBondHistoryOption(slice1y.points, { showRune: true, showUsd: true });
-  assert.equal(bothOption.animation, false);
-  assert.equal(bothOption.yAxis.length, 2);
-  assert.equal(bothOption.series.length, 2);
-  assert.equal(bothOption.series[0].id, 'bondRune');
-  assert.equal(bothOption.series[0].connectNulls, false);
-  assert.equal(bothOption.series[1].id, 'bondUsd');
-  assert.equal(bothOption.series[1].yAxisIndex, 1);
+  const totalOption = buildBondHistoryOption(slice1yTotal.points, { mode: 'total', showRune: true, showUsd: true });
+  assert.equal(totalOption.animation, false);
+  assert.equal(totalOption.yAxis.length, 2);
+  assert.equal(totalOption.series.length, 2);
+  assert.equal(totalOption.series[0].id, 'bondRune');
+  assert.equal(totalOption.series[0].connectNulls, false);
+  assert.equal(totalOption.series[1].id, 'bondUsd');
+  assert.equal(totalOption.series[1].yAxisIndex, 1);
 
-  const tooltipHtml = bothOption.tooltip.formatter([{ dataIndex: 3 }]);
-  assert.match(tooltipHtml, /ACTIVE BOND \(RUNE\): 87,500,000/);
-  assert.match(tooltipHtml, /ACTIVE BOND \(USD\): \$40,250,000/);
-  assert.match(tooltipHtml, /RUNE PRICE: \$0\.4600/);
+  const totalTooltipHtml = totalOption.tooltip.formatter([{ dataIndex: 5 }]);
+  assert.match(totalTooltipHtml, /TOTAL BOND \(RUNE\): 100,400,000/);
+  assert.match(totalTooltipHtml, /TOTAL BOND \(USD\): \$46,184,000/);
+  assert.match(totalTooltipHtml, /RUNE PRICE: \$0\.4600/);
 
-  const usdOnly = buildBondHistoryOption(slice1y.points, { showRune: false, showUsd: true });
+  const activeOption = buildBondHistoryOption(slice1yActive.points, { mode: 'active', showRune: true, showUsd: true });
+  const activeTooltipHtml = activeOption.tooltip.formatter([{ dataIndex: 3 }]);
+  assert.match(activeTooltipHtml, /ACTIVE BOND \(RUNE\): 87,500,000/);
+  assert.match(activeTooltipHtml, /ACTIVE BOND \(USD\): \$40,250,000/);
+
+  const usdOnly = buildBondHistoryOption(slice1yActive.points, { mode: 'active', showRune: false, showUsd: true });
   assert.equal(usdOnly.series.length, 1);
   assert.equal(usdOnly.series[0].id, 'bondUsd');
   assert.equal(usdOnly.yAxis[0].show, false);

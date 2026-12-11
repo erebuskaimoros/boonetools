@@ -140,6 +140,39 @@ export async function fetchFinancialBondDay(dayStart, { getJson, head, to = dayS
   };
 }
 
+/**
+ * Extracts the RUNE e8 balance from a THORNode `/thorchain/balance/module/bond`
+ * response. Represents total RUNE held in the protocol bond module (Active +
+ * Standby/Ready/Disabled bond plus current-churn rewards awaiting distribution).
+ */
+export function decodeBondModuleRuneE8(payload) {
+  const coins = Array.isArray(payload?.coins) ? payload.coins : [];
+  const runeCoin = coins.find((coin) => String(coin?.denom || '').toLowerCase() === 'rune');
+  const totalBondE8 = integerAmount(runeCoin?.amount);
+  if (totalBondE8 === null || BigInt(totalBondE8) <= 0n) {
+    throw new Error('Historical total bond module balance is unavailable');
+  }
+  return totalBondE8;
+}
+
+export async function fetchFinancialTotalBondAtHeight(height, { getJson }) {
+  const resolvedHeight = height == null ? null : Number(height);
+  if (resolvedHeight !== null && (!Number.isSafeInteger(resolvedHeight) || resolvedHeight <= 0)) {
+    throw new Error('Invalid historical total bond height');
+  }
+  const route = resolvedHeight !== null
+    ? `/thorchain/balance/module/bond?height=${resolvedHeight}`
+    : '/thorchain/balance/module/bond';
+  const payload = await getJson(route, { service: 'thornode' });
+  const totalBondE8 = decodeBondModuleRuneE8(payload);
+  return {
+    totalBondE8,
+    ...(resolvedHeight !== null ? { height: resolvedHeight } : {}),
+    source: 'thorchain-api:balance/module/bond',
+    fetchedAt: new Date().toISOString()
+  };
+}
+
 const LIVE_INTERVAL_FIELDS = Object.freeze({
   swaps: ['totalVolume', 'totalVolumeUSD'],
   earnings: ['earnings', 'liquidityFees', 'blockRewards', 'bondingEarnings']

@@ -12,6 +12,21 @@ const BOND_RUNE_COLOR = '#78b0ff';
 const BOND_USD_COLOR = '#f2be36';
 const DAY_MS = 86_400_000;
 
+export const BOND_HISTORY_MODES = Object.freeze([
+  {
+    id: 'total',
+    label: 'TOTAL',
+    title: 'TOTAL BOND OVER TIME',
+    tooltip: 'Total bonded RUNE in the protocol bond module (Active + Standby + pending churn rewards; 2021–present)'
+  },
+  {
+    id: 'active',
+    label: 'ACTIVE',
+    title: 'ACTIVE BOND OVER TIME',
+    tooltip: 'Active validator nodes bond only (tracked since Apr 15, 2026)'
+  }
+]);
+
 export const BOND_HISTORY_RANGES = Object.freeze([
   { id: '30d', label: '30D', days: 30 },
   { id: '90d', label: '90D', days: 90 },
@@ -87,19 +102,22 @@ function paddedBounds(values) {
 
 /**
  * Normalizes `/financials` daily points into `{ day, bondRune, bondUsd, runePriceUsd, partial }`
- * rows, trimming leading days before active bond tracking started while preserving
- * any interior gaps as `null`. Optionally refreshes today's live point from the
- * active Bond Providers network snapshot so chart and summary KPIs stay aligned.
+ * rows for either `total` (bond-module RUNE since 2021) or `active` (Active validators only,
+ * tracked since Apr 15, 2026), trimming leading null days while preserving interior gaps as
+ * `null`. Optionally refreshes today's live point from live on-chain bond + RUNE price.
  */
 export function normalizeBondHistoryPoints(rawPoints = [], {
+  mode = 'total',
+  liveBondRune = null,
   liveActiveBondRune = null,
   liveRunePriceUsd = null,
   liveDay = ''
 } = {}) {
+  const useActive = mode === 'active';
   const sorted = (Array.isArray(rawPoints) ? rawPoints : [])
     .filter((row) => typeof row?.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.day))
     .map((row) => {
-      const bondRune = positive(row.activeBondRune);
+      const bondRune = positive(useActive ? row.activeBondRune : row.totalBondRune);
       const runePriceUsd = positive(row.runePriceUsd);
       const bondUsd = bondRune != null && runePriceUsd != null ? bondRune * runePriceUsd : null;
       return {
@@ -112,13 +130,14 @@ export function normalizeBondHistoryPoints(rawPoints = [], {
     })
     .sort((a, b) => a.day.localeCompare(b.day));
 
-  const liveBond = positive(liveActiveBondRune);
+  const liveBond = positive(liveBondRune ?? (useActive ? liveActiveBondRune : null));
   const livePrice = positive(liveRunePriceUsd);
   const resolvedLiveDay = /^\d{4}-\d{2}-\d{2}$/.test(String(liveDay || ''))
     ? String(liveDay)
     : (sorted.at(-1)?.partial ? sorted.at(-1).day : new Date().toISOString().slice(0, 10));
 
-  if (liveBond != null) {
+  const hasHistoricalObservation = sorted.some((row) => row.bondRune != null);
+  if (liveBond != null && (hasHistoricalObservation || !sorted.length)) {
     const last = sorted.at(-1);
     const liveUsd = livePrice != null ? liveBond * livePrice : (last?.runePriceUsd != null ? liveBond * last.runePriceUsd : null);
     const price = livePrice ?? last?.runePriceUsd ?? null;
@@ -200,14 +219,17 @@ export function sliceBondHistoryRange(points = [], rangeId = '1y') {
 }
 
 /**
- * Compact dual-axis ECharts option plotting daily Active Bond in RUNE (left axis,
- * terminal blue) and USD (right axis, terminal amber) over time.
+ * Compact dual-axis ECharts option plotting daily Total or Active Bond in RUNE
+ * (left axis, terminal blue) and USD (right axis, terminal amber) over time.
  */
 export function buildBondHistoryOption(points = [], {
+  mode = 'total',
   showRune = true,
   showUsd = true
 } = {}) {
   const list = Array.isArray(points) ? points : [];
+  const labelPrefix = mode === 'active' ? 'ACTIVE BOND' : 'TOTAL BOND';
+  const seriesLabelPrefix = mode === 'active' ? 'Active Bond' : 'Total Bond';
   const days = list.map((pt) => pt.day);
   const runeValues = list.map((pt) => pt.bondRune);
   const usdValues = list.map((pt) => pt.bondUsd);
@@ -246,14 +268,14 @@ export function buildBondHistoryOption(points = [], {
           lines.push({
             id: 'bondRune',
             color: BOND_RUNE_COLOR,
-            text: `ACTIVE BOND (RUNE): ${formatExactRune(pt.bondRune)}`
+            text: `${labelPrefix} (RUNE): ${formatExactRune(pt.bondRune)}`
           });
         }
         if (showUsd) {
           lines.push({
             id: 'bondUsd',
             color: BOND_USD_COLOR,
-            text: `ACTIVE BOND (USD): ${formatExactUsd(pt.bondUsd)}`
+            text: `${labelPrefix} (USD): ${formatExactUsd(pt.bondUsd)}`
           });
         }
         if (pt.runePriceUsd != null) {
@@ -316,7 +338,7 @@ export function buildBondHistoryOption(points = [], {
     series: [
       ...(showRune ? [{
         id: 'bondRune',
-        name: 'Active Bond (RUNE)',
+        name: `${seriesLabelPrefix} (RUNE)`,
         type: 'line',
         yAxisIndex: 0,
         data: runeValues,
@@ -331,7 +353,7 @@ export function buildBondHistoryOption(points = [], {
       }] : []),
       ...(showUsd ? [{
         id: 'bondUsd',
-        name: 'Active Bond (USD)',
+        name: `${seriesLabelPrefix} (USD)`,
         type: 'line',
         yAxisIndex: 1,
         data: usdValues,

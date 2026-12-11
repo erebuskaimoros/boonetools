@@ -17,13 +17,14 @@
     sortBondProviders
   } from './bond-providers/model.js';
   import {
+    BOND_HISTORY_MODES,
     BOND_HISTORY_RANGES,
     buildBondHistoryOption,
     buildConcentrationCurveOption,
     normalizeBondHistoryPoints,
     sliceBondHistoryRange
   } from './bond-providers/charts.js';
-  import { fetchBondHistory } from './bond-providers/api.js';
+  import { fetchBondHistory, fetchLiveBondModuleRune } from './bond-providers/api.js';
   import {
     buildBondSources,
     buildConcentration,
@@ -68,15 +69,17 @@
   let requestSeq = 0;
   let destroyed = false;
 
-  // Compact historical active bond chart state (default 1Y)
+  // Compact historical bond chart state (default Total Bond, 1Y)
   let bondHistoryRaw = [];
   let bondHistoryLoadedAll = false;
   let bondHistoryLoading = true;
   let bondHistoryError = '';
+  let bondHistoryMode = 'total';
   let bondHistoryRange = '1y';
   let bondHistoryShowRune = true;
   let bondHistoryShowUsd = true;
   let bondHistoryCollapsed = false;
+  let liveBondModuleRune = null;
   let bondHistoryController = null;
   let bondHistorySeq = 0;
 
@@ -106,6 +109,7 @@
       if (parsed?.scope === 'active' || parsed?.scope === 'all') scope = parsed.scope;
       if (typeof parsed?.excludeBrune === 'boolean') excludeBrune = parsed.excludeBrune;
       if (parsed?.currencyMode === 'rune' || parsed?.currencyMode === 'usd') currencyMode = parsed.currencyMode;
+      if (parsed?.bondHistoryMode === 'total' || parsed?.bondHistoryMode === 'active') bondHistoryMode = parsed.bondHistoryMode;
       if (typeof parsed?.bondHistoryCollapsed === 'boolean') bondHistoryCollapsed = parsed.bondHistoryCollapsed;
     } catch {
       // Ignore malformed prefs.
@@ -114,7 +118,7 @@
   loadPrefs();
 
   function savePrefs() {
-    writeStorage(PREFS_STORAGE_KEY, JSON.stringify({ scope, excludeBrune, currencyMode, bondHistoryCollapsed }));
+    writeStorage(PREFS_STORAGE_KEY, JSON.stringify({ scope, excludeBrune, currencyMode, bondHistoryMode, bondHistoryCollapsed }));
   }
 
   /**
@@ -344,6 +348,23 @@
     }
   }
 
+  async function loadLiveBondModule({ forceRefresh = false } = {}) {
+    try {
+      const val = await fetchLiveBondModuleRune({ forceRefresh });
+      if (!destroyed && Number.isFinite(val) && val > 0) {
+        liveBondModuleRune = val;
+      }
+    } catch {
+      // Fall back to the Financials 5m live bond-module observation.
+    }
+  }
+
+  function selectBondHistoryMode(nextMode) {
+    if (nextMode !== 'total' && nextMode !== 'active') return;
+    bondHistoryMode = nextMode;
+    savePrefs();
+  }
+
   function selectBondHistoryRange(nextRange) {
     bondHistoryRange = nextRange;
     if (nextRange === 'all' && !bondHistoryLoadedAll) {
@@ -383,8 +404,12 @@
   onMount(() => {
     loadData();
     void loadBondHistory(bondHistoryRange);
+    void loadLiveBondModule();
     refreshPoll = createVisiblePoll(() => {
-      if (!paused) loadData({ silent: true, forceRefresh: true });
+      if (!paused) {
+        loadData({ silent: true, forceRefresh: true });
+        void loadLiveBondModule({ forceRefresh: true });
+      }
     }, { intervalMs: POLL_INTERVAL_MS, immediate: false });
 
     liveStream = subscribeLiveStream({
@@ -475,14 +500,20 @@
       .filter((n) => n?.status === 'Active')
       .reduce((sum, n) => sum + ((Number(n.total_bond) || 0) / 1e8), 0)
     : null;
+  $: bondHistoryModeMeta = BOND_HISTORY_MODES.find((m) => m.id === bondHistoryMode) || BOND_HISTORY_MODES[0];
+  $: liveBondForChart = bondHistoryMode === 'active'
+    ? (liveActiveBondTotalRune > 0 ? liveActiveBondTotalRune : null)
+    : (liveBondModuleRune > 0 ? liveBondModuleRune : null);
   $: normalizedBondHistory = normalizeBondHistoryPoints(bondHistoryRaw, {
-    liveActiveBondRune: liveActiveBondTotalRune > 0 ? liveActiveBondTotalRune : null,
+    mode: bondHistoryMode,
+    liveBondRune: liveBondForChart,
     liveRunePriceUsd: model?.runePriceUsd > 0 ? model.runePriceUsd : null,
     liveDay: model?.asOf ? String(model.asOf).slice(0, 10) : ''
   });
   $: bondHistorySlice = sliceBondHistoryRange(normalizedBondHistory, bondHistoryRange);
   $: bondHistoryOption = bondHistorySlice.points.length
     ? buildBondHistoryOption(bondHistorySlice.points, {
+      mode: bondHistoryMode,
       showRune: bondHistoryShowRune,
       showUsd: bondHistoryShowUsd
     })
@@ -794,11 +825,11 @@
       </div>
     </section>
 
-    <!-- Compact Active Bond Over Time Chart (RUNE + USD, default 1Y) -->
+    <!-- Compact Bond Over Time Chart (Total / Active, RUNE + USD, default Total 1Y) -->
     <section
       class="block bond-history-block"
       class:collapsed={bondHistoryCollapsed}
-      aria-label="Active bond over time in RUNE and USD"
+      aria-label="Bond over time in RUNE and USD"
     >
       <div class="bond-history-head">
         <div class="bond-history-title-wrap">
@@ -809,11 +840,11 @@
               aria-expanded={!bondHistoryCollapsed}
               aria-controls="bond-history-body"
               on:click={toggleBondHistoryCollapsed}
-              title={bondHistoryCollapsed ? 'Expand active bond chart' : 'Collapse active bond chart'}
+              title={bondHistoryCollapsed ? 'Expand bond history chart' : 'Collapse bond history chart'}
             >
               <span class="marker">▌</span>
               <span class="bh-caret" aria-hidden="true">{bondHistoryCollapsed ? '▸' : '▾'}</span>
-              <span>ACTIVE BOND OVER TIME</span>
+              <span>{bondHistoryModeMeta.title}</span>
             </button>
           </h2>
           {#if bondHistorySlice.observedDays > 0}
@@ -843,6 +874,18 @@
         </div>
         {#if !bondHistoryCollapsed}
           <div class="bond-history-controls">
+            <div class="bh-mode-group" role="group" aria-label="Bond history basis">
+              {#each BOND_HISTORY_MODES as m}
+                <button
+                  type="button"
+                  class="bh-mode-btn"
+                  class:active={bondHistoryMode === m.id}
+                  aria-pressed={bondHistoryMode === m.id}
+                  on:click={() => selectBondHistoryMode(m.id)}
+                  title={m.tooltip}
+                >{m.label}</button>
+              {/each}
+            </div>
             <div class="bh-legend" role="group" aria-label="Toggle bond chart series">
               <button
                 type="button"
@@ -850,7 +893,7 @@
                 class:off={!bondHistoryShowRune}
                 aria-pressed={bondHistoryShowRune}
                 on:click={() => toggleBondHistorySeries('rune')}
-                title="Toggle Active Bond (RUNE) line"
+                title="Toggle RUNE line"
               >
                 <span class="bh-swatch rune"></span>RUNE
               </button>
@@ -860,7 +903,7 @@
                 class:off={!bondHistoryShowUsd}
                 aria-pressed={bondHistoryShowUsd}
                 on:click={() => toggleBondHistorySeries('usd')}
-                title="Toggle Active Bond (USD) line"
+                title="Toggle USD line"
               >
                 <span class="bh-swatch usd"></span>USD
               </button>
@@ -895,7 +938,7 @@
             <div
               class="bond-history-canvas"
               role="img"
-              aria-label={`Daily THORChain active bond in RUNE and US dollars from ${bondHistorySlice.startDay} to ${bondHistorySlice.endDay}`}
+              aria-label={`Daily THORChain ${bondHistoryMode === 'active' ? 'active' : 'total'} bond in RUNE and US dollars from ${bondHistorySlice.startDay} to ${bondHistorySlice.endDay}`}
               use:echartsPlot={{ option: bondHistoryOption }}
             ></div>
           {:else}
@@ -2121,6 +2164,34 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 12px;
+  }
+  .bh-mode-group {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--term-border);
+    background: var(--term-surface-deep);
+  }
+  .bh-mode-btn {
+    min-height: 26px;
+    padding: 3px 8px;
+    border: 0;
+    border-right: 1px solid var(--term-border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--term-text-4);
+    font-family: var(--term-font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+    transition: background var(--term-transition), color var(--term-transition);
+  }
+  .bh-mode-btn:last-child { border-right: 0; }
+  .bh-mode-btn:hover { color: var(--term-text); background: var(--term-surface-hover); }
+  .bh-mode-btn.active {
+    background: rgba(120, 176, 255, 0.14);
+    color: var(--term-info);
+    font-weight: 700;
   }
   .bh-legend, .bh-ranges {
     display: flex;

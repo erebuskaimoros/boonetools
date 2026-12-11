@@ -72,13 +72,17 @@ function archiveFloorDayFromEarliestMs(earliestMs) {
 }
 
 export function createFinancialsService({ cacheDir, fetchImpl, requestJson, readRewardAccounting,
-  readClosingBlock, readLiveBond, readArchiveFloor, readWsLive, liveBuckets,
+  readClosingBlock, readLiveBond, readLiveTotalBond, readTotalBondAtHeight, totalBondSeed,
+  readArchiveFloor, readWsLive, liveBuckets,
   now = Date.now, requestSpacingMs = 650, rpcConcurrency = 3 } = {}) {
   const sharedLiveBuckets = liveBuckets || createFinancialLiveBucketStore();
   const publicRequest = createProviderServices({ defaults: { fetchImpl, timeoutMs: 60_000,
     headers: { Accept: 'application/json', 'x-client-id': 'BooneTools-Financials' } } });
   const request = requestJson || ((path, { service = 'midgard' } = {}) => publicRequest(service, path));
-  let cache = { version: CACHE_VERSION, swaps: {}, earnings: {}, bonds: {} };
+  const seedTotalBonds = totalBondSeed?.days && typeof totalBondSeed.days === 'object' ? totalBondSeed.days : {};
+  const seedTotalBondLastDay = typeof totalBondSeed?.lastDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(totalBondSeed.lastDay)
+    ? totalBondSeed.lastDay : null;
+  let cache = { version: CACHE_VERSION, swaps: {}, earnings: {}, bonds: {}, totalBonds: {} };
   let providerQueue = Promise.resolve();
   let archiveAnchorQueue = Promise.resolve();
   let lastRequestAt = 0;
@@ -90,6 +94,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let historyPromise = null;
   let historyError = '';
   let bondPromise = null;
+  let totalBondPromise = null;
   let livePromise = null;
   let liveBondPromise = null;
   let live = null;
@@ -102,6 +107,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let accountingError = '';
   let accountingUpdatedAt = null;
   const activeBondDays = new Set();
+  const activeTotalBondDays = new Set();
   let stopped = false;
   let archiveFloor = null;
   let liveArchiveFloorMs = null;
@@ -110,6 +116,8 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
   let bondError = '';
   const pendingDays = new Set();
   const failedDays = new Map();
+  const pendingTotalBondDays = new Set();
+  const failedTotalBondDays = new Map();
   let stateEpoch = 1;
   let lastDigestEpoch = 0;
   let lastDigestDay = 0;
@@ -123,7 +131,10 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     try {
       const stored = JSON.parse(await readFile(cacheFile, 'utf8'));
       if (stored.version === CACHE_VERSION && stored.swaps && stored.earnings && stored.bonds) {
-        cache = stored;
+        cache = {
+          ...stored,
+          totalBonds: stored.totalBonds && typeof stored.totalBonds === 'object' ? stored.totalBonds : {}
+        };
         if (typeof stored.archiveFloor === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(stored.archiveFloor)) {
           archiveFloor = stored.archiveFloor;
         }
@@ -261,14 +272,24 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     if (hasFreshBond) return;
     const targetDay = snapshot.from;
     liveBondPromise = (async () => {
+      let resolved;
       if (typeof readLiveBond === 'function') {
         const coreBond = await readLiveBond({ from: snapshot.from, to: snapshot.through }).catch(() => null);
-        if (coreBond?.activeBondE8) return coreBond;
+        if (coreBond?.activeBondE8) resolved = coreBond;
       }
-      return fetchFinancialBondDay(snapshot.from, {
-        getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
-        head: health?.lastAggregated, to: snapshot.through, readClosingBlock
-      });
+      if (!resolved) {
+        resolved = await fetchFinancialBondDay(snapshot.from, {
+          getJson: (path, options) => getJson(path, { ...options, lane: 'live' }),
+          head: health?.lastAggregated, to: snapshot.through, readClosingBlock
+        });
+      }
+      if (resolved && !resolved.totalBondE8 && typeof readLiveTotalBond === 'function') {
+        const liveTotal = await readLiveTotalBond().catch(() => null);
+        if (liveTotal?.totalBondE8) {
+          resolved = { ...resolved, totalBondE8: liveTotal.totalBondE8 };
+        }
+      }
+      return resolved;
     })().then((bond) => {
       if (live?.from === targetDay) {
         const bondAsOf = resolveBondAsOf(bond, now());
@@ -467,6 +488,15 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
             getJson: (path, options) => getJson(path, { ...options, lane: 'archive' }),
             head: health?.lastAggregated, readClosingBlock, readArchiveFloor
           });
+          if (typeof readTotalBondAtHeight === 'function'
+            && !cache.totalBonds[day]
+            && !seedTotalBonds[day]
+            && (!seedTotalBondLastDay || day > seedTotalBondLastDay)
+            && Number.isSafeInteger(cache.bonds[day]?.height)
+            && cache.bonds[day].height > 0) {
+            const totalEntry = await readTotalBondAtHeight(cache.bonds[day].height, { day }).catch(() => null);
+            if (totalEntry?.totalBondE8) cache.totalBonds[day] = totalEntry;
+          }
           archiveFailures = 0;
           archiveFailureNewestDay = null;
           bondError = '';
@@ -512,12 +542,56 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     });
   }
 
+  function queueTotalBonds(points) {
+    if (typeof readTotalBondAtHeight !== 'function' || stopped) return;
+    for (const point of [...points].reverse()) {
+      const day = point.day;
+      if (cache.totalBonds[day] || cache.bonds[day]?.totalBondE8) continue;
+      if (seedTotalBonds[day] || (seedTotalBondLastDay && day <= seedTotalBondLastDay)) continue;
+      const height = Number(cache.bonds[day]?.height);
+      if (!Number.isSafeInteger(height) || height <= 0 || isBelowArchiveFloor(day)) continue;
+      if (activeTotalBondDays.has(day) || (failedTotalBondDays.get(day) || 0) > now()) continue;
+      pendingTotalBondDays.add(day);
+    }
+    if (totalBondPromise || !pendingTotalBondDays.size || stopped) return;
+    totalBondPromise = (async () => {
+      while (pendingTotalBondDays.size && !stopped) {
+        const day = [...pendingTotalBondDays].sort().at(-1);
+        pendingTotalBondDays.delete(day);
+        if (cache.totalBonds[day] || cache.bonds[day]?.totalBondE8) continue;
+        const height = Number(cache.bonds[day]?.height);
+        if (!Number.isSafeInteger(height) || height <= 0 || isBelowArchiveFloor(day)) continue;
+        activeTotalBondDays.add(day);
+        try {
+          const entry = await readTotalBondAtHeight(height, { day });
+          if (entry?.totalBondE8) {
+            cache.totalBonds[day] = entry;
+            touchState();
+            await save();
+          }
+        } catch (error) {
+          if (stopped) break;
+          const retryDelay = error?.archiveUnavailable || isAbortOrTimeoutError(error) ? RETRY_MS : 5 * 60_000;
+          failedTotalBondDays.set(day, now() + retryDelay);
+        } finally {
+          activeTotalBondDays.delete(day);
+        }
+      }
+    })().finally(() => {
+      totalBondPromise = null;
+    });
+  }
+
   function buildSnapshotCore(range) {
     const window = financialsWindow(range, now());
+    const mergedTotalBonds = { ...seedTotalBonds, ...cache.totalBonds };
     const historyPoints = buildFinancialsPoints({
       ...window,
       swaps: Object.values(cache.swaps).map((entry) => entry.row),
-      earnings: Object.values(cache.earnings).map((entry) => entry.row), bonds: cache.bonds, rewardAccounting
+      earnings: Object.values(cache.earnings).map((entry) => entry.row),
+      bonds: cache.bonds,
+      totalBonds: mergedTotalBonds,
+      rewardAccounting
     });
     const currentLive = live?.from === window.to
       ? live
@@ -541,6 +615,7 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     const points = appendFinancialsLivePoint(historyPoints, buildLiveFinancialsPoint({
       ...currentLive,
       bond: liveCarried.bond,
+      totalBond: liveCarried.bond?.totalBondE8 ?? null,
       bondAsOf: liveCarried.bondAsOf,
       throughHeight: liveThroughHeight,
       throughTime: liveThroughTime,
@@ -642,7 +717,9 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
     try { await fillHistory(financialsWindow(range, now())); historyError = ''; touchState(); }
     catch (error) { historyError = error.message; touchState(); }
     await syncArchiveFloor();
-    queueBonds(snapshot(range).points.filter((point) => !point.partial));
+    const completedPoints = snapshot(range).points.filter((point) => !point.partial);
+    queueBonds(completedPoints);
+    queueTotalBonds(completedPoints);
   }
 
   async function refreshRewardAccounting() {
@@ -705,6 +782,6 @@ export function createFinancialsService({ cacheDir, fetchImpl, requestJson, read
       if (historyError && !result.points.some((point) => point.incomeRune !== null || point.volumeRune !== null)) throw new Error(historyError);
       return result;
     },
-    async stop() { stopped = true; await Promise.allSettled([bondPromise, historyPromise, livePromise, liveBondPromise, accountingPromise]); await saveQueue; }
+    async stop() { stopped = true; await Promise.allSettled([bondPromise, totalBondPromise, historyPromise, livePromise, liveBondPromise, accountingPromise]); await saveQueue; }
   };
 }

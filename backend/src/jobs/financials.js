@@ -6,7 +6,8 @@ import { createBackendProviderServices } from '../lib/provider-services.js';
 import { config } from '../lib/config.js';
 import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
 import { createFinancialsService, WS_LIVE_REFRESH_MS } from '../shared/financials-service.js';
-import { createFinancialLiveBucketStore } from '../shared/financials-history.js';
+import { createFinancialLiveBucketStore, fetchFinancialTotalBondAtHeight } from '../shared/financials-history.js';
+import { loadTotalBondSeed } from '../shared/total-bond-seed.js';
 import { FINANCIALS_MODEL_TTL_MS, financialsModelKey } from '../shared/financials-read-model.js';
 import { createReadModelEtag, getReadModel, publishReadModel } from '../shared/read-models.js';
 import { saveAcquisition } from '../shared/acquisition-cache.js';
@@ -328,6 +329,15 @@ export async function runFinancialsCollector(options = {}) {
       readRewardAccounting: window => readFinancialRewardAccountingDays(client, window),
       readClosingBlock: window => readFinancialClosingBlockFromLedger(client, window),
       readLiveBond: () => readFinancialLiveBondFromCore(client),
+      totalBondSeed: options.totalBondSeed ?? loadTotalBondSeed(),
+      readTotalBondAtHeight: options.readTotalBondAtHeight
+        ?? ((height) => fetchFinancialTotalBondAtHeight(height, {
+          getJson: (path, opts) => providerRequest(path, { ...opts, lane: 'archive', signal })
+        })),
+      readLiveTotalBond: options.readLiveTotalBond
+        ?? (() => fetchFinancialTotalBondAtHeight(null, {
+          getJson: (path, opts) => providerRequest(path, { ...opts, lane: 'live', signal })
+        })),
       readArchiveFloor,
       ...(wsIntradayEnabled ? { readWsLive: args => readFinancialsWsLiveDay(client, args) } : {})
     });

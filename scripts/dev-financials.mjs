@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { financialsWindow } from '../shared/financials/model.js';
 import { createFinancialsService } from '../backend/src/shared/financials-service.js';
+import { fetchFinancialTotalBondAtHeight } from '../backend/src/shared/financials-history.js';
+import { loadTotalBondSeed } from '../backend/src/shared/total-bond-seed.js';
 import { createFinancialsHourlyService } from '../backend/src/shared/financials-hourly.js';
 import { financialHourlyWindow } from '../shared/financials/hourly.js';
 import { financialLocalDay } from '../shared/financials/day-window.js';
@@ -45,7 +47,7 @@ export function createFinancialsDevRequest(transport = requestFromProviders, { b
   const request = createProviderServices({ transport });
   return (path, { service = 'midgard', signal } = {}) => {
     signal?.throwIfAborted();
-    if (!['midgard', 'rpc'].includes(service)) throw new Error('Financials provider is not allowlisted');
+    if (!['midgard', 'rpc', 'thornode'].includes(service)) throw new Error('Financials provider is not allowlisted');
     if (service === 'midgard') budget({ bulk: bulk || /^\/actions(?:[/?]|$)/.test(path) });
     return request(service, path, {
       timeoutMs: 60_000, providerMinIntervalMs: service === 'rpc' ? 650 : 1000,
@@ -172,8 +174,16 @@ export function createFinancialsDevPlugin({ root, cacheDir, days = createFinanci
       // Migrate, or refuse unusable observations, before any acquisition starts.
       await historyCache.prepare(path.join(cacheDir, 'history-v1.json'));
       await hourlyCache.prepare(path.join(cacheDir, 'hourly-v1.json'));
-      service = createService({ cacheDir, requestJson: createFinancialsDevRequest(), rpcConcurrency: 6 });
-      hourly = createHourlyService({ cacheDir, requestJson: createFinancialsDevRequest() });
+      const devRequest = createFinancialsDevRequest();
+      service = createService({
+        cacheDir,
+        requestJson: devRequest,
+        rpcConcurrency: 6,
+        totalBondSeed: loadTotalBondSeed(),
+        readTotalBondAtHeight: (height) => fetchFinancialTotalBondAtHeight(height, { getJson: devRequest }),
+        readLiveTotalBond: () => fetchFinancialTotalBondAtHeight(null, { getJson: devRequest })
+      });
+      hourly = createHourlyService({ cacheDir, requestJson: devRequest });
       days.start();
       server.httpServer?.once('close', stop);
       server.middlewares.use(async (req, res, next) => {

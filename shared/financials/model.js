@@ -121,7 +121,7 @@ function indexIntervals(intervals, from, to) {
   }).map((row) => [Number(row.startTime), row]));
 }
 
-export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, rewardAccounting = {}, from, to }) {
+export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, totalBonds = {}, rewardAccounting = {}, from, to }) {
   const swapDays = indexIntervals(swaps, from, to);
   const earningDays = indexIntervals(earnings, from, to);
   const points = [];
@@ -130,6 +130,9 @@ export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, r
     const swap = swapDays.get(start);
     const income = earningDays.get(start);
     const bond = bonds[day];
+    const totalBondEntry = totalBonds?.[day];
+    const totalBondE8 = bond?.totalBondE8
+      ?? (typeof totalBondEntry === 'string' ? totalBondEntry : totalBondEntry?.totalBondE8);
     const runePriceUsd = positive(income?.runePriceUSD);
     const incomeRune = amount(income?.earnings);
     const swapCountRaw = integerAmount(swap?.totalCount);
@@ -148,6 +151,7 @@ export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, r
       ...financialRewardBreakdown(income, rewardAccounting[day], { from: start, through: start + DAY_SECONDS }),
       bondingEarningsRune: amount(income?.bondingEarnings),
       activeBondRune: amount(bond?.activeBondE8),
+      totalBondRune: amount(totalBondE8),
       bondingApr: dailyBondingApr(income?.bondingEarnings, bond?.activeBondE8),
       runePriceUsd,
       bondHeight: bond?.height ?? null,
@@ -157,11 +161,13 @@ export function buildFinancialsPoints({ swaps = [], earnings = [], bonds = {}, r
   return points;
 }
 
-export function buildLiveFinancialsPoint({ from, through = from, throughHeight = null, throughTime = null, swaps, earnings, bond, bondAsOf = null, rewardAccounting }) {
+export function buildLiveFinancialsPoint({ from, through = from, throughHeight = null, throughTime = null, swaps, earnings, bond, totalBond = null, bondAsOf = null, rewardAccounting }) {
   const day = utcDay(from);
   const interval = (row) => row ? [{ ...row, startTime: from, endTime: from + DAY_SECONDS }] : [];
   const point = buildFinancialsPoints({ from, to: from + DAY_SECONDS,
-    swaps: interval(swaps), earnings: interval(earnings), bonds: { [day]: bond }
+    swaps: interval(swaps), earnings: interval(earnings),
+    bonds: { [day]: bond },
+    totalBonds: totalBond ? { [day]: totalBond } : {}
   })[0];
   const resolvedBondAsOf = bondAsOf || bond?.bondAsOf || bond?.fetchedAt || null;
   return { ...point, partial: true, through, elapsedSeconds: through - from,
