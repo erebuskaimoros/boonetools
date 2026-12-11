@@ -64,9 +64,156 @@ export const CENSOR_FLAGGED_OPERATORS = Object.freeze({
   })
 });
 
+export const CENSOR_BP_DUST_THRESHOLD_RUNE = 10;
+
 export function getOperatorCensorFlag(operatorAddress) {
   const key = String(operatorAddress || '').trim().toLowerCase();
   return CENSOR_FLAGGED_OPERATORS[key] || null;
+}
+
+/**
+ * Checks whether any supplied THOR address is currently an active non-dust
+ * bond provider (or active operator) on a censor-flagged node.
+ *
+ * Standby/Disabled nodes and sub-threshold leftover unbond dust (< 10 RUNE)
+ * are ignored so ex-BPs and dust wallets are not blocked.
+ */
+export function findActiveCensorBondExposure(addresses, nodes = [], { minBondRune = CENSOR_BP_DUST_THRESHOLD_RUNE } = {}) {
+  const rawList = Array.isArray(addresses) ? addresses : [addresses];
+  const targetByLower = new Map();
+  for (const item of rawList) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (!targetByLower.has(lower)) targetByLower.set(lower, trimmed);
+  }
+  if (!targetByLower.size || !Array.isArray(nodes) || !nodes.length) return null;
+
+  const minRune = Number.isFinite(Number(minBondRune)) && Number(minBondRune) >= 0
+    ? Number(minBondRune)
+    : CENSOR_BP_DUST_THRESHOLD_RUNE;
+
+  const perAddress = new Map();
+  const ensureEntry = (lower) => {
+    let entry = perAddress.get(lower);
+    if (!entry) {
+      const original = targetByLower.get(lower) || lower;
+      entry = {
+        address: original,
+        shortAddress: shortAddress(lower, 4),
+        totalCensorBondRune: 0,
+        isCensorOperator: false,
+        operatorsMap: new Map()
+      };
+      perAddress.set(lower, entry);
+    }
+    return entry;
+  };
+
+  for (const node of nodes) {
+    if (String(node?.status || '').toLowerCase() !== 'active') continue;
+    const opAddress = String(node?.node_operator_address || '').trim();
+    const flag = getOperatorCensorFlag(opAddress);
+    if (!flag) continue;
+    const opLower = opAddress.toLowerCase();
+    const nodeAddress = String(node?.node_address || '').trim();
+    const shortNode = shortAddress(nodeAddress, 4);
+
+    if (targetByLower.has(opLower)) {
+      const entry = ensureEntry(opLower);
+      entry.isCensorOperator = true;
+      let opEntry = entry.operatorsMap.get(opLower);
+      if (!opEntry) {
+        opEntry = { operatorAddress: opAddress, shortOp: flag.shortOp, flag, nodes: [] };
+        entry.operatorsMap.set(opLower, opEntry);
+      }
+      if (!opEntry.nodes.some((n) => n.nodeAddress.toLowerCase() === nodeAddress.toLowerCase())) {
+        opEntry.nodes.push({ nodeAddress, shortNode, bondRune: 0 });
+      }
+    }
+
+    const providers = Array.isArray(node?.bond_providers?.providers) ? node.bond_providers.providers : [];
+    for (const provider of providers) {
+      const bpLower = String(provider?.bond_address || '').trim().toLowerCase();
+      if (!bpLower || !targetByLower.has(bpLower)) continue;
+      const bondRune = e8ToRune(provider?.bond);
+      if (!(bondRune > 0)) continue;
+      const entry = ensureEntry(bpLower);
+      entry.totalCensorBondRune += bondRune;
+      let opEntry = entry.operatorsMap.get(opLower);
+      if (!opEntry) {
+        opEntry = { operatorAddress: opAddress, shortOp: flag.shortOp, flag, nodes: [] };
+        entry.operatorsMap.set(opLower, opEntry);
+      }
+      const existingNode = opEntry.nodes.find((n) => n.nodeAddress.toLowerCase() === nodeAddress.toLowerCase());
+      if (existingNode) {
+        existingNode.bondRune += bondRune;
+      } else {
+        opEntry.nodes.push({ nodeAddress, shortNode, bondRune });
+      }
+    }
+  }
+
+  const blockedAddresses = [];
+  const uniqueOps = new Map();
+  const uniqueNodes = new Map();
+
+  for (const entry of perAddress.values()) {
+    if (!entry.isCensorOperator && entry.totalCensorBondRune < minRune) continue;
+    const operators = [...entry.operatorsMap.values()]
+      .map((op) => ({
+        ...op,
+        nodes: op.nodes.filter((n) => entry.isCensorOperator || n.bondRune >= minRune || entry.totalCensorBondRune >= minRune)
+      }))
+      .sort((a, b) => a.shortOp.localeCompare(b.shortOp));
+    blockedAddresses.push({
+      address: entry.address,
+      shortAddress: entry.shortAddress,
+      totalCensorBondRune: entry.totalCensorBondRune,
+      isCensorOperator: entry.isCensorOperator,
+      operators
+    });
+    for (const op of operators) {
+      const opKey = op.operatorAddress.toLowerCase();
+      if (!uniqueOps.has(opKey)) {
+        uniqueOps.set(opKey, {
+          operatorAddress: op.operatorAddress,
+          shortOp: op.shortOp,
+          flag: op.flag,
+          nodes: new Map()
+        });
+      }
+      const aggOp = uniqueOps.get(opKey);
+      for (const n of op.nodes) {
+        const nKey = n.nodeAddress.toLowerCase();
+        if (!aggOp.nodes.has(nKey)) aggOp.nodes.set(nKey, { nodeAddress: n.nodeAddress, shortNode: n.shortNode });
+        if (!uniqueNodes.has(nKey)) {
+          uniqueNodes.set(nKey, {
+            nodeAddress: n.nodeAddress,
+            shortNode: n.shortNode,
+            operatorAddress: op.operatorAddress,
+            shortOp: op.shortOp
+          });
+        }
+      }
+    }
+  }
+
+  if (!blockedAddresses.length) return null;
+
+  return {
+    minBondRune: minRune,
+    blockedAddresses,
+    operators: [...uniqueOps.values()]
+      .map((op) => ({
+        operatorAddress: op.operatorAddress,
+        shortOp: op.shortOp,
+        flag: op.flag,
+        nodes: [...op.nodes.values()].sort((a, b) => a.shortNode.localeCompare(b.shortNode))
+      }))
+      .sort((a, b) => a.shortOp.localeCompare(b.shortOp)),
+    nodes: [...uniqueNodes.values()].sort((a, b) => a.shortNode.localeCompare(b.shortNode))
+  };
 }
 
 export const NODE_TABS = Object.freeze([

@@ -6,6 +6,8 @@
  * because base58 formats (BTC legacy, SOL) are case-sensitive.
  */
 
+import { getOperatorCensorFlag } from '../nodes/model.js';
+
 export const STORAGE_KEY = 'position_tracker_addresses';
 export const LEGACY_BOND_KEY = 'bond_tracker_address';
 export const MAX_TRACKED_ADDRESSES = 25;
@@ -49,19 +51,23 @@ export function isThorAddress(address) {
   return detectAddressChain(address) === 'THOR';
 }
 
-/** Pick a distinct funded bond provider, ignoring inactive nodes and dust. */
+/** Pick a distinct funded bond provider, ignoring inactive nodes, censor ops, and dust. */
 export function pickRandomBondAddress(nodes, rng = Math.random) {
+  const censorProviders = new Set();
   const providers = new Set();
   for (const node of Array.isArray(nodes) ? nodes : []) {
     if (node?.status !== 'Active') continue;
+    const isCensorOp = Boolean(getOperatorCensorFlag(node?.node_operator_address));
     const entries = node.bond_providers?.providers;
     for (const provider of Array.isArray(entries) ? entries : []) {
       const address = normalizeTrackedAddress(provider?.bond_address);
       const bond = Number(provider?.bond);
-      if (isThorAddress(address) && Number.isFinite(bond) && bond > 1e8) providers.add(address);
+      if (!isThorAddress(address) || !Number.isFinite(bond) || bond <= 1e8) continue;
+      if (isCensorOp) censorProviders.add(address);
+      else providers.add(address);
     }
   }
-  const candidates = [...providers];
+  const candidates = [...providers].filter((address) => !censorProviders.has(address));
   if (!candidates.length) return '';
   const draw = Number(rng());
   const index = Number.isFinite(draw) ? Math.min(candidates.length - 1, Math.max(0, Math.floor(draw * candidates.length))) : 0;

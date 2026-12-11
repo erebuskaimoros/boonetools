@@ -8,6 +8,7 @@ import {
   addAddresses,
   detectAddressChain,
   loadTrackedAddresses,
+  pickRandomBondAddress,
   removeAddress,
   STORAGE_KEY,
   LEGACY_BOND_KEY
@@ -487,4 +488,30 @@ test('findCensorBondTarget flags nodes operated by censor operators and ignores 
   assert.equal(findCensorBondTarget(NODE, nodes), null);
   assert.equal(findCensorBondTarget('thor1unknown', nodes), null);
   assert.equal(findCensorBondTarget('', nodes), null);
+});
+
+test('pickRandomBondAddress excludes active censor-node bond providers', () => {
+  const censorBp = 'thor1a8wjscwgac7ts78p38dfjp9rgnq7k5g8ywrh83';
+  const cleanBp = 'thor120mpler6mkgdszaz6pah65crjenmjr74futj97';
+  const nodes = [
+    {
+      node_address: 'thor19uyg2vvsja9cfpejdj0c6pm7exfk87envj5s5h',
+      node_operator_address: 'thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln',
+      status: 'Active',
+      bond_providers: { providers: [{ bond_address: censorBp, bond: '4468800000000' }] }
+    },
+    {
+      node_address: 'thor1cleannode000000000000000000000000000001',
+      node_operator_address: 'thor145j86em232hwuh7h483eqe5shamnwp2wwqsg5j',
+      status: 'Active',
+      bond_providers: {
+        providers: [
+          { bond_address: censorBp, bond: '1000000000000' },
+          { bond_address: cleanBp, bond: '5000000000000' }
+        ]
+      }
+    }
+  ];
+  assert.equal(pickRandomBondAddress(nodes, () => 0), cleanBp);
+  assert.equal(pickRandomBondAddress(nodes, () => 0.99), cleanBp);
 });

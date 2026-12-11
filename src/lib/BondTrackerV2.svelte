@@ -27,6 +27,8 @@
   import { formatNumber, simplifyNumber, formatCountdown, getAddressSuffix } from '$lib/utils/formatting';
   import { fromBaseUnit } from '$lib/utils/blockchain';
   import { getChurnState, getNodes, getLeaveStatus, LEAVE_STATUS } from '$lib/utils/nodes';
+  import { findActiveCensorBondExposure, getOperatorCensorFlag } from '$lib/nodes/model.js';
+  import CensorBondBlockedView from './components/CensorBondBlockedView.svelte';
   import { estimateCurrentChurnYields } from '$lib/bond-tracker/apy.js';
   import { selectReusableBondNode, validateBondNodes } from '$lib/bond-tracker/shared-nodes.js';
   import { calculateAPR, calculateAPY } from '$lib/utils/calculations';
@@ -79,6 +81,7 @@
   let showContent = true; // Show content by default
   let noCurrentBonds = false;
   let bondDataError = null;
+  let censorExposure = null;
   let bondRequestGeneration = 0;
   let loadedBondAddress = '';
 
@@ -287,7 +290,7 @@
     }
   };
 
-  const fetchBondData = async () => {
+  const fetchBondData = async ({ fresh = false } = {}) => {
     const requestGeneration = ++bondRequestGeneration;
     const requestedBondAddress = my_bond_address;
     if (loadedBondAddress !== requestedBondAddress) {
@@ -306,18 +309,35 @@
       // which has been intermittently returning 500s in browser traffic.
       let allNodesData;
       let observation = {};
-      try {
-        const snapshot = await booneToolsApi.get('/network-snapshot', { query: { field: 'nodes', include_meta: 'true' } });
-        if (requestGeneration !== bondRequestGeneration) return;
-        allNodesData = validateBondNodes(snapshot.value);
-        observation = snapshot.stale ? {} : snapshot.field_meta;
-      } catch {
-        if (requestGeneration !== bondRequestGeneration) return;
+      if (fresh) {
         allNodesData = validateBondNodes(await getNodes({ cache: false }));
+      } else {
+        try {
+          const snapshot = await booneToolsApi.get('/network-snapshot', { query: { field: 'nodes', include_meta: 'true' } });
+          if (requestGeneration !== bondRequestGeneration) return;
+          allNodesData = validateBondNodes(snapshot.value);
+          observation = snapshot.stale ? {} : snapshot.field_meta;
+        } catch {
+          if (requestGeneration !== bondRequestGeneration) return;
+          allNodesData = validateBondNodes(await getNodes({ cache: false }));
+        }
       }
       if (requestGeneration !== bondRequestGeneration) return;
       nodesObservation = observation;
       allNodes = allNodesData;
+      const exposure = findActiveCensorBondExposure(requestedBondAddress, allNodesData);
+      if (exposure) {
+        censorExposure = exposure;
+        resetCurrentBond();
+        resetBondHistory();
+        showData = false;
+        showContent = false;
+        noCurrentBonds = false;
+        bondDataError = null;
+        isLoading = false;
+        return;
+      }
+      censorExposure = null;
       const nodesWithBond = getBondNodesFromThorNodes(allNodesData, requestedBondAddress);
 
       if (nodesWithBond.length === 0) {
@@ -912,6 +932,7 @@
     loadedBondAddress = '';
     noCurrentBonds = false;
     bondDataError = null;
+    censorExposure = null;
     includeHistorical = false;
     isLoading = false;
     showContent = true;
@@ -1027,11 +1048,30 @@
         throw new Error('No active nodes found');
       }
 
-      const randomNode = activeNodes[Math.floor(Math.random() * activeNodes.length)];
-      const bondProviders = randomNode.bond_providers.providers;
-      const randomBondProvider = bondProviders[Math.floor(Math.random() * bondProviders.length)];
-
-      my_bond_address = randomBondProvider.bond_address;
+      const censorBps = new Set();
+      for (const node of activeNodes) {
+        if (!getOperatorCensorFlag(node.node_operator_address)) continue;
+        for (const p of node.bond_providers?.providers || []) {
+          if (Number(p?.bond || 0) > 1e8 && p?.bond_address) {
+            censorBps.add(String(p.bond_address).toLowerCase());
+          }
+        }
+      }
+      const eligibleNodes = activeNodes.filter(node => !getOperatorCensorFlag(node.node_operator_address));
+      const pool = eligibleNodes.length ? eligibleNodes : activeNodes;
+      const candidates = [];
+      for (const node of pool) {
+        for (const p of node.bond_providers?.providers || []) {
+          const addr = String(p?.bond_address || '');
+          if (addr && Number(p?.bond || 0) > 1e8 && !censorBps.has(addr.toLowerCase())) {
+            candidates.push(addr);
+          }
+        }
+      }
+      if (!candidates.length) {
+        throw new Error('No eligible active bond providers found');
+      }
+      my_bond_address = candidates[Math.floor(Math.random() * candidates.length)];
       bondAddressSuffix = getAddressSuffix(my_bond_address, 4);
 
       // Use the standard data flow which handles single/multi-node detection
@@ -1060,7 +1100,16 @@
 </script>
 
 <div class="bt">
-  {#if !showData}
+  {#if censorExposure}
+    <CensorBondBlockedView
+      tool="Bond Tracker"
+      exposure={censorExposure}
+      checking={isLoading}
+      resetLabel="try another address"
+      on:reset={switchAddress}
+      on:recheck={() => fetchBondData({ fresh: true })}
+    />
+  {:else if !showData}
     <!-- Entry form -->
     <div class="entry">
       <form on:submit={handleSubmit}>
@@ -1089,7 +1138,7 @@
     {#if bondDataError}
       <div class="position-status err" role="alert">
         <span>ERR · {bondDataError}</span>
-        <button class="hist-toggle" on:click={fetchBondData}>Retry</button>
+        <button class="hist-toggle" on:click={() => fetchBondData()}>Retry</button>
         <button class="hist-toggle" on:click={switchAddress}>Change address</button>
       </div>
     {/if}
@@ -1179,7 +1228,7 @@
             >HIST</button>
           {/if}
           <CurrencySelector />
-          <button class="icon-btn" on:click={fetchBondData} title="Refresh"><RefreshIcon size={14} /></button>
+          <button class="icon-btn" on:click={() => fetchBondData()} title="Refresh"><RefreshIcon size={14} /></button>
           <button class="icon-btn" on:click={copyLink} title="Copy Link"><CopyIcon size={14} /></button>
           <button class="icon-btn" on:click={openRuneScan} title="RuneScan">
             <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

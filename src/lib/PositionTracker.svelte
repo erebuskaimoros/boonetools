@@ -2,6 +2,7 @@
   import { formatLocalTime } from './utils/datetime.js';
   import { onDestroy, onMount, tick } from 'svelte';
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
+  import CensorBondBlockedView from './components/CensorBondBlockedView.svelte';
   import CurrencySelector from './components/CurrencySelector.svelte';
   import BondPanel from './position-tracker/BondPanel.svelte';
   import BondMetrics from './position-tracker/BondMetrics.svelte';
@@ -24,6 +25,7 @@
     MAX_TRACKED_ADDRESSES
   } from './position-tracker/addresses.js';
   import { loadActionGates, loadBonds, loadLiquidity, loadMarket, loadNodes, loadTcy } from './position-tracker/data.js';
+  import { findActiveCensorBondExposure } from './nodes/model.js';
   import { COMPACT_MAX_WIDTH, getTrackerStorage, isCompactLayout, loadLayoutPreference, saveLayoutPreference } from './position-tracker/layout.js';
   import { buildRuneRows, rowsFor, summarize, summarizeByAddress } from './position-tracker/model.js';
   import { fmtAmount, fmtPct, shortAddr } from './position-tracker/format.js';
@@ -80,6 +82,9 @@
 
   let walletOpen = false;
   let actionSpec = null;
+  let censorExposure = null;
+  let censorChecking = false;
+  let censorCheckCompleted = false;
   let refreshTimer = null;
   let clockTimer = null;
   let now = Date.now() / 1000;
@@ -233,20 +238,75 @@
     editingLabel = '';
   }
 
+  function clearPortfolioData() {
+    bondRows = [];
+    bondNodes = [];
+    lpRows = [];
+    tcyRows = [];
+    claimRows = [];
+    walletBalances = {};
+    bondHistory = [];
+    bondHistoryLoading = false;
+    bondHistoryLoaded = false;
+    bondHistoryError = '';
+    errors = [];
+    actionSpec = null;
+    loadedOnce = false;
+    lastUpdated = null;
+  }
+
+  function clearBlockedAddresses() {
+    const blockedSet = new Set(
+      (censorExposure?.blockedAddresses || []).map((entry) => String(entry.address || '').toLowerCase())
+    );
+    const remaining = tracked.filter((entry) => !blockedSet.has(String(entry.address || '').toLowerCase()));
+    if (focusAddress && blockedSet.has(focusAddress.toLowerCase())) focusAddress = '';
+    censorExposure = null;
+    censorChecking = false;
+    censorCheckCompleted = !remaining.some((entry) => isThorAddress(entry.address));
+    clearPortfolioData();
+    persist(remaining);
+    if (remaining.length) refresh();
+  }
+
   async function refresh({ fresh = false } = {}) {
     const id = ++requestId;
     const list = tracked.map((entry) => entry.address);
     if (!list.length) {
-      bondRows = [];
-      lpRows = [];
-      tcyRows = [];
-      claimRows = [];
-      walletBalances = {};
-      errors = [];
+      censorExposure = null;
+      censorChecking = false;
+      censorCheckCompleted = true;
+      clearPortfolioData();
       return;
     }
     loading = true;
     const nextErrors = [];
+    const hasThorAddress = list.some(isThorAddress);
+    if (hasThorAddress) {
+      censorChecking = true;
+      try {
+        const gateNodes = await loadNodes({ fresh });
+        if (id !== requestId) return;
+        const exposure = findActiveCensorBondExposure(list, gateNodes);
+        censorChecking = false;
+        censorCheckCompleted = true;
+        if (exposure) {
+          censorExposure = exposure;
+          clearPortfolioData();
+          loading = false;
+          return;
+        }
+        censorExposure = null;
+      } catch {
+        if (id !== requestId) return;
+        censorChecking = false;
+        censorCheckCompleted = true;
+      }
+    } else {
+      censorExposure = null;
+      censorChecking = false;
+      censorCheckCompleted = true;
+    }
     try {
       const nextMarket = await loadMarket();
       if (id !== requestId) return;
@@ -258,6 +318,13 @@
         loadActionGates()
       ]);
       if (id !== requestId) return;
+      const postExposure = bonds?.nodes ? findActiveCensorBondExposure(list, bonds.nodes) : null;
+      if (postExposure) {
+        censorExposure = postExposure;
+        clearPortfolioData();
+        loading = false;
+        return;
+      }
       if (bonds) {
         bondRows = bonds.rows;
         bondNodes = bonds.nodes;
@@ -314,6 +381,10 @@
     const target = event.target;
     if (target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
     const key = event.key.toLowerCase();
+    if (censorExposure) {
+      if (key === 'r' && !loading) refresh({ fresh: true });
+      return;
+    }
     if (key === 'escape') focusAddress = '';
     else if (key === 'r' && !loading) refresh({ fresh: true });
     else if (key === 'w') walletOpen = true;
@@ -353,6 +424,8 @@
       saveTrackedAddresses(tracked, getTrackerStorage());
       syncUrl();
       refresh();
+    } else {
+      censorCheckCompleted = true;
     }
     clockTimer = setInterval(() => {
       now = Date.now() / 1000;
@@ -370,6 +443,20 @@
 <svelte:document on:visibilitychange={refreshIfStale} />
 
 <section class="ptrack" class:compact>
+  {#if censorExposure}
+    <CensorBondBlockedView
+      tool="Thorfolio"
+      exposure={censorExposure}
+      checking={loading || censorChecking}
+      resetLabel={tracked.length > censorExposure.blockedAddresses.length ? 'remove blocked address' : 'try another address'}
+      on:reset={clearBlockedAddresses}
+      on:recheck={() => refresh({ fresh: true })}
+    />
+  {:else if thorTracked.length && !censorCheckCompleted && !loadedOnce}
+    <section class="block empty" role="status" aria-live="polite">
+      <p class="empty-line"><span class="prompt">$</span> checking bond status…</p>
+    </section>
+  {:else}
   {#if compact}
     <div class="mbar">
       <h1 class="sr-only">Thorfolio</h1>
@@ -747,22 +834,25 @@
       the RUNE price on the day they were paid. Bond APY is projected from the reward earned so far this churn.
     </p>
   {/if}
+  {/if}
 </section>
 
-<WalletModal bind:open={walletOpen} />
+{#if !censorExposure}
+  <WalletModal bind:open={walletOpen} />
 
-{#if actionSpec}
-  <ActionModal
-    spec={actionSpec}
-    accounts={$walletAccounts}
-    {market}
-    {gates}
-    nodes={bondNodes}
-    thorAddresses={[...new Set([...thorTracked, ...$walletAccounts.filter((account) => account.network === 'THOR').map((account) => account.address)])]}
-    on:close={() => (actionSpec = null)}
-    on:connect={() => (walletOpen = true)}
-    on:submitted={handleSubmitted}
-  />
+  {#if actionSpec}
+    <ActionModal
+      spec={actionSpec}
+      accounts={$walletAccounts}
+      {market}
+      {gates}
+      nodes={bondNodes}
+      thorAddresses={[...new Set([...thorTracked, ...$walletAccounts.filter((account) => account.network === 'THOR').map((account) => account.address)])]}
+      on:close={() => (actionSpec = null)}
+      on:connect={() => (walletOpen = true)}
+      on:submitted={handleSubmitted}
+    />
+  {/if}
 {/if}
 
 <style>

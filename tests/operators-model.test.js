@@ -9,7 +9,13 @@ import {
   filterOperators,
   sortOperators
 } from '../src/lib/operators/model.js';
-import { filterNodes, getOperatorCensorFlag, normalizeNodesDashboard } from '../src/lib/nodes/model.js';
+import {
+  CENSOR_BP_DUST_THRESHOLD_RUNE,
+  filterNodes,
+  findActiveCensorBondExposure,
+  getOperatorCensorFlag,
+  normalizeNodesDashboard
+} from '../src/lib/nodes/model.js';
 
 function isoAt(baseMs, hoursOffset) {
   return new Date(baseMs + hoursOffset * 3_600_000).toISOString();
@@ -438,4 +444,64 @@ test('censor operator flag tags censor operators on both Operators and Nodes mod
     filterNodes(nodesModel.nodes, { search: 'censor' }).map((n) => n.operatorAddress),
     [k6jt]
   );
+});
+
+test('findActiveCensorBondExposure blocks active non-dust censor BPs and ignores dust, standby, and clean BPs', () => {
+  const k6jt = 'thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt';
+  const n8ln = 'thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln';
+  const cleanOp = 'thor145j86em232hwuh7h483eqe5shamnwp2wwqsg5j';
+  const activeCensorBp = 'thor1a8wjscwgac7ts78p38dfjp9rgnq7k5g8ywrh83';
+  const dustBp = 'thor1m24nuaxr5g42qec3mc73ucdk7zwf9qsrmkjhx6';
+  const standbyOnlyBp = 'thor1standbybp000000000000000000000000000001';
+  const cleanBp = 'thor1cleanbp00000000000000000000000000000001';
+
+  const nodes = [
+    {
+      node_address: 'thor19uyg2vvsja9cfpejdj0c6pm7exfk87envj5s5h',
+      node_operator_address: n8ln,
+      status: 'Active',
+      bond_providers: {
+        providers: [
+          { bond_address: activeCensorBp, bond: String(44_688 * 1e8) },
+          { bond_address: dustBp, bond: String(Math.round(1.07 * 1e8)) },
+          { bond_address: n8ln, bond: String(5 * 1e8) }
+        ]
+      }
+    },
+    {
+      node_address: 'thor1standbycensor00000000000000000000000001',
+      node_operator_address: k6jt,
+      status: 'Standby',
+      bond_providers: {
+        providers: [{ bond_address: standbyOnlyBp, bond: String(500_000 * 1e8) }]
+      }
+    },
+    {
+      node_address: 'thor1cleannode000000000000000000000000000001',
+      node_operator_address: cleanOp,
+      status: 'Active',
+      bond_providers: {
+        providers: [
+          { bond_address: cleanBp, bond: String(100_000 * 1e8) },
+          { bond_address: dustBp, bond: String(180_000 * 1e8) }
+        ]
+      }
+    }
+  ];
+
+  assert.equal(CENSOR_BP_DUST_THRESHOLD_RUNE, 10);
+
+  const blocked = findActiveCensorBondExposure([cleanBp, activeCensorBp.toUpperCase()], nodes);
+  assert.ok(blocked);
+  assert.deepEqual(blocked.blockedAddresses.map((a) => a.shortAddress), ['rh83']);
+  assert.deepEqual(blocked.operators.map((o) => o.shortOp), ['n8ln']);
+  assert.deepEqual(blocked.nodes.map((n) => n.shortNode), ['5s5h']);
+
+  assert.equal(findActiveCensorBondExposure(dustBp, nodes), null);
+  assert.equal(findActiveCensorBondExposure(standbyOnlyBp, nodes), null);
+  assert.equal(findActiveCensorBondExposure(cleanBp, nodes), null);
+
+  const blockedOp = findActiveCensorBondExposure(n8ln, nodes);
+  assert.ok(blockedOp);
+  assert.equal(blockedOp.blockedAddresses[0].isCensorOperator, true);
 });

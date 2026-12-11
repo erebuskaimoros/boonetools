@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'svelte/compiler';
 import { validateBondNodes } from '../src/lib/bond-tracker/shared-nodes.js';
+import { findActiveCensorBondExposure, getOperatorCensorFlag } from '../src/lib/nodes/model.js';
 
 const source = readFileSync(new URL('../src/lib/BondTrackerV2.svelte', import.meta.url), 'utf8');
 const script = parse(source).instance.content;
@@ -38,7 +39,7 @@ function createTracker({ savedAddress = '', search = '', getSnapshot, getNodes, 
       my_bond_address, my_bond, my_award, APY, node_address, bondNodes,
       totalBond, totalAward, aggregateAPY, nodeOperatorFee, bondvaluebtc,
       isLoading, showContent, showData, historyLoading, historyLoaded, churnHistory,
-      noCurrentBonds, bondDataError
+      noCurrentBonds, bondDataError, censorExposure
     }; }
   })`, {
     URL, URLSearchParams,
@@ -63,6 +64,8 @@ function createTracker({ savedAddress = '', search = '', getSnapshot, getNodes, 
     } },
     getNodes: getNodes || (async () => { throw new Error('Node provider unavailable'); }),
     validateBondNodes,
+    findActiveCensorBondExposure,
+    getOperatorCensorFlag,
     getAddressSuffix: (address) => address.slice(-4),
     get: () => 'USD', currentCurrency: {},
     onMount() {}, onDestroy() {},
@@ -218,4 +221,35 @@ test('history finishing after change address cannot replace the new address hist
   assert.equal(state.historyLoaded, false);
   assert.equal(state.historyLoading, false);
   assert.equal(state.churnHistory.length, 0);
+});
+
+test('an active non-dust BP of a censor node is blocked without serving bond data or queuing history', async () => {
+  const censorBp = 'thor1a8wjscwgac7ts78p38dfjp9rgnq7k5g8ywrh83';
+  const { tracker, calls, storage } = createTracker({
+    getSnapshot: () => ({
+      value: [{
+        node_address: 'thor19uyg2vvsja9cfpejdj0c6pm7exfk87envj5s5h',
+        node_operator_address: 'thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln',
+        status: 'Active',
+        bond_providers: {
+          providers: [{ bond_address: censorBp, bond: String(44_688 * 1e8) }]
+        }
+      }],
+      field_meta: {}
+    })
+  });
+  tracker.submit(censorBp);
+  await new Promise((resolve) => setImmediate(resolve));
+  const state = tracker.state();
+  assert.equal(state.isLoading, false);
+  assert.equal(state.showData, false);
+  assert.equal(state.my_bond, 0);
+  assert.equal(state.historyLoading, false);
+  assert.equal(state.historyLoaded, false);
+  assert.equal(state.censorExposure?.operators?.[0]?.shortOp, 'n8ln');
+  assert.equal(storage.has('bond_tracker_address'), false);
+  assert.deepEqual(calls, ['/network-snapshot']);
+
+  tracker.switchAddress();
+  assert.equal(tracker.state().censorExposure, null);
 });
