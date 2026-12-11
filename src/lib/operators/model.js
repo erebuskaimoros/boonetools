@@ -35,6 +35,9 @@ import {
 
 export { formatVoteResponseDuration };
 
+export const OPERATOR_BP_DUST_THRESHOLD_RUNE = 10;
+const OPERATOR_BP_DUST_THRESHOLD_E8 = OPERATOR_BP_DUST_THRESHOLD_RUNE * 1e8;
+
 export const OPERATOR_SCOPES = Object.freeze([
   { id: 'active', label: 'ACTIVE NODES' },
   { id: 'all', label: 'ALL BONDED' }
@@ -169,7 +172,10 @@ function normalizeOperatorNodes(rawNodes = [], {
     }
 
     const fundedProviders = providers.filter((p) => p.bondE8 > 0);
-    const whitelistedZeroCount = providers.length - fundedProviders.length;
+    // Exclude external dust (< 10 RUNE) from BP counts; always count the operator address.
+    const countedProviders = providers.filter((p) => p.isOwnOperator || p.bondE8 >= OPERATOR_BP_DUST_THRESHOLD_E8);
+    const dustProviders = providers.filter((p) => !p.isOwnOperator && p.bondE8 > 0 && p.bondE8 < OPERATOR_BP_DUST_THRESHOLD_E8);
+    const whitelistedZeroCount = providers.filter((p) => !p.isOwnOperator && p.bondE8 === 0).length;
     const providerSumE8 = fundedProviders.reduce((sum, p) => sum + p.bondE8, 0);
     const effectiveTotalBondE8 = providerSumE8 > 0 ? providerSumE8 : totalBondE8;
     const totalBondRune = effectiveTotalBondE8 / 1e8;
@@ -248,8 +254,11 @@ function normalizeOperatorNodes(rawNodes = [], {
       operatorFeeAwardRune,
       operatorOwnProRataAwardRune,
       fundedProviders,
-      fundedBpCount: fundedProviders.length,
-      externalBpCount: fundedProviders.filter((p) => !p.isOwnOperator).length,
+      countedProviders,
+      dustProviders,
+      fundedBpCount: countedProviders.length,
+      externalBpCount: countedProviders.filter((p) => !p.isOwnOperator).length,
+      dustBpCount: dustProviders.length,
       whitelistedZeroCount,
       runebond
     });
@@ -390,7 +399,9 @@ export function buildOperatorsModel(snapshot = {}, {
 
     const uniqueBpSet = new Set();
     const uniqueExtBpSet = new Set();
+    const uniqueDustBpSet = new Set();
     let totalFundedPositions = 0;
+    let dustPositionsCount = 0;
     let whitelistedZeroCount = 0;
     let maxNodeBps = 0;
     let feeWeightedNum = 0;
@@ -427,13 +438,20 @@ export function buildOperatorsModel(snapshot = {}, {
         };
       });
 
+    // Always count the operator's own address in uniqueBpCount.
+    if (operatorAddress) uniqueBpSet.add(operatorAddress);
+
     for (const n of scopedNodes) {
       totalFundedPositions += n.fundedBpCount;
+      dustPositionsCount += n.dustBpCount;
       whitelistedZeroCount += n.whitelistedZeroCount;
       if (n.fundedBpCount > maxNodeBps) maxNodeBps = n.fundedBpCount;
-      for (const p of n.fundedProviders) {
+      for (const p of n.countedProviders) {
         uniqueBpSet.add(p.bondAddress);
         if (!p.isOwnOperator) uniqueExtBpSet.add(p.bondAddress);
+      }
+      for (const p of n.dustProviders) {
+        uniqueDustBpSet.add(p.bondAddress);
       }
       feeWeightedNum += n.totalBondRune * n.feePct;
       estFeeCutRune += n.operatorFeeAwardRune;
@@ -480,6 +498,8 @@ export function buildOperatorsModel(snapshot = {}, {
     const missedProposalCount = opVote?.missed_proposals ?? 0;
     const eligibleProposalCount = opVote?.eligible_proposals ?? (votedProposalCount + missedProposalCount);
 
+    for (const addr of uniqueBpSet) uniqueDustBpSet.delete(addr);
+
     rawOperators.push({
       operatorAddress,
       shortOperator: shortAddress(operatorAddress),
@@ -493,7 +513,9 @@ export function buildOperatorsModel(snapshot = {}, {
       totalNodeCount: opAllNodes.length,
       uniqueBpCount: uniqueBpSet.size,
       uniqueExternalBpCount: uniqueExtBpSet.size,
+      uniqueDustBpCount: uniqueDustBpSet.size,
       totalFundedPositions,
+      dustPositionsCount,
       whitelistedZeroCount,
       maxNodeBps,
       hasBrune: bruneBondRune > 0,
@@ -582,7 +604,8 @@ export function buildOperatorsModel(snapshot = {}, {
 
   const uniqueBpAllScoped = new Set();
   for (const n of scopedAllNodes) {
-    for (const p of n.fundedProviders) uniqueBpAllScoped.add(p.bondAddress);
+    if (n.operatorAddress) uniqueBpAllScoped.add(n.operatorAddress);
+    for (const p of n.countedProviders) uniqueBpAllScoped.add(p.bondAddress);
   }
 
   const wAvgFeeAll = safeDiv(
