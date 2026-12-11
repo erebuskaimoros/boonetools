@@ -9,6 +9,7 @@ import {
   filterOperators,
   sortOperators
 } from '../src/lib/operators/model.js';
+import { filterNodes, getOperatorCensorFlag, normalizeNodesDashboard } from '../src/lib/nodes/model.js';
 
 function isoAt(baseMs, hoursOffset) {
   return new Date(baseMs + hoursOffset * 3_600_000).toISOString();
@@ -378,4 +379,59 @@ test('buildOperatorsModel aggregates fleet nodes, unique BPs, total vs own bond,
   assert.equal(r1All.scopedNodeCount, 3);
   assert.equal(r1All.scopedBondRune, 2_500_000);
   assert.equal(r1All.ownBondRune, 700_000);
+});
+
+test('censor operator flag tags exact Nov 18 HALTETHTRADING wave operators on both Operators and Nodes models', () => {
+  const k6jt = 'thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt';
+  const o75l6 = 'thor169wy974lr2c8gsesgv4jjf7z6czgge5pfa75l6';
+  const pgtt = 'thor16sa3k77lffrdqm854djjr9lgzv777sadrhpgtt';
+  const clean = 'thor145j86em232hwuh7h483eqe5shamnwp2wwqsg5j';
+
+  assert.equal(getOperatorCensorFlag(k6jt)?.label, 'CENSOR');
+  assert.equal(getOperatorCensorFlag(k6jt.toUpperCase())?.nodesVoted, 6);
+  assert.equal(getOperatorCensorFlag(o75l6)?.label, 'CENSOR');
+  assert.equal(getOperatorCensorFlag(pgtt)?.label, 'CENSOR');
+  assert.equal(getOperatorCensorFlag(clean), null);
+  assert.match(getOperatorCensorFlag(k6jt).tooltip, /permissionless/i);
+
+  const snapshot = {
+    network: { rune_price_in_tor: '50000000' },
+    nodes: [
+      {
+        node_address: 'thor1nk6jt0000000000000000000000000000000001',
+        node_operator_address: k6jt,
+        status: 'Active',
+        total_bond: '100000000000000',
+        current_award: '1000000000000',
+        slash_points: 1000,
+        version: '3.21.6',
+        bond_providers: { node_operator_fee: '2000', providers: [{ bond_address: k6jt, bond: '100000000000000' }] }
+      },
+      {
+        node_address: 'thor1nclean000000000000000000000000000000001',
+        node_operator_address: clean,
+        status: 'Active',
+        total_bond: '100000000000000',
+        current_award: '1000000000000',
+        slash_points: 1000,
+        version: '3.21.6',
+        bond_providers: { node_operator_fee: '1000', providers: [{ bond_address: clean, bond: '100000000000000' }] }
+      }
+    ]
+  };
+  const opModel = buildOperatorsModel(snapshot, { scope: 'active' });
+  assert.equal(opModel.operators.find((o) => o.operatorAddress === k6jt)?.censorFlag?.label, 'CENSOR');
+  assert.equal(opModel.operators.find((o) => o.operatorAddress === clean)?.censorFlag, null);
+  assert.deepEqual(
+    filterOperators(opModel.operators, { search: 'censor' }).map((o) => o.operatorAddress),
+    [k6jt]
+  );
+
+  const nodesModel = normalizeNodesDashboard({ snapshot });
+  assert.equal(nodesModel.nodes.find((n) => n.operatorAddress === k6jt)?.operatorCensorFlag?.label, 'CENSOR');
+  assert.equal(nodesModel.nodes.find((n) => n.operatorAddress === clean)?.operatorCensorFlag, null);
+  assert.deepEqual(
+    filterNodes(nodesModel.nodes, { search: 'censor' }).map((n) => n.operatorAddress),
+    [k6jt]
+  );
 });

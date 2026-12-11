@@ -594,6 +594,22 @@
     };
   }
 
+  function censorOperatorTooltip(node) {
+    const flag = node?.operatorCensorFlag;
+    if (!flag) return null;
+    return {
+      title: `CENSOR OPERATOR · .${node.operatorShort}`,
+      tone: 'err',
+      pill: '⚑ CENSOR',
+      pillTone: 'err',
+      lines: [
+        'Voted against permissionless THORChain.',
+        `Coordinated ${flag.mimirKey}=1 vote on Nov 18, 2026 (${flag.nodesVoted} node${flag.nodesVoted === 1 ? '' : 's'} at ${flag.timeUtc}).`
+      ],
+      footer: node.operatorAddress
+    };
+  }
+
   function bondToPoolTooltip(m) {
     if (!m?.activeStats?.bondToPoolRatio) return null;
     const s = m.activeStats;
@@ -1442,8 +1458,17 @@
                       {/if}
                     </span>
                   </td>
-                  <td class="col-op" title={node.operatorAddress}>
-                    <span class="op-short">.{node.operatorShort}</span>
+                  <td class="col-op" title={node.operatorCensorFlag ? node.operatorCensorFlag.tooltip : node.operatorAddress}>
+                    {#if node.operatorCensorFlag}
+                      <span
+                        role="note"
+                        class="op-short censor-op"
+                        on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(node))}
+                        on:mouseleave={hideTooltip}
+                      >.{node.operatorShort}</span>
+                    {:else}
+                      <span class="op-short">.{node.operatorShort}</span>
+                    {/if}
                   </td>
                   <td
                     class="col-bond num white-col"
@@ -1601,10 +1626,13 @@
                                 {#if node.operatorAddress}
                                   <a
                                     class="addr-link mono-addr"
+                                    class:censor-op={Boolean(node.operatorCensorFlag)}
                                     href="https://thorchain.net/address/{node.operatorAddress}"
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    title="View operator on thorchain.net: {node.operatorAddress}"
+                                    title={node.operatorCensorFlag ? node.operatorCensorFlag.tooltip : `View operator on thorchain.net: ${node.operatorAddress}`}
+                                    on:mouseenter={(e) => node.operatorCensorFlag && showTooltip(e, censorOperatorTooltip(node))}
+                                    on:mouseleave={hideTooltip}
                                   >
                                     {node.operatorAddress}
                                   </a>
@@ -2936,6 +2964,16 @@
   }
   .op-short {
     color: var(--term-text-2);
+  }
+  .op-short.censor-op,
+  .addr-link.censor-op {
+    color: #ff4d5a;
+    font-weight: 700;
+    text-shadow: 0 0 6px rgba(255, 59, 78, 0.35);
+    cursor: help;
+  }
+  .addr-link.censor-op:hover {
+    color: #ff7a84;
   }
   .col-slash {
     color: var(--term-text);

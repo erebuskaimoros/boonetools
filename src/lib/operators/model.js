@@ -11,6 +11,7 @@
 import {
   BRUNE_CONTRACT_ADDRESS,
   compareSemver,
+  getOperatorCensorFlag,
   resolveGovernanceParams,
   shortAddress
 } from '../nodes/model.js';
@@ -483,6 +484,7 @@ export function buildOperatorsModel(snapshot = {}, {
       operatorAddress,
       shortOperator: shortAddress(operatorAddress),
       midOperator: shortMiddleAddress(operatorAddress),
+      censorFlag: getOperatorCensorFlag(operatorAddress),
       scopedNodeCount: scopedNodes.length,
       activeNodeCount: activeNodes.length,
       standbyNodeCount: standbyNodes.length,
@@ -722,6 +724,7 @@ export function filterOperators(operators = [], {
       const hay = [
         op.operatorAddress,
         op.shortOperator,
+        op.censorFlag ? 'censor' : '',
         op.hasRunebond ? 'runebond' : '',
         op.hasBrune ? 'brune' : '',
         ...op.versions,

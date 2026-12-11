@@ -45,6 +45,7 @@
   let expandedVoteLists = new Set();
   let copiedKey = '';
   let copiedTimer = null;
+  let hoverTip = null;
 
   let liveStream = null;
   let refreshPoll = null;
@@ -244,6 +245,37 @@
     if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
   });
+
+  function showTooltip(event, tip) {
+    if (!tip || typeof window === 'undefined') return;
+    const rect = event.currentTarget?.getBoundingClientRect?.();
+    if (!rect) return;
+    const width = 330;
+    const x = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+    const placeAbove = rect.bottom + 170 > window.innerHeight && rect.top > 170;
+    const y = placeAbove ? rect.top - 8 : rect.bottom + 8;
+    hoverTip = { ...tip, x, y, placeAbove };
+  }
+
+  function hideTooltip() {
+    hoverTip = null;
+  }
+
+  function censorOperatorTooltip(op) {
+    const flag = op?.censorFlag;
+    if (!flag) return null;
+    return {
+      title: `CENSOR OPERATOR · .${op.shortOperator}`,
+      tone: 'err',
+      pill: '⚑ CENSOR',
+      pillTone: 'censor',
+      lines: [
+        'Voted against permissionless THORChain.',
+        `Coordinated ${flag.mimirKey}=1 vote on Nov 18, 2026 (${flag.nodesVoted} node${flag.nodesVoted === 1 ? '' : 's'} at ${flag.timeUtc}).`
+      ],
+      footer: op.operatorAddress
+    };
+  }
 
   // Formatting helpers
   function formatCompact(value, decimals = 2) {
@@ -696,7 +728,7 @@
                   <tr
                     class="op-row"
                     class:expanded={isExpanded}
-                    class:has-alert={op.jailedCount > 0}
+                    class:has-alert={op.jailedCount > 0 || Boolean(op.censorFlag)}
                     on:click={() => toggleExpandOp(op.operatorAddress)}
                   >
                     <td class="col-num dim">{idx + 1}</td>
@@ -722,8 +754,17 @@
                           {copiedKey === `op:${op.operatorAddress}` ? '✓' : '⧉'}
                         </button>
                       </div>
-                      {#if op.jailedCount > 0 || op.leavingCount > 0 || op.isHighFeeFleet || op.hasBrune || op.hasRunebond}
+                      {#if op.censorFlag || op.jailedCount > 0 || op.leavingCount > 0 || op.isHighFeeFleet || op.hasBrune || op.hasRunebond}
                         <div class="op-tags">
+                          {#if op.censorFlag}
+                            <span
+                              role="note"
+                              class="tag censor-flag"
+                              title={op.censorFlag.tooltip}
+                              on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(op))}
+                              on:mouseleave={hideTooltip}
+                            >⚑ CENSOR</span>
+                          {/if}
                           {#if op.jailedCount > 0}
                             <span class="tag err" title="{op.jailedCount} jailed node(s)">JAILED</span>
                           {/if}
@@ -827,6 +868,15 @@
                             <div class="drawer-title">
                               <span class="marker">▌</span>
                               <strong>OPERATOR INSPECTOR · {op.midOperator}</strong>
+                              {#if op.censorFlag}
+                                <span
+                                  role="note"
+                                  class="tag censor-flag"
+                                  title={op.censorFlag.tooltip}
+                                  on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(op))}
+                                  on:mouseleave={hideTooltip}
+                                >⚑ CENSOR</span>
+                              {/if}
                               <span class="tag ok">{op.scopedNodeCount} {scope === 'all' ? 'BONDED' : 'ACTIVE'} {op.scopedNodeCount === 1 ? 'NODE' : 'NODES'}</span>
                               {#if op.standbyNodeCount > 0}
                                 <span class="tag dim">{op.standbyNodeCount} STANDBY</span>
@@ -1211,6 +1261,32 @@
         <p><strong>2/3 Consensus Vote Response:</strong> Tracks only 2/3-supermajority governance votes over the 6-month window — scheduled <code>UPGRADE-*</code> proposals, <code>ADR*</code> votes, and economic Mimirs with ≥10 distinct voting nodes (3-vote operational Mimirs excluded). Separate economic value campaigns (<code>key=value</code>) anchor to each campaign's first vote. Any proposal that went live while an operator had an active node counts toward its eligible set; not voting on an eligible proposal adds a missed-vote penalty of <code>max(proposal voting span, min(proposal age, 14d))</code> to the operator's average and median.</p>
       </div>
     </section>
+  {/if}
+
+  {#if hoverTip}
+    <div
+      class="term-tooltip tone-{hoverTip.tone || 'dim'}"
+      class:place-above={hoverTip.placeAbove}
+      role="tooltip"
+      style="left: {hoverTip.x}px; top: {hoverTip.y}px;"
+    >
+      <div class="tt-head">
+        <span class="tt-title">{hoverTip.title}</span>
+        {#if hoverTip.pill}
+          <span class="tag {hoverTip.pillTone === 'censor' ? 'censor-flag' : (hoverTip.pillTone || 'dim')} tt-pill">{hoverTip.pill}</span>
+        {/if}
+      </div>
+      {#if hoverTip.lines?.length}
+        <ul class="tt-lines">
+          {#each hoverTip.lines as line}
+            <li>{line}</li>
+          {/each}
+        </ul>
+      {/if}
+      {#if hoverTip.footer}
+        <div class="tt-foot">{hoverTip.footer}</div>
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -1618,6 +1694,19 @@
   .tag.warn,
   .tag.amber { color: var(--term-amber); border-color: var(--term-amber-edge); background: var(--term-amber-soft); }
   .tag.err { color: var(--term-error); border-color: rgba(255, 107, 120, 0.5); background: rgba(255, 107, 120, 0.1); }
+  .tag.censor-flag {
+    color: #ffe4e6;
+    border-color: #ff3b4e;
+    background: rgba(220, 38, 38, 0.32);
+    box-shadow: 0 0 8px rgba(255, 59, 78, 0.38);
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    cursor: help;
+  }
+  .tag.censor-flag:hover {
+    background: rgba(220, 38, 38, 0.48);
+    box-shadow: 0 0 11px rgba(255, 59, 78, 0.55);
+  }
   .tag.info { color: var(--term-info); border-color: rgba(120, 176, 255, 0.45); background: rgba(120, 176, 255, 0.1); }
   .tag.rb { color: #2dd4bf; border-color: rgba(45, 212, 191, 0.45); background: rgba(45, 212, 191, 0.1); }
   .tag.tag-link { text-decoration: none; }
@@ -1800,6 +1889,44 @@
   .info { color: var(--term-info); }
   .dim { color: var(--term-text-3); }
   .sep { color: var(--term-text-5); margin: 0 3px; }
+
+  .term-tooltip {
+    position: fixed;
+    z-index: 95;
+    width: 330px;
+    max-width: calc(100vw - 24px);
+    padding: 10px 12px;
+    background: #0d0d0d;
+    border: 1px solid var(--term-border);
+    font-family: var(--term-font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--term-text-2);
+    pointer-events: none;
+  }
+  .term-tooltip.place-above { transform: translateY(-100%); }
+  .term-tooltip.tone-err { border-color: rgba(255, 59, 78, 0.72); box-shadow: 0 0 14px rgba(255, 59, 78, 0.22); }
+  .tt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--term-border-faint);
+  }
+  .tt-title { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--term-text); }
+  .tt-pill { margin-left: 0; }
+  .tt-lines { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .tt-lines li { color: var(--term-text-2); word-break: break-word; }
+  .tt-foot {
+    margin-top: 7px;
+    padding-top: 5px;
+    border-top: 1px dashed var(--term-border-faint);
+    font-size: 10px;
+    color: var(--term-text-4);
+    overflow-wrap: anywhere;
+  }
 
   @media (max-width: 1180px) {
     .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

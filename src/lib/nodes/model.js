@@ -21,6 +21,41 @@ export const DEFAULT_SECONDS_PER_BLOCK = DEFAULT_THORCHAIN_BLOCK_TIME_SECONDS;
 export const SECONDS_PER_YEAR = 365.25 * 86_400;
 export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
 
+export const CENSOR_FLAGGED_OPERATORS = Object.freeze({
+  thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt: Object.freeze({
+    label: 'CENSOR',
+    shortOp: 'k6jt',
+    date: '2026-11-18',
+    timeUtc: '13:58 UTC',
+    mimirKey: 'HALTETHTRADING',
+    nodesVoted: 6,
+    tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (6 nodes at 13:58 UTC)'
+  }),
+  thor169wy974lr2c8gsesgv4jjf7z6czgge5pfa75l6: Object.freeze({
+    label: 'CENSOR',
+    shortOp: '75l6',
+    date: '2026-11-18',
+    timeUtc: '13:58 UTC',
+    mimirKey: 'HALTETHTRADING',
+    nodesVoted: 1,
+    tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:58 UTC)'
+  }),
+  thor16sa3k77lffrdqm854djjr9lgzv777sadrhpgtt: Object.freeze({
+    label: 'CENSOR',
+    shortOp: 'pgtt',
+    date: '2026-11-18',
+    timeUtc: '13:59 UTC',
+    mimirKey: 'HALTETHTRADING',
+    nodesVoted: 1,
+    tooltip: 'Voted against permissionless THORChain — coordinated HALTETHTRADING=1 vote on Nov 18, 2026 (1 node at 13:59 UTC)'
+  })
+});
+
+export function getOperatorCensorFlag(operatorAddress) {
+  const key = String(operatorAddress || '').trim().toLowerCase();
+  return CENSOR_FLAGGED_OPERATORS[key] || null;
+}
+
 export const NODE_TABS = Object.freeze([
   { id: 'active', label: 'ACTIVE' },
   { id: 'eligible', label: 'ELIGIBLE' },
@@ -1081,6 +1116,7 @@ export function normalizeNodesDashboard({
       shortAddr: shortAddress(address, 4),
       operatorAddress,
       operatorShort: shortAddress(operatorAddress, 4),
+      operatorCensorFlag: getOperatorCensorFlag(operatorAddress),
       status,
       isActive,
       isStandby,
@@ -1425,6 +1461,7 @@ export function filterNodes(nodes, {
     if (!term) return true;
     if (term === 'runebond' && node.runebond?.available) return true;
     if (term === 'brune' && node.brune?.isListed) return true;
+    if (term === 'censor' && node.operatorCensorFlag) return true;
     if (node.nodeAddress.toLowerCase().includes(term)) return true;
     if (node.operatorAddress.toLowerCase().includes(term)) return true;
     if (node.ipAddress.toLowerCase().includes(term)) return true;
