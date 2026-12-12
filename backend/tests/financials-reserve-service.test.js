@@ -130,10 +130,30 @@ test('3.21.5 observations and its actual 3.21.3 transition recover without defer
   assert.ok(db.writes.every(write => write.reserve_emissions_e8 === '4703'));
 });
 
+test('3.21.6 and 3.22.0 transition chunks recover without deferral', async () => {
+  const db = database([
+    row(29048001, { reserveDeltaE8: '173544546', rewardTransfersE8: '1271354042' }),
+    row(29048000, { reserveDeltaE8: '-8047118799582', rewardTransfersE8: '1254432785',
+      configChanges: [{ type: 'version', version: '3.22.0' }] }),
+    row(29047999, { reserveDeltaE8: '25995227', rewardTransfersE8: '1255453907' })
+  ]);
+  const anchors = [];
+  const result = await repairFinancialReserveEmissions(db, { fetchAnchor: async height => {
+    anchors.push(height);
+    return { ...anchor(height), reserveBalanceE8: '2500764223769380', version: '3.22.0' };
+  } });
+  assert.deepEqual(anchors, [29048001]);
+  assert.equal(result.reconstructed, 3);
+  assert.equal(result.deferred, 0);
+  assert.deepEqual(db.failures, []);
+  assert.deepEqual(db.writes.map(write => [write.height, write.reserve_emissions_e8]),
+    [[29048001, '4758'], [29048000, '4758'], [29047999, '4773']]);
+});
+
 test('unsupported anchored versions fail closed and are deferred while an older supported chunk can complete', async () => {
   const db = database([row(28204118), row(28204116)]);
   const result = await repairFinancialReserveEmissions(db, { fetchAnchor: async (height) => ({ ...anchor(height),
-    version: height === 28204118 ? '3.22.0' : '3.20.3' }) });
+    version: height === 28204118 ? '3.23.0' : '3.20.3' }) });
   assert.equal(result.reconstructed, 1);
   assert.equal(db.writes[0].height, 28204116);
   assert.equal(db.failures[0].height, 28204118);

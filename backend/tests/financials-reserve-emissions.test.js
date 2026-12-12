@@ -137,7 +137,7 @@ test('formula reproduces SDK half-to-even rounding, Reserve cap override, and ex
 
 test('replay rejects gaps, unsupported versions/configurations, missing rewards and invalid balance anchors', () => {
   const point = parseFinancialReserveObservation(blockPayload(), height);
-  for (const bad of [{ ...anchor, height: height + 1 }, { ...anchor, version: '3.22.0' },
+  for (const bad of [{ ...anchor, height: height + 1 }, { ...anchor, version: '3.23.0' },
     { ...anchor, reserveBalanceE8: '-1' }, { ...anchor, emissionCurve: '0' }, { ...anchor, blocksPerYear: '1' }]) {
     assert.throws(() => replayFinancialReserveEmissions([point], bad));
   }
@@ -232,8 +232,78 @@ test('3.21.5 activation replays observed blocks and agrees with independent Rese
   assert.deepEqual(checked, { before: 39, after: 43 });
 });
 
-test('unobserved 3.21.4 and future 3.21.6 remain unsupported', async () => {
-  for (const version of ['3.21.4', '3.21.6']) {
+test('THORNode 3.21.6 and 3.22.0 anchors, transitions, and production upgrade blocks replay exactly', async () => {
+  for (const version of ['3.21.6', '3.22.0']) {
+    const result = await fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
+      '/types.Query/Version': abciResponse(BinaryWriter.create().uint32(10).string(version).finish())
+    }) });
+    assert.equal(result.version, version);
+    assert.equal(calculateFinancialReserveEmissionE8('2534440353693046', { ...anchor, version }),
+      calculateFinancialReserveEmissionE8('2534440353693046', anchor));
+  }
+
+  // Verified mainnet 3.21.5 -> 3.21.6 activation at block 29031656.
+  const obs3216 = [
+    { schemaVersion: 1, height: 29031657, reserveDeltaE8: '23995227', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '852230899', rewardEventCount: 1, configChanges: [] },
+    { schemaVersion: 1, height: 29031656, reserveDeltaE8: '27995227', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '921156192', rewardEventCount: 1, configChanges: [{ type: 'version', version: '3.21.6' }] },
+    { schemaVersion: 1, height: 29031655, reserveDeltaE8: '21995227', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '850035988', rewardEventCount: 1, configChanges: [] }
+  ];
+  const replay3216 = replayFinancialReserveEmissions(obs3216, {
+    height: 29031657, reserveBalanceE8: '2508513510433870', version: '3.21.6',
+    emissionCurve: '100000', reserveMaxCapE8: '0', blocksPerYear: '5256000'
+  });
+  assert.equal(replay3216.previousHeight, 29031654);
+  assert.equal(replay3216.previousReserveBalanceE8, '2508513436448189');
+  assert.deepEqual(replay3216.blocks.map((block) => [block.height, block.reserveEmissionsE8]),
+    [[29031657, '4773'], [29031656, '4773'], [29031655, '4773']]);
+
+  // Verified mainnet 3.21.6 -> 3.22.0 activation at block 29048000 (includes
+  // BeginBlock Reserve migration payout before EndBlock rewards).
+  const obs3220 = [
+    { schemaVersion: 1, height: 29048001, reserveDeltaE8: '173544546', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '1271354042', rewardEventCount: 1, configChanges: [] },
+    { schemaVersion: 1, height: 29048000, reserveDeltaE8: '-8047118799582', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '1254432785', rewardEventCount: 1, configChanges: [{ type: 'version', version: '3.22.0' }] },
+    { schemaVersion: 1, height: 29047999, reserveDeltaE8: '25995227', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '1255453907', rewardEventCount: 1, configChanges: [] }
+  ];
+  const replay3220 = replayFinancialReserveEmissions(obs3220, {
+    height: 29048001, reserveBalanceE8: '2500764223769380', version: '3.22.0',
+    emissionCurve: '100000', reserveMaxCapE8: '0', blocksPerYear: '5256000'
+  });
+  assert.equal(replay3220.previousHeight, 29047998);
+  assert.equal(replay3220.previousReserveBalanceE8, '2508811143029189');
+  assert.deepEqual(replay3220.blocks.map((block) => [block.height, block.reserveEmissionsE8]),
+    [[29048001, '4758'], [29048000, '4758'], [29047999, '4773']]);
+});
+
+test('3.22.0 anchor fails closed when BLOCKTIMEMS deviates from 6000ms or STABLERESERVEENABLED is turned on', async () => {
+  const version3220 = abciResponse(BinaryWriter.create().uint32(10).string('3.22.0').finish());
+  // Default 6000ms and disabled StableReserve pass cleanly.
+  const ok = await fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
+    '/types.Query/Version': version3220,
+    '/types.Query/MimirValues': abciResponse(mimirBytes([
+      ['EMISSIONCURVE', '100000'], ['BLOCKTIMEMS', '6000'], ['STABLERESERVEENABLED', '0']
+    ]))
+  }) });
+  assert.equal(ok.version, '3.22.0');
+
+  await assert.rejects(fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
+    '/types.Query/Version': version3220,
+    '/types.Query/MimirValues': abciResponse(mimirBytes([['EMISSIONCURVE', '100000'], ['BLOCKTIMEMS', '2000']]))
+  }) }), /Unsupported Reserve BLOCKTIMEMS/);
+
+  await assert.rejects(fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
+    '/types.Query/Version': version3220,
+    '/types.Query/MimirValues': abciResponse(mimirBytes([['EMISSIONCURVE', '100000'], ['STABLERESERVEENABLED', '1']]))
+  }) }), /Unsupported Reserve STABLERESERVEENABLED/);
+});
+
+test('unobserved 3.21.4 and future 3.22.1 remain unsupported', async () => {
+  for (const version of ['3.21.4', '3.22.1']) {
     assert.throws(() => calculateFinancialReserveEmissionE8('2534440353693046', { ...anchor, version }), /Unsupported/);
     await assert.rejects(fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
       '/types.Query/Version': abciResponse(BinaryWriter.create().uint32(10).string(version).finish())
@@ -241,14 +311,14 @@ test('unobserved 3.21.4 and future 3.21.6 remain unsupported', async () => {
     const [top, boundary, below] = upgradeObservations;
     assert.throws(() => replayFinancialReserveEmissions([
       top, { ...boundary, configChanges: [{ type: 'version', version }] }, below
-    ], { ...upgradeAnchor, version: '3.21.5' }), /configuration/);
+    ], { ...upgradeAnchor, version: '3.22.0' }), /configuration/);
   }
 });
 
 test('unreviewed versions and version transitions still require an explicit review', () => {
   const [top, boundary, below] = upgradeObservations;
-  const bump = { ...boundary, configChanges: [{ type: 'version', version: '3.22.0' }] };
-  assert.throws(() => replayFinancialReserveEmissions([top, bump, below], { ...upgradeAnchor, version: '3.22.0' }), /Unsupported|configuration/);
+  const bump = { ...boundary, configChanges: [{ type: 'version', version: '3.23.0' }] };
+  assert.throws(() => replayFinancialReserveEmissions([top, bump, below], { ...upgradeAnchor, version: '3.23.0' }), /Unsupported|configuration/);
   assert.throws(() => replayFinancialReserveEmissions([top, bump, below], upgradeAnchor), /configuration/);
   // An anchor older than a later version event cannot describe the blocks above it.
   assert.throws(() => replayFinancialReserveEmissions([top, boundary, below], { ...upgradeAnchor, version: '3.20.3' }), /configuration/);

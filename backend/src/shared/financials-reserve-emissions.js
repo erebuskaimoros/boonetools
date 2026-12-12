@@ -3,16 +3,17 @@ import { QueryBalanceRequest, QueryBalanceResponse } from 'cosmjs-types/cosmos/b
 
 export const FINANCIAL_RESERVE_ADDRESS = 'thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt';
 const METHOD = 'historical-reserve-formula-v1';
-const REVIEWED_VERSIONS = new Set(['3.20.3', '3.21.0', '3.21.1', '3.21.2', '3.21.3', '3.21.5']);
+const REVIEWED_VERSIONS = new Set(['3.20.3', '3.21.0', '3.21.1', '3.21.2', '3.21.3', '3.21.5', '3.21.6', '3.22.0']);
 // Reviewed upgrade -> predecessor whose formula governs the blocks before it.
 const REVIEWED_TRANSITIONS = new Map([['3.21.0', '3.20.3'], ['3.21.1', '3.21.0'], ['3.21.2', '3.21.1'],
-  ['3.21.3', '3.21.2'], ['3.21.5', '3.21.3']]);
+  ['3.21.3', '3.21.2'], ['3.21.5', '3.21.3'], ['3.21.6', '3.21.5'], ['3.22.0', '3.21.6']]);
 const BLOCKS_PER_YEAR = '5256000';
+const DEFAULT_BLOCK_TIME_MS = 6000n;
 const PRECISION = 10n ** 18n;
 const INT64_MAX = (1n << 63n) - 1n;
 const FIXED_REWARDS = new Set(['bond_reward', 'dev_fund_reward', 'income_burn',
   'tcy_stake_reward', 'marketing_fund_reward', 'pol_reserve_reward']);
-const RELEVANT_MIMIRS = new Set(['EMISSIONCURVE', 'RESERVEMAXCAP']);
+const RELEVANT_MIMIRS = new Set(['EMISSIONCURVE', 'RESERVEMAXCAP', 'BLOCKTIMEMS', 'STABLERESERVEENABLED']);
 
 // Pinned source: THORNode v3.20.3 (b08d81f79275093b0fcb753e0d68ff1c16c51cb8),
 // manager_network_current.go UpdateNetwork/calcBlockRewards/payPoolRewards and
@@ -46,6 +47,21 @@ const RELEVANT_MIMIRS = new Set(['EMISSIONCURVE', 'RESERVEMAXCAP']);
 // The compact observed fixture retains both anchors and EndBlock bank deltas.
 // Repeat source review when the tag is published; do not infer support for
 // unobserved 3.21.4 or future patch releases.
+// Reviewed v3.21.6 by behaviour (no public tag as of 2026-12-11): activated at
+// 29031656 from 3.21.5. A 100-block replay (29031706→29031607) reproduced the
+// height-verified 3.21.5 Reserve balance at 29031606 exactly, and all 19/19
+// sampled net-outflow blocks around activation (9 before, 10 after) matched
+// this formula within 1 RUNE base unit.
+// Reviewed v3.22.0 (ThorNode develop 1b6ae3ba26 + production replay across
+// activation height 29048000 from 3.21.6): calcBlockRewards and Cosmos SDK
+// math v1.5.3 are unchanged; UpdateNetwork now scales BlocksPerYear via
+// ScaleConfigInt64 (identity while BLOCKTIMEMS is unset/6000ms) and can divert
+// POL income to stable_reserve when STABLERESERVEENABLED > 0. Both Mimirs are
+// tracked in RELEVANT_MIMIRS and fail closed in fetchFinancialReserveAnchor if
+// ever changed from defaults (BLOCKTIMEMS=6000, STABLERESERVEENABLED=0). A
+// 100-block replay (29048050→29047951) reproduced the height-verified 3.21.6
+// Reserve balance at 29047950 exactly, and EndBlock rewards minus fees on
+// upgrade block 29048000 matched the formula (4758 vs 4759 e8) within 1 unit.
 // Unknown protocol versions/config transitions intentionally require review.
 function integer(value, label, { signed = false } = {}) {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) throw new Error(`Invalid ${label}`);
@@ -368,6 +384,12 @@ export async function fetchFinancialReserveAnchor(requestedHeight, { getJson }) 
   if (balance?.denom !== 'rune') throw new Error('Historical Reserve RUNE balance unavailable');
   const version = readVersion(versionBytes);
   const mimirs = readMimirs(mimirBytes);
+  if (mimirs.has('BLOCKTIMEMS') && mimirs.get('BLOCKTIMEMS') > 0n && mimirs.get('BLOCKTIMEMS') !== DEFAULT_BLOCK_TIME_MS) {
+    throw new Error(`Unsupported Reserve BLOCKTIMEMS configuration ${mimirs.get('BLOCKTIMEMS')}`);
+  }
+  if (mimirs.has('STABLERESERVEENABLED') && mimirs.get('STABLERESERVEENABLED') > 0n) {
+    throw new Error(`Unsupported Reserve STABLERESERVEENABLED configuration ${mimirs.get('STABLERESERVEENABLED')}`);
+  }
   const config = (key, fallback) => mimirs.has(key) && mimirs.get(key) >= 0n ? mimirs.get(key).toString() : fallback;
   const anchor = { height, reserveBalanceE8: integer(balance.amount, 'Reserve balance').toString(), version,
     emissionCurve: config('EMISSIONCURVE', '6'), reserveMaxCapE8: config('RESERVEMAXCAP', '0'), blocksPerYear: BLOCKS_PER_YEAR,
