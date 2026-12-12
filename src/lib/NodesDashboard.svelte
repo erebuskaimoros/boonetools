@@ -1,4 +1,5 @@
 <script>
+  import './styles/explorer-mobile.css';
   import { onDestroy, onMount } from 'svelte';
   import ipInfoData from '../../public/ip-info.json';
   import { formatLocalDateTime, formatLocalTime } from './utils/datetime.js';
@@ -54,6 +55,7 @@
 
   let activeTab = 'active';
   let quickFilter = 'all';
+  let viewportWidth;
   let searchTerm = '';
   let ispFilter = '';
   let versionFilter = '';
@@ -712,7 +714,9 @@
   }
 </script>
 
-<div class="nodes-page">
+<svelte:window bind:innerWidth={viewportWidth} />
+
+<div class="nodes-page explorer-page">
   <!-- Command-line Header -->
   <header class="cmd-head">
     <div class="cmd-left">
@@ -1217,7 +1221,10 @@
           <input
             type="search"
             bind:value={searchTerm}
-            placeholder="Search node, operator, bond provider, IP, ISP, country, version, vault..."
+            placeholder={viewportWidth <= 700
+              ? 'Find a node…'
+              : 'Search node, operator, bond provider, IP, ISP, country, version, vault...'}
+            title="Search node, operator, bond provider, IP, ISP, country, version, vault"
             aria-label="Search THORChain nodes"
           />
         </div>
@@ -3343,7 +3350,8 @@
 
   @media (max-width: 680px) {
     .nodes-page { padding: 16px 12px 40px; }
-    .page-title { font-size: 24px; }
+    .kv-list { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+    .kv-list dd { margin-bottom: 6px; white-space: normal; }
     .block { padding: 16px 14px 18px; }
     .metric-cell { min-height: 0; }
     .metric-grid {

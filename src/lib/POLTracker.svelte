@@ -388,15 +388,28 @@
   @media (max-width: 900px) {
     .pol-shell { padding: 18px 12px 56px; }
     .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
+    th:first-child, td:first-child:not([colspan]) {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: var(--term-surface);
+      box-shadow: 1px 0 var(--term-border);
+    }
     .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .legend { justify-content: flex-start; }
   }
 
   @media (max-width: 520px) {
-    .metric--exogenous { grid-column: auto; }
-    .metric-grid { grid-template-columns: 1fr; }
+    .metric { min-height: 0; padding: 10px; }
+    .metric strong { font-size: clamp(16px, 4.8vw, 21px); }
+    .range-bar button, .refresh { min-height: 40px; }
     .zoom-hint, .selected-day { display: none; }
     .range-bar .zoom-reset { margin-left: auto; }
     .header-state { width: 100%; justify-content: space-between; }
+  }
+
+  @media (max-width: 359px) {
+    .metric--exogenous { grid-column: auto; }
+    .metric-grid { grid-template-columns: 1fr; }
   }
 </style>

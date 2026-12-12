@@ -837,6 +837,13 @@
   @media (max-width: 900px) {
     .sipol-shell { padding: 18px 12px 56px; }
     .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
+    th:first-child, td:first-child:not([colspan]) {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: var(--term-surface);
+      box-shadow: 1px 0 var(--term-border);
+    }
     .coverage-grid { grid-template-columns: 1fr; }
     .chart-wrap { padding: 8px 0 0; }
   }
@@ -844,7 +851,12 @@
     h1 { font-size: 24px; }
     .header-actions { width: 100%; flex-direction: column; align-items: stretch; }
     .header-status { align-items: flex-start; }
-    .terminal-header .refresh { width: 100%; }
+    .terminal-header .refresh { width: 100%; min-height: 40px; }
+    .metric { min-height: 0; padding: 10px 12px; }
+    .metric-label { margin-bottom: 6px; }
+    .metric strong { font-size: 21px; }
+    .metric small { margin-top: 4px; }
+    .range-group button { min-height: 40px; }
     .chart-controls { padding: 0 8px 8px; }
     .range-group { width: 100%; justify-content: flex-end; }
     .unit-group { padding: 0; border: 0; }

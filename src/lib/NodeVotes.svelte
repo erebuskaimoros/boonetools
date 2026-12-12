@@ -69,6 +69,7 @@
   let expandedActiveOperators = {};
   let voteSortMode = 'last-vote';
   let nodeSortMode = 'last-vote';
+  let viewportWidth;
   let searchTerm = '';
   let refreshTimer = null;
   let liveStream = null;
@@ -1246,6 +1247,8 @@
   }
 </script>
 
+<svelte:window bind:innerWidth={viewportWidth} />
+
 <div class="vote-tracker">
   <section class="terminal-header">
     <div class="command-line">
@@ -1381,7 +1384,10 @@
       {/if}
       <input
         bind:value={searchTerm}
-        placeholder={activeTab === 'network' ? 'filter key / value / source / type' : 'filter key / operator / node / bp / type'}
+        placeholder={viewportWidth <= 700
+          ? (activeTab === 'network' ? 'Filter network values…' : 'Filter votes…')
+          : (activeTab === 'network' ? 'filter key / value / source / type' : 'filter key / operator / node / bp / type')}
+        title={activeTab === 'network' ? 'Filter by key, value, source or type' : 'Filter by key, operator, node, BP or type'}
         aria-label={activeTab === 'network' ? 'Filter Mimirs and constants' : 'Filter vote tracker rows'}
       />
       <div class="window-meta">
@@ -1504,13 +1510,13 @@
                           : `current ${row.current_value ?? '-'}`}
                     </small>
                   </td>
-                  <td>
+                  <td data-label="Leading / target">
                     <span class="value-chip">{isUpgradeVote(row) ? 'APPROVE' : (row.leader_value || '-')}</span>
                     <small>{versionRow
                       ? `${formatNumber(row.rollout.updated)} of ${formatNumber(row.rollout.total)} active validators`
                       : `${formatNumber(row.leader_count || 0)} ${isUpgradeVote(row) ? 'active validators' : 'nodes'}`}</small>
                   </td>
-                  <td class="breakdown-cell">
+                  <td data-label="Latest stance" class="breakdown-cell">
                     {#each (row.values || []).slice(0, 4) as value}
                       <div
                         class="value-bar"
@@ -1537,7 +1543,7 @@
                       </div>
                     {/if}
                   </td>
-                  <td>
+                  <td data-label="Activity">
                     {#if versionRow}
                       <strong>NODE VERSIONS</strong>
                       <small>not an on-chain vote</small>
@@ -1546,7 +1552,7 @@
                       <small>{formatNumber(row.value_change_events ?? 0)} changes | {formatNumber(row.recent_7d_votes || 0)} in 7d</small>
                     {/if}
                   </td>
-                  <td>
+                  <td data-label="Threshold">
                     <button
                       class="threshold-button"
                       class:ready={isVoteApproved(row)}
@@ -1569,7 +1575,7 @@
                         : `min version at ${formatNumber(row.rollout.superMajority)} · network at ${formatNumber(row.rollout.total)}`)
                       : consensusTimingLabel(row)}</small>
                   </td>
-                  <td>
+                  <td data-label="Last vote">
                     {#if versionRow}
                       <strong>LIVE</strong>
                       <small>current node state</small>
@@ -1765,7 +1771,7 @@
                                         class:bp-bonded-row={Boolean(bpMatch?.nodeAddressSet?.has(String(vote.node_address || '').toLowerCase()))}
                                         class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}
                                       >
-                                        <td title={vote.node_address}>
+                                        <td data-label="Node" title={vote.node_address}>
                                           {#if vote.node_address}
                                             <a
                                               class="explorer-link"
@@ -1778,7 +1784,7 @@
                                             -
                                           {/if}
                                         </td>
-                                        <td title={vote.operator_address}>
+                                        <td data-label="Operator" title={vote.operator_address}>
                                           {#if vote.operator_address}
                                             <a
                                               class="explorer-link"
@@ -1791,13 +1797,13 @@
                                             -
                                           {/if}
                                         </td>
-                                        <td><strong>{displayNodeVote(vote)}</strong></td>
-                                        <td>{vote.node_status || '-'}</td>
-                                        <td>
+                                        <td data-label="Vote"><strong>{displayNodeVote(vote)}</strong></td>
+                                        <td data-label="Status">{vote.node_status || '-'}</td>
+                                        <td data-label="Time">
                                           <strong>{formatDateTime(vote.block_time)}</strong>
                                           <small>height {formatNumber(vote.height || 0)}</small>
                                         </td>
-                                        <td title={vote.tx_id}>
+                                        <td data-label="Tx" title={vote.tx_id}>
                                           {#if vote.tx_id}
                                             <a class="tx-link" href={rowTxUrl(vote.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(vote.tx_id)}</a>
                                           {:else}
@@ -1841,8 +1847,8 @@
                                   <tbody>
                                     {#each row.effective_history as change}
                                       <tr class:protocol-change={change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct' || change.change_source === 'validator_consensus'}>
-                                        <td><span class="value-chip">{change.effective_value}</span></td>
-                                        <td>
+                                        <td data-label="Value"><span class="value-chip">{change.effective_value}</span></td>
+                                        <td data-label="Votes">
                                           {#if change.change_source === 'protocol_safety'}
                                             <strong>Protocol safety event</strong>
                                             <small>not a validator vote</small>
@@ -1857,7 +1863,7 @@
                                             <small>of {formatNumber(change.threshold || 0)} threshold</small>
                                           {/if}
                                         </td>
-                                        <td title={change.change_source === 'validator_consensus'
+                                        <td data-label="Trigger" title={change.change_source === 'validator_consensus'
                                           ? 'Authoritative set_mimir emitted with matching node vote'
                                           : (change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct'
                                             ? change.security_message
@@ -1873,11 +1879,11 @@
                                             <small>{shortAddress(change.triggered_by_node)} voted {change.trigger_vote_value}</small>
                                           {/if}
                                         </td>
-                                        <td>
+                                        <td data-label="Time">
                                           <strong>{formatDateTime(change.block_time)}</strong>
                                           <small>height {formatNumber(change.height || 0)}</small>
                                         </td>
-                                        <td title={change.tx_id}>
+                                        <td data-label="Tx" title={change.tx_id}>
                                           {#if change.tx_id}
                                             <a class="tx-link" href={rowTxUrl(change.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(change.tx_id)}</a>
                                           {:else}
@@ -1920,7 +1926,7 @@
     {:else if activeTab === 'node'}
       <section class="table-block">
         <div class="block-title"><span></span> Node Rollup <em>{filteredNodeRows.length} rows</em></div>
-        <div class="table-wrap">
+        <div class="table-wrap node-table-wrap">
           <table>
             <thead>
               <tr>
@@ -1955,7 +1961,7 @@
             <tbody>
               {#each filteredNodeRows as row (row.node_address)}
                 <tr class:expanded={expandedNodeAddress === row.node_address} class:live-flash={flashedNodeAddresses.has(row.node_address)}>
-                  <td class="address-cell" title={row.node_address}>
+                  <td data-label="Node" class="address-cell" title={row.node_address}>
                     <button
                       class="key-button node-button"
                       aria-expanded={expandedNodeAddress === row.node_address}
@@ -1966,17 +1972,17 @@
                       <strong>{shortAddress(row.node_address)}</strong>
                     </button>
                   </td>
-                  <td class="address-cell" title={row.operator_address}>{shortAddress(row.operator_address)}</td>
-                  <td>{row.node_status || '-'}</td>
-                  <td>
+                  <td data-label="Operator" class="address-cell" title={row.operator_address}>{shortAddress(row.operator_address)}</td>
+                  <td data-label="Status">{row.node_status || '-'}</td>
+                  <td data-label="Avg response">
                     <strong>{formatResponseTime(row.avg_response_time_ms)}</strong>
                     <small>{formatNumber(row.unique_keys || 0)} keys sampled</small>
                   </td>
-                  <td>
+                  <td data-label="Economic voted">
                     <strong>{formatPercent(row.economic_voted_percent)}</strong>
                     <small>{formatNumber(row.economic_vote_key_count || 0)} of {formatNumber(row.economic_tracked_key_count || 0)} economic</small>
                   </td>
-                  <td>
+                  <td data-label="Last vote">
                     <strong>{formatDateTime(row.latest_vote_at)}</strong>
                     <small>height {formatNumber(row.latest_height || 0)}</small>
                   </td>
@@ -2005,26 +2011,26 @@
                                 <tbody>
                                   {#each row.vote_history as vote (voteHistoryEventId(vote))}
                                     <tr class:removed={vote.vote_removed} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
-                                      <td>
+                                      <td data-label="Vote key">
                                         <span class="vote-key-line compact">
                                           <strong>{vote.mimir_key}</strong>
                                           <VoteKeyCopy voteKey={vote.mimir_key} />
                                           <VoteKeyInfo voteKey={vote.mimir_key} expanded={infoTarget?.key === vote.mimir_key} on:open={(event) => infoTarget = event.detail} />
                                         </span>
                                       </td>
-                                      <td>
+                                      <td data-label="Type">
                                         <span
                                           class="type-pill {voteCategory(vote)}"
                                           title={categoryTooltip(voteCategory(vote))}
                                           aria-label={categoryTooltip(voteCategory(vote))}
                                         >{categoryLabel(voteCategory(vote))}</span>
                                       </td>
-                                      <td><strong>{displayNodeVote(vote)}</strong></td>
-                                      <td>
+                                      <td data-label="Vote"><strong>{displayNodeVote(vote)}</strong></td>
+                                      <td data-label="Time">
                                         <strong>{formatDateTime(vote.block_time)}</strong>
                                         <small>height {formatNumber(vote.height || 0)}</small>
                                       </td>
-                                      <td title={vote.tx_id}>
+                                      <td data-label="Tx" title={vote.tx_id}>
                                         {#if vote.tx_id}
                                           <a class="tx-link" href={rowTxUrl(vote.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(vote.tx_id)}</a>
                                         {:else}
@@ -2118,7 +2124,7 @@
                       {/if}
                     </span>
                   </td>
-                  <td class="network-value-cell">
+                  <td data-label="Value" class="network-value-cell">
                     <strong>{networkValueText(row.value)}</strong>
                     {#if row.overridden}
                       <small>active Mimir {networkValueText(row.active_value)}</small>
@@ -3754,5 +3760,78 @@
     .event-row span {
       width: auto;
     }
+  }
+
+  @media (max-width: 700px) {
+    .vote-tracker { padding: 10px 10px 32px; }
+    .terminal-header { padding: 12px; margin-bottom: 10px; }
+    .command-line { gap: 6px; justify-content: flex-start; margin-bottom: 10px; }
+    .header-status, .control-row, .title-row { gap: 8px; }
+    .command-line > span:nth-child(2) { flex: 1; overflow-wrap: anywhere; }
+    .metric { min-height: 0; gap: 4px; padding: 10px; }
+    .metric-index { display: none; }
+    .metric strong { font-size: 21px; }
+    .metric-grid, .control-row { margin-bottom: 10px; }
+    .page-tabs { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 4px; }
+    .page-tabs button { justify-content: center; line-height: 1.3; padding: 0 4px; }
+    .bracket-button, .page-tabs button, .type-select, .control-row input { min-height: 42px; }
+    .type-select select, .control-row input { font-size: 16px; min-width: 0; }
+    .control-row input { flex: auto; }
+    .block-title { flex-wrap: wrap; gap: 6px; padding-inline: 10px; }
+    .upgrade-heading, .vote-key-line { flex-wrap: wrap; }
+    .vote-key-line .key-button, .vote-key-line.compact > strong { flex: 1 1 55%; }
+    .vote-key-line.compact { width: 100%; }
+    .key-button { min-height: 36px; font-size: 13px; }
+    .vote-key-line :global(button) { min-height: 36px; min-width: 36px; }
+    .key-cell small { display: inline; margin-left: 6px; }
+    .threshold-button { font-size: 13px; padding: 4px 0; }
+    .value-bar span { width: 45%; white-space: normal; overflow-wrap: anywhere; }
+
+    /* Reflow the same records into labeled groups. Keep sort actions above the list. */
+    .table-wrap table { display: block; width: 100%; min-width: 0; }
+    .table-wrap thead, .table-wrap tbody, .table-wrap .detail-row, .detail-row > td { display: block; }
+    .table-wrap thead > tr { display: flex; flex-wrap: wrap; }
+    .table-wrap th:not(:has(.sort-header)) { display: none; }
+    .table-wrap th:has(.sort-header) { flex: 1 1 auto; padding: 0 10px; }
+    .sort-header { min-height: 42px; flex-wrap: wrap; }
+    .table-wrap tbody > tr:not(.detail-row) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .table-wrap tbody > tr:not(.detail-row) > td {
+      padding: 0;
+      min-width: 0;
+      width: auto;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      border: 0;
+      font-size: 12px;
+    }
+    td[data-label]::before {
+      content: attr(data-label);
+      display: block;
+      margin-bottom: 3px;
+      font: 600 11px/1.3 'JetBrains Mono', monospace;
+      color: var(--dim);
+      letter-spacing: .06em;
+      text-transform: uppercase;
+    }
+    .key-cell, .breakdown-cell, td[colspan], .network-values-table td:first-child,
+    .network-value-cell, .node-history-table td:first-child { grid-column: 1 / -1; }
+    .vote-table-wrap > table > tbody > tr > td:nth-child(5) { grid-area: 2 / 2; }
+    .node-table-wrap > table > tbody > tr:not(.detail-row) {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .detail-grid { position: static; width: 100%; }
+    .detail-panel .mini-table-wrap { max-height: min(420px, 55dvh); }
+    .active-vote-group { display: block; }
+    .active-vote-group-heading { padding: 7px 10px; background: var(--surface); z-index: 1; }
+    .active-voter-list { border-left: 0; padding: 6px 10px; }
+    .active-voter { max-width: 100%; }
+    .op-toggle-btn, .op-expand-all-btn, .bp-history-toggle button { min-height: 34px; }
+    .detail-title { gap: 6px; }
   }
 </style>

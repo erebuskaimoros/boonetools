@@ -954,6 +954,7 @@
       padding: 16px;
     }
 
+    .briefing-list,
     .table-wrap {
       margin: 16px -16px -16px;
     }

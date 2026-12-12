@@ -2007,4 +2007,11 @@
       margin: 40px auto;
     }
   }
+
+  @media (max-width: 640px) {
+    .entry { width: 100%; }
+    .entry-row { display: grid; grid-template-columns: 1fr auto; }
+    .entry-row input { grid-column: 1 / -1; min-width: 0; font-size: 16px; }
+    .section-actions { flex-wrap: wrap; }
+  }
 </style>

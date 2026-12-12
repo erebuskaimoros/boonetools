@@ -3276,7 +3276,7 @@
 
   @media (max-width: 640px) {
     .terminal {
-      width: calc(100vw - 16px);
+      width: calc(100% - 16px);
       padding: 16px 0 40px;
     }
 
@@ -3306,6 +3306,11 @@
     .block-head {
       flex-wrap: wrap;
     }
+
+    .block-meta { flex-shrink: 1; overflow-wrap: anywhere; }
+    .reserve-price-basis { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .reserve-price-basis strong + span { margin-top: 8px; }
+    .refresh, .zoom-reset { min-height: 40px; }
 
     .chart-controls {
       width: 100%;

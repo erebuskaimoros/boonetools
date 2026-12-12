@@ -508,14 +508,17 @@
   @media (max-width: 700px) {
     .financials { padding: 12px 16px 56px; }
     .argument { display: none; }
-    .page-heading { align-items: flex-start; flex-direction: column; margin: 24px 0; }
+    .command-line, .command-actions { flex-wrap: wrap; gap: 8px; }
+    .button-group button, .bracket-button { min-height: 40px; }
+    .metric { padding: 10px; }
+    .page-heading { align-items: flex-start; flex-direction: column; margin: 14px 0; }
     .source-state { text-align: left; }
     .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .metric:nth-child(2) { border-right: 0; }
     .metric:nth-child(-n+2) { border-bottom: 1px solid var(--term-border); }
     .metric-index > span { font-size: 10px; letter-spacing: 0; }
     .metric-index { gap: 6px; }
-    .metric strong { font-size: 24px; }
+    .metric strong { font-size: clamp(18px, 5.6vw, 24px); }
     .chart-panel { padding: 16px 10px; }
     .chart-controls { gap: 12px; flex-wrap: wrap; }
     .button-group button { padding: 7px 10px; }

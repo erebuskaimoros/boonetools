@@ -1,4 +1,5 @@
 <script>
+  import CompactTableSort from './components/CompactTableSort.svelte';
   import { formatLocalDateTime, localTimeZone } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
   import { subscribeLiveStream } from './api/chain-stream.js';
@@ -28,6 +29,7 @@
     normalizePoolAnalysisSummary,
     poolAnalysisActivityStatus,
     poolAnalysisColumns,
+    poolAnalysisLayout,
     poolAnalysisLineMetric,
     poolAnalysisPeriodDescription,
     poolAnalysisWindowLabel,
@@ -63,6 +65,7 @@
   let rollingSequence = 0;
   let tablePeriodId = '24h';
   let search = '';
+  let matrixWidth = 1000;
   let statusFilter = 'available';
   let groupBy = 'asset';
   let sort = { column: 'depthUsd', direction: 'desc' };
@@ -171,6 +174,8 @@
   $: bucketedPeriods = dashboard.period.mode === 'bucketed';
   $: timedPeriods = rollingPeriods || bucketedPeriods;
   $: tableColumns = poolAnalysisColumns(tablePeriodId, groupBy);
+  $: layout = poolAnalysisLayout(tableColumns, matrixWidth, sort.column);
+  $: feesInDetails = layout.details.some(column => column.id === 'periodFeesUsd');
   $: tablePools = dashboard.pools.map((pool) => selectPoolAnalysisPeriod(pool, tablePeriodId));
   $: statusPools = filterPoolAnalysisRows(tablePools, { status: statusFilter });
   $: sourceRows = groupBy === 'chain'
@@ -600,7 +605,44 @@
     const amount = baseToNumber(base);
     return amount === null ? '—' : `${formatPoolAnalysisNumber(amount, { compact: true })} ${symbol}`;
   }
+
+  function metricTitle(id, pool) {
+    if (id === 'priceUsd') return formatPoolAnalysisUsd(pool.priceUsd);
+    if (['oraclePriceUsd', 'depthUsd', 'balanceRuneBase'].includes(id)) return undefined;
+    const estimate = id === 'periodFeesUsd' && pool.usdFeeEstimate;
+    return periodBounds(pool) + (estimate ? ' · USD fees use each source interval’s mean RUNE price' : '');
+  }
 </script>
+
+{#snippet metric(id, pool, activityStatus)}
+  {#if id === 'oraclePriceUsd'}
+    <span class="oracle-cell">
+      {formatPoolAnalysisUsd(pool.oraclePriceUsd)}
+      <small class:positive={pool.oracleDeviationPercent > 0} class:negative={pool.oracleDeviationPercent < 0}>
+        {formatPoolAnalysisPercent(pool.oracleDeviationPercent)}
+      </small>
+    </span>
+  {:else if id === 'balanceRuneBase'}
+    <span class="balance-cell">
+      {pool.isChainGroup && pool.balanceAssetBase === null
+        ? pool.poolCount + ' POOLS'
+        : balanceLabel(pool.balanceAssetBase, pool.singleSymbol || pool.symbol)}
+      <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
+    </span>
+  {:else if id === 'periodFeesUsd'}
+    <span class="fee-value">
+      {formatPoolAnalysisUsd(pool.periodFeesUsd, { compact: true })}
+      {#if activityStatus}<small class="activity-status">{activityStatus}</small>{/if}
+      {#if !timedPeriods && pool.coverage.missingDays > 0}<small>{pool.coverage.observedDays}/{pool.coverage.expectedDays}D</small>{/if}
+    </span>
+  {:else if id === 'volumeDepthPercent'}
+    {formatPoolAnalysisTurnover(pool.volumeDepthPercent, tablePeriodId)}
+  {:else if id.endsWith('Percent')}
+    {formatPoolAnalysisPercent(pool[id])}
+  {:else}
+    {formatPoolAnalysisUsd(pool[id], { compact: id !== 'priceUsd' })}
+  {/if}
+{/snippet}
 
 <svelte:head>
   <title>THORChain Pool Analysis | BooneTools</title>
@@ -657,7 +699,7 @@
     <TerminalAlert tone="warn" tag="DATA">{warning}</TerminalAlert>
   {/each}
 
-  <section class="table-panel" aria-labelledby="pool-table-title">
+  <section class="table-panel" bind:clientWidth={matrixWidth} aria-labelledby="pool-table-title">
     <div class="panel-heading">
       <div>
         <span class="section-index">[01]</span>
@@ -707,6 +749,7 @@
               >[{status.toUpperCase()}]</button>
             {/each}
           </div>
+          <CompactTableSort columns={tableColumns} {sort} {selectSort} />
         </div>
       </div>
     </div>
@@ -734,7 +777,7 @@
               <th colspan="1">ANNUALIZED</th>
             </tr>
             <tr class="column-row">
-              {#each tableColumns as column}
+              {#each layout.visible as column (column.id)}
                 <th aria-sort={column.sortable === false ? undefined : sortAria(column.id)}>
                   {#if column.sortable === false}
                     <span class="static-head" title={column.description || column.label}>{column.label}</span>
@@ -775,45 +818,33 @@
                       {/if}
                     </span>
                     {#if !pool.isChainGroup && pool.status.toLowerCase() === 'staged'}<em>STAGED</em>{/if}
+                    {#if feesInDetails && activityStatus}<em>{activityStatus}</em>{/if}
                   </button>
                 </td>
-                {#if groupBy === 'asset'}
-                  <td class="number" data-label="USD PRICE" title={formatPoolAnalysisUsd(pool.priceUsd)}>{formatPoolAnalysisUsd(pool.priceUsd)}</td>
-                  <td class="number oracle-cell" data-label="ORACLE">
-                    <span>{formatPoolAnalysisUsd(pool.oraclePriceUsd)}</span>
-                    <small class:positive={pool.oracleDeviationPercent > 0} class:negative={pool.oracleDeviationPercent < 0}>
-                      {formatPoolAnalysisPercent(pool.oracleDeviationPercent)}
-                    </small>
+                {#each layout.visible.slice(1) as column (column.id)}
+                  <td class="number" class:coverage-warning={column.id === 'periodFeesUsd' && (Boolean(activityStatus) || pool.coverage.missingDays > 0)}
+                    title={metricTitle(column.id, pool)}>
+                    {@render metric(column.id, pool, activityStatus)}
                   </td>
-                {/if}
-                <td class="number" data-label="DEPTH">{formatPoolAnalysisUsd(pool.depthUsd, { compact: true })}</td>
-                <td class="balance-cell number" data-label="BALANCES">
-                  {#if pool.isChainGroup && pool.balanceAssetBase === null}
-                    <span>{pool.poolCount} POOLS</span>
-                    <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
-                  {:else}
-                    <span>{balanceLabel(pool.balanceAssetBase, pool.singleSymbol || pool.symbol)}</span>
-                    <small>{balanceLabel(pool.balanceRuneBase, 'RUNE')}</small>
-                  {/if}
-                </td>
-                <td class="number" data-label="VOLUME" title={periodBounds(pool)}>{formatPoolAnalysisUsd(pool.periodVolumeUsd, { compact: true })}</td>
-                <td class="number" data-label="FEES" title={`${periodBounds(pool)}${pool.usdFeeEstimate ? ' · USD fees use each source interval’s mean RUNE price' : ''}`} class:coverage-warning={Boolean(activityStatus) || pool.coverage.missingDays > 0}>
-                  <span class="fee-value">
-                    {formatPoolAnalysisUsd(pool.periodFeesUsd, { compact: true })}
-                    {#if activityStatus}<small class="activity-status">{activityStatus}</small>{/if}
-                    {#if !timedPeriods && pool.coverage.missingDays > 0}<small>{pool.coverage.observedDays}/{pool.coverage.expectedDays}D</small>{/if}
-                  </span>
-                </td>
-                <td class="number" data-label="VOLUME / DEPTH" title={periodBounds(pool)}>{formatPoolAnalysisTurnover(pool.volumeDepthPercent, tablePeriodId)}</td>
-                <td class="number" data-label="FEES / DEPTH" title={periodBounds(pool)}>{formatPoolAnalysisPercent(pool.feeDepthPercent)}</td>
-                <td class="number" data-label="FEES / VOLUME" title={periodBounds(pool)}>{formatPoolAnalysisPercent(pool.feeVolumePercent)}</td>
-                <td class="number" data-label="EST APR" title={periodBounds(pool)}>{formatPoolAnalysisPercent(pool.annualizedFeeRatePercent)}</td>
+                {/each}
               </tr>
               {#if selectedAsset === pool.asset}
                 {@const detailSwapAsset = pool.isChainGroup ? (pool.poolCount === 1 ? pool.memberAssets[0] : '') : pool.asset}
                 <tr class="detail-row">
-                  <td colspan={tableColumns.length}>
+                  <td colspan={layout.visible.length}>
                     <section id={detailId(pool.asset)} class="detail-panel" aria-label={`${pool.asset} daily volume and fees`}>
+                      {#if layout.details.length}
+                        <dl class="pool-metrics">
+                          {#each layout.details as column (column.id)}
+                            <div>
+                              <dt>{column.label}</dt>
+                              <dd class="number" class:coverage-warning={column.id === 'periodFeesUsd' && (Boolean(activityStatus) || pool.coverage.missingDays > 0)}>
+                                {@render metric(column.id, pool, activityStatus)}
+                              </dd>
+                            </div>
+                          {/each}
+                        </dl>
+                      {/if}
                       <div class="detail-heading">
                         <div>
                           <span class="detail-kicker">
@@ -946,7 +977,7 @@
                 </tr>
               {/if}
             {:else}
-              <tr><td class="empty-row" colspan={tableColumns.length}>{groupBy === 'chain' ? 'NO CHAINS MATCH CURRENT FILTERS' : 'NO POOLS MATCH CURRENT FILTERS'}</td></tr>
+              <tr><td class="empty-row" colspan={layout.visible.length}>{groupBy === 'chain' ? 'NO CHAINS MATCH CURRENT FILTERS' : 'NO POOLS MATCH CURRENT FILTERS'}</td></tr>
             {/each}
           </tbody>
         </table>
@@ -1009,7 +1040,7 @@
   @media (prefers-reduced-motion: reduce) { .status-pill.live .status-dot, .status-pill.refreshing .status-dot { animation: none; } }
   .inline-action { padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; cursor: pointer; }
 
-  .table-panel { margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
+  .table-panel { container-type: inline-size; margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
   .panel-heading { justify-content: space-between; gap: 24px; min-height: 66px; padding: 13px 16px 13px 18px; border-bottom: 1px solid var(--term-border, #1a1a1a); }
   .panel-heading > div:first-child { flex: 1 1 280px; min-width: 0; }
   .section-index { margin-right: 8px; color: var(--term-accent, #00cc66); font-size: 11px; }
@@ -1044,7 +1075,7 @@
   .loading-state, .chart-state { min-height: 180px; display: grid; place-items: center; color: var(--term-info, #5588cc); font: 11px var(--term-font-mono, 'JetBrains Mono', monospace); letter-spacing: .08em; }
   .loading-state span { animation: pulse .9s steps(2) infinite; }
 
-  .table-scroll { max-width: 100%; overflow-x: auto; container-type: inline-size; scrollbar-color: var(--term-border-strong, #252525) var(--term-surface-deep, #050505); }
+  .table-scroll { max-width: 100%; overflow-x: auto; scrollbar-color: var(--term-border-strong, #252525) var(--term-surface-deep, #050505); }
   table { width: 100%; min-width: 1000px; table-layout: fixed; border-collapse: collapse; }
   th { position: sticky; z-index: 3; padding: 0; border-right: 1px solid var(--term-border-faint, #111); border-bottom: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); color: var(--term-text-5, #444); font-size: 11px; white-space: nowrap; }
   .group-row th { top: 0; height: 27px; padding: 6px 12px; color: var(--term-text-6, #333); font-size: 10px; letter-spacing: .14em; text-align: center; }
@@ -1072,7 +1103,7 @@
   .pool-name small { margin-top: 3px; color: var(--term-text-6, #333); font: 10px var(--term-font-mono, 'JetBrains Mono', monospace); }
   .pool-toggle em { padding: 2px 4px; border: 1px solid rgba(212, 160, 23, .35); color: var(--term-amber, #d4a017); font: normal 9px var(--term-font-mono, 'JetBrains Mono', monospace); }
   .number { font-variant-numeric: tabular-nums; }
-  .oracle-cell span, .oracle-cell small, .balance-cell span, .balance-cell small, .coverage-warning small { display: block; }
+  .oracle-cell small, .balance-cell small, .coverage-warning small { display: block; }
   .oracle-cell small, .balance-cell small, .coverage-warning small { margin-top: 3px; color: var(--term-text-6, #333); font-size: 10px; }
   .oracle-cell small.positive { color: var(--term-accent, #00cc66); }
   .oracle-cell small.negative { color: var(--term-error, #dc3545); }
@@ -1114,25 +1145,62 @@
   .method-line { flex-wrap: wrap; gap: 10px 18px; margin-top: 13px; padding: 9px 0; border-top: 1px solid var(--term-border-faint, #111); color: var(--term-text-6, #333); font-size: 10px; }
   .method-line span:first-child { color: var(--term-accent, #00cc66); font-weight: 800; }
 
+  /* Share one header across the compact rows. Supplemental fields open above the chart. */
   @container (max-width: 900px) {
-    table { display: block; min-width: 0; table-layout: auto; }
-    thead { display: none; }
-    tbody { display: block; padding: 8px; }
-    .pool-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 8px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
-    .pool-row:first-child { margin-top: 0; }
-    .pool-row td { position: static; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; width: auto; min-width: 0; height: auto; min-height: 42px; padding: 8px 10px; border-right: 1px solid var(--term-border-faint, #111); white-space: normal; overflow-wrap: anywhere; }
-    .pool-row td:nth-child(even) { border-right: 0; }
-    .pool-row td::before { content: attr(data-label); min-width: 0; color: var(--term-text-5, #444); font-size: 9px; letter-spacing: .06em; text-align: left; }
-    .pool-row .pool-cell { grid-column: 1 / -1; display: block; border-right: 0; background: var(--term-surface-hover, #0d0d0d); }
-    .pool-row .pool-cell::before { display: none; }
-    .pool-row.expanded .pool-cell { box-shadow: inset 2px 0 0 var(--term-accent, #00cc66); }
-    .pool-toggle { min-height: 50px; }
-    .pool-row td > * { min-width: 0; }
-    .detail-row { display: block; }
-    .detail-row > td { display: block; width: auto; border-right: 0; }
+    .panel-heading { gap: 12px; }
+    .table-controls, .controls-row { width: 100%; }
+    .controls-row { gap: 6px 12px; }
+    .search-control { flex: 1 1 160px; min-width: 0; }
+    .search-control input { flex: 1; min-width: 0; min-height: 40px; }
+    .table-scroll { overflow: visible; }
+    table, table.chain-mode { min-width: 0; }
+    .group-row { display: none; }
+    .column-row th { top: 0; }
+    .column-row th:first-child { width: 26%; }
+    .sort-button { min-height: 42px; padding: 5px 7px; gap: 3px; letter-spacing: 0; }
+    .sort-button span { white-space: normal; }
+    .sort-button:not(.active) i { display: none; }
+    .pool-row td { position: static; height: 48px; padding: 5px 8px; font-size: 12px; }
+    .pool-row .pool-cell { padding: 0; width: auto; }
+    .pool-row .number { white-space: normal; overflow-wrap: anywhere; }
+    .pool-toggle {
+      grid-template-columns: 2ch 10px 22px minmax(0, 1fr);
+      gap: 5px;
+      min-height: 48px;
+      padding: 5px 8px;
+    }
+    .pool-toggle img { width: 21px; height: 21px; }
+    .pool-toggle em { grid-column: 1 / -1; justify-self: start; }
+    .pool-name small { white-space: nowrap; }
+    .detail-kicker { overflow-wrap: anywhere; }
+    .pool-name strong { font-size: 12px; }
+    .pool-metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+      gap: 12px;
+      margin: 0 0 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--term-border);
+    }
+    .pool-metrics dt { color: var(--term-text-3); font-size: 10px; letter-spacing: .04em; }
+    .pool-metrics dd { margin: 5px 0 0; font-size: 12px; overflow-wrap: anywhere; }
     .detail-panel { width: 100%; max-width: 100%; padding: 13px 10px; }
-    tbody > tr:not(.pool-row):not(.detail-row) { display: block; }
-    .empty-row { display: block; width: auto; }
+  }
+
+  @container (max-width: 609px) {
+    .row-number { display: none; }
+    .column-row th:first-child { width: 29%; }
+    .pool-toggle { grid-template-columns: 9px 18px minmax(0, 1fr); gap: 4px; padding: 5px; }
+    .pool-toggle img { width: 18px; height: 18px; }
+    .pool-row td.number, .sort-button { padding-inline: 4px; }
+    .column-row th:first-child .sort-button { padding-left: 6px; }
+    .sort-button { font-size: 10px; }
+  }
+
+  @container (max-width: 489px) {
+    .column-row th:first-child { width: 33%; }
+    .pool-row td.number { font-size: 11px; }
+    .table-controls .controls-row { gap: 6px; }
   }
 
   @media (max-width: 1080px) {
@@ -1149,17 +1217,16 @@
     .zoom-hint { width: 100%; margin-left: 0; }
   }
   @media (max-width: 640px) {
+    .table-controls, .search-control { width: 100%; min-width: 0; }
+    .search-control input { flex: 1; min-width: 0; min-height: 40px; font-size: 16px; }
     .pool-analysis { width: calc(100% - 24px); padding-top: 14px; }
     .terminal-header { padding-top: 15px; }
     .panel-heading { padding: 12px; }
-    .search-control input { width: 132px; }
     .group-control { padding-right: 0; border-right: 0; }
-    .period-picker { align-items: flex-start; flex-direction: column; }
+    .period-picker { flex-wrap: wrap; }
+    .status-control, .period-control { flex: 1; }
+    .status-control button, .period-control button { flex: 1; }
     .period-control button, .status-control button, .range-buttons button, .zoom-buttons button { min-height: 40px; }
-    .group-row th:first-child, .column-row th:first-child, .pool-cell { width: 146px; min-width: 146px; max-width: 146px; }
-    .pool-toggle { grid-template-columns: 2ch 13px 22px minmax(0, 1fr); padding-left: 7px; }
-    .pool-toggle em { display: none; }
-    .pool-toggle img { width: 20px; height: 20px; }
     .detail-heading { align-items: flex-start; flex-direction: column; }
     .range-copy { text-align: left; }
   }

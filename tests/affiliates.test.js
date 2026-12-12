@@ -19,6 +19,8 @@ import {
   resolveAffiliateSwapWindow
 } from '../shared/affiliates/swaps.js';
 import {
+  AFFILIATES_COLUMNS,
+  affiliateTableLayout,
   buildMarketOverviewView,
   computeTcFeesSummary,
   filterAffiliateRows,
@@ -419,4 +421,22 @@ test('affiliate bucket swap windowing, Midgard action parser, and top-10 TC fee 
   assert.equal(scanned.partialScan, true);
   assert.equal(scanned.swaps.length, 5);
   assert.equal(scanned.swaps[0].tx_id, 'TX_2_49');
+});
+
+test('affiliate comparisons prioritize revenue, preserve the sorted field and keep the remaining metrics in details', () => {
+  const ids = (width, sort = 'volumeUsd') => affiliateTableLayout(width, sort).visible.map(column => column.id);
+  assert.deepEqual(ids(280), ['name', 'volumeUsd', 'affiliateFeesUsd']);
+  assert.deepEqual(ids(355), ['name', 'volumeUsd', 'tcFeesUsd', 'affiliateFeesUsd']);
+  assert.deepEqual(ids(710), ['name', 'volumeUsd', 'swaps', 'avgSwapUsd', 'tcFeesUsd', 'affiliateFeesUsd']);
+  assert.deepEqual(ids(355, 'tcFeePercent'), ['name', 'volumeUsd', 'tcFeePercent', 'affiliateFeesUsd']);
+  for (const width of [280, 355, 500, 710, 960]) {
+    for (const column of AFFILIATES_COLUMNS) {
+      const { visible, details } = affiliateTableLayout(width, column.id);
+      assert.ok(visible.includes(column));
+      assert.equal(visible[0].id, 'name');
+      assert.equal(visible.length + details.length, AFFILIATES_COLUMNS.length);
+      assert.deepEqual(new Set([...visible, ...details]), new Set(AFFILIATES_COLUMNS));
+      if (width > 900) assert.equal(details.length, 0);
+    }
+  }
 });

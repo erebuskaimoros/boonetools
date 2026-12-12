@@ -3042,7 +3042,7 @@
 
     .controller-grid,
     .split {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
 
     .epoch-panel,
@@ -3067,6 +3067,21 @@
       align-items: flex-start;
       flex-direction: column;
     }
+
+    .dashboard-tabs { width: 100%; }
+    .dashboard-tabs button {
+      flex: 1 1 auto;
+      flex-direction: column;
+      justify-content: center;
+      min-width: 0;
+      padding: 8px 4px;
+      gap: 4px;
+      letter-spacing: .04em;
+    }
+
+    .block-head, .head-right { flex-wrap: wrap; }
+    .block-meta { flex-shrink: 1; overflow-wrap: anywhere; }
+    .refresh, .timeframe-tabs button { min-height: 40px; }
 
     .affiliate-metrics {
       grid-template-columns: 1fr;

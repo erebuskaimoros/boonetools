@@ -1,4 +1,5 @@
 <script>
+  import './styles/explorer-mobile.css';
   import { onDestroy, onMount } from 'svelte';
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { createVisiblePoll } from './utils/visible-poll.js';
@@ -38,6 +39,7 @@
   // Explorer state
   let explorerTab = 'operators';
   let quickFilter = 'all';
+  let viewportWidth;
   let searchTerm = '';
   let sortField = 'scopedBondRune';
   let sortDirection = 'desc';
@@ -412,7 +414,7 @@
   $: voteSpeedScale = model ? Math.max(0, ...model.breakdown.voteSpeedTiers.map((t) => t.operatorCount)) : 0;
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window bind:innerWidth={viewportWidth} on:keydown={handleKeydown} />
 
 <svelte:head>
   <title>Operators - BOONE Tools</title>
@@ -422,7 +424,7 @@
   />
 </svelte:head>
 
-<div class="op-page">
+<div class="op-page explorer-page">
   <!-- Command-Line Header -->
   <header class="cmd-head">
     <div class="cmd-left">
@@ -654,7 +656,10 @@
             <input
               type="search"
               bind:value={searchTerm}
-              placeholder="Search operator, node, BP, version…"
+              placeholder={viewportWidth <= 700
+                ? 'Find an operator…'
+                : 'Search operator, node, BP, version…'}
+              title="Search operator, node, BP, version"
               aria-label="Filter operators table"
             />
             {#if searchTerm || quickFilter !== 'all'}

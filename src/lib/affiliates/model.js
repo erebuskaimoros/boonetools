@@ -1,3 +1,4 @@
+import { compactTableLayout } from '../utils/compact-table.js';
 import {
   getAffiliateBrandById,
   resolveAffiliateCodeMeta
@@ -19,6 +20,12 @@ export const AFFILIATES_COLUMNS = Object.freeze([
   { id: 'affiliateFeesUsd', label: 'AFF FEES', defaultDirection: 'desc', description: 'Affiliate fee revenue earned by this affiliate' },
   { id: 'affiliateFeePercent', label: 'AFF FEE %', defaultDirection: 'desc', description: 'Effective affiliate fee rate (affiliate fees / volume)' }
 ]);
+
+export function affiliateTableLayout(width, sortColumn) {
+  return compactTableLayout(AFFILIATES_COLUMNS, width, sortColumn, [
+    'name', 'volumeUsd', 'affiliateFeesUsd', 'tcFeesUsd', 'swaps', 'avgSwapUsd'
+  ]);
+}
 
 export const AFFILIATES_LINE_OVERLAYS = Object.freeze([
   { id: 'none', label: 'OFF', field: null },

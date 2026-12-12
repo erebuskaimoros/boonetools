@@ -1,0 +1,36 @@
+/* Shared behavior for the Nodes, Operators and Bond Providers explorers. */
+@media (max-width: 900px) {
+  /* Keep the row identity in view as the comparison columns scroll. */
+  :is(.op-page, .bp-page) .term-table > thead > tr > .col-num + th,
+  :is(.op-page, .bp-page) .term-table > tbody > tr > .col-num + td,
+  .explorer-page .term-table .sticky-node {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--term-surface);
+    box-shadow: 1px 0 var(--term-border);
+  }
+
+  .explorer-page .detail-cell .drawer-shell {
+    position: sticky;
+    left: 0;
+    padding: 12px 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .explorer-page .drawer-shell .drawer-title { flex-wrap: wrap; }
+}
+
+@media (max-width: 680px) {
+  .explorer-page .metric-grid .metric-cell { gap: 4px; padding: 10px 12px; }
+  .explorer-page .metric-grid .metric-value { font-size: 21px; }
+  .explorer-page .block .search-wrap { min-width: 0; max-width: none; min-height: 40px; }
+  .explorer-page .search-wrap input { min-width: 0; font-size: 16px; }
+  .explorer-page .seg-group { flex-wrap: wrap; }
+  .explorer-page :is(.bracket-btn, .seg-btn, .tab-btn, .filter-pill, .qf-btn, .bracket-link) {
+    min-height: 40px;
+  }
+
+  .explorer-page .term-table > thead > tr > th { height: 40px; }
+  .explorer-page .term-table > tbody > tr:not(.detail-row) > td { height: 44px; }
+}

@@ -1,4 +1,5 @@
 <script>
+  import './styles/explorer-mobile.css';
   import { onDestroy, onMount } from 'svelte';
   import { init, use } from 'echarts/core';
   import { LineChart } from 'echarts/charts';
@@ -55,6 +56,7 @@
   let explorerTab = 'providers';
   let quickFilter = 'all';
   let tierFilter = '';
+  let viewportWidth;
   let searchTerm = '';
   let bpSortField = 'scopedBondRune';
   let bpSortDirection = 'desc';
@@ -603,7 +605,7 @@
     : [];
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window bind:innerWidth={viewportWidth} on:keydown={handleKeydown} />
 
 <svelte:head>
   <title>Bond Providers - BOONE Tools</title>
@@ -613,7 +615,7 @@
   />
 </svelte:head>
 
-<div class="bp-page">
+<div class="bp-page explorer-page">
   <!-- Command-Line Header -->
   <header class="cmd-head">
     <div class="cmd-left">
@@ -1000,9 +1002,11 @@
             <input
               type="search"
               bind:value={searchTerm}
-              placeholder={explorerTab === 'autopayouts'
-                ? 'Filter BP, node, or THORName target…'
-                : 'Search BP address, node, operator, THORName, role…'}
+              placeholder={viewportWidth <= 700
+                ? (explorerTab === 'autopayouts' ? 'Filter payouts…' : 'Find a provider…')
+                : (explorerTab === 'autopayouts'
+                    ? 'Filter BP, node, or THORName target…'
+                    : 'Search BP address, node, operator, THORName, role…')}
               aria-label="Filter table"
             />
             {#if searchTerm || quickFilter !== 'all' || tierFilter}
@@ -1095,7 +1099,8 @@
                         title="Open {bp.address} on thorchain.net"
                         on:click|stopPropagation
                       >
-                        {bp.midAddr}
+                        <span class="bp-address">{bp.midAddr}</span>
+                        <span class="bp-suffix">.{bp.address.slice(-4)}</span>
                       </a>
                       <button
                         type="button"
@@ -2636,6 +2641,7 @@
   .bp-row.expanded { background: var(--term-accent-soft); }
   .bp-row.is-brune { box-shadow: inset 2px 0 0 var(--term-info); }
 
+  .bp-suffix { display: none; }
   .col-num { width: 34px; text-align: right; }
   .chev { color: var(--term-text-3); margin-right: 5px; font-size: 11px; }
   .addr-link { color: var(--term-text); text-decoration: none; font-weight: 600; }
@@ -2800,6 +2806,9 @@
     .drawer-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 640px) {
+    .bp-address { display: none; }
+    .bp-suffix { display: inline; }
+    .term-table tbody td.col-addr { padding-inline: 6px; }
     .bp-page { padding: 16px 12px 40px; }
     .page-title { font-size: 24px; }
     .block { padding: 16px 14px 18px; }

@@ -75,6 +75,7 @@ test('builds exogenous custody rows from pooled, trade, and secured balances', (
   assert.equal(assets.length, 2);
   assert.equal(assets[0].poolAsset, 'BTC.BTC');
   assert.equal(assets[0].chain, 'BTC');
+  assert.equal(assets[0].assetCode, 'BTC.BTC');
   assert.deepEqual(assets[0].pooled, { amount: 10, valueUSD: 1_000_000 });
   assert.deepEqual(assets[0].trade, { amount: 2, valueUSD: 200_000 });
   assert.deepEqual(assets[0].secured, { amount: 3, valueUSD: 300_000 });
@@ -113,4 +114,14 @@ test('summarizes only exogenous custody values and reconciles category totals', 
     summary.totalValueUSD,
     summary.pooledTotalUSD + summary.tradeTotalUSD + summary.securedTotalUSD
   );
+});
+
+test('custody labels keep chain and ticker while links retain the complete pool asset', () => {
+  const ids = ['ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48', 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T'];
+  const rows = buildCustodiedAssetRows(ids.map(poolAsset => ({
+    poolAsset,
+    assetTypes: [{ type: 'native', totalAmount: 1, totalValueUSD: 1 }]
+  })));
+  assert.deepEqual(rows.map(row => row.assetCode), ['ETH.USDC', 'TRON.USDT']);
+  assert.deepEqual(rows.map(row => row.poolAsset), ids);
 });

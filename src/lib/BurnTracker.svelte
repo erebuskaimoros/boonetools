@@ -659,7 +659,8 @@
     .control-actions, .range-group { align-items: stretch; width: 100%; }
     .range-group { display: grid; grid-template-columns: repeat(4, 1fr); }
     .control-actions { justify-content: flex-start; }
-    .chart-controls button { flex: 1; }
+    .chart-controls button { flex: 1; min-height: 40px; }
+    th, td { padding: 10px 5px; font-size: 11px; }
     .chart-foot .source { width: 100%; margin-left: 0; }
   }
 </style>

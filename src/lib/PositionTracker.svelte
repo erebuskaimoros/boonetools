@@ -702,7 +702,7 @@
         <input
           class="address-input"
           bind:value={addressInput}
-          placeholder="paste thor1… or L1 addresses"
+          placeholder={compact ? 'THOR or L1 addresses' : 'paste thor1… or L1 addresses'}
           aria-label="Addresses to track, separated by commas or spaces"
           spellcheck="false"
           autocomplete="off"

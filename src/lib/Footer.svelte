@@ -56,6 +56,7 @@
         title="Send RUNE to boonew's tip jar"
         on:click={toggleTipJar}
       >
+        <span class="tip-short">Tip</span>
         <span class="tip-address">{TIP_JAR_ADDRESS}</span>
       </button>
     </span>
@@ -95,7 +96,7 @@
     display: flex;
     align-items: center;
     gap: 16px;
-    padding: 0 12px 0 16px;
+    padding: 0 12px env(safe-area-inset-bottom, 0px) 16px;
     background: var(--term-surface);
     border-top: 1px solid var(--term-border-soft);
     color: var(--term-text-5);
@@ -169,6 +170,8 @@
     vertical-align: middle;
   }
 
+  .tip-short { display: none; }
+
   .tip-address {
     min-width: 0;
     overflow: hidden;
@@ -234,32 +237,25 @@
     outline-offset: 2px;
   }
 
-  @media (max-width: 600px) {
-    .site-footer {
-      gap: 10px;
-      padding: 0 8px 0 12px;
-    }
-
-    /* Keep the address action available when the explanatory label won't fit. */
-    .tip-label {
-      display: none;
-    }
-
-    .swap-launcher {
-      height: 24px; /* minimum touch target */
-      gap: 6px;
-      padding: 0 9px;
-    }
-
-    .swap-launcher span {
-      font-size: 11px;
+  @media (max-width: 1024px) {
+    .tip-label, .tip-address, .swap-key { display: none; }
+    .tip-short { display: inline; color: var(--term-accent); }
+    .tip, .footer-links a, .swap-launcher {
+      display: inline-flex;
+      align-items: center;
+      min-height: 40px;
+      padding: 0 4px;
     }
   }
 
-  @media (max-width: 400px) {
-    .footer-source {
-      display: none;
-    }
+  @media (max-width: 600px) {
+    .site-footer { gap: 10px; padding-inline: 12px 8px; }
+    .footer-links { gap: 6px; }
+    .swap-launcher span { font-size: 11px; }
+  }
+
+  @media (max-width: 420px) {
+    .footer-links .footer-source { display: none; }
   }
 
   /* Touch screens have no S key to press. */

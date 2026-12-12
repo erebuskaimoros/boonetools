@@ -1530,9 +1530,13 @@
   }
 
   @media (max-width: 720px) {
-    .tc-fee-dashboard {
-      padding: 14px;
-    }
+    .tc-fee-dashboard { padding: 14px; }
+    .metric { padding: 10px; }
+    .metric-value { font-size: clamp(16px, 5vw, 20px); }
+    .window-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
+    .window-hint { display: none; }
+    .window-label, .allocation-name { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+    .reset-button, .refresh { min-height: 40px; }
 
     .head-top,
     .block-head,

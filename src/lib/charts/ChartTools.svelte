@@ -90,4 +90,11 @@
   input { accent-color: var(--term-accent); margin: 0; }
   p { margin: 0; color: var(--term-text-3); line-height: 1.6; }
   .resolution { padding-bottom: 6px; }
+
+  @media (max-width: 640px) {
+    button, summary, label { min-height: 40px; }
+    button { min-width: 40px; }
+    .chart-tools details[open] { flex-basis: 100%; }
+    .chart-tools .options { position: static; width: 100%; max-width: 100%; margin-top: 4px; }
+  }
 </style>

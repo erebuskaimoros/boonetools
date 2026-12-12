@@ -1,3 +1,5 @@
+import { compactTableLayout } from '../utils/compact-table.js';
+
 export const POOL_ANALYSIS_RANGES = Object.freeze([
   { id: '30d', label: '30D' },
   { id: 'all', label: 'ALL TIME' }
@@ -89,6 +91,13 @@ export const POOL_ANALYSIS_CHAIN_COLUMNS = Object.freeze([
 
 export function poolAnalysisColumns(_periodId = '30d', groupBy = 'asset') {
   return groupBy === 'chain' ? POOL_ANALYSIS_CHAIN_COLUMNS : POOL_ANALYSIS_COLUMNS;
+}
+
+export function poolAnalysisLayout(columns, width, sortColumn) {
+  return compactTableLayout(columns, width, sortColumn, [
+    'asset', 'depthUsd', 'periodVolumeUsd', 'annualizedFeeRatePercent',
+    'periodFeesUsd', 'priceUsd', 'volumeDepthPercent'
+  ]);
 }
 
 function finite(value) {

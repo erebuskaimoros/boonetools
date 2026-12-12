@@ -982,87 +982,25 @@
   /* ---- MOBILE: dropdown nav instead of sidebar ---- */
 
   @media (max-width: 1024px) {
-    main:not(.desktop-app) {
-      --topbar-height: 112px;
-    }
-
-    .sidebar {
-      display: none;
-    }
-
-    .topbar {
-      display: flex;
-      gap: 18px;
-      padding: 0 24px;
-    }
-
-    main:not(.desktop-app) .topbar .brand {
-      flex-shrink: 0;
-      min-height: 64px;
-      align-items: center;
-      gap: 12px;
-    }
-
-    main:not(.desktop-app) .topbar .brand-prompt,
-    main:not(.desktop-app) .topbar .cursor {
-      font-size: 30px;
-    }
-
-    main:not(.desktop-app) .topbar .brand-name {
-      font-size: 32px;
-    }
-
-    main:not(.desktop-app) .topbar-right {
-      gap: 20px;
-    }
-
-    main:not(.desktop-app) .topbar-app {
-      font-size: 26px;
-    }
-
-    main:not(.desktop-app) .topbar .bracket-btn {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      min-height: 76px;
-      padding: 14px 24px;
-      border-color: #2c2c2c;
-      font-size: 28px;
-    }
-
-    main:not(.desktop-app) .drop-status {
-      padding: 20px 24px;
-      gap: 12px;
-    }
-
-    main:not(.desktop-app) .drop-status .status-text,
-    main:not(.desktop-app) .drop-status .status-ver {
-      font-size: 20px;
-    }
-
-    .content {
-      margin-left: 0;
-      padding-top: var(--topbar-height);
-    }
-
-    main.collapsed .content {
-      margin-left: 0;
-    }
+    .sidebar { display: none; }
+    .topbar { display: flex; }
 
     main,
     main.collapsed {
       --footer-inset: 0px;
     }
-  }
-
-  @media (max-width: 600px) {
-    :root {
-      --footer-height: 32px;
-    }
 
     main:not(.desktop-app) {
-      --topbar-height: 80px;
+      --topbar-height: 72px;
+      --footer-height: calc(42px + env(safe-area-inset-bottom, 0px));
+    }
+
+    /* Keep the scrollport between the fixed bars, including sticky controls. */
+    main:not(.desktop-app) .content {
+      margin-left: 0;
+      top: var(--topbar-height);
+      height: calc(100vh - var(--topbar-height) - var(--footer-height));
+      height: calc(100dvh - var(--topbar-height) - var(--footer-height));
     }
 
     main:not(.desktop-app) .topbar {
@@ -1070,38 +1008,78 @@
       padding: 0 16px;
     }
 
-    main:not(.desktop-app) .topbar .brand {
-      min-height: 48px;
-      gap: 8px;
+    main:not(.desktop-app) .brand {
+      flex-shrink: 0;
+      min-height: 44px;
+      align-items: center;
+      gap: 7px;
     }
 
-    main:not(.desktop-app) .topbar .brand-prompt,
-    main:not(.desktop-app) .topbar .cursor {
-      font-size: 21px;
-    }
-
-    main:not(.desktop-app) .topbar .brand-name {
-      font-size: 22px;
-    }
-
-    main:not(.desktop-app) .topbar-app {
-      display: none;
-    }
-
-    main:not(.desktop-app) .topbar .bracket-btn {
-      gap: 6px;
-      min-height: 54px;
-      padding: 10px 18px;
+    main:not(.desktop-app) .brand span {
       font-size: 20px;
     }
 
-    main:not(.desktop-app) .drop-status {
-      padding: 16px 18px;
+    main:not(.desktop-app) .topbar-app {
+      font-size: 16px;
     }
 
-    main:not(.desktop-app) .drop-status .status-text,
-    main:not(.desktop-app) .drop-status .status-ver {
-      font-size: 14px;
+    main:not(.desktop-app) .topbar .bracket-btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-height: 44px;
+      padding: 8px 12px;
+      border-color: #2a2a2a;
+      font-size: 17px;
+    }
+
+    .nav-drop {
+      display: flex;
+      flex-direction: column;
+      overscroll-behavior: contain;
+    }
+  }
+
+  @media (max-width: 600px) {
+    main:not(.desktop-app) {
+      --topbar-height: 64px;
+    }
+
+    /* Keep the route visible even on tools without a separate page title. */
+    main:not(.desktop-app) .topbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto;
+      gap: 0 8px;
+      padding: 7px 12px;
+    }
+
+    main:not(.desktop-app) .brand {
+      min-height: 0;
+      justify-self: start;
+      grid-row: 1 / 3;
+      grid-column: 1;
+      height: 100%;
+      padding-bottom: 18px;
+    }
+
+    main:not(.desktop-app) .brand span {
+      font-size: clamp(16px, 5vw, 20px);
+    }
+
+    main:not(.desktop-app) .topbar-right { display: contents; }
+
+    main:not(.desktop-app) .topbar-app {
+      grid-column: 1;
+      grid-row: 2;
+      font-size: 12px;
+      pointer-events: none;
+    }
+
+    main:not(.desktop-app) .topbar .bracket-btn {
+      grid-column: 2;
+      grid-row: 1 / 3;
     }
   }
 </style>

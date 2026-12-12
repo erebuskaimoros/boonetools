@@ -467,13 +467,24 @@
 .ptrack .addr-actions { display: inline-flex; gap: 4px; }
 .ptrack .addr-actions .row-btn { margin-left: 0; min-height: 30px; }
 
-@media (max-width: 360px) {
-  .ptrack .mbar .btn-label { display: none; }
-}
-
 /* App.svelte sets DM Sans on every element, so structural data opts back into mono. */
 .ptrack .table *, .ptrack .metric *, .ptrack .alloc *, .ptrack .tab *,
 .ptrack .bond-summary *, .ptrack .mbar *, .ptrack .node-list *, .ptrack .addr-list *,
 .ptrack-modal .review *, .ptrack-modal .wallet-group *, .ptrack-modal .wallet-btn *, .ptrack-modal .modal-head * {
   font-family: var(--pt-mono);
+}
+
+@media (max-width: 640px) {
+  .ptrack .mbar { flex-wrap: wrap; }
+  .ptrack.compact .bracket-btn, .ptrack.compact .selector-btn,
+  .ptrack.compact .address-toggle, .ptrack.compact .scope-btn { min-height: 40px; }
+  .ptrack.compact .address-input { grid-column: 1 / -1; font-size: 16px; min-height: 40px; }
+  .ptrack.compact .address-form { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
+  .ptrack.compact .address-form .bracket-btn { padding-inline: 5px; white-space: normal; justify-content: center; }
+  .ptrack.compact .address-form button:nth-of-type(3) { grid-column: 1 / -1; }
+  .ptrack.compact .address-form .bracket, .ptrack.compact .address-form .key,
+  .ptrack.compact .address-form > .prompt { display: none; }
+  .ptrack .mbar .status { min-width: max-content; }
+  .ptrack .mbar .btn-label { display: inline; margin: 0; }
+  .ptrack .mbar .bracket, .ptrack .mbar .key { display: none; }
 }

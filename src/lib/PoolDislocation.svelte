@@ -33,7 +33,10 @@
     sortPoolDislocationPools
   } from './pool-dislocation/model.js';
 
-  const CHART = Object.freeze({ width: 1000, height: 520, left: 84, right: 24, top: 30, bottom: 456 });
+  const CHART = Object.freeze({ height: 520, left: 84, right: 24, top: 30, bottom: 456 });
+  let viewportWidth;
+  // Use the same logical width for the SVG, data projections and pointer gestures.
+  $: svgWidth = viewportWidth <= 640 ? Math.max(340, viewportWidth - 34) : 1000;
   const Y_AXIS_LABEL_CLEARANCE = 18;
   const MIN_BAND_LABEL_SEPARATION = Y_AXIS_LABEL_CLEARANCE * 2;
   const MAX_CONTIGUOUS_GAP_MS = 7.5 * 60 * 1000;
@@ -291,12 +294,19 @@
   $: l1SlipMinAxisLabelY = l1SlipMinLabelsCollapsed
     ? (l1SlipMinPositiveY + l1SlipMinNegativeY) / 2
     : null;
-  $: oraclePath = makeLinePath(chartPoints, 'oracleDislocation', yMin, yMax);
-  $: binancePath = makeLinePath(chartPoints, 'binanceDislocation', yMin, yMax);
+  $: chartX = (point) => {
+    const timestamp = Date.parse(point?.observedAt || point || '');
+    const ratio = Number.isFinite(timestamp)
+      ? Math.min(1, Math.max(0, (timestamp - chartStartMs) / svgDurationMs))
+      : 0;
+    return CHART.left + ratio * (svgWidth - CHART.left - CHART.right);
+  };
+  $: oraclePath = makeLinePath(chartPoints, 'oracleDislocation', yMin, yMax, chartX);
+  $: binancePath = makeLinePath(chartPoints, 'binanceDislocation', yMin, yMax, chartX);
   $: rollingAveragePaths = activeRollingAverageSeries.map((series) => ({
     ...series,
-    oraclePath: makeLinePath(series.oraclePoints, 'rollingAverage', yMin, yMax),
-    binancePath: makeLinePath(series.binancePoints, 'rollingAverage', yMin, yMax)
+    oraclePath: makeLinePath(series.oraclePoints, 'rollingAverage', yMin, yMax, chartX),
+    binancePath: makeLinePath(series.binancePoints, 'rollingAverage', yMin, yMax, chartX)
   }));
   $: hoverCandidates = visibleLiveSpotPoint ? [...chartPoints, visibleLiveSpotPoint] : chartPoints;
   $: hoverPoint = hoverCandidates.find((point) => (
@@ -316,7 +326,7 @@
         binanceAverage: binancePoint?.rollingAverage ?? null
       };
     });
-  $: xTicks = Array.from({ length: 5 }, (_, index) => ({
+  $: xTicks = (svgWidth < 600 ? [0, 2, 4] : [0, 1, 2, 3, 4]).map((index) => ({
     observedAt: new Date(chartStartMs + ((index / 4) * svgDurationMs)).toISOString(),
     index
   }));
@@ -489,15 +499,6 @@
     }
   }
 
-  function chartX(point) {
-    const plotWidth = CHART.width - CHART.left - CHART.right;
-    const timestamp = Date.parse(point?.observedAt || point || '');
-    const ratio = Number.isFinite(timestamp)
-      ? Math.min(1, Math.max(0, (timestamp - chartStartMs) / svgDurationMs))
-      : 0;
-    return CHART.left + (ratio * plotWidth);
-  }
-
   function chartY(value, min = yMin, max = yMax) {
     return projectPoolDislocationChartY(value, {
       min,
@@ -517,9 +518,9 @@
     return labelYs.every((labelY) => Math.abs(tickY - labelY) >= Y_AXIS_LABEL_CLEARANCE);
   }
 
-  function makeLinePath(points, field, min, max) {
+  function makeLinePath(points, field, min, max, projectX) {
     return buildPoolDislocationLinePath(points, field, {
-      projectX: chartX,
+      projectX,
       projectY: (value) => chartY(value, min, max),
       maximumGapMs: MAX_CONTIGUOUS_GAP_MS
     });
@@ -606,8 +607,8 @@
     const bounds = chartSvg?.getBoundingClientRect();
     if (!bounds?.width) return null;
     return Math.min(
-      CHART.width - CHART.right,
-      Math.max(CHART.left, ((event.clientX - bounds.left) / bounds.width) * CHART.width)
+      svgWidth - CHART.right,
+      Math.max(CHART.left, ((event.clientX - bounds.left) / bounds.width) * svgWidth)
     );
   }
 
@@ -630,7 +631,7 @@
       return;
     }
     const pointerTime = chartStartMs
-      + (((pointerX - CHART.left) / (CHART.width - CHART.left - CHART.right)) * svgDurationMs);
+      + (((pointerX - CHART.left) / (svgWidth - CHART.left - CHART.right)) * svgDurationMs);
     chartHoverPoint = hoverCandidates.reduce((nearest, point) => {
       if (!nearest) return point;
       return Math.abs(Date.parse(point.observedAt) - pointerTime)
@@ -644,7 +645,7 @@
     if (Number.isFinite(pointerX)) chartSelectionCurrentX = pointerX;
     const nextZoom = projectPoolDislocationChartSelection({
       plotLeft: CHART.left,
-      plotRight: CHART.width - CHART.right,
+      plotRight: svgWidth - CHART.right,
       startX: chartSelectionStartX,
       endX: chartSelectionCurrentX,
       viewportStartMs: chartStartMs,
@@ -727,6 +728,8 @@
     }).join(' ');
   }
 </script>
+
+<svelte:window bind:innerWidth={viewportWidth} />
 
 <svelte:head>
   <meta name="description" content="Track THORChain pool price dislocation against oracle and Binance references at exact five-minute intervals." />
@@ -886,7 +889,7 @@
         </div>
         <svg
           bind:this={chartSvg}
-          viewBox={`0 0 ${CHART.width} ${CHART.height}`}
+          viewBox={`0 0 ${svgWidth} ${CHART.height}`}
           role="img"
           aria-label={`${selectedPool?.symbol} ${chartRangeLabel} pool price deviation chart${l1SlipMinBandVisible ? ` with current L1 minimum corridor at plus or minus ${l1SlipMinBps} basis points` : ''}. Drag horizontally to zoom; double click to reset.`}
         >
@@ -895,19 +898,19 @@
               class="minbps-zone"
               x={CHART.left}
               y={l1SlipMinPositiveY}
-              width={CHART.width - CHART.left - CHART.right}
+              width={svgWidth - CHART.left - CHART.right}
               height={Math.max(0, l1SlipMinNegativeY - l1SlipMinPositiveY)}
             />
           {/if}
           {#each yTicks as tick}
-            <line class:zero={tick === 0} class="grid-line" x1={CHART.left} x2={CHART.width - CHART.right} y1={chartY(tick)} y2={chartY(tick)} />
+            <line class:zero={tick === 0} class="grid-line" x1={CHART.left} x2={svgWidth - CHART.right} y1={chartY(tick)} y2={chartY(tick)} />
             {#if showYAxisTickLabel(tick)}
               <text class="axis-label y" x={CHART.left - 12} y={chartY(tick) + 4}>{formatAxisBasisPoints(tick)}</text>
             {/if}
           {/each}
           {#if l1SlipMinBandVisible}
-            <line class="minbps-line" x1={CHART.left} x2={CHART.width - CHART.right} y1={l1SlipMinPositiveY} y2={l1SlipMinPositiveY} />
-            <line class="minbps-line" x1={CHART.left} x2={CHART.width - CHART.right} y1={l1SlipMinNegativeY} y2={l1SlipMinNegativeY} />
+            <line class="minbps-line" x1={CHART.left} x2={svgWidth - CHART.right} y1={l1SlipMinPositiveY} y2={l1SlipMinPositiveY} />
+            <line class="minbps-line" x1={CHART.left} x2={svgWidth - CHART.right} y1={l1SlipMinNegativeY} y2={l1SlipMinNegativeY} />
             {#if l1SlipMinLabelsCollapsed}
               <text class="minbps-axis-label" x={CHART.left - 12} y={l1SlipMinAxisLabelY + 4}>±{formatBasisPoints(l1SlipMinPercent, { signed: false })} MIN</text>
             {:else}
@@ -1006,7 +1009,7 @@
             role="presentation"
             x={CHART.left}
             y={CHART.top}
-            width={CHART.width - CHART.left - CHART.right}
+            width={svgWidth - CHART.left - CHART.right}
             height={CHART.bottom - CHART.top}
             on:pointerdown={startChartSelection}
             on:pointermove={updateChartInteraction}
@@ -1018,10 +1021,10 @@
         </svg>
         {#if hoverPoint && !Number.isFinite(chartSelectionStartX)}
           <div
-            class:right={chartX(hoverPoint) > CHART.width * 0.64}
+            class:right={chartX(hoverPoint) > svgWidth * 0.64}
             class="chart-tooltip"
             role="tooltip"
-            style={`left: ${((chartX(hoverPoint) / CHART.width) * 100).toFixed(2)}%`}
+            style={`left: ${((chartX(hoverPoint) / svgWidth) * 100).toFixed(2)}%`}
           >
             <strong>
               {#if hoverPoint.isLiveSpot}
@@ -1466,21 +1469,34 @@
 
   @media (max-width: 640px) {
     .dashboard-shell { width: min(100% - 24px, 1240px); padding-top: 16px; }
-    .command-head { align-items: flex-start; gap: 10px; }
+    .command-head { align-items: flex-start; flex-wrap: wrap; gap: 10px; }
     .command em { display: none; }
-    .title-row { align-items: flex-end; padding: 22px 0 20px; }
+    .title-row { align-items: flex-start; flex-direction: column; gap: 12px; padding: 18px 0; }
     .title-row p { font-size: 13px; }
-    .window-stamp { min-width: auto; }
-    .metric-grid { grid-template-columns: 1fr; }
-    .metric-cell,
-    .metric-cell:nth-child(2) { min-height: 102px; border-right: none; border-bottom: 1px solid var(--term-border, #1a1a1a); }
-    .metric-cell:last-child { border-bottom: 0; }
+    .window-stamp { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric-cell { padding: 10px; min-height: 0; overflow-wrap: anywhere; }
+    .metric-cell strong { font-size: 18px; margin-top: 12px; }
+    .metric-index { display: none; }
+    .metric-label { letter-spacing: .04em; }
     .block-head { align-items: flex-start; flex-direction: column; gap: 10px; }
-    .focus-controls { justify-content: flex-start; }
-    .watchlist-controls { justify-content: flex-start; }
-    .chart-wrap { padding-left: 4px; padding-right: 4px; overflow-x: auto; }
-    .chart-legend { justify-content: center; gap: 10px; }
-    .chart-wrap svg { width: 720px; min-width: 720px; min-height: 360px; }
+    .focus-controls, .watchlist-controls { width: 100%; justify-content: flex-start; }
+    .control-row { flex-wrap: wrap; max-width: 100%; }
+    .pool-search { width: 100%; }
+    .pool-search input { flex: 1; min-width: 0; font-size: 16px; }
+    .pool-search input, .control-row button, .pool-select, .table-sort { min-height: 40px; }
+    th:first-child, td:first-child:not([colspan]) {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: var(--term-surface);
+    }
+    .chart-wrap { padding-inline: 4px; }
+    .chart-legend { justify-content: center; gap: 6px 12px; }
+    .chart-legend .trend-key { min-height: 36px; }
+    .chart-wrap svg { min-height: 0; }
+    .axis-label { font-size: 12px; }
+    .chart-tooltip, .chart-tooltip.right { position: static; transform: none; margin-inline: auto; width: 100%; }
     .reading-panel { display: block; }
     .price-stack { margin-top: 16px; }
     .delta-stack { margin: 16px -16px 0; }

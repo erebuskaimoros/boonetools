@@ -751,6 +751,7 @@
 
 <style>
   .tt {
+    container: treasury / inline-size;
     width: 100%;
     display: flex;
     flex-direction: column;
@@ -974,6 +975,7 @@
   }
 
   .consol-col {
+    container: treasury-entry / inline-size;
     background: #0d0d0d;
   }
 
@@ -1129,6 +1131,7 @@
   }
 
   .entry-column {
+    container: treasury-entry / inline-size;
     display: flex;
     flex-direction: column;
   }
@@ -1276,11 +1279,17 @@
   .mono { font-family: 'JetBrains Mono', monospace; }
   .dim { color: var(--term-text-4); }
 
-  @media (max-width: 900px) {
-    .consol-grid { grid-template-columns: 1fr; }
-    .entry-body { grid-template-columns: 1fr; }
-    .entry-body--compact-bonds {
-      grid-template-columns: 1fr;
+  @container treasury (max-width: 1180px) {
+    .consol-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @container treasury (max-width: 640px) {
+    .consol-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @container treasury-entry (max-width: 600px) {
+    .entry-body {
+      grid-template-columns: minmax(0, 1fr);
       grid-template-areas: none;
     }
 
@@ -1290,6 +1299,12 @@
       grid-area: auto;
     }
 
+    .asset-row, .lp-top { flex-wrap: wrap; }
+    .asset-right { margin-left: auto; }
+    .asset-name { white-space: normal; overflow-wrap: anywhere; }
+  }
+
+  @media (max-width: 900px) {
     .entries-grid--tiled {
       grid-template-columns: 1fr;
       padding: 0;
@@ -1329,5 +1344,35 @@
     .metric-val { font-size: 20px; }
     .metric { padding: 14px 12px; }
     .lp-detail { padding-left: 0; }
+  }
+
+  /* A desktop tile can be as narrow as a phone. */
+  @container treasury-entry (max-width: 500px) {
+    .entry-summary {
+      display: grid;
+      width: 100%;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 12px;
+      overflow-wrap: anywhere;
+    }
+    .entry-summary .sep { display: none; }
+    .entry-summary strong { grid-column: 1 / -1; }
+    .entry-id { flex-wrap: wrap; width: 100%; }
+    .entry-addr { flex-basis: 100%; padding-block: 4px; }
+  }
+
+  @media (max-width: 640px) {
+    .head-stats {
+      display: grid;
+      width: 100%;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 12px;
+      overflow-wrap: anywhere;
+    }
+    .head-stats .sep { display: none; }
+    .head-stats > span:not(.sep) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; }
+    .head-stats > span:last-child:nth-child(9) { grid-column: 1 / -1; }
+    .metric-val { font-size: clamp(16px, 5.4vw, 20px); }
+    .refresh-btn { min-height: 40px; }
   }
 </style>

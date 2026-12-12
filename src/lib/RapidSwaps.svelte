@@ -661,9 +661,9 @@
     </div>
     {#if activeTab === 'overview'}
       <div class="date-range">
-        <input type="date" class="date-input" bind:value={overviewDateFrom} max={todayDateKey} on:change={handleOverviewDateFromChange} />
+        <input type="date" class="date-input" aria-label="Start date" bind:value={overviewDateFrom} max={todayDateKey} on:change={handleOverviewDateFromChange} />
         <span class="date-sep">–</span>
-        <input type="date" class="date-input" bind:value={overviewDateTo} max={todayDateKey} on:change={handleOverviewDateToChange} />
+        <input type="date" class="date-input" aria-label="End date" bind:value={overviewDateTo} max={todayDateKey} on:change={handleOverviewDateToChange} />
       </div>
     {:else}
       <div class="date-range">ALL RECORDED SWAPS</div>
@@ -1567,5 +1567,18 @@
       width: 100%;
       min-width: unset;
     }
+  }
+
+  @media (max-width: 900px) {
+    .sticky-header { position: static; }
+    .metric-largest { grid-column: 1 / -1; }
+    .tab-bar { flex-wrap: wrap; gap: 8px; padding: 0 10px 10px; }
+    .tab-btns, .date-range { width: 100%; }
+    .tab-btn { flex: 1 0 auto; min-height: 44px; padding-inline: 4px; white-space: nowrap; }
+    .date-input { flex: 1; width: 0; min-width: 0; min-height: 40px; padding: 4px; font-size: 13px; }
+    .filter-input, .filter-num { font-size: 16px; min-height: 40px; }
+    .page-btn { min-height: 38px; }
+    .metric { padding: 12px 8px; border-bottom: 1px solid var(--term-border); }
+    .metric:nth-child(n+4) { border-top: 0; }
   }
 </style>

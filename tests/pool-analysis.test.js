@@ -10,6 +10,7 @@ import {
   normalizePoolAnalysisSeries,
   normalizePoolAnalysisSummary,
   poolAnalysisColumns,
+  poolAnalysisLayout,
   poolAnalysisFeeVolumeBps,
   selectPoolAnalysisPeriod,
   sortPoolAnalysisRows
@@ -234,4 +235,23 @@ test('Pool legend toggles hide only their series, axis, and tooltip row without 
     assert.ok(allHidden.yAxis.every(axis => !axis.show));
     assert.deepEqual(allHidden.dataZoom, visible.dataZoom);
   }
+});
+
+test('narrow pool matrices retain the sorted metric and every other field in the details', () => {
+  for (const mode of ['asset', 'chain']) {
+    const columns = poolAnalysisColumns('24h', mode);
+    for (const [width, count] of [[280, 3], [390, 4], [510, 5], [710, 6], [920, columns.length]]) {
+      for (const column of columns) {
+        const { visible, details } = poolAnalysisLayout(columns, width, column.id);
+        assert.equal(visible.length, count);
+        assert.equal(visible[0].id, 'asset');
+        assert.ok(visible.includes(column));
+        assert.deepEqual(new Set([...visible, ...details]), new Set(columns));
+        assert.equal(visible.length + details.length, columns.length);
+      }
+    }
+  }
+  const ids = width => poolAnalysisLayout(POOL_ANALYSIS_COLUMNS, width, 'depthUsd').visible.map(c => c.id);
+  assert.deepEqual(ids(710), ['asset', 'priceUsd', 'depthUsd', 'periodVolumeUsd', 'periodFeesUsd', 'annualizedFeeRatePercent']);
+  assert.deepEqual(ids(285), ['asset', 'depthUsd', 'periodVolumeUsd']);
 });

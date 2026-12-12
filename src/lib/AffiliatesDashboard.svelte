@@ -1,4 +1,5 @@
 <script>
+  import CompactTableSort from './components/CompactTableSort.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { formatLocalDateTime, localTimeZone } from './utils/datetime.js';
@@ -15,6 +16,7 @@
     AFFILIATES_COLUMNS,
     AFFILIATES_LINE_OVERLAYS,
     AFFILIATES_TABLE_PERIODS,
+    affiliateTableLayout,
     computeTcFeesSummary,
     filterAffiliateRows,
     formatAffBps,
@@ -52,6 +54,7 @@
   let tablePeriodId = '30d';
   let viewMode = 'brand'; // 'brand' | 'code'
   let search = '';
+  let matrixWidth = 1000;
   let sort = { column: 'volumeUsd', direction: 'desc' };
   let showAllRows = false;
   let excludeStoFromTcFees = false;
@@ -85,6 +88,7 @@
   $: liveThroughHeight = dashboard.live?.throughHeight ?? null;
   $: liveThroughTime = dashboard.live?.throughTime || dashboard.asOf;
   $: currentRevision = dashboard.modelRevision || dashboard.asOf || 'init';
+  $: layout = affiliateTableLayout(matrixWidth, sort.column);
   $: tablePeriod = AFFILIATES_TABLE_PERIODS.find((p) => p.id === tablePeriodId) || AFFILIATES_TABLE_PERIODS[2];
   $: activeSummary = dashboard.periodSummaries?.[tablePeriodId] || {};
   $: tcFeesCard = computeTcFeesSummary(activeSummary, dashboard.brands, tablePeriodId, {
@@ -402,6 +406,23 @@
       : '—';
   }
 
+  function metricValue(row, id) {
+    if (id === 'swaps') return formatAffCount(row.swaps);
+    if (id === 'tcFeePercent' || id === 'affiliateFeePercent') return formatAffPercent(row[id], 2);
+    return formatAffUsd(row[id], { compact: true });
+  }
+
+  function metricTitle(row, id) {
+    switch (id) {
+      case 'swaps': return undefined;
+      case 'tcFeePercent': return formatAffBps(row.tcFeeBps);
+      case 'affiliateFeePercent': return formatAffBps(row.affiliateFeeBps);
+      case 'tcFeesUsd': return `${formatAffUsd(row.tcFeesUsd)} (${formatAffRune(row.tcFeesRune)})`;
+      case 'affiliateFeesUsd': return `${formatAffUsd(row.affiliateFeesUsd)} (${formatAffRune(row.affiliateFeesRune)})`;
+      default: return formatAffUsd(row[id]);
+    }
+  }
+
   function formatCodesLine(row) {
     if (viewMode === 'code') {
       return row.brandName && row.brandName !== row.name ? row.brandName : 'AFFILIATE CODE';
@@ -587,7 +608,7 @@
   </section>
 
   <!-- SECTION [01]: AFFILIATE PERFORMANCE MATRIX -->
-  <section class="panel" aria-labelledby="affiliate-matrix-title">
+  <section class="panel" bind:clientWidth={matrixWidth} aria-labelledby="affiliate-matrix-title">
     <div class="panel-heading">
       <div>
         <span class="section-index">[01]</span>
@@ -629,6 +650,7 @@
           <span>FILTER</span>
           <input bind:value={search} type="search" placeholder="THORWALLET / T1" aria-label="Filter affiliates" />
         </label>
+        <CompactTableSort columns={AFFILIATES_COLUMNS} {sort} {selectSort} />
       </div>
     </div>
 
@@ -637,16 +659,18 @@
     {:else}
       <div class="table-scroll">
         <table>
-          <colgroup>
-            <col style="width:240px" />
-            <col style="width:110px" />
-            <col style="width:92px" />
-            <col style="width:108px" />
-            <col style="width:110px" />
-            <col style="width:102px" />
-            <col style="width:110px" />
-            <col style="width:104px" />
-          </colgroup>
+          {#if !layout.details.length}
+            <colgroup>
+              <col style="width:240px" />
+              <col style="width:110px" />
+              <col style="width:92px" />
+              <col style="width:108px" />
+              <col style="width:110px" />
+              <col style="width:102px" />
+              <col style="width:110px" />
+              <col style="width:104px" />
+            </colgroup>
+          {/if}
           <thead>
             <tr class="group-row">
               <th colspan="1">AFFILIATE</th>
@@ -655,7 +679,7 @@
               <th colspan="2">AFFILIATE REVENUE</th>
             </tr>
             <tr class="column-row">
-              {#each AFFILIATES_COLUMNS as column}
+              {#each layout.visible as column (column.id)}
                 <th aria-sort={sortAria(column.id)}>
                   <button
                     class="sort-button"
@@ -678,7 +702,7 @@
                 class:expanded={isExpanded}
                 on:click={() => toggleRow(row)}
               >
-                <td class="affiliate-cell" data-label="AFFILIATE">
+                <td class="affiliate-cell">
                   <button
                     class="affiliate-toggle"
                     aria-expanded={isExpanded}
@@ -693,36 +717,39 @@
                       <span class="logo-fallback" style={`border-color:${row.color};color:${row.color}`}>{monogram(row.name)}</span>
                     {/if}
                     <span class="affiliate-name">
-                      <strong>{row.name}</strong>
-                      <small>{formatCodesLine(row)}</small>
+                      {#if viewMode === 'code' && layout.details.length}
+                        <strong>{row.code}</strong>
+                        <small>{row.brandName && row.brandName !== row.code ? row.brandName : 'AFFILIATE CODE'}</small>
+                      {:else}
+                        <strong>{#each row.name.split('.') as part, i}{#if i}.<wbr />{/if}{part}{/each}</strong>
+                        <small>{formatCodesLine(row)}</small>
+                      {/if}
                     </span>
                   </button>
                 </td>
-                <td class="number strong-cell" data-label="VOLUME" title={formatAffUsd(row.volumeUsd)}>
-                  {formatAffUsd(row.volumeUsd, { compact: true })}
-                </td>
-                <td class="number" data-label="SWAPS">{formatAffCount(row.swaps)}</td>
-                <td class="number" data-label="AVG SWAP" title={formatAffUsd(row.avgSwapUsd)}>
-                  {formatAffUsd(row.avgSwapUsd, { compact: true })}
-                </td>
-                <td class="number amber-cell" data-label="TC FEES" title={`${formatAffUsd(row.tcFeesUsd)} (${formatAffRune(row.tcFeesRune)})`}>
-                  {formatAffUsd(row.tcFeesUsd, { compact: true })}
-                </td>
-                <td class="number" data-label="TC FEE %" title={formatAffBps(row.tcFeeBps)}>
-                  {formatAffPercent(row.tcFeePercent, 2)}
-                </td>
-                <td class="number accent-cell" data-label="AFF FEES" title={`${formatAffUsd(row.affiliateFeesUsd)} (${formatAffRune(row.affiliateFeesRune)})`}>
-                  {formatAffUsd(row.affiliateFeesUsd, { compact: true })}
-                </td>
-                <td class="number" data-label="AFF FEE %" title={formatAffBps(row.affiliateFeeBps)}>
-                  {formatAffPercent(row.affiliateFeePercent, 2)}
-                </td>
+                {#each layout.visible.slice(1) as column (column.id)}
+                  <td class="number" data-metric={column.id} title={metricTitle(row, column.id)}>
+                    {metricValue(row, column.id)}
+                  </td>
+                {/each}
               </tr>
 
               {#if isExpanded}
                 <tr class="detail-row">
-                  <td colspan={AFFILIATES_COLUMNS.length}>
+                  <td colspan={layout.visible.length}>
                     <section id={detailId(row.id)} class="detail-panel" aria-label={`${row.name} daily volume, TC fees, and affiliate fees`}>
+                      {#if layout.details.length}
+                        <dl class="affiliate-metrics">
+                          {#each layout.details as column (column.id)}
+                            <div>
+                              <dt>{column.label}</dt>
+                              <dd class="number" data-metric={column.id} title={metricTitle(row, column.id)}>
+                                {metricValue(row, column.id)}
+                              </dd>
+                            </div>
+                          {/each}
+                        </dl>
+                      {/if}
                       <div class="detail-heading">
                         <div>
                           <span class="detail-kicker">
@@ -855,7 +882,7 @@
                 </tr>
               {/if}
             {:else}
-              <tr><td class="empty-row" colspan={AFFILIATES_COLUMNS.length}>NO AFFILIATES MATCH CURRENT FILTER</td></tr>
+              <tr><td class="empty-row" colspan={layout.visible.length}>NO AFFILIATES MATCH CURRENT FILTER</td></tr>
             {/each}
           </tbody>
         </table>
@@ -925,7 +952,7 @@
   .kpi-sub { color: var(--term-text-3, #777); font-size: 11px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
   /* Panels */
-  .panel { margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
+  .panel { container-type: inline-size; margin-top: 18px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
   .panel-heading { justify-content: space-between; gap: 20px; min-height: 66px; padding: 14px 16px 14px 18px; border-bottom: 1px solid var(--term-border, #1a1a1a); }
   .section-index { margin-right: 8px; color: var(--term-accent, #00cc66); font-size: 11px; font-weight: 700; }
   h2 { display: inline; margin: 0; color: var(--term-text, #e8e8e8); font-size: 12px; letter-spacing: .1em; }
@@ -945,7 +972,7 @@
   .loading-state span { animation: pulse .9s steps(2) infinite; }
 
   /* Matrix Table */
-  .table-scroll { max-width: 100%; overflow-x: auto; container-type: inline-size; scrollbar-color: var(--term-border-strong, #252525) var(--term-surface-deep, #050505); }
+  .table-scroll { max-width: 100%; overflow-x: auto; scrollbar-color: var(--term-border-strong, #252525) var(--term-surface-deep, #050505); }
   table { width: 100%; min-width: 940px; table-layout: fixed; border-collapse: collapse; }
   th { position: sticky; z-index: 3; padding: 0; border-right: 1px solid var(--term-border-faint, #111); border-bottom: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); color: var(--term-text-4, #666); font-size: 11px; white-space: nowrap; }
   .group-row th { top: 0; height: 27px; padding: 6px 12px; color: var(--term-text-5, #555); font-size: 10px; letter-spacing: .14em; text-align: center; }
@@ -974,9 +1001,9 @@
   .affiliate-toggle:hover strong { color: var(--term-accent, #00cc66); }
   .affiliate-name small { margin-top: 2px; color: var(--term-text-4, #666); font-size: 10px; }
   .number { font-variant-numeric: tabular-nums; }
-  .strong-cell { color: var(--term-text, #e8e8e8); font-weight: 600; }
-  .amber-cell { color: var(--term-amber, #f2be36); font-weight: 600; }
-  .accent-cell { color: var(--term-accent, #00cc66); font-weight: 600; }
+  [data-metric="volumeUsd"] { color: var(--term-text, #e8e8e8); font-weight: 600; }
+  [data-metric="tcFeesUsd"] { color: var(--term-amber, #f2be36); font-weight: 600; }
+  [data-metric="affiliateFeesUsd"] { color: var(--term-accent, #00cc66); font-weight: 600; }
   .empty-row { height: 100px; color: var(--term-text-4, #666); text-align: center; letter-spacing: .08em; }
 
   /* Expanded Row Drawer */
@@ -1009,22 +1036,67 @@
   .method-line span:first-child { color: var(--term-accent, #00cc66); font-weight: 800; }
 
   @container (max-width: 900px) {
-    table { display: block; min-width: 0; table-layout: auto; }
-    thead { display: none; }
-    tbody { display: block; padding: 8px; }
-    .affiliate-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 8px; border: 1px solid var(--term-border, #1a1a1a); background: var(--term-surface, #0a0a0a); }
-    .affiliate-row:first-child { margin-top: 0; }
-    .affiliate-row td { position: static; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; width: auto; min-width: 0; height: auto; min-height: 40px; padding: 7px 10px; border-right: 1px solid var(--term-border-faint, #111); white-space: normal; overflow-wrap: anywhere; }
-    .affiliate-row td:nth-child(even) { border-right: 0; }
-    .affiliate-row td::before { content: attr(data-label); min-width: 0; color: var(--term-text-4, #666); font-size: 9px; letter-spacing: .06em; text-align: left; }
-    .affiliate-row .affiliate-cell { grid-column: 1 / -1; display: block; border-right: 0; background: var(--term-surface-hover, #0d0d0d); }
-    .affiliate-row .affiliate-cell::before { display: none; }
-    .affiliate-row.expanded .affiliate-cell { box-shadow: inset 2px 0 0 var(--term-accent, #00cc66); }
-    .detail-row { display: block; }
-    .detail-row > td { display: block; width: auto; border-right: 0; }
+    .panel-heading { align-items: flex-start; flex-direction: column; gap: 12px; }
+    .table-controls { width: 100%; justify-content: flex-start; gap: 8px 14px; }
+    .search-control { flex: 1 1 224px; min-width: 0; }
+    .search-control input { flex: 1; min-width: 0; min-height: 40px; }
+    .table-scroll { overflow: visible; }
+    table { min-width: 0; }
+    .group-row { display: none; }
+    .column-row th { top: 0; }
+    .column-row th:first-child { width: 32%; }
+    .sort-button { min-height: 42px; padding: 5px 7px; gap: 3px; letter-spacing: 0; }
+    .sort-button span { white-space: normal; }
+    .sort-button:not(.active) i { display: none; }
+    .affiliate-row td.number { height: 48px; padding: 5px 7px; }
+    .affiliate-row .affiliate-cell { position: static; height: 48px; width: auto; }
+    .affiliate-toggle {
+      grid-template-columns: 2ch 10px 22px minmax(0, 1fr);
+      gap: 5px;
+      min-height: 48px;
+      padding: 5px 8px;
+    }
+    .affiliate-metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+      gap: 12px;
+      margin: 0 0 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--term-border);
+    }
+    .affiliate-metrics dt { color: var(--term-text-3); font-size: 10px; letter-spacing: .04em; }
+    .affiliate-metrics dd { margin: 5px 0 0; font-size: 12px; overflow-wrap: anywhere; }
     .detail-panel { width: 100%; max-width: 100%; padding: 12px 10px; }
-    tbody > tr:not(.affiliate-row):not(.detail-row) { display: block; }
-    .empty-row { display: block; width: auto; }
+    .detail-kicker { overflow-wrap: anywhere; }
+  }
+
+  @container (max-width: 649px) {
+    .row-number { display: none; }
+    .column-row th:first-child { width: 35%; }
+    .affiliate-toggle { grid-template-columns: 9px 18px minmax(0, 1fr); gap: 4px; padding: 5px; }
+    .affiliate-toggle img, .logo-fallback { width: 18px; height: 18px; }
+    .affiliate-name strong {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.2;
+    }
+    .affiliate-row td.number, .sort-button { padding-inline: 4px; }
+    .column-row th:first-child .sort-button { padding-left: 6px; }
+    .sort-button { font-size: 10px; }
+  }
+
+  @container (max-width: 489px) {
+    .column-row th:first-child { width: 38%; }
+    .affiliate-row td.number { font-size: 11px; }
+    .table-controls { gap: 6px; }
+  }
+
+  @container (max-width: 344px) {
+    .column-row th:first-child { width: 44%; }
   }
 
   @media (max-width: 1120px) {
@@ -1032,15 +1104,22 @@
   }
 
   @media (max-width: 900px) {
-    .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
+    .terminal-header { align-items: flex-start; flex-direction: column; }
     .header-telemetry { align-items: flex-start; }
     .status-pills, .freshness-meta { justify-content: flex-start; }
-    .table-controls { justify-content: flex-start; }
     .zoom-hint { width: 100%; margin-left: 0; }
   }
 
   @media (max-width: 640px) {
+    .search-control input { font-size: 16px; }
     .affiliates-page { width: calc(100% - 24px); padding-top: 14px; }
-    .kpi-grid { grid-template-columns: 1fr; }
+    .kpi-card { padding: 10px; }
+    .kpi-value { font-size: clamp(16px, 5vw, 22px); }
+    .panel-heading { padding: 12px; }
+    .control-group, .btn-group, .range-buttons, .zoom-buttons { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+    .control-group { width: 100%; }
+    .btn-group button, .range-buttons button, .zoom-buttons button, .refresh-btn, .foot-toggle, .kpi-toggle { min-height: 40px; }
+    .detail-heading { align-items: flex-start; flex-direction: column; }
+    .range-copy { text-align: left; }
   }
 </style>

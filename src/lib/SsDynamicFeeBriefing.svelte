@@ -271,6 +271,7 @@
   }
 
   .markdown-report {
+    overflow-wrap: anywhere;
     border-top: 1px solid #1a1a1a;
   }
 

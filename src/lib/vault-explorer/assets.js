@@ -82,6 +82,7 @@ export function buildCustodiedAssetRows(pools = []) {
 
       return {
         poolAsset: pool.poolAsset,
+        assetCode: pool.poolAsset.split('-', 1)[0],
         chain: pool.poolAsset.split('.')[0],
         displayName: pool.displayName,
         status: pool.status,

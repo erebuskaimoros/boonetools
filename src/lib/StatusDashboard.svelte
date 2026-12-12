@@ -1623,7 +1623,7 @@
 
   @container status-dash (max-width: 960px) {
     .overview-grid { grid-template-columns: 1fr; }
-    .lower-grid { grid-template-columns: 1fr; }
+    .lower-grid { grid-template-columns: minmax(0, 1fr); }
     .churn-card { justify-content: flex-start; }
   }
 
@@ -1634,8 +1634,6 @@
     .metric-grid { grid-template-columns: repeat(2, 1fr); }
     .metric:nth-child(2) { border-right: 0; }
     .metric:nth-child(-n + 2) { border-bottom: 1px solid #1a1a1a; }
-    .stuck-bundle summary { grid-template-columns: minmax(140px, 1fr) 110px 125px minmax(155px, auto); }
-    .stuck-bundle-stages { display: none; }
   }
 
   @container status-dash (max-width: 520px) {
@@ -1643,7 +1641,13 @@
     h1 { font-size: 23px; }
     .title-row p { max-width: 100%; font-size: 13px; }
     .command-line > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .metric { min-height: 100px; padding: 14px; }
+    .metric { min-height: 100px; padding: 12px; }
+    .metric-index { display: none; }
+    .block-title { flex-wrap: wrap; gap: 6px; padding: 8px 12px; }
+    .timeline-content, .vote-main strong { overflow-wrap: anywhere; }
+    .vote-main strong { white-space: normal; }
+    .vote-main > div { min-width: 0; }
+    .tab-btn, .bracket-button { min-height: 40px; }
     .metric strong { font-size: 19px; }
     th, td { min-width: 112px; padding: 9px 11px; }
     th:first-child, td:first-child { position: sticky; left: 0; z-index: 1; min-width: 88px; background: #0a0a0a; }
@@ -1652,6 +1656,14 @@
     .source-line em { width: 100%; margin-left: 0; }
     .timeline-content > div { display: block; }
     .update-key { max-width: 100%; margin-top: 3px; }
+  }
+
+  @container status-dash (max-width: 860px) {
+    .stuck-bundle summary { grid-template-columns: minmax(140px, 1fr) 110px 125px minmax(155px, auto); }
+    .stuck-bundle-stages { display: none; }
+  }
+
+  @container status-dash (max-width: 640px) {
     .stuck-bundle summary { grid-template-columns: 1fr auto; gap: 10px 14px; padding: 11px; }
     .stuck-bundle-metric:nth-child(4),
     .stuck-bundle-action { justify-self: end; }

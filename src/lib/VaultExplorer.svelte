@@ -442,7 +442,7 @@
                             <span class="pool-inactive-badge">{asset.status}</span>
                           {/if}
                         </div>
-                        <span class="asset-code">{asset.poolAsset}</span>
+                        <span class="asset-code" title={asset.poolAsset}>{asset.assetCode}</span>
                       </div>
                     </div>
                   </td>
@@ -893,7 +893,7 @@
 
   .assets-table {
     width: 100%;
-    min-width: 960px;
+    min-width: 690px;
     border-collapse: collapse;
     table-layout: fixed;
     font-family: 'JetBrains Mono', monospace;
@@ -925,8 +925,8 @@
     white-space: nowrap;
   }
 
-  .assets-table th:first-child { width: 24%; }
-  .assets-table th:not(:first-child) { width: 19%; }
+  .assets-table th:first-child { width: 154px; z-index: 3; }
+  .assets-table th:first-child, .assets-table td:first-child { position: sticky; left: 0; }
   .assets-table th.pooled-col { color: #008844; }
   .assets-table th.trade-col { color: #456faa; }
   .assets-table th.secured-col { color: #9a7511; }
@@ -962,6 +962,7 @@
 
   .asset-name-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 7px;
     min-width: 0;
@@ -988,7 +989,13 @@
   }
 
   .amount-cell {
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 1100px) {
+    .assets-table th, .assets-table td { padding-inline: 8px; }
+    .assets-table th:first-child { width: 134px; }
+    .asset-identity { gap: 7px; }
   }
 
   .bucket-amount,
@@ -1128,9 +1135,22 @@
     .custody-card:nth-child(3) { border-bottom: 1px solid var(--term-border); }
     .custody-card:nth-child(4),
     .custody-card:nth-child(5) { border-bottom: none; }
-    .custody-value, .custody-total .custody-value { font-size: 24px; }
     .split-legend { font-size: 14px; gap: 8px 18px; }
     .split-legend strong { font-size: 16px; }
     .page-title { font-size: 22px; }
+    .ve { padding-inline: 10px; }
+    .pools-grid { grid-template-columns: minmax(0, 1fr); }
+    .pool-header { flex-wrap: wrap; padding-inline: 10px; }
+    .pool-name { overflow-wrap: anywhere; }
+    .mosaic-wrap { --gutter: 70px; padding-inline: 8px; }
+    .mosaic-col { container-type: inline-size; }
+    @container (max-width: 30px) {
+      .mosaic-col .axis-label { writing-mode: vertical-rl; flex-direction: column-reverse; font-size: 10px; }
+      .mosaic-col .axis-label em { display: none; }
+    }
+    .custody-card { padding: 12px 10px; }
+    .custody-value, .custody-total .custody-value { font-size: clamp(20px, 6vw, 24px); }
+    .tab-btn, .bracket-btn { min-height: 40px; }
+    .vd-sub { flex-wrap: wrap; }
   }
 </style>

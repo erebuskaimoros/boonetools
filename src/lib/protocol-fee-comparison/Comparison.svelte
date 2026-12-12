@@ -92,7 +92,7 @@
   .footer { border-top: 1px solid var(--term-border); padding-top: 14px; }
   details { border-top: 1px solid var(--term-border); }
   summary { cursor: pointer; padding: 14px 0; font-size: 11px; letter-spacing: .04em; }
-  .diagnostic { color: var(--term-amber); }
+  .diagnostic { color: var(--term-amber); overflow-wrap: anywhere; }
   .sources { margin-top: 14px; }
   a { color: var(--term-text-2); text-underline-offset: 3px; }
   .table-scroll { overflow: auto; max-height: 400px; }
