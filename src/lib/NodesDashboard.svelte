@@ -1519,8 +1519,14 @@
                     <td class="col-chains">
                       {#if !node.isActive && !node.isStandby}
                         <span class="dim">—</span>
+                      {:else if !node.isActive && !node.hasScannerData}
+                        <span class="dim" title="Standby nodes do not submit on-chain chain observations; no live Bifrost probe available">NO PROBE</span>
                       {:else if node.allChainsSynced && node.allScannersHealthy}
-                        <span class="chain-ok">✓ ALL ({model.observedChains.length})</span>
+                        {#if node.isActive}
+                          <span class="chain-ok">✓ ALL ({model.observedChains.length})</span>
+                        {:else}
+                          <span class="chain-ok" title="Standby node does not submit on-chain observations · {node.healthyScannerCount} live Bifrost scanners healthy">✓ BFR ({node.healthyScannerCount})</span>
+                        {/if}
                       {:else}
                         {@const alerts = compactChainAlerts(node)}
                         <div class="chain-pills">
@@ -1548,7 +1554,9 @@
                         class:ch-warn={ch.state === 'warn'}
                         class:ch-err={ch.state === 'err'}
                         class:ch-unk={ch.state === 'unknown'}
-                        title="{ch.chain} · Observed: {ch.observedHeight ?? '—'} (diff {ch.diffLabel}) · Bifrost: {ch.scannerHealthy === null ? 'n/a' : (ch.scannerHealthy ? `OK (diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}"
+                        title={ch.obsApplicable
+                          ? `${ch.chain} · Observed: ${ch.observedHeight ?? '—'} (diff ${ch.diffLabel}) · Bifrost: ${ch.scannerHealthy === null ? 'n/a' : (ch.scannerHealthy ? `OK (diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`
+                          : `${ch.chain} · Standby (on-chain obs inactive${ch.observedHeight ? `, last active OBS ${ch.observedHeight.toLocaleString('en-US')}` : ''}) · Bifrost: ${ch.scannerHealthy === null ? 'no probe' : (ch.scannerHealthy ? `OK (height ${ch.scannerBlockHeight?.toLocaleString('en-US') ?? '—'}, diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`}
                       >
                         {ch.scannerHealthy === false ? '!' : ch.diffLabel}
                       </td>
@@ -1860,20 +1868,41 @@
                           <!-- Panel 4: 13-Chain Observer + Bifrost Scanner Health -->
                           <div class="drawer-panel span-2">
                             <div class="panel-label">
-                              <span>OBSERVED CHAINS &amp; BIFROST SCANNERS ({node.chains.length})</span>
-                              <span class="dim">{node.hasScannerData ? 'VANAHEIMEX BIFROST LIVE' : 'NO BIFROST PROBE'}</span>
+                              <span>{node.isActive ? 'OBSERVED CHAINS & BIFROST SCANNERS' : 'BIFROST SCANNERS'} ({node.chains.length})</span>
+                              <span class="dim">
+                                {#if node.isActive}
+                                  {node.hasScannerData ? 'VANAHEIMEX BIFROST LIVE' : 'NO BIFROST PROBE'}
+                                {:else}
+                                  {node.status.toUpperCase()} · ON-CHAIN OBS INACTIVE · {node.hasScannerData ? 'VANAHEIMEX BIFROST LIVE' : 'NO BIFROST PROBE'}
+                                {/if}
+                              </span>
                             </div>
                             <div class="chain-grid">
                               {#each node.chains as ch (ch.chain)}
-                                <div class="chain-card" class:ch-err={ch.state === 'err'} class:ch-warn={ch.state === 'warn'}>
+                                <div
+                                  class="chain-card"
+                                  class:ch-err={ch.state === 'err'}
+                                  class:ch-warn={ch.state === 'warn'}
+                                  title={ch.obsApplicable
+                                    ? `${ch.chain} · Observed ${ch.observedHeight ? ch.observedHeight.toLocaleString('en-US') : '—'} (diff ${ch.diffLabel})`
+                                    : `${ch.chain} · ${node.status} nodes do not submit on-chain observations${ch.observedHeight ? ` (last active OBS: ${ch.observedHeight.toLocaleString('en-US')})` : ''}${ch.scannerBlockHeight ? ` · Live Bifrost scan height: ${ch.scannerBlockHeight.toLocaleString('en-US')}` : ''}`}
+                                >
                                   <div class="cc-top">
                                     <strong>{ch.chain}</strong>
-                                    <span class:ok={ch.obsSynced} class:warn={!ch.obsSynced && ch.state === 'warn'} class:err={ch.state === 'err'} class:dim={ch.state === 'unknown'}>
+                                    <span class:ok={ch.state === 'ok'} class:warn={ch.state === 'warn'} class:err={ch.state === 'err'} class:dim={ch.state === 'unknown'}>
                                       {ch.diffLabel}
                                     </span>
                                   </div>
                                   <div class="cc-sub">
-                                    <span>OBS {ch.observedHeight ? ch.observedHeight.toLocaleString('en-US') : '—'}</span>
+                                    {#if ch.obsApplicable}
+                                      <span>OBS {ch.observedHeight ? ch.observedHeight.toLocaleString('en-US') : '—'}</span>
+                                    {:else if ch.scannerBlockHeight}
+                                      <span>SCAN {ch.scannerBlockHeight.toLocaleString('en-US')}</span>
+                                    {:else if ch.observedHeight}
+                                      <span class="dim">LAST {ch.observedHeight.toLocaleString('en-US')}</span>
+                                    {:else}
+                                      <span class="dim">SCAN —</span>
+                                    {/if}
                                     {#if ch.scannerHealthy !== null}
                                       <span class:ok={ch.scannerHealthy} class:err={!ch.scannerHealthy}>
                                         BFR {ch.scannerHealthy ? (ch.scannerDiff ? `-${ch.scannerDiff}` : 'OK') : 'ERR'}

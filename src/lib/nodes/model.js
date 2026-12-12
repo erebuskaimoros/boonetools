@@ -775,6 +775,7 @@ function resolveVaultShort(node) {
 }
 
 function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scannerByNode) {
+  const isActive = node?.status === 'Active';
   const observeMap = new Map();
   for (const entry of (node?.observe_chains || [])) {
     if (entry?.chain) observeMap.set(String(entry.chain).toUpperCase(), toFiniteNumber(entry.height, 0));
@@ -783,48 +784,72 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
   const chains = [];
   const laggingChains = [];
   const unhealthyScanners = [];
+  let healthyScannerCount = 0;
 
   for (const chain of observedChains) {
     const maxHeight = maxObservedHeights[chain] || 0;
     const obsHeight = observeMap.has(chain) ? observeMap.get(chain) : null;
-    const diff = obsHeight !== null && maxHeight > 0 ? obsHeight - maxHeight : null;
-
-    let diffLabel = '?';
-    let obsSynced = false;
-    if (diff !== null) {
-      if (diff >= 0) {
-        diffLabel = '✓';
-        obsSynced = true;
-      } else if (diff < -999) {
-        diffLabel = '-1k+';
-      } else {
-        diffLabel = String(diff);
-      }
-    }
-
     const scan = scannerMap?.[chain] || null;
     const scannerHealthy = scan ? Boolean(scan.healthy) : null;
     const scannerDiff = scan && Number.isFinite(Number(scan.scanner_height_diff))
       ? Number(scan.scanner_height_diff)
       : null;
 
+    if (scannerHealthy === true) healthyScannerCount += 1;
+
+    let diff = null;
+    let diffLabel = '—';
+    let obsSynced = false;
     let state = 'ok';
-    if (scannerHealthy === false) {
-      state = 'err';
-      unhealthyScanners.push({ chain, scannerDiff, reason: 'unhealthy' });
-    } else if (diff === null) {
-      state = 'unknown';
-      laggingChains.push({ chain, diff: null, label: '?' });
-    } else if (diff <= -50) {
-      state = 'err';
-      laggingChains.push({ chain, diff, label: diffLabel });
-    } else if (diff < 0) {
-      state = 'warn';
-      laggingChains.push({ chain, diff, label: diffLabel });
+
+    if (isActive) {
+      diff = obsHeight !== null && maxHeight > 0 ? obsHeight - maxHeight : null;
+      diffLabel = '?';
+      if (diff !== null) {
+        if (diff >= 0) {
+          diffLabel = '✓';
+          obsSynced = true;
+        } else if (diff < -999) {
+          diffLabel = '-1k+';
+        } else {
+          diffLabel = String(diff);
+        }
+      }
+
+      if (scannerHealthy === false) {
+        state = 'err';
+        unhealthyScanners.push({ chain, scannerDiff, reason: 'unhealthy' });
+      } else if (diff === null) {
+        state = 'unknown';
+        laggingChains.push({ chain, diff: null, label: '?' });
+      } else if (diff <= -50) {
+        state = 'err';
+        laggingChains.push({ chain, diff, label: diffLabel });
+      } else if (diff < 0) {
+        state = 'warn';
+        laggingChains.push({ chain, diff, label: diffLabel });
+      }
+    } else {
+      // Non-Active nodes (Standby/Ready/Whitelisted/Disabled) cannot submit
+      // on-chain observe_chains updates; historical heights stay frozen at
+      // their last active churn. Evaluate health strictly from live Bifrost
+      // scanner probes when available.
+      if (scannerHealthy === false) {
+        state = 'err';
+        diffLabel = '!BFR';
+        unhealthyScanners.push({ chain, scannerDiff, reason: 'unhealthy' });
+      } else if (scannerHealthy === true) {
+        state = 'ok';
+        diffLabel = '✓';
+      } else {
+        state = 'unknown';
+        diffLabel = '—';
+      }
     }
 
     chains.push({
       chain,
+      obsApplicable: isActive,
       observedHeight: obsHeight,
       maxHeight,
       diff,
@@ -838,16 +863,21 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
     });
   }
 
-  const allChainsSynced = laggingChains.length === 0 && observedChains.length > 0;
+  const allChainsSynced = isActive
+    ? (laggingChains.length === 0 && observedChains.length > 0)
+    : (healthyScannerCount > 0 && unhealthyScanners.length === 0);
   const allScannersHealthy = unhealthyScanners.length === 0;
-  const healthState = unhealthyScanners.length > 0 || laggingChains.some((c) => c.diff !== null && c.diff <= -50)
-    ? 'err'
-    : (laggingChains.length > 0 ? 'lag' : 'ok');
+  const healthState = !isActive
+    ? (unhealthyScanners.length > 0 ? 'err' : (healthyScannerCount > 0 ? 'ok' : 'unknown'))
+    : (unhealthyScanners.length > 0 || laggingChains.some((c) => c.diff !== null && c.diff <= -50)
+      ? 'err'
+      : (laggingChains.length > 0 ? 'lag' : 'ok'));
 
   return {
     chains,
     laggingChains,
     unhealthyScanners,
+    healthyScannerCount,
     allChainsSynced,
     allScannersHealthy,
     hasScannerData: Boolean(scannerMap),
@@ -1628,7 +1658,7 @@ export function filterNodes(nodes, {
     if (quickFilter === 'churn' && !node.isChurningOut && !node.isLikelyToJoin) return false;
     if (quickFilter === 'runebond' && !node.runebond?.available) return false;
     if (quickFilter === 'brune' && !node.brune?.isListed) return false;
-    if (quickFilter === 'lagging' && node.healthState === 'ok') return false;
+    if (quickFilter === 'lagging' && node.healthState !== 'err' && node.healthState !== 'lag') return false;
     if (quickFilter === 'jailed' && !node.isJailed) return false;
     if (quickFilter === 'outdated' && node.isLatestVersion) return false;
 
@@ -1715,7 +1745,7 @@ export function sortNodes(nodes, {
         cmp = (a.vaultShort || 'zzzz').localeCompare(b.vaultShort || 'zzzz');
         break;
       case 'health': {
-        const rank = (n) => (n.healthState === 'err' ? 2 : n.healthState === 'lag' ? 1 : 0) * 100
+        const rank = (n) => (n.healthState === 'err' ? 3 : n.healthState === 'lag' ? 2 : n.healthState === 'unknown' ? 1 : 0) * 100
           + n.unhealthyScanners.length * 10 + n.laggingChains.length;
         cmp = rank(a) - rank(b);
         break;

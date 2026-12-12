@@ -504,3 +504,97 @@ test('normalizeScheduledUpgrades filters approved future proposals and formats l
   assert.equal(formatCountdownTimer(3661), '01h 01m 01s');
   assert.equal(formatCountdownTimer(45), '00m 45s');
 });
+
+test('non-Active standby nodes do not treat stale observe_chains heights as unhealthy', () => {
+  const model = normalizeNodesDashboard({
+    snapshot: {
+      network: { rune_price_in_tor: '50000000' },
+      lastblock: [{ thorchain: 29_000_000 }],
+      bifrost_scanners: [
+        {
+          node_address: 'thor1stb000000000000000000000000000000zhk6',
+          scanner: {
+            BTC: { healthy: true, scanner_height_diff: 0, block_scanner_height: 979_855, chain_height: 979_855 },
+            ETH: { healthy: true, scanner_height_diff: 4, block_scanner_height: 26_615_738, chain_height: 26_615_742 }
+          }
+        },
+        {
+          node_address: 'thor1stb000000000000000000000000000000badb',
+          scanner: {
+            BTC: { healthy: false, scanner_height_diff: 25, block_scanner_height: 979_830, chain_height: 979_855 },
+            ETH: { healthy: true, scanner_height_diff: 0, block_scanner_height: 26_615_742, chain_height: 26_615_742 }
+          }
+        }
+      ],
+      nodes: [
+        makeNode({
+          node_address: 'thor1act000000000000000000000000000000act1',
+          status: 'Active',
+          observe_chains: [
+            { chain: 'BTC', height: 979_855 },
+            { chain: 'ETH', height: 26_615_742 }
+          ]
+        }),
+        // Standby with stale historical observe_chains from last active churn + healthy live Bifrost scanners
+        makeNode({
+          node_address: 'thor1stb000000000000000000000000000000zhk6',
+          status: 'Standby',
+          observe_chains: [
+            { chain: 'BTC', height: 976_898 },
+            { chain: 'ETH', height: 26_462_958 }
+          ]
+        }),
+        // Standby with stale observe_chains and one unhealthy Bifrost scanner
+        makeNode({
+          node_address: 'thor1stb000000000000000000000000000000badb',
+          status: 'Standby',
+          observe_chains: [
+            { chain: 'BTC', height: 976_898 },
+            { chain: 'ETH', height: 26_462_958 }
+          ]
+        }),
+        // Standby with stale observe_chains and no live Bifrost probe
+        makeNode({
+          node_address: 'thor1stb000000000000000000000000000000nopb',
+          status: 'Standby',
+          observe_chains: [
+            { chain: 'BTC', height: 881_824 },
+            { chain: 'ETH', height: 22_000_000 }
+          ]
+        })
+      ]
+    },
+    nowMs: Date.parse('2026-12-12T17:00:00Z')
+  });
+
+  const healthyStandby = model.nodes.find((n) => n.shortAddr === 'zhk6');
+  const badBifrostStandby = model.nodes.find((n) => n.shortAddr === 'badb');
+  const unprobedStandby = model.nodes.find((n) => n.shortAddr === 'nopb');
+
+  assert.equal(healthyStandby.healthState, 'ok');
+  assert.equal(healthyStandby.allChainsSynced, true);
+  assert.equal(healthyStandby.allScannersHealthy, true);
+  assert.equal(healthyStandby.healthyScannerCount, 2);
+  assert.deepEqual(healthyStandby.laggingChains, []);
+  assert.deepEqual(healthyStandby.unhealthyScanners, []);
+  assert.equal(healthyStandby.chains[0].obsApplicable, false);
+  assert.equal(healthyStandby.chains[0].state, 'ok');
+  assert.equal(healthyStandby.chains[0].diffLabel, '✓');
+  assert.equal(healthyStandby.chains[0].scannerBlockHeight, 979_855);
+
+  assert.equal(badBifrostStandby.healthState, 'err');
+  assert.equal(badBifrostStandby.allScannersHealthy, false);
+  assert.equal(badBifrostStandby.unhealthyScanners.length, 1);
+  assert.equal(badBifrostStandby.unhealthyScanners[0].chain, 'BTC');
+  assert.equal(badBifrostStandby.chains.find((c) => c.chain === 'BTC').state, 'err');
+  assert.equal(badBifrostStandby.chains.find((c) => c.chain === 'ETH').state, 'ok');
+
+  assert.equal(unprobedStandby.healthState, 'unknown');
+  assert.deepEqual(unprobedStandby.laggingChains, []);
+  assert.equal(unprobedStandby.chains[0].state, 'unknown');
+  assert.equal(unprobedStandby.chains[0].diffLabel, '—');
+
+  // Lagging filter includes only actually lagging/errored nodes, not healthy or unprobed standby nodes
+  const laggingStandby = filterNodes(model.nodes, { tab: 'standby', quickFilter: 'lagging' });
+  assert.deepEqual(laggingStandby.map((n) => n.shortAddr), ['badb']);
+});
