@@ -244,19 +244,11 @@
     { id: 'secured', label: 'Secured', usd: data.summary.securedTotalUSD }
   ].map((part, _i, all) => ({ ...part, pct: sharePct(part.usd, all.reduce((sum, item) => sum + item.usd, 0)) })) : [];
 
-  // Same attribution as the mosaics: per-vault balances where THORNode reports
-  // them, otherwise the pool's native split across vaults.
-  $: vaultSplit = data ? data.vaults.map((vault, vi) => ({
-    name: vault.name,
-    usd: data.pools.reduce((sum, pool) => sum + pool.assetTypes.reduce((inner, at) => inner
-      + (at.isPerVault ? (at.vaultBalances[vi]?.valueUSD || 0) : at.totalValueUSD * pool.vaultPcts[vi]), 0), 0)
-  })).map((part, _i, all) => ({ ...part, pct: sharePct(part.usd, all.reduce((sum, item) => sum + item.usd, 0)) })) : [];
   $: attentionRows = data ? data.rawVaults.flatMap((vault) => getVisibleVaultCoins(vault, data.prices)
     .map((coin) => ({ vault, coin, balance: describeBalance(coin, balanceNow) }))
     .filter((row) => row.balance.fresh && row.balance.shortfall)) : [];
   $: toleranceCount = vaultBalanceSummaries.reduce((sum, vault) => sum + (vault.withinTolerance || 0), 0);
   $: inFlightCount = vaultBalanceSummaries.reduce((sum, vault) => sum + (vault.inFlight || 0), 0);
-  $: vaultColumns = vaultSplit.map((part) => `${Math.max(part.pct, 6).toFixed(2)}fr`).join(' ');
 </script>
 
 <div class="ve">
@@ -286,41 +278,34 @@
     <h1 class="page-title">VAULT EXPLORER<span class="cursor">_</span></h1>
 
     <section class="custody" aria-label="Custody summary">
-      <div class="custody-total">
+      <div class="custody-card custody-total">
         <span class="custody-value">{formatUSDCompact(data.summary.totalVaultValueUSD)}</span>
         <span class="custody-label">in custody</span>
         <span class="custody-meta">{data.summary.activeVaultCount} active vaults · {data.summary.totalPools} pools</span>
       </div>
-      <div class="splits">
-        <div class="split">
-          <span class="split-name">By balance</span>
-          <div class="split-bar" role="img" aria-label={typeSplit.map((part) => `${part.label} ${part.pct.toFixed(0)}%`).join(', ')}>
-            {#each typeSplit.filter((part) => part.usd > 0) as part (part.id)}
-              <span class="split-seg" style="flex-grow: {part.pct.toFixed(3)}; background: {TYPE_COLORS[part.id]}"
-                title="{part.label}: {formatUSDCompact(part.usd)} · {part.pct.toFixed(1)}%"></span>
-            {/each}
-          </div>
-          <ul class="split-legend">
-            {#each typeSplit as part (part.id)}
-              <li><i style="background: {TYPE_COLORS[part.id]}"></i>{part.label} <strong>{formatUSDCompact(part.usd)}</strong> <em>{part.pct.toFixed(0)}%</em></li>
-            {/each}
-          </ul>
+      {#if typeSplit[0]}
+        {@const pooled = typeSplit[0]}
+        <div class="custody-card" title="{pooled.label}: {formatUSDCompact(pooled.usd)} · {pooled.pct.toFixed(1)}%">
+          <span class="custody-value" style="color: {TYPE_COLORS[pooled.id]}">{formatUSDCompact(pooled.usd)}</span>
+          <span class="custody-label">{pooled.label}</span>
+          <span class="custody-meta">{pooled.pct.toFixed(0)}% of custody</span>
         </div>
-        <div class="split">
-          <span class="split-name">By vault</span>
-          <div class="split-bar vault-bar" style="grid-template-columns: {vaultColumns}" role="img"
-            aria-label={vaultSplit.map((part) => `Vault ${part.name} ${part.pct.toFixed(0)}%`).join(', ')}>
-            {#each vaultSplit as part (part.name)}
-              <span class="split-seg" title="Vault {part.name}: {formatUSDCompact(part.usd)} · {part.pct.toFixed(1)}%"></span>
-            {/each}
-          </div>
-          <div class="vault-legend" style="grid-template-columns: {vaultColumns}">
-            {#each vaultSplit as part (part.name)}
-              <span><b>{part.name}</b> <strong>{formatUSDCompact(part.usd)}</strong> <em>{part.pct.toFixed(0)}%</em></span>
-            {/each}
-          </div>
-        </div>
+      {/if}
+      <div
+        class="custody-card"
+        title="Total exogenous assets in custody (excluding RUNE): {formatUSDCompact(data.assetSummary.totalValueUSD)} across {data.assetSummary.assetCount} assets ({sharePct(data.assetSummary.totalValueUSD, data.summary.totalVaultValueUSD).toFixed(1)}% of custody)"
+      >
+        <span class="custody-value">{formatUSDCompact(data.assetSummary.totalValueUSD)}</span>
+        <span class="custody-label">Exogenous Assets</span>
+        <span class="custody-meta">{sharePct(data.assetSummary.totalValueUSD, data.summary.totalVaultValueUSD).toFixed(0)}% · {data.assetSummary.assetCount} assets (excl. RUNE)</span>
       </div>
+      {#each typeSplit.slice(1) as part (part.id)}
+        <div class="custody-card" title="{part.label}: {formatUSDCompact(part.usd)} · {part.pct.toFixed(1)}%">
+          <span class="custody-value" style="color: {TYPE_COLORS[part.id]}">{formatUSDCompact(part.usd)}</span>
+          <span class="custody-label">{part.label}</span>
+          <span class="custody-meta">{part.pct.toFixed(0)}% of custody</span>
+        </div>
+      {/each}
     </section>
 
     <div class="tab-bar" role="tablist" aria-label="Vault Explorer sections">
@@ -686,7 +671,6 @@
     --ve-pooled: #00cc66;
     --ve-trade: #5588cc;
     --ve-secured: #d4a017;
-    --ve-vault: #8c8c8c;
     width: 100%;
     max-width: 1440px;
     margin: 0 auto;
@@ -754,52 +738,47 @@
   /* The app sets DM Sans on every element, so structural text opts in to mono. */
   .cmd-head *, .custody *, .tab-bar *, .assets-heading *, .balance-note-head * { font-family: var(--term-font-mono); }
 
-  /* ---- CUSTODY SUMMARY: the total, split the two ways the mosaics split it ---- */
+  /* ---- CUSTODY SUMMARY CARDS ---- */
   .custody {
     display: grid;
-    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     border: 1px solid var(--term-border);
     background: var(--term-surface);
     margin-bottom: 16px;
   }
-  .custody-total {
+  .custody-card {
     display: flex;
     flex-direction: column;
     justify-content: center;
     gap: 6px;
-    padding: 20px;
+    padding: 18px 20px;
     border-right: 1px solid var(--term-border);
+    min-width: 0;
   }
-  .custody-value { font: 800 34px/1 var(--term-font-mono); color: var(--term-text); }
-  .custody-label { font: 600 12px var(--term-font-mono); letter-spacing: 0.08em; color: var(--term-text-2); text-transform: uppercase; }
-  .custody-meta { font: 11px var(--term-font-mono); color: var(--term-text-3); margin-top: 6px; }
-  .splits { display: flex; flex-direction: column; min-width: 0; }
-  .split {
-    display: grid;
-    grid-template-columns: 92px minmax(0, 1fr);
-    align-items: center;
-    gap: 6px 14px;
-    padding: 14px 20px;
-  }
-  .split + .split { border-top: 1px solid var(--term-border-faint); }
-  .split-name { font: 600 11px var(--term-font-mono); letter-spacing: 0.08em; color: var(--term-text-3); text-transform: uppercase; }
-  .split-bar { display: flex; gap: 2px; height: 14px; min-width: 0; }
-  .split-bar.vault-bar { display: grid; }
-  .split-seg { flex-basis: 0; min-width: 2px; background: var(--ve-vault); }
-  .split-legend, .vault-legend {
-    grid-column: 2;
-    font: 11px var(--term-font-mono);
-    color: var(--term-text-3);
+  .custody-card:last-child { border-right: none; }
+  .custody-value {
+    font: 800 30px/1 var(--term-font-mono);
+    color: var(--term-text);
     font-variant-numeric: tabular-nums;
   }
-  .split-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; }
-  .split-legend li { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-  .split-legend i { width: 9px; height: 9px; display: inline-block; }
-  .vault-legend { display: grid; gap: 2px; }
-  .vault-legend span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .vault-legend b { display: block; color: var(--term-text-2); font-weight: 600; }
-  .split-legend strong, .vault-legend strong { color: var(--term-text); font-weight: 600; }
-  .split-legend em, .vault-legend em { font-style: normal; }
+  .custody-total .custody-value { font-size: 32px; }
+  .custody-label { font: 600 12px var(--term-font-mono); letter-spacing: 0.08em; color: var(--term-text-2); text-transform: uppercase; }
+  .custody-meta { font: 11px var(--term-font-mono); color: var(--term-text-3); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .split-legend {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 10px 28px;
+    font: 600 16px/1.2 var(--term-font-mono);
+    color: var(--term-text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .split-legend li { display: inline-flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+  .split-legend i { width: 12px; height: 12px; display: inline-block; align-self: center; flex-shrink: 0; }
+  .split-legend strong { color: var(--term-text); font-size: 20px; font-weight: 800; }
 
   /* ---- TAB BAR ---- */
   .tab-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
@@ -906,7 +885,6 @@
     letter-spacing: 0.1em;
     color: var(--term-text);
   }
-  .assets-heading .split-legend { grid-column: auto; }
 
   .assets-table-wrap {
     width: 100%;
@@ -1107,20 +1085,52 @@
   .balance-alert { color: var(--term-error, #e05260); }
 
   /* ---- RESPONSIVE ---- */
+  @media (max-width: 980px) {
+    .custody { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .custody-card { padding: 14px 16px; }
+    .custody-card:nth-child(1),
+    .custody-card:nth-child(2) {
+      grid-column: span 3;
+      border-bottom: 1px solid var(--term-border);
+    }
+    .custody-card:nth-child(2) { border-right: none; }
+    .custody-card:nth-child(3),
+    .custody-card:nth-child(4),
+    .custody-card:nth-child(5) {
+      grid-column: span 2;
+      border-bottom: none;
+    }
+    .custody-card:nth-child(5) { border-right: none; }
+  }
+
   @media (max-width: 900px) {
-    .custody { grid-template-columns: 1fr; }
-    .custody-total { border-right: none; border-bottom: 1px solid var(--term-border); flex-direction: row; flex-wrap: wrap; justify-content: flex-start; align-items: baseline; gap: 6px 12px; padding: 16px; }
-    .custody-meta { margin-top: 0; width: 100%; }
-
     .vd-detail { grid-template-columns: 1fr; gap: 0; padding-left: 16px; }
-
   }
 
   @media (max-width: 600px) {
-    .split { grid-template-columns: 1fr; padding: 12px 16px; }
-    .split-legend, .vault-legend { grid-column: 1; }
-    .vault-legend span { white-space: normal; }
-    .vault-legend strong { display: block; }
+    .custody { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .custody-card:nth-child(1) {
+      grid-column: span 2;
+      border-right: none;
+      border-bottom: 1px solid var(--term-border);
+    }
+    .custody-card:nth-child(2),
+    .custody-card:nth-child(3),
+    .custody-card:nth-child(4),
+    .custody-card:nth-child(5) {
+      grid-column: span 1;
+    }
+    .custody-card:nth-child(2),
+    .custody-card:nth-child(4) { border-right: 1px solid var(--term-border); }
+    .custody-card:nth-child(3),
+    .custody-card:nth-child(5) { border-right: none; }
+    .custody-card:nth-child(2),
+    .custody-card:nth-child(3) { border-bottom: 1px solid var(--term-border); }
+    .custody-card:nth-child(4),
+    .custody-card:nth-child(5) { border-bottom: none; }
+    .custody-value, .custody-total .custody-value { font-size: 24px; }
+    .split-legend { font-size: 14px; gap: 8px 18px; }
+    .split-legend strong { font-size: 16px; }
     .page-title { font-size: 22px; }
   }
 </style>
