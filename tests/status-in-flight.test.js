@@ -589,3 +589,35 @@ test('buildInFlightModel detects rapid swaps (omitted or 0 interval) and compute
   assert.equal(rapidDisabled.marketStreaming.rows[0].etaMinBlocks, 30);
   assert.equal(rapidDisabled.marketStreaming.rows[0].etaMaxBlocks, 30);
 });
+
+test('buildInFlightModel builds trade asset balances sorted lowest USD to highest and filters dead zero entries', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_058_000,
+    pools: [
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '10000000000000', balance_asset: '10000000000' }, // $100k, 100 BTC depth
+      { asset: 'BASE.ETH', status: 'Available', asset_tor_price: '300000000000', balance_asset: '1000000000' }, // $3k, 10 ETH depth
+      { asset: 'ETH.XRUNE-0X69FA', status: 'Available', asset_tor_price: '1000000', balance_asset: '100000000000' }, // $0.01, zero trade units
+      { asset: 'THOR.TCY', status: 'Available', asset_tor_price: '10000000', balance_asset: '100000000000' }, // native THOR excluded
+      { asset: 'ETH.LINK-0X5149', status: 'Staged', asset_tor_price: '1000000000', balance_asset: '10000000000' } // $10, staged
+    ],
+    tradeUnits: [
+      { asset: 'BTC~BTC', depth: '500000000', units: '500000000' }, // 5 BTC = $500k
+      { asset: 'BASE~ETH', depth: '10000000', units: '10000000' }, // 0.1 ETH = $300
+      { asset: 'ETH~LINK-0X5149', depth: '500000000', units: '500000000' }, // 5 LINK = $50 (Staged)
+      { asset: 'ETH~AAAA', depth: '0', units: '0' } // dead zero entry without pool -> excluded
+    ]
+  });
+
+  assert.equal(model.tradeAssets.totalCount, 4);
+  assert.equal(model.tradeAssets.availableCount, 3);
+  assert.equal(model.tradeAssets.totalUsd, 500_350);
+  assert.equal(model.tradeAssets.availableTotalUsd, 500_300);
+
+  // Sorted lowest USD -> highest USD: ETH.XRUNE ($0) -> ETH.LINK ($50) -> BASE.ETH ($300) -> BTC ($500k)
+  assert.deepEqual(
+    model.tradeAssets.rows.map((r) => r.asset.label),
+    ['ETH.XRUNE', 'ETH.LINK', 'BASE.ETH', 'BTC']
+  );
+  assert.equal(model.tradeAssets.rows[2].pctOfPool, 1); // 0.1 / 10 = 1%
+  assert.equal(model.tradeAssets.rows[3].pctOfPool, 5); // 5 / 100 = 5%
+});

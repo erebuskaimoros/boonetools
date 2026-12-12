@@ -708,17 +708,27 @@ Migration `027_api_read_models.sql` adds the shared `api_read_models` snapshot
 store and bounded publisher-run history. Migration
 `028_analytics_read_paths.sql` adds the ordered/cursor indexes used by compact
 summary and drill-down routes. The additive public routes are
-`/status-live`, `/status-dashboard`, `/treasury-snapshot`, `/node-votes-summary`,
+`/status-live`, `/status-in-flight`, `/status-dashboard`, `/treasury-snapshot`, `/node-votes-summary`,
 `/rapid-swaps-summary`, `/pol-tvl`, `/pol-tracker`, `/burn-tracker`, `/pool-analysis`, and
 `/pool-analysis-series`; the established Node/Rapid routes remain compatibility
 surfaces during frontend rollout but never contact providers on a GET.
 
 `boonetools-thornode-core-snapshot.timer` publishes the canonical mixed-cadence
 provider snapshot every 15 seconds. `boonetools-status-live.timer` is now a
-database-only projection of that core model. The Status frontend conditionally
-polls the compact status endpoint while visible and merges it with the
-one-minute dashboard snapshot, without repeating current-network provider
-requests.
+database-only projection of that core model. `GET /functions/v1/status-in-flight`
+serves the shared `status-in-flight:v1` read model for the `/status` In-flight
+tab (streaming swaps, standing limit swaps, scheduled/immediate outbounds, TSS
+blame, and trade asset balances): `boonetools-vote-live-worker.service` listens
+on `boonetools_chain_head` and `boonetools_work_wake`, reuses `thornode-core:v1`
+for pools/mimir/inbound/network, fetches only the 7 volatile queue endpoints
+once per finalized block while at least one viewer is active (zero upstream
+calls when idle), publishes to `api_read_models`, and pushes `model_ready` over
+`/functions/v1/chain-events?v=2`. Across BooneTools, this backend-cached
+per-block + SSE `model_ready` pattern is the sitewide standard for shared live
+views rather than browser-side polling of THORNode or Midgard. The Status
+frontend consumes `/status-live` and `/status-in-flight` via SSE `model_ready`
+hints while visible and merges them with the one-minute dashboard snapshot,
+without repeating current-network provider requests.
 
 Migration `030_thornode_efficiency.sql` adds shared provider circuit-breaker
 state and persistent stuck-transaction lookup reuse. Production providers

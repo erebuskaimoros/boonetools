@@ -105,6 +105,32 @@ public transport imports from backend jobs, and shared environment reads fail CI
 Tests include deliberately violating fixtures and routing, budget, cancellation,
 redaction, validation and external-provider transport contracts.
 
+## Live data and per-block read models
+
+Sitewide policy is to avoid per-visitor browser polling of THORNode or Midgard
+for shared live views. Instead, route live chain/queue surfaces through a shared
+backend read model in `api_read_models` with SSE push:
+
+1. **Read-only public handler (`backend/src/handlers/`)**: Reads strictly from
+   `api_read_models` (with ETag `304` and short `Cache-Control`), never calling
+   upstream providers on a public `GET`. For volatile per-block surfaces (such as
+   `GET /status-in-flight`), the handler emits a throttled `boonetools_work_wake`
+   watch heartbeat to record active viewer presence.
+2. **Per-block worker refresh (`backend/src/shared/vote-live-worker.js`)**:
+   Listens on `boonetools_chain_head` (emitted by the consolidated Tendermint
+   `NewBlock` WebSocket listener) and `boonetools_work_wake`, reuses
+   `thornode-core:v1` for shared network/pool/mimir state, fetches only the
+   volatile endpoints once per finalized block while at least one viewer is
+   active (coalescing bursts and doing zero upstream calls when idle), publishes
+   under an advisory lock, and emits `notifyModelReady` on
+   `boonetools_model_revisions`.
+3. **SSE-driven frontend (`subscribeLiveStream`)**: Subscribes to the model key
+   in `getEnabledLiveModels()`, refetches the shared backend endpoint with
+   light jitter on `model_ready` (coalescing overlapping updates), and keeps
+   only a slow safety-net timer for SSE disconnects. Deploy the backend route
+   before the frontend consumer; any dev-only fallback should trigger only on
+   `404` ahead of backend rollout.
+
 ## Durable development history
 
 The Vite Financials and protocol-comparison collectors keep observations in

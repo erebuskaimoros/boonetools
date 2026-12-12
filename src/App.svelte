@@ -883,7 +883,9 @@
     background: #0a0a0a;
     border-bottom: 1px solid #1a1a1a;
     max-height: calc(100vh - var(--topbar-height));
+    max-height: calc(100dvh - var(--topbar-height));
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
 
   .drop-status {
@@ -980,12 +982,62 @@
   /* ---- MOBILE: dropdown nav instead of sidebar ---- */
 
   @media (max-width: 1024px) {
+    main:not(.desktop-app) {
+      --topbar-height: 56px;
+    }
+
     .sidebar {
       display: none;
     }
 
     .topbar {
       display: flex;
+      gap: 12px;
+      padding: 0 16px;
+    }
+
+    main:not(.desktop-app) .topbar .brand {
+      flex-shrink: 0;
+      min-height: 44px;
+      align-items: center;
+      gap: 7px;
+    }
+
+    main:not(.desktop-app) .topbar .brand-prompt,
+    main:not(.desktop-app) .topbar .cursor {
+      font-size: 16px;
+    }
+
+    main:not(.desktop-app) .topbar .brand-name {
+      font-size: 17px;
+    }
+
+    main:not(.desktop-app) .topbar-right {
+      gap: 12px;
+    }
+
+    main:not(.desktop-app) .topbar-app {
+      font-size: 14px;
+    }
+
+    main:not(.desktop-app) .topbar .bracket-btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-height: 40px;
+      padding: 8px 14px;
+      border-color: #262626;
+      font-size: 14px;
+    }
+
+    main:not(.desktop-app) .drop-status {
+      padding: 14px 18px;
+    }
+
+    main:not(.desktop-app) .drop-status .status-text,
+    main:not(.desktop-app) .drop-status .status-ver {
+      font-size: 12px;
     }
 
     .content {

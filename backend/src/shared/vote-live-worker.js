@@ -7,6 +7,7 @@ import { runPoolDislocationLiveSpot } from '../jobs/pool-dislocation-scheduler.j
 import { runStatusLiveScheduler } from '../jobs/status-live-scheduler.js';
 import { ANALYTICS_READ_MODEL_KEYS } from './analytics-read-model-keys.js';
 import { createAppLayerWakeHandler } from './app-layer-live-state.js';
+import { CHAIN_HEAD_NOTIFY_CHANNEL } from './chain-headers.js';
 import {
   WORK_WAKE_NOTIFY_CHANNEL,
   notifyModelReady
@@ -15,6 +16,10 @@ import {
   buildNodeVotesModelRevision,
   isStatusHaltMimirKey
 } from './node-votes.js';
+import {
+  STATUS_IN_FLIGHT_WAKE_KIND,
+  createStatusInFlightWakeHandler
+} from './status-in-flight.js';
 import { STATUS_LIVE_MODEL_KEY } from './status-live.js';
 import {
   TARGETED_THORNODE_CORE_FIELDS,
@@ -838,6 +843,9 @@ export function createVoteLiveWorker(options = {}) {
       ?? (liveModelHintsEnabled && config.poolDislocationLiveSpotEnabled)
   ) && poolDislocationLiveSpotIntervalMs > 0;
   const runPoolDislocationLiveSpotFn = options.runPoolDislocationLiveSpot || runPoolDislocationLiveSpot;
+  const statusInFlightEnabled = Boolean(
+    options.statusInFlightEnabled ?? liveModelHintsEnabled
+  );
 
   const handlersByKind = new Map();
   const voteHandler = options.voteHandler || createVoteLiveHandler({
@@ -855,6 +863,15 @@ export function createVoteLiveWorker(options = {}) {
     ...(options.appLayerHandlerOptions || {})
   });
   handlersByKind.set('app_layer', appLayerHandler);
+
+  const statusInFlightHandler = options.statusInFlightHandler || createStatusInFlightWakeHandler({
+    enabled: statusInFlightEnabled,
+    log,
+    ...(options.setTimeoutFn ? { setTimeoutFn: options.setTimeoutFn } : {}),
+    ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+    ...(options.statusInFlightHandlerOptions || {})
+  });
+  handlersByKind.set(STATUS_IN_FLIGHT_WAKE_KIND, statusInFlightHandler);
 
   if (options.handlersByKind) {
     const entries = options.handlersByKind instanceof Map
@@ -1069,6 +1086,23 @@ export function createVoteLiveWorker(options = {}) {
     }
   }
 
+  function dispatchChainHeadPayload(rawPayload) {
+    if (!statusInFlightEnabled || !statusInFlightHandler) return false;
+    let payload;
+    try {
+      payload = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+    } catch {
+      return false;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    try {
+      return Boolean(statusInFlightHandler.handleHead?.(payload));
+    } catch (error) {
+      log(`Chain head handler failed: ${error?.message || error}`);
+      return false;
+    }
+  }
+
   async function probeSession() {
     if (stopped || !activeSession || activeSession.closed || activeSession.probing) {
       return null;
@@ -1132,8 +1166,11 @@ export function createVoteLiveWorker(options = {}) {
         session.client = client;
         session.onNotification = (message) => {
           if (stopped || session.closed || activeSession !== session) return;
-          if (message?.channel !== WORK_WAKE_NOTIFY_CHANNEL) return;
-          dispatchWakePayload(message.payload);
+          if (message?.channel === WORK_WAKE_NOTIFY_CHANNEL) {
+            dispatchWakePayload(message.payload);
+          } else if (message?.channel === CHAIN_HEAD_NOTIFY_CHANNEL) {
+            dispatchChainHeadPayload(message.payload);
+          }
         };
         session.onError = (error) => {
           if (session.closed) return;
@@ -1158,11 +1195,17 @@ export function createVoteLiveWorker(options = {}) {
 
         activeSession = session;
         await client.query(`listen ${WORK_WAKE_NOTIFY_CHANNEL}`);
+        if (statusInFlightEnabled) {
+          await client.query(`listen ${CHAIN_HEAD_NOTIFY_CHANNEL}`);
+        }
         if (stopped || session.closed || activeSession !== session) {
           teardownSession(session);
           return;
         }
-        log(`Listening on ${WORK_WAKE_NOTIFY_CHANNEL} (handlers: ${[...handlersByKind.keys()].join(', ')})`);
+        const channels = statusInFlightEnabled
+          ? `${WORK_WAKE_NOTIFY_CHANNEL}, ${CHAIN_HEAD_NOTIFY_CHANNEL}`
+          : WORK_WAKE_NOTIFY_CHANNEL;
+        log(`Listening on ${channels} (handlers: ${[...handlersByKind.keys()].join(', ')})`);
       } catch (error) {
         teardownSession(session);
         if (!stopped) {
@@ -1222,8 +1265,15 @@ export function createVoteLiveWorker(options = {}) {
       detachSessionListeners(session);
       let timeoutHandle = null;
       try {
-        const unlisten = Promise.resolve()
-          .then(() => session.client.query(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`));
+        const unlistenQueries = [
+          Promise.resolve().then(() => session.client.query(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`))
+        ];
+        if (statusInFlightEnabled) {
+          unlistenQueries.push(
+            Promise.resolve().then(() => session.client.query(`unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`))
+          );
+        }
+        const unlisten = Promise.allSettled(unlistenQueries);
         unlisten.catch(() => {});
         await Promise.race([
           unlisten,
@@ -1272,10 +1322,12 @@ export function createVoteLiveWorker(options = {}) {
     stop,
     probeSession,
     dispatchWakePayload,
+    dispatchChainHeadPayload,
     registerHandler,
     handlersByKind,
     voteHandler,
     appLayerHandler,
+    statusInFlightHandler,
     getPeriodicState,
     isConnected: () => Boolean(activeSession && !activeSession.closed)
   };

@@ -220,6 +220,7 @@ test('broker separates ?v=2 and legacy subscribers, pre-serializes Buffers, and 
       'rapid-swaps-summary:v1',
       'app-layer-live-state:v3',
       'app-layer-base-layer-earnings:v1',
+      'status-in-flight:v1',
       'financials:all:v1',
       'pool-analysis:v2',
       'pool-dislocation-summary:v1',

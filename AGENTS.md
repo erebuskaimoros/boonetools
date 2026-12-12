@@ -10,6 +10,7 @@
 
 - Read `DESIGN.md` before UI work. Runtime tokens live in `src/lib/styles/variables.css`, shared styles in `src/lib/styles/base.css`, and longer rationale in `docs/style.md`.
 - Keep backend migrations, handlers, services/timers, frontend consumers, and deployment docs synchronized for production features.
+- **Sitewide Live Data Policy**: Wherever possible, serve live THORChain dashboards from a shared backend Postgres read model (`api_read_models`) refreshed once per finalized block (`boonetools_chain_head` / WebSocket `NewBlock`) in a background worker (`boonetools-vote-live-worker` or dedicated collector) and pushed to browsers via SSE `model_ready` (`subscribeLiveStream`) instead of per-viewer client-side polling of THORNode/Midgard. Gate per-block refreshes of volatile queue/state endpoints on active viewer presence (`boonetools_work_wake` throttled watch heartbeats) so idle tabs incur zero upstream load while any number of concurrent viewers share a single upstream fetch per block. Public API handlers (`backend/src/server.js`) must never fan out direct upstream provider calls per visitor.
 - Run Git commands from this repo root. The top-level workspace tracks only this repo's gitlink, not its internal files.
 - Keep independent tasks in separate worktrees and preserve unrelated edits.
 - See [development-workflow.md](docs/development-workflow.md) for setup,

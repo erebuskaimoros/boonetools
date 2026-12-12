@@ -10,6 +10,8 @@ const {
   resolveForceFieldsForVoteWake
 } = await import('../src/shared/vote-live-worker.js');
 const { WORK_WAKE_NOTIFY_CHANNEL } = await import('../src/shared/live-events.js');
+const { CHAIN_HEAD_NOTIFY_CHANNEL } = await import('../src/shared/chain-headers.js');
+const { STATUS_IN_FLIGHT_WAKE_KIND } = await import('../src/shared/status-in-flight.js');
 
 function createFakeClock(startMs = 1_700_000_000_000) {
   let currentMs = startMs;
@@ -490,7 +492,10 @@ test('vote-live-worker listens on boonetools_work_wake, supports extensible hand
   await worker.start();
   assert.equal(clients.length, 1);
   assert.equal(clients[0].isConnected(), true);
-  assert.deepEqual(clients[0].queries, [`listen ${WORK_WAKE_NOTIFY_CHANNEL}`]);
+  assert.deepEqual(clients[0].queries, [
+    `listen ${WORK_WAKE_NOTIFY_CHANNEL}`,
+    `listen ${CHAIN_HEAD_NOTIFY_CHANNEL}`
+  ]);
 
   // Dispatch both built-in `vote` and extensible `app_layer` wakes!
   clients[0].emit('notification', {
@@ -511,12 +516,104 @@ test('vote-live-worker listens on boonetools_work_wake, supports extensible hand
   assert.equal(clients[0].isStreamDestroyed(), true);
   await clock.advanceBy(3_000);
   assert.equal(clients.length, 2);
-  assert.deepEqual(clients[1].queries, [`listen ${WORK_WAKE_NOTIFY_CHANNEL}`]);
+  assert.deepEqual(clients[1].queries, [
+    `listen ${WORK_WAKE_NOTIFY_CHANNEL}`,
+    `listen ${CHAIN_HEAD_NOTIFY_CHANNEL}`
+  ]);
 
-  // Clean stop issues UNLISTEN and closes client.
+  // Clean stop issues UNLISTEN for both channels and closes client.
   await worker.stop();
   assert.ok(clients[1].queries.includes(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`));
+  assert.ok(clients[1].queries.includes(`unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`));
   assert.equal(clients[1].isEnded(), true);
+});
+
+test('vote-live-worker refreshes status-in-flight once per block only while viewers are active', async () => {
+  const clock = createFakeClock();
+  const client = createMockPgClient();
+  const refreshes = [];
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => client,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: { handleWake: () => true, stop: async () => {} },
+    appLayerHandler: { handleWake: () => true, stop: async () => {} },
+    poolAnalysisRefreshEnabled: false,
+    affiliatesRefreshEnabled: false,
+    poolDislocationLiveSpotEnabled: false,
+    statusInFlightHandlerOptions: {
+      now: clock.now,
+      viewerWindowMs: 90_000,
+      minSpacingMs: 2_000,
+      refreshStatusInFlight: async ({ height }) => {
+        refreshes.push({ height: height || null, at: clock.now() });
+        return {
+          ok: true,
+          committed: true,
+          height: height || 29_060_000,
+          revision: `rev-${refreshes.length}`
+        };
+      }
+    },
+    log: () => {}
+  });
+
+  await worker.start();
+
+  // Idle (no viewer watch yet): chain_head events must trigger 0 upstream refreshes.
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_060_001, time: '2026-12-12T06:00:00Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, 0);
+  assert.equal(worker.statusInFlightHandler.getState().stats.headsSkippedIdle, 1);
+
+  // Viewer opens tab -> watch wake immediately warms cold state and activates 90s window.
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: STATUS_IN_FLIGHT_WAKE_KIND, forceWarm: true })
+  });
+  await clock.advanceBy(100);
+  assert.equal(refreshes.length, 1);
+
+  // New block arrives while viewer is active -> refreshes once per block.
+  await clock.advanceBy(6_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_060_002, time: '2026-12-12T06:00:06Z' })
+  });
+  await clock.advanceBy(100);
+  assert.equal(refreshes.length, 2);
+  assert.equal(refreshes[1].height, 29_060_002);
+
+  // Rapid burst of blocks within minSpacingMs coalesces to the latest height.
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_060_003, time: '2026-12-12T06:00:07Z' })
+  });
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_060_004, time: '2026-12-12T06:00:08Z' })
+  });
+  await clock.advanceBy(2_500);
+  assert.equal(refreshes.length, 3);
+  assert.equal(refreshes[2].height, 29_060_004);
+
+  // After 90s without viewer watch heartbeats, chain_head events stop refreshing.
+  await clock.advanceBy(95_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_060_020, time: '2026-12-12T06:02:00Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, 3);
+  assert.equal(worker.statusInFlightHandler.getState().active, false);
+
+  await worker.stop();
 });
 
 test('vote-live-worker registers app_layer wake handler by default and runs non-overlapping 30s pool-analysis + 60s pool-dislocation periodic tasks', async () => {

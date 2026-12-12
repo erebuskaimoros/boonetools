@@ -50,15 +50,12 @@ export async function fetchStuckTransactions(options = {}) {
 
 const IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE = 200;
 
-/**
- * Fetch live THORNode operational queues and state for the Status "In-flight" tab.
- * Uses Promise.allSettled so any single transient endpoint failure degrades gracefully
- * without blocking the rest of the tab.
- *
- * @param {{ forceRefresh?: boolean }} [options]
- */
-export async function fetchStatusInFlight(options = {}) {
+async function fetchStatusInFlightDirect(options = {}) {
   const fetchOptions = {
+    cache: !(options.forceRefresh || options.revalidate),
+    timeoutMs: 12_000
+  };
+  const coreOptions = {
     cache: !options.forceRefresh,
     timeoutMs: 12_000
   };
@@ -67,16 +64,15 @@ export async function fetchStatusInFlight(options = {}) {
   const requests = [
     { key: 'queueSummary', run: () => thornode.fetch('/thorchain/queue', fetchOptions) },
     { key: 'streamingSwaps', run: () => thornode.fetch('/thorchain/swaps/streaming', fetchOptions) },
-    { key: 'queueSwaps', run: () => thornode.fetch('/thorchain/queue/swap', fetchOptions) },
-    { key: 'limitSummary', run: () => thornode.fetch('/thorchain/queue/limit_swaps/summary', fetchOptions) },
     { key: 'limitSwaps', run: () => thornode.fetch(`/thorchain/queue/limit_swaps?limit=${IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=0`, fetchOptions) },
     { key: 'outboundQueue', run: () => thornode.fetch('/thorchain/queue/outbound', fetchOptions) },
     { key: 'scheduledOutbounds', run: () => thornode.fetch('/thorchain/queue/scheduled', fetchOptions) },
     { key: 'blameNodes', run: () => thornode.fetch('/thorchain/blame/nodes', fetchOptions) },
-    { key: 'mimir', run: () => thornode.fetch('/thorchain/mimir', fetchOptions) },
-    { key: 'inboundAddresses', run: () => thornode.fetch('/thorchain/inbound_addresses', fetchOptions) },
-    { key: 'pools', run: () => thornode.fetch('/thorchain/pools', fetchOptions) },
-    { key: 'network', run: () => thornode.fetch('/thorchain/network', fetchOptions) }
+    { key: 'tradeUnits', run: () => thornode.fetch('/thorchain/trade/units', fetchOptions) },
+    { key: 'mimir', run: () => thornode.fetch('/thorchain/mimir', coreOptions) },
+    { key: 'inboundAddresses', run: () => thornode.fetch('/thorchain/inbound_addresses', coreOptions) },
+    { key: 'pools', run: () => thornode.fetch('/thorchain/pools', coreOptions) },
+    { key: 'network', run: () => thornode.fetch('/thorchain/network', coreOptions) }
   ];
 
   const settled = await Promise.allSettled(requests.map((req) => req.run()));
@@ -124,6 +120,50 @@ export async function fetchStatusInFlight(options = {}) {
   return {
     raw,
     warnings,
-    fetchedAtMs: Date.now()
+    fetchedAtMs: Date.now(),
+    height: 0,
+    stale: false,
+    source: 'direct-fallback'
   };
+}
+
+/**
+ * Fetch the shared per-block In-flight queue snapshot from BooneTools' backend
+ * read-model cache (`/status-in-flight`, pushed via SSE `status-in-flight:v1`).
+ *
+ * Falls back transparently to direct THORNode reads ONLY if the target API
+ * returns 404 (e.g. local dev pointed at a backend before rollout).
+ *
+ * @param {{ forceRefresh?: boolean, revalidate?: boolean }} [options]
+ */
+export async function fetchStatusInFlight(options = {}) {
+  try {
+    const payload = await booneToolsApi.get('/status-in-flight', {
+      cache: options.revalidate || options.forceRefresh ? 'no-cache' : undefined,
+      errorMessage: ({ response }) => `In-flight status failed (${response.status})`,
+      challengeMessage: 'In-flight status backend returned a challenge response'
+    });
+    if (payload && typeof payload === 'object' && payload.raw && typeof payload.raw === 'object') {
+      const parsedAt = Date.parse(String(payload.as_of || ''));
+      return {
+        raw: payload.raw,
+        warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
+        fetchedAtMs: Number.isFinite(parsedAt) ? parsedAt : Date.now(),
+        height: Number(payload.height) || 0,
+        stale: Boolean(payload.stale),
+        source: 'backend'
+      };
+    }
+  } catch (err) {
+    const status = Number(err?.status) || 0;
+    if (status === 503) {
+      throw Object.assign(err, { warming: true });
+    }
+    if (status === 404) {
+      return fetchStatusInFlightDirect(options);
+    }
+    throw err;
+  }
+
+  return fetchStatusInFlightDirect(options);
 }

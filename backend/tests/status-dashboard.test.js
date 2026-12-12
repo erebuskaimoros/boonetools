@@ -2,9 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { handleStatusDashboard } from '../src/handlers/status-dashboard.js';
+import {
+  handleStatusInFlight,
+  resetStatusInFlightWatchThrottle
+} from '../src/handlers/status-in-flight.js';
 import { handleStatusLive } from '../src/handlers/status-live.js';
 import { buildStatusDashboardSnapshot } from '../src/jobs/status-dashboard-scheduler.js';
 import { buildStatusLiveSnapshot, runStatusLiveScheduler } from '../src/jobs/status-live-scheduler.js';
+import {
+  STATUS_IN_FLIGHT_MODEL_KEY,
+  STATUS_IN_FLIGHT_WAKE_KIND,
+  buildStatusInFlightSnapshot,
+  runStatusInFlightRefresh
+} from '../src/shared/status-in-flight.js';
 import { buildStatusDashboardReadModel, buildStatusNetworkReadModel } from '../../shared/status/model.js';
 
 function sources() {
@@ -596,4 +606,164 @@ test('live status scheduler emits post-commit model_ready hint after lock releas
     lockRunner: async () => ({ ok: true, skipped: true, reason: 'lock_not_acquired' })
   });
   assert.equal(skippedQueries.length, 0);
+});
+
+test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches live queues once', async () => {
+  const fetchedPaths = [];
+  const snapshot = await buildStatusInFlightSnapshot({
+    generatedAt: '2026-12-12T06:00:00.000Z',
+    height: 29_060_100,
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+        inbound_addresses: [{ chain: 'BTC', halted: false }],
+        pools: [{ asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000', balance_asset: '10000000000' }],
+        network: { rune_price_in_tor: '50000000' },
+        lastblock: [{ chain: 'BTC', thorchain: 29_060_099 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_060_100, time: '2026-12-12T05:59:58.000Z' }),
+    fetchThorchain: async (path) => {
+      fetchedPaths.push(path);
+      if (path === '/thorchain/queue') return { outbound: 1, scheduled_outbound_value: '0' };
+      if (path === '/thorchain/swaps/streaming') return [{ tx_id: 'STREAM1' }];
+      if (path === '/thorchain/queue/limit_swaps?limit=200&offset=0') {
+        return { limit_swaps: [{ tx_id: 'LIMIT1' }], pagination: { has_next: false } };
+      }
+      if (path === '/thorchain/queue/outbound') return [{ in_hash: 'OUT1' }];
+      if (path === '/thorchain/queue/scheduled') return null;
+      if (path === '/thorchain/blame/nodes') return [];
+      if (path === '/thorchain/trade/units') return [{ asset: 'BTC~BTC', depth: '50000000', units: '50000000' }];
+      throw new Error(`Unexpected path ${path}`);
+    }
+  });
+
+  // Core fields (mimir, inbound_addresses, pools, network) must NOT trigger upstream calls.
+  assert.deepEqual(fetchedPaths.sort(), [
+    '/thorchain/blame/nodes',
+    '/thorchain/queue',
+    '/thorchain/queue/limit_swaps?limit=200&offset=0',
+    '/thorchain/queue/outbound',
+    '/thorchain/queue/scheduled',
+    '/thorchain/swaps/streaming',
+    '/thorchain/trade/units'
+  ]);
+  assert.equal(snapshot.payload.height, 29_060_100);
+  assert.equal(snapshot.payload.partial, false);
+  assert.equal(snapshot.payload.raw.mimir.ENABLEADVSWAPQUEUE, 1);
+  assert.equal(snapshot.payload.raw.streamingSwaps.length, 1);
+  assert.equal(snapshot.payload.raw.tradeUnits.length, 1);
+});
+
+test('runStatusInFlightRefresh publishes status-in-flight:v1 and emits post-commit model_ready', async () => {
+  const notifies = [];
+  const result = await runStatusInFlightRefresh({
+    height: 29_060_101,
+    lockRunner: async (_key, fn) => fn({ name: 'locked' }),
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { ENABLEADVSWAPQUEUE: 1 },
+        inbound_addresses: [{ chain: 'BTC' }],
+        pools: [{ asset: 'BTC.BTC', status: 'Available' }],
+        network: { rune_price_in_tor: '50000000' }
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_060_101, time: '2026-12-12T06:00:06.000Z' }),
+    fetchThorchain: async (path) => (path.includes('limit_swaps') ? { limit_swaps: [] } : []),
+    publish: async (opts) => {
+      const built = await opts.build();
+      assert.equal(opts.modelKey, STATUS_IN_FLIGHT_MODEL_KEY);
+      return {
+        ok: true,
+        model: {
+          key: opts.modelKey,
+          schemaVersion: opts.schemaVersion,
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          publishedAt: '2026-12-12T06:00:07.000Z',
+          stale: false
+        }
+      };
+    },
+    notifyModelReady: async (_client, envelope) => {
+      notifies.push(envelope);
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(result.committed, true);
+  assert.equal(notifies.length, 1);
+  assert.equal(notifies[0].model, STATUS_IN_FLIGHT_MODEL_KEY);
+  assert.equal(notifies[0].height, 29_060_101);
+});
+
+test('handleStatusInFlight returns 503 while cold, serves cached 200/304 when warm, and throttles viewer wakes', async () => {
+  resetStatusInFlightWatchThrottle();
+  const wakes = [];
+  let nowMs = 1_700_000_000_000;
+  const notifyWorkWake = async (_client, payload) => { wakes.push(payload); };
+
+  const cold = await handleStatusInFlight({ headers: {} }, null, {
+    now: () => nowMs,
+    getReadModel: async () => null,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cold.status, 503);
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(wakes[0], { kind: STATUS_IN_FLIGHT_WAKE_KIND, forceWarm: true });
+
+  // Second immediate cold request is throttled (no wake stampede).
+  const cold2 = await handleStatusInFlight({ headers: {} }, null, {
+    now: () => nowMs + 500,
+    getReadModel: async () => null,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cold2.status, 503);
+  assert.equal(wakes.length, 1);
+
+  const warmModel = {
+    key: STATUS_IN_FLIGHT_MODEL_KEY,
+    schemaVersion: 1,
+    etag: '"inflight-etag-1"',
+    generatedAt: '2026-12-12T06:00:06.000Z',
+    sourceUpdatedAt: '2026-12-12T06:00:06.000Z',
+    freshUntil: '2026-12-12T06:00:26.000Z',
+    publishedAt: '2026-12-12T06:00:06.000Z',
+    stale: false,
+    ageSeconds: 1,
+    payload: {
+      as_of: '2026-12-12T06:00:06.000Z',
+      height: 29_060_101,
+      source: 'boonetools-status-in-flight',
+      partial: false,
+      warnings: [],
+      raw: { streamingSwaps: [] }
+    }
+  };
+
+  nowMs += 20_000;
+  const warm = await handleStatusInFlight({ headers: {} }, null, {
+    now: () => nowMs,
+    getReadModel: async () => warmModel,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(warm.status, 200);
+  assert.equal(warm.body.height, 29_060_101);
+  assert.equal(wakes.length, 2);
+  assert.deepEqual(wakes[1], { kind: STATUS_IN_FLIGHT_WAKE_KIND, forceWarm: false });
+
+  const notModified = await handleStatusInFlight(
+    { headers: { 'if-none-match': warm.headers.ETag } },
+    null,
+    {
+      now: () => nowMs + 1_000,
+      getReadModel: async () => warmModel,
+      notifyWorkWake
+    }
+  );
+  assert.equal(notModified.status, 304);
+  assert.equal(wakes.length, 2);
 });

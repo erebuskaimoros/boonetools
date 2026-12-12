@@ -15,7 +15,8 @@
 
   const DASHBOARD_REFRESH_INTERVAL_MS = 60_000;
   const LIVE_REFRESH_INTERVAL_MS = 15_000;
-  const IN_FLIGHT_REFRESH_INTERVAL_MS = 15_000;
+  const IN_FLIGHT_FALLBACK_INTERVAL_MS = 30_000;
+  const IN_FLIGHT_WARMING_RETRY_MS = 1_500;
   const SSE_HINT_JITTER_MIN_MS = 100;
   const SSE_HINT_JITTER_MAX_MS = 350;
   const number = new Intl.NumberFormat('en-US');
@@ -29,10 +30,17 @@
   let inFlightError = '';
   let inFlightWarnings = [];
   let inFlightFetchedAtMs = 0;
+  let inFlightSnapshotHeight = 0;
+  let inFlightSource = 'backend';
   let inFlightRequestInFlight = false;
+  let inFlightRefreshQueued = false;
+  let inFlightRequestGeneration = 0;
   let inFlightRefreshTimer;
+  let inFlightHintTimer;
+  let inFlightWarmingTimer;
   let inFlightHeightAnchorMs = Date.now();
   let lastInFlightHeight = 0;
+  let lastInFlightRevision = null;
   let liveStatus = null;
   let liveVotesDashboard = null;
   let devUpgradeProposals = null;
@@ -165,16 +173,36 @@
     }, delayMs);
   }
 
+  function scheduleInFlightHintRefresh(delayMs = randomJitterMs(60, 220)) {
+    clearTimeout(inFlightHintTimer);
+    clearTimeout(inFlightWarmingTimer);
+    inFlightHintTimer = setTimeout(() => {
+      inFlightHintTimer = null;
+      if (document.visibilityState !== 'hidden' && activeTab === 'in-flight') {
+        loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+      }
+    }, delayMs);
+  }
+
   onMount(() => {
     liveSubscription = subscribeLiveStream({
-      models: ['status-live:v1', 'node-votes-summary:v1'],
+      models: ['status-live:v1', 'node-votes-summary:v1', 'status-in-flight:v1'],
       onStateChange: (state) => {
         streamStatus = state?.status || 'closed';
       },
       onHead: (head) => {
-        if (!head || Number(head.height) < Number(latestHead?.height || 0)) return;
+        if (!head || Number(head.height) <= Number(latestHead?.height || 0)) return;
         latestHead = head;
         countdownNowMs = Date.now();
+        // In pre-deploy dev fallback mode (when backend /status-in-flight returns 404),
+        // drive every-block queue refreshes directly from the live block-head stream.
+        if (
+          activeTab === 'in-flight'
+          && inFlightSource === 'direct-fallback'
+          && document.visibilityState !== 'hidden'
+        ) {
+          scheduleInFlightHintRefresh(150);
+        }
       },
       onModelReady: (event) => {
         if (event.model === 'status-live:v1') {
@@ -185,6 +213,12 @@
           if (event.revision && event.revision === lastVotesRevision) return;
           lastVotesRevision = event.revision;
           scheduleVotesHintRefresh();
+        } else if (event.model === 'status-in-flight:v1') {
+          if (event.revision && event.revision === lastInFlightRevision) return;
+          lastInFlightRevision = event.revision;
+          if (activeTab === 'in-flight') {
+            scheduleInFlightHintRefresh();
+          }
         }
       },
       onReset: (reset) => {
@@ -196,6 +230,9 @@
           if (document.visibilityState === 'hidden') return;
           loadLiveStatus({ revalidate: true });
           loadVotesOverlay({ forceRefresh: true });
+          if (activeTab === 'in-flight') {
+            loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+          }
         }, delay);
       }
     });
@@ -232,6 +269,8 @@
     clearInterval(countdownTimer);
     clearTimeout(liveHintTimer);
     clearTimeout(votesHintTimer);
+    clearTimeout(inFlightHintTimer);
+    clearTimeout(inFlightWarmingTimer);
     clearTimeout(resetResyncTimer);
     liveSubscription?.close();
     document.removeEventListener('visibilitychange', visibilityHandler);
@@ -344,20 +383,28 @@
     if (activeTab === nextTab) return;
     activeTab = nextTab;
     clearInterval(inFlightRefreshTimer);
+    clearTimeout(inFlightHintTimer);
+    clearTimeout(inFlightWarmingTimer);
     inFlightRefreshTimer = null;
     if (nextTab === 'in-flight') {
-      loadInFlight({ silent: Boolean(inFlightData) });
+      loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+      // Safety-net resync + viewer watch keepalive if SSE drops or blocks pause.
       inFlightRefreshTimer = setInterval(() => {
         if (document.visibilityState === 'visible' && activeTab === 'in-flight') {
-          loadInFlight({ silent: true });
+          loadInFlight({ silent: true, revalidate: true });
         }
-      }, IN_FLIGHT_REFRESH_INTERVAL_MS);
+      }, IN_FLIGHT_FALLBACK_INTERVAL_MS);
     }
   }
 
   async function loadInFlight(options = {}) {
-    if (inFlightRequestInFlight) return;
+    if (inFlightRequestInFlight) {
+      inFlightRefreshQueued = true;
+      return;
+    }
     inFlightRequestInFlight = true;
+    const generation = ++inFlightRequestGeneration;
+    clearTimeout(inFlightWarmingTimer);
     if (!options.silent && !inFlightData) {
       inFlightLoading = true;
     } else {
@@ -365,20 +412,42 @@
     }
 
     try {
-      const result = await fetchStatusInFlight({ forceRefresh: Boolean(options.forceRefresh) });
+      const result = await fetchStatusInFlight({
+        forceRefresh: Boolean(options.forceRefresh),
+        revalidate: Boolean(options.revalidate)
+      });
+      if (generation !== inFlightRequestGeneration) return;
       inFlightData = result.raw;
       inFlightWarnings = result.warnings || [];
       inFlightFetchedAtMs = result.fetchedAtMs || Date.now();
+      inFlightSnapshotHeight = Number(result.height) || 0;
+      inFlightSource = result.source || 'backend';
       inFlightError = '';
-      if (thorchainHeight > 0) {
+      if (thorchainHeight > 0 || inFlightSnapshotHeight > 0) {
         inFlightHeightAnchorMs = Date.now();
       }
     } catch (loadError) {
-      inFlightError = loadError?.message || 'In-flight THORNode queues are unavailable.';
+      if (generation !== inFlightRequestGeneration) return;
+      if (loadError?.warming && !inFlightData) {
+        inFlightSource = 'backend';
+        inFlightError = '';
+        inFlightWarmingTimer = setTimeout(() => {
+          inFlightWarmingTimer = null;
+          if (activeTab === 'in-flight' && document.visibilityState !== 'hidden') {
+            loadInFlight({ silent: false, revalidate: true });
+          }
+        }, IN_FLIGHT_WARMING_RETRY_MS);
+      } else {
+        inFlightError = loadError?.message || 'In-flight THORNode queues are unavailable.';
+      }
     } finally {
       inFlightRequestInFlight = false;
-      inFlightLoading = false;
+      inFlightLoading = Boolean(!inFlightData && inFlightWarmingTimer);
       inFlightRefreshing = false;
+      if (inFlightRefreshQueued && activeTab === 'in-flight') {
+        inFlightRefreshQueued = false;
+        loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+      }
     }
   }
 
@@ -995,6 +1064,9 @@
           warnings={inFlightWarnings}
           fetchedAtMs={inFlightFetchedAtMs}
           currentHeight={thorchainHeight}
+          snapshotHeight={inFlightSnapshotHeight}
+          source={inFlightSource}
+          {streamStatus}
           secondsPerBlock={Number(churnStatus?.secondsPerBlock) || 6}
           {countdownNowMs}
           heightAnchorMs={inFlightHeightAnchorMs}

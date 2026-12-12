@@ -109,9 +109,12 @@
   .compact .active .item-index { color: var(--term-accent); }
   .empty { margin: 8px 14px; color: var(--term-text-3); font: 12px/1.6 var(--term-font-mono); overflow-wrap: anywhere; }
   .mobile { flex: none; }
-  .mobile .search-box { margin-top: 12px; }
-  .mobile input { font-size: 16px; }
-  .mobile .clear-search { min-width: 44px; min-height: 44px; }
-  .mobile .tool-item { gap: 12px; padding: 13px 16px 13px 14px; border-bottom: 1px solid var(--term-border-faint); }
-  .mobile .item-name, .mobile .item-prompt { font-size: 13px; }
+  .mobile .search-box { min-height: 46px; margin: 14px 16px 6px; padding-left: 12px; }
+  .mobile .search-prompt { font-size: 16px; }
+  .mobile input { font-size: 16px; padding: 11px 0; }
+  .mobile .clear-search { min-width: 44px; min-height: 44px; font-size: 18px; }
+  .mobile .search-note { padding: 6px 18px 8px; font-size: 13px; }
+  .mobile .tool-item { min-height: 48px; gap: 12px; padding: 14px 18px 14px 16px; border-bottom: 1px solid var(--term-border-faint); }
+  .mobile .item-name, .mobile .item-prompt { font-size: 15px; }
+  .mobile .item-description { font-size: 13px; }
 </style>

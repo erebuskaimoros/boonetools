@@ -12,6 +12,9 @@
   export let warnings = [];
   export let fetchedAtMs = 0;
   export let currentHeight = 0;
+  export let snapshotHeight = 0;
+  export let source = 'backend';
+  export let streamStatus = 'connecting';
   export let secondsPerBlock = 6;
   export let countdownNowMs = Date.now();
   export let heightAnchorMs = Date.now();
@@ -24,9 +27,10 @@
     maximumFractionDigits: 2
   });
 
-  const SWAPS_PAGE_SIZE = 10;
+  const SWAPS_PAGE_SIZE = 6;
   const OUTBOUND_ITEMS_PREVIEW = 10;
-  const BLAME_PAGE_SIZE = 12;
+  const BLAME_PAGE_SIZE = 10;
+  const TRADE_ASSETS_PAGE_SIZE = 10;
 
   let activeSwapTab = 'streaming'; // 'streaming' | 'limit'
   let streamingPage = 1;
@@ -34,7 +38,10 @@
   let selectedLimitPairKey = '';
   let limitPage = 1;
   let blameScope = 'since_churn'; // 'since_churn' | 'all_time'
-  let showAllBlame = false;
+  let blamePage = 1;
+  let tradeAssetsScope = 'available'; // 'available' | 'all'
+  let tradeAssetsSort = 'asc'; // 'asc' (lowest -> highest) | 'desc'
+  let tradeAssetsPage = 1;
   /** @type {Record<string, boolean>} */
   let outboundAssetOpen = {};
   /** @type {Record<string, boolean>} */
@@ -50,14 +57,14 @@
 
   $: elapsedSinceAnchorSec = Math.max(0, (countdownNowMs - heightAnchorMs) / 1_000);
 
-  // Market Streaming Swaps pagination (10 per page)
+  // Market Streaming Swaps pagination (6 per page)
   $: streamingRows = model ? model.marketStreaming.rows : [];
   $: streamingTotalPages = Math.max(1, Math.ceil(streamingRows.length / SWAPS_PAGE_SIZE));
   $: if (streamingPage > streamingTotalPages) streamingPage = streamingTotalPages;
   $: streamingStartIdx = (streamingPage - 1) * SWAPS_PAGE_SIZE;
   $: visibleStreamingRows = streamingRows.slice(streamingStartIdx, streamingStartIdx + SWAPS_PAGE_SIZE);
 
-  // Standing Limit Swaps filtering + pagination (10 per page)
+  // Standing Limit Swaps filtering + pagination (6 per page)
   $: filteredLimitRows = model
     ? model.limitSwaps.rows.filter((row) => {
         if (limitFilter === 'streaming' && !row.isStreaming) return false;
@@ -77,11 +84,33 @@
     ? model.outboundQueue.count + model.scheduledOutbounds.count
     : 0;
 
+  // TSS Blame pagination (10 per page)
   $: activeBlameRows = model
     ? (blameScope === 'all_time' ? model.tssBlame.allTimeRows : model.tssBlame.sinceChurnRows)
     : [];
+  $: blameTotalPages = Math.max(1, Math.ceil(activeBlameRows.length / BLAME_PAGE_SIZE));
+  $: if (blamePage > blameTotalPages) blamePage = blameTotalPages;
+  $: blameStartIdx = (blamePage - 1) * BLAME_PAGE_SIZE;
+  $: visibleBlameRows = activeBlameRows.slice(blameStartIdx, blameStartIdx + BLAME_PAGE_SIZE);
 
-  $: visibleBlameRows = showAllBlame ? activeBlameRows : activeBlameRows.slice(0, BLAME_PAGE_SIZE);
+  // Trade Asset Balances filtering, sorting & pagination (10 per page)
+  $: filteredTradeAssetRows = model
+    ? model.tradeAssets.rows.filter((row) => (tradeAssetsScope === 'available' ? row.isAvailable : true))
+    : [];
+  $: sortedTradeAssetRows = tradeAssetsSort === 'desc'
+    ? [...filteredTradeAssetRows].reverse()
+    : filteredTradeAssetRows;
+  $: tradeAssetsTotalPages = Math.max(1, Math.ceil(sortedTradeAssetRows.length / TRADE_ASSETS_PAGE_SIZE));
+  $: if (tradeAssetsPage > tradeAssetsTotalPages) tradeAssetsPage = tradeAssetsTotalPages;
+  $: tradeAssetsStartIdx = (tradeAssetsPage - 1) * TRADE_ASSETS_PAGE_SIZE;
+  $: visibleTradeAssetRows = sortedTradeAssetRows.slice(
+    tradeAssetsStartIdx,
+    tradeAssetsStartIdx + TRADE_ASSETS_PAGE_SIZE
+  );
+  $: tradeAssetsScopeTotalUsd = model
+    ? (tradeAssetsScope === 'available' ? model.tradeAssets.availableTotalUsd : model.tradeAssets.totalUsd)
+    : 0;
+  $: haltedTradeAssetCount = filteredTradeAssetRows.filter((row) => row.tradingHalted).length;
 
   function pairKey(src, tgt) {
     return `${String(src || '').toUpperCase()}->${String(tgt || '').toUpperCase()}`;
@@ -198,6 +227,15 @@
     return `${Math.round(n)}%`;
   }
 
+  function formatPoolShare(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return '-';
+    const n = Number(pct);
+    if (n <= 0) return '0.0%';
+    if (n < 0.05) return '<0.1%';
+    if (n >= 100) return `${Math.round(n)}%`;
+    return `${n.toFixed(1)}%`;
+  }
+
   function outboundStatusLabel(row) {
     if (row.status === 'signing_paused') return 'SIGNING PAUSED';
     if (row.status === 'scheduled_retry') return `RETRY #${number.format(row.targetHeight)}`;
@@ -219,61 +257,6 @@
         <span>WRN</span>Partial THORNode snapshot ({warnings.length} endpoint{warnings.length === 1 ? '' : 's'} unavailable): {warnings.slice(0, 2).join('; ')}
       </div>
     {/if}
-
-    <!-- Compact In-flight KPI Summary Strip -->
-    <section class="if-kpi-grid" aria-label="In-flight summary">
-      <div class="if-kpi">
-        <span class="if-kpi-index">01</span>
-        <span class="if-kpi-label">Market Streaming</span>
-        <strong>{number.format(model.marketStreaming.count)}</strong>
-        <small>
-          {#if model.marketStreaming.pausedCount > 0}
-            <em class="tone-ok">{formatUsd(model.marketStreaming.activeDepositUsd)} active</em>
-            · <em class="tone-warn">{formatUsd(model.marketStreaming.pausedDepositUsd)} halted</em>
-          {:else if model.marketStreaming.failingCount > 0}
-            {formatUsd(model.marketStreaming.totalDepositUsd)} · <em class="tone-warn">{model.marketStreaming.failingCount} w/ failed sub</em>
-          {:else}
-            {formatUsd(model.marketStreaming.totalDepositUsd)} · active
-          {/if}
-        </small>
-      </div>
-      <div class="if-kpi">
-        <span class="if-kpi-index">02</span>
-        <span class="if-kpi-label">Open Limit Swaps</span>
-        <strong>{number.format(model.limitSwaps.totalCount)}</strong>
-        <small>
-          {#if model.limitSwaps.haltedCount > 0}
-            <em class="tone-ok">{formatUsd(model.limitSwaps.activeValueUsd)} active</em>
-            · <em class="tone-warn">{formatUsd(model.limitSwaps.haltedValueUsd)} halted</em>
-          {:else if model.limitSwaps.streamingCount > 0}
-            {formatUsd(model.limitSwaps.totalValueUsd)} · <em class="tone-ok">{model.limitSwaps.streamingCount} streaming</em>
-          {:else}
-            {formatUsd(model.limitSwaps.totalValueUsd)} · resting
-          {/if}
-        </small>
-      </div>
-      <div class="if-kpi">
-        <span class="if-kpi-index">03</span>
-        <span class="if-kpi-label">Outbound / Scheduled</span>
-        <strong>{number.format(model.outboundQueue.count)} <span class="kpi-slash">/</span> {number.format(model.scheduledOutbounds.count)}</strong>
-        <small>
-          {formatUsd(model.outboundQueue.totalUsd + model.scheduledOutbounds.totalValueUsd)}
-          {#if model.outboundQueue.signingPausedCount > 0}
-            · <em class="tone-warn">{model.outboundQueue.signingPausedCount} signing paused</em>
-          {:else}
-            · keysign pipeline
-          {/if}
-        </small>
-      </div>
-      <div class="if-kpi">
-        <span class="if-kpi-index">04</span>
-        <span class="if-kpi-label">TSS Blame (Churn)</span>
-        <strong>{number.format(model.tssBlame.nodesWithAnySinceChurn)} <span class="kpi-unit">nodes</span></strong>
-        <small>
-          {number.format(model.tssBlame.totalKeysignSinceChurn)} keysign · {number.format(model.tssBlame.totalKeygenSinceChurn)} keygen
-        </small>
-      </div>
-    </section>
 
     <!-- =================================================================
          PRIMARY 2-COLUMN LIVE FLOW: SWAPS (TABBED) | OUTBOUNDS
@@ -805,99 +788,234 @@
     </div>
 
     <!-- =================================================================
-         TSS BLAME (FULL WIDTH)
+         BOTTOM 2-COLUMN ROW: TSS BLAME (LEFT) | TRADE ASSET BALANCES (RIGHT)
          ================================================================= -->
-    <section class="if-block" aria-labelledby="if-blame-title">
-      <div class="if-block-title">
-        <h3 id="if-blame-title"><span>▌</span> Keysign &amp; Keygen TSS Blame</h3>
-        <div class="if-title-meta">
-          <div class="if-seg" role="group" aria-label="TSS blame window">
-            <button
-              type="button"
-              class:active={blameScope === 'since_churn'}
-              on:click={() => { blameScope = 'since_churn'; showAllBlame = false; }}
-            >SINCE CHURN ({number.format(model.tssBlame.nodesWithAnySinceChurn)})</button>
-            <button
-              type="button"
-              class:active={blameScope === 'all_time'}
-              on:click={() => { blameScope = 'all_time'; showAllBlame = false; }}
-            >ALL-TIME ({number.format(model.tssBlame.allTimeRows.length)})</button>
+    <div class="if-bottom-grid">
+      <section class="if-block if-panel" aria-labelledby="if-blame-title">
+        <div class="if-block-title">
+          <h3 id="if-blame-title"><span>▌</span> Keysign &amp; Keygen TSS Blame</h3>
+          <div class="if-title-meta">
+            <div class="if-seg" role="group" aria-label="TSS blame window">
+              <button
+                type="button"
+                class:active={blameScope === 'since_churn'}
+                on:click={() => { blameScope = 'since_churn'; blamePage = 1; }}
+              >CHURN ({number.format(model.tssBlame.nodesWithAnySinceChurn)})</button>
+              <button
+                type="button"
+                class:active={blameScope === 'all_time'}
+                on:click={() => { blameScope = 'all_time'; blamePage = 1; }}
+              >ALL ({number.format(model.tssBlame.allTimeRows.length)})</button>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="if-summary-strip">
-        <span class="if-meta-sub">
-          Keysign blame since churn:
-          <strong class:tone-warn={model.tssBlame.totalKeysignSinceChurn > 0}>{number.format(model.tssBlame.totalKeysignSinceChurn)}</strong>
-          across <strong>{number.format(model.tssBlame.nodesWithKeysignSinceChurn)}</strong>/{number.format(model.tssBlame.totalNodes)} nodes
-        </span>
-        <span class="if-meta-sub">
-          Keygen blame since churn:
-          <strong class:tone-warn={model.tssBlame.totalKeygenSinceChurn > 0}>{number.format(model.tssBlame.totalKeygenSinceChurn)}</strong>
-          across <strong>{number.format(model.tssBlame.nodesWithKeygenSinceChurn)}</strong> nodes
-        </span>
-      </div>
+        <div class="if-summary-strip">
+          <span class="if-meta-sub">
+            Keysign (churn):
+            <strong class:tone-warn={model.tssBlame.totalKeysignSinceChurn > 0}>{number.format(model.tssBlame.totalKeysignSinceChurn)}</strong>
+            across <strong>{number.format(model.tssBlame.nodesWithKeysignSinceChurn)}</strong>/{number.format(model.tssBlame.totalNodes)}
+          </span>
+          <span class="if-meta-sub">
+            Keygen:
+            <strong class:tone-warn={model.tssBlame.totalKeygenSinceChurn > 0}>{number.format(model.tssBlame.totalKeygenSinceChurn)}</strong>
+            ({number.format(model.tssBlame.nodesWithKeygenSinceChurn)} nodes)
+          </span>
+        </div>
 
-      {#if activeBlameRows.length === 0}
-        <div class="if-empty clean">
-          <span>✓</span>
-          {blameScope === 'since_churn'
-            ? 'No nodes have accrued TSS keysign or keygen blame since the last churn.'
-            : 'No nodes have recorded TSS blame.'}
+        <div class="if-panel-body">
+          {#if activeBlameRows.length === 0}
+            <div class="if-empty clean">
+              <span>✓</span>
+              {blameScope === 'since_churn'
+                ? 'No nodes have accrued TSS keysign or keygen blame since the last churn.'
+                : 'No nodes have recorded TSS blame.'}
+            </div>
+          {:else}
+            <div class="if-table-wrap">
+              <table class="if-table if-table-compact">
+                <thead>
+                  <tr>
+                    <th>Node</th>
+                    <th>Op</th>
+                    <th class="num" title="Keysign blame since last churn">KS Churn</th>
+                    <th class="num" title="Keygen blame since last churn">KG Churn</th>
+                    <th class="num" title="Total keysign blame">KS Tot</th>
+                    <th class="num" title="Total keygen blame">KG Tot</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each visibleBlameRows as row (row.nodeAddress)}
+                    <tr class:row-warn={row.totalSinceChurn >= 5}>
+                      <td><strong class="if-strong" title={row.nodeAddress}>{row.nodeShort}</strong></td>
+                      <td><span class="if-mono-val" title={row.operatorAddress}>{row.operatorShort}</span></td>
+                      <td class="num">
+                        <strong class:tone-warn={row.keysignSinceChurn > 0} class:tone-err={row.keysignSinceChurn >= 5}>
+                          {number.format(row.keysignSinceChurn)}
+                        </strong>
+                      </td>
+                      <td class="num">
+                        <strong class:tone-warn={row.keygenSinceChurn > 0}>
+                          {number.format(row.keygenSinceChurn)}
+                        </strong>
+                      </td>
+                      <td class="num"><span class="if-mono-val">{number.format(row.keysignTotal)}</span></td>
+                      <td class="num"><span class="if-mono-val">{number.format(row.keygenTotal)}</span></td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="if-table-foot">
+              <span class="if-foot-count">
+                {blameStartIdx + 1}–{Math.min(blameStartIdx + BLAME_PAGE_SIZE, activeBlameRows.length)} of {number.format(activeBlameRows.length)}
+              </span>
+              <div class="if-pager" aria-label="TSS blame pagination">
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={blamePage <= 1}
+                  on:click={() => (blamePage = Math.max(1, blamePage - 1))}
+                >[&lt; prev]</button>
+                <span class="if-page-num">{blamePage} / {blameTotalPages}</span>
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={blamePage >= blameTotalPages}
+                  on:click={() => (blamePage = Math.min(blameTotalPages, blamePage + 1))}
+                >[next &gt;]</button>
+              </div>
+            </div>
+          {/if}
         </div>
-      {:else}
-        <div class="if-table-wrap">
-          <table class="if-table">
-            <thead>
-              <tr>
-                <th>Node</th>
-                <th>Operator</th>
-                <th class="num">Keysign (Churn)</th>
-                <th class="num">Keygen (Churn)</th>
-                <th class="num">Keysign (Total)</th>
-                <th class="num">Keygen (Total)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each visibleBlameRows as row (row.nodeAddress)}
-                <tr class:row-warn={row.totalSinceChurn >= 5}>
-                  <td><strong class="if-strong" title={row.nodeAddress}>{row.nodeShort}</strong></td>
-                  <td><span class="if-mono-val" title={row.operatorAddress}>{row.operatorShort}</span></td>
-                  <td class="num">
-                    <strong class:tone-warn={row.keysignSinceChurn > 0} class:tone-err={row.keysignSinceChurn >= 5}>
-                      {number.format(row.keysignSinceChurn)}
-                    </strong>
-                  </td>
-                  <td class="num">
-                    <strong class:tone-warn={row.keygenSinceChurn > 0}>
-                      {number.format(row.keygenSinceChurn)}
-                    </strong>
-                  </td>
-                  <td class="num"><span class="if-mono-val">{number.format(row.keysignTotal)}</span></td>
-                  <td class="num"><span class="if-mono-val">{number.format(row.keygenTotal)}</span></td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-        {#if activeBlameRows.length > BLAME_PAGE_SIZE}
-          <div class="if-table-foot">
-            <button type="button" class="if-more-btn" on:click={() => (showAllBlame = !showAllBlame)}>
-              {#if showAllBlame}
-                [-] show top {BLAME_PAGE_SIZE}
-              {:else}
-                [+] show all {number.format(activeBlameRows.length)} blamed nodes
-              {/if}
+      </section>
+
+      <section class="if-block if-panel" aria-labelledby="if-trade-assets-title">
+        <div class="if-block-title">
+          <h3 id="if-trade-assets-title"><span>▌</span> Trade Asset Balances</h3>
+          <div class="if-title-meta">
+            <button
+              type="button"
+              class="if-sort-btn"
+              title={tradeAssetsSort === 'asc'
+                ? 'Sorted lowest USD balance to highest — click to reverse'
+                : 'Sorted highest USD balance to lowest — click to reverse'}
+              on:click={() => {
+                tradeAssetsSort = tradeAssetsSort === 'asc' ? 'desc' : 'asc';
+                tradeAssetsPage = 1;
+              }}
+            >
+              {tradeAssetsSort === 'asc' ? 'LOW→HIGH ↑' : 'HIGH→LOW ↓'}
             </button>
+            <div class="if-seg" role="group" aria-label="Trade asset scope">
+              <button
+                type="button"
+                class:active={tradeAssetsScope === 'available'}
+                on:click={() => { tradeAssetsScope = 'available'; tradeAssetsPage = 1; }}
+              >AVAIL ({number.format(model.tradeAssets.availableCount)})</button>
+              <button
+                type="button"
+                class:active={tradeAssetsScope === 'all'}
+                on:click={() => { tradeAssetsScope = 'all'; tradeAssetsPage = 1; }}
+              >ALL ({number.format(model.tradeAssets.totalCount)})</button>
+            </div>
           </div>
-        {/if}
-      {/if}
-    </section>
+        </div>
+
+        <div class="if-summary-strip">
+          <span class="if-meta-sub">
+            Total depth: <strong>{formatUsd(tradeAssetsScopeTotalUsd)}</strong>
+            across <strong>{number.format(filteredTradeAssetRows.length)}</strong>
+            {tradeAssetsScope === 'available' ? 'available' : ''} assets
+          </span>
+          {#if haltedTradeAssetCount > 0}
+            <span class="if-meta-sub">
+              · <strong class="tone-warn">{number.format(haltedTradeAssetCount)}</strong> on halted chains
+            </span>
+          {/if}
+        </div>
+
+        <div class="if-panel-body">
+          {#if sortedTradeAssetRows.length === 0}
+            <div class="if-empty">No trade asset balances returned by THORNode.</div>
+          {:else}
+            <div class="if-table-wrap">
+              <table class="if-table if-table-compact">
+                <thead>
+                  <tr>
+                    <th>Asset</th>
+                    <th class="num">Balance</th>
+                    <th class="num">USD</th>
+                    <th class="num" title="Trade asset balance as a percentage of L1 pool asset depth">% Pool</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each visibleTradeAssetRows as row (row.key)}
+                    <tr class:row-warn={row.tradingHalted}>
+                      <td title={`${row.asset.raw} · Pool ${row.poolStatus}`}>
+                        <div class="if-trade-asset-cell">
+                          <img class="if-coin-icon" src={resolveCoinLogo(row.asset)} alt="" aria-hidden="true" />
+                          <strong class="if-strong">{row.asset.label}</strong>
+                          {#if !row.isAvailable}
+                            <span class="if-kind-tag">{row.poolStatus === 'Staged' ? 'STAGED' : 'NO POOL'}</span>
+                          {/if}
+                          {#if row.tradingHalted}
+                            <span class="if-badge mini warn">HALTED</span>
+                          {/if}
+                        </div>
+                      </td>
+                      <td class="num">
+                        <span class="if-mono-val">{formatAmount(row.balance)}</span>
+                        <span class="if-dim">{row.asset.ticker}</span>
+                      </td>
+                      <td class="num">
+                        <strong
+                          class="if-mono-val"
+                          class:tone-err={row.balance === 0}
+                          class:tone-warn={row.balance > 0 && row.balanceUsd !== null && row.balanceUsd < 1_000}
+                        >{formatUsd(row.balanceUsd)}</strong>
+                      </td>
+                      <td class="num" title={row.poolDepth > 0 ? `L1 pool depth: ${formatAmount(row.poolDepth)} ${row.asset.ticker}` : 'No active L1 pool depth'}>
+                        <span class="if-mono-val">{formatPoolShare(row.pctOfPool)}</span>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="if-table-foot">
+              <span class="if-foot-count">
+                {tradeAssetsStartIdx + 1}–{Math.min(tradeAssetsStartIdx + TRADE_ASSETS_PAGE_SIZE, sortedTradeAssetRows.length)} of {number.format(sortedTradeAssetRows.length)}
+              </span>
+              <div class="if-pager" aria-label="Trade asset balances pagination">
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={tradeAssetsPage <= 1}
+                  on:click={() => (tradeAssetsPage = Math.max(1, tradeAssetsPage - 1))}
+                >[&lt; prev]</button>
+                <span class="if-page-num">{tradeAssetsPage} / {tradeAssetsTotalPages}</span>
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={tradeAssetsPage >= tradeAssetsTotalPages}
+                  on:click={() => (tradeAssetsPage = Math.min(tradeAssetsTotalPages, tradeAssetsPage + 1))}
+                >[next &gt;]</button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </section>
+    </div>
 
     <div class="if-source-line">
-      <span><i></i> LIVE THORNODE QUEUES</span>
-      refreshes every 15s while open {refreshing ? '· syncing…' : ''}
+      <span><i></i> {source === 'backend' ? 'LIVE SHARED STREAM' : 'LIVE THORNODE QUEUES'}</span>
+      updates every block {source === 'backend' ? 'via backend cache' : '(direct dev fallback)'}
+      {#if snapshotHeight > 0}· #{number.format(snapshotHeight)}{/if}
+      {#if streamStatus !== 'live'}· stream {streamStatus}{/if}
+      {refreshing ? '· syncing…' : ''}
       {#if fetchedAtMs}
         <em>updated {formatLocalDateTime(new Date(fetchedAtMs), { year: undefined })}</em>
       {/if}
@@ -928,68 +1046,25 @@
   .if-alert.warn { border-left: 2px solid var(--term-amber); }
   .if-alert.warn span { color: var(--term-amber); }
 
-  /* KPI Summary Strip */
-  .if-kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    margin-bottom: 16px;
-    border: 1px solid var(--term-border, #1a1a1a);
-    background: var(--term-surface, #0a0a0a);
-  }
-  .if-kpi {
-    position: relative;
-    min-height: 90px;
-    padding: 13px 16px;
-    border-right: 1px solid var(--term-border, #1a1a1a);
-  }
-  .if-kpi:last-child { border-right: 0; }
-  .if-kpi-index {
-    position: absolute;
-    top: 11px;
-    right: 13px;
-    color: var(--term-accent, #18e078);
-    font-size: 10px;
-    font-weight: 600;
-  }
-  .if-kpi-label {
-    display: block;
-    padding-right: 22px;
-    color: var(--term-text-3);
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: .11em;
-    text-transform: uppercase;
-  }
-  .if-kpi strong {
-    display: block;
-    margin: 13px 0 4px;
-    color: var(--term-text, #fff);
-    font-size: 20px;
-    font-weight: 800;
-    line-height: 1.1;
-  }
-  .kpi-slash { color: var(--term-text-5); font-weight: 600; }
-  .kpi-unit { color: var(--term-text-3); font-size: 12px; font-weight: 600; text-transform: uppercase; }
-  .if-kpi small {
-    display: block;
-    color: var(--term-text-4);
-    font-size: 11px;
-    line-height: 1.4;
-  }
-  .if-kpi small em { font-style: normal; font-weight: 700; }
-
   .tone-ok { color: var(--term-accent, #18e078) !important; }
   .tone-warn { color: var(--term-amber, #f2be36) !important; }
   .tone-err { color: var(--term-error, #ff6b78) !important; }
   .tone-info { color: var(--term-info, #78b0ff) !important; }
 
-  /* Primary 2-column Swaps | Outbounds Row */
+  /* Primary 2-column Swaps | Outbounds Row & Bottom TSS Blame | Trade Assets Row */
   .if-main-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 14px;
     margin-bottom: 16px;
     align-items: start;
+  }
+  .if-bottom-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+    align-items: stretch;
   }
 
   .if-block {
@@ -1509,6 +1584,21 @@
     background: var(--term-accent-soft, rgba(24, 224, 120, .1));
     color: var(--term-accent, #18e078);
   }
+  .if-sort-btn {
+    padding: 3px 8px;
+    border: 1px solid var(--term-border, #1a1a1a);
+    border-radius: 0;
+    background: #080808;
+    color: var(--term-text-2);
+    font: 700 10px/1.2 'JetBrains Mono', monospace;
+    letter-spacing: .05em;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .if-sort-btn:hover {
+    border-color: var(--term-accent, #18e078);
+    color: var(--term-accent, #18e078);
+  }
 
   /* Pair Chips & Summary Strips */
   .if-chip-strip,
@@ -1571,13 +1661,16 @@
   .if-strong { color: var(--term-text, #fff); font-weight: 700; white-space: nowrap; }
   .if-mono-val { color: var(--term-text-2); white-space: nowrap; }
 
-  /* Full-width TSS Blame Table */
+  /* Half-width Tables (TSS Blame & Trade Asset Balances) */
   .if-table-wrap { overflow-x: auto; }
   .if-table {
     width: 100%;
     min-width: 640px;
     border-collapse: collapse;
     font-family: 'JetBrains Mono', monospace;
+  }
+  .if-table.if-table-compact {
+    min-width: 0;
   }
   .if-table th {
     padding: 8px 13px;
@@ -1590,6 +1683,11 @@
     text-transform: uppercase;
     white-space: nowrap;
   }
+  .if-table.if-table-compact th {
+    padding: 8px 10px;
+    font-size: 9.5px;
+    letter-spacing: .07em;
+  }
   .if-table th.num,
   .if-table td.num { text-align: right; }
   .if-table td {
@@ -1599,6 +1697,16 @@
     font-size: 11px;
     line-height: 1.4;
     vertical-align: middle;
+  }
+  .if-table.if-table-compact td {
+    padding: 7px 10px;
+    white-space: nowrap;
+  }
+  .if-trade-asset-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
   .if-table tbody tr:hover { background: #0d0d0d; }
   .if-table tbody tr.row-warn { background: rgba(242, 190, 54, .025); }
@@ -1671,17 +1779,11 @@
   .if-source-line em { margin-left: auto; color: var(--term-text-4); font-style: normal; }
 
   @container status-dash (max-width: 860px) {
-    .if-main-grid { grid-template-columns: 1fr; }
-  }
-
-  @container status-dash (max-width: 680px) {
-    .if-kpi-grid { grid-template-columns: repeat(2, 1fr); }
-    .if-kpi:nth-child(2) { border-right: 0; }
-    .if-kpi:nth-child(-n + 2) { border-bottom: 1px solid var(--term-border, #1a1a1a); }
+    .if-main-grid,
+    .if-bottom-grid { grid-template-columns: 1fr; }
   }
 
   @container status-dash (max-width: 520px) {
-    .if-kpi strong { font-size: 17px; }
     .if-source-line em { width: 100%; margin-left: 0; }
   }
 </style>

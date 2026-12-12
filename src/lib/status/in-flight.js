@@ -510,6 +510,7 @@ function isChainInSet(chain, haltedSet) {
  *   scheduledOutbounds?: Array<any> | null,
  *   queueSummary?: any,
  *   blameNodes?: Array<any> | null,
+ *   tradeUnits?: Array<any> | null,
  *   mimir?: Record<string, any> | null,
  *   inboundAddresses?: Array<any> | null,
  *   pools?: Array<any> | null,
@@ -552,6 +553,7 @@ export function buildInFlightModel(input = {}) {
   const rawOutbound = Array.isArray(input.outboundQueue) ? input.outboundQueue : [];
   const rawScheduled = Array.isArray(input.scheduledOutbounds) ? input.scheduledOutbounds : [];
   const rawBlame = Array.isArray(input.blameNodes) ? input.blameNodes : [];
+  const rawTradeUnits = Array.isArray(input.tradeUnits) ? input.tradeUnits : [];
 
   // Deduplicate streaming swaps vs standing limit swaps by tx_id
   const limitTxIds = new Set();
@@ -1091,6 +1093,83 @@ export function buildInFlightModel(input = {}) {
     allTimeRows
   };
 
+  // 2D. Trade Asset Balances (sorted lowest USD balance to highest)
+  const poolByKey = new Map(
+    (Array.isArray(input.pools) ? input.pools : [])
+      .filter((pool) => pool?.asset)
+      .map((pool) => [String(pool.asset).trim().toUpperCase(), pool])
+  );
+  const seenTradeAssets = new Set();
+  const tradeAssetRows = [];
+
+  for (const entry of rawTradeUnits) {
+    const asset = parseInFlightAsset(entry?.asset);
+    if (!asset.poolKey || asset.chain === 'THOR') continue;
+    const pool = poolByKey.get(asset.poolKey) || null;
+    const depthE8 = Math.max(0, num(entry?.depth));
+    const unitsE8 = Math.max(0, num(entry?.units));
+    const poolStatus = String(pool?.status || 'None');
+    // Skip dead zero-balance trade unit rows that do not belong to an Available pool.
+    if (depthE8 <= 0 && poolStatus !== 'Available') continue;
+
+    seenTradeAssets.add(asset.poolKey);
+    const balance = depthE8 / E8;
+    const balanceUsd = priceAssetAmountUsd(asset.raw, depthE8, priceMap);
+    const poolDepth = num(pool?.balance_asset) / E8;
+    const pctOfPool = poolDepth > 0 ? (balance / poolDepth) * 100 : null;
+    const tradingHalted = isChainInSet(asset.chain, halts.tradingHaltedChains);
+
+    tradeAssetRows.push({
+      key: asset.poolKey,
+      asset,
+      balance,
+      units: unitsE8 / E8,
+      balanceUsd,
+      poolDepth,
+      pctOfPool,
+      poolStatus,
+      isAvailable: poolStatus === 'Available',
+      tradingHalted
+    });
+  }
+
+  for (const [poolKey, pool] of poolByKey.entries()) {
+    if (seenTradeAssets.has(poolKey)) continue;
+    if (String(pool?.status || '') !== 'Available') continue;
+    const asset = parseInFlightAsset(poolKey);
+    if (!asset.poolKey || asset.chain === 'THOR') continue;
+
+    tradeAssetRows.push({
+      key: poolKey,
+      asset,
+      balance: 0,
+      units: 0,
+      balanceUsd: 0,
+      poolDepth: num(pool?.balance_asset) / E8,
+      pctOfPool: 0,
+      poolStatus: 'Available',
+      isAvailable: true,
+      tradingHalted: isChainInSet(asset.chain, halts.tradingHaltedChains)
+    });
+  }
+
+  tradeAssetRows.sort((a, b) => {
+    const aUsd = a.balanceUsd ?? -1;
+    const bUsd = b.balanceUsd ?? -1;
+    if (aUsd !== bUsd) return aUsd - bUsd;
+    if (a.balance !== b.balance) return a.balance - b.balance;
+    return a.asset.label.localeCompare(b.asset.label);
+  });
+
+  const availableTradeRows = tradeAssetRows.filter((row) => row.isAvailable);
+  const tradeAssets = {
+    totalCount: tradeAssetRows.length,
+    availableCount: availableTradeRows.length,
+    totalUsd: tradeAssetRows.reduce((sum, row) => sum + (row.balanceUsd || 0), 0),
+    availableTotalUsd: availableTradeRows.reduce((sum, row) => sum + (row.balanceUsd || 0), 0),
+    rows: tradeAssetRows
+  };
+
   return {
     currentHeight,
     secondsPerBlock,
@@ -1100,6 +1179,7 @@ export function buildInFlightModel(input = {}) {
     outboundQueue,
     outboundByAsset,
     tssBlame,
+    tradeAssets,
     halts
   };
 }
