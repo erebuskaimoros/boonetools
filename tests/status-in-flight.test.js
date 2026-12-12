@@ -621,3 +621,76 @@ test('buildInFlightModel builds trade asset balances sorted lowest USD to highes
   assert.equal(model.tradeAssets.rows[2].pctOfPool, 1); // 0.1 / 10 = 1%
   assert.equal(model.tradeAssets.rows[3].pctOfPool, 5); // 5 / 100 = 5%
 });
+
+test('buildInFlightModel attaches realized TC fees for successful subswaps only and never fabricates missing ledger rows', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_060_900,
+    network: { rune_price_in_tor: '50000000' }, // $0.50 per RUNE
+    pools: [
+      { asset: 'SOL.SOL', status: 'Available', asset_tor_price: '6000000000' }, // $60
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' } // $50,000
+    ],
+    swapFeeRuneE8ByTx: {
+      '5ABDSP1234WOD4': '20000000000' // 200 RUNE = $100.00
+    },
+    streamingSwaps: [
+      {
+        tx_id: '5aBDSP1234wod4', // mixed-case Solana tx hash
+        interval: 1,
+        quantity: 186,
+        count: 175,
+        initial_height: 29_060_700,
+        last_height: 29_060_899,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '50000000000',
+        in: '47000000000',
+        out: '56967000',
+        failed_swaps: [1, 2, 3]
+      },
+      {
+        tx_id: 'ALL_FAILED_TX',
+        interval: 1,
+        quantity: 10,
+        count: 4,
+        initial_height: 29_060_890,
+        last_height: 29_060_899,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '1000000000',
+        in: '0',
+        out: '0',
+        failed_swaps: [1, 2, 3, 4]
+      },
+      {
+        tx_id: 'UNINDEXED_IN_PROGRESS',
+        interval: 1,
+        quantity: 10,
+        count: 2,
+        initial_height: 29_060_898,
+        last_height: 29_060_899,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '1000000000',
+        in: '200000000',
+        out: '200000',
+        failed_swaps: []
+      }
+    ]
+  });
+
+  const solSwap = model.marketStreaming.rows.find((r) => r.txId === '5aBDSP1234wod4');
+  assert.equal(solSwap.successfulSubSwaps, 172);
+  assert.equal(solSwap.tcFeeRune, 200);
+  assert.equal(solSwap.tcFeeUsd, 100);
+
+  const failedSwap = model.marketStreaming.rows.find((r) => r.txId === 'ALL_FAILED_TX');
+  assert.equal(failedSwap.successfulSubSwaps, 0);
+  assert.equal(failedSwap.tcFeeRune, 0);
+  assert.equal(failedSwap.tcFeeUsd, 0);
+
+  const unindexed = model.marketStreaming.rows.find((r) => r.txId === 'UNINDEXED_IN_PROGRESS');
+  assert.equal(unindexed.successfulSubSwaps, 2);
+  assert.equal(unindexed.tcFeeRune, null);
+  assert.equal(unindexed.tcFeeUsd, null);
+});

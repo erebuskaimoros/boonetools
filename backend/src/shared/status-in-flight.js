@@ -55,6 +55,29 @@ function coreFieldPresent(value, expectArray = false) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
 }
 
+async function defaultLoadSwapFeesByTxId(client, txIds) {
+  if (!client || typeof client.query !== 'function' || !Array.isArray(txIds) || txIds.length === 0) {
+    return {};
+  }
+  const { rows } = await client.query(
+    `select tx_id, fee_rune_e8::text as fee_rune_e8
+     from financials_swap_candidates
+     where tx_id = any($1::text[])
+       and fee_rune_e8 is not null`,
+    [txIds]
+  );
+  /** @type {Record<string, string>} */
+  const map = {};
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = String(row?.tx_id || '').trim().toUpperCase();
+    const fee = String(row?.fee_rune_e8 || '').trim();
+    if (id && /^\d+$/.test(fee)) {
+      map[id] = fee;
+    }
+  }
+  return map;
+}
+
 /**
  * Build a shared per-block snapshot of live THORNode queues + trade asset depths.
  * Reuses the shared `thornode-core:v1` snapshot for `pools`, `mimir`,
@@ -67,6 +90,7 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     || (() => getThorNodeCoreSnapshot({ client: options.client, allowStale: true, cache: false }));
   const loadHead = options.loadLatestChainHead
     || (typeof options.client?.query === 'function' ? loadLatestChainHead : async () => null);
+  const loadSwapFees = options.loadSwapFeesByTxId || defaultLoadSwapFeesByTxId;
   const generatedAt = options.generatedAt || new Date().toISOString();
 
   const [coreResult, headResult] = await Promise.allSettled([
@@ -155,6 +179,26 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     } catch {
       // Page 1 is already populated; ignore optional page 2 failure.
     }
+  }
+
+  // Attach realized THORChain liquidity fees (from successful finalized sub-swaps only)
+  // via a single primary-key lookup on financials_swap_candidates.
+  const feeLookupTxIds = new Set();
+  for (const swap of Array.isArray(raw.streamingSwaps) ? raw.streamingSwaps : []) {
+    const id = String(swap?.tx_id || '').trim().toUpperCase();
+    if (id) feeLookupTxIds.add(id);
+  }
+  const limitList = Array.isArray(raw.limitSwaps?.limit_swaps) ? raw.limitSwaps.limit_swaps : [];
+  for (const entry of limitList) {
+    const id = String(entry?.swap?.tx?.id || entry?.tx_id || '').trim().toUpperCase();
+    if (id) feeLookupTxIds.add(id);
+  }
+  try {
+    raw.swapFeeRuneE8ByTx = feeLookupTxIds.size > 0
+      ? await loadSwapFees(options.client, [...feeLookupTxIds])
+      : {};
+  } catch {
+    raw.swapFeeRuneE8ByTx = {};
   }
 
   const height = Math.max(

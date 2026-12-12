@@ -610,6 +610,7 @@ test('live status scheduler emits post-commit model_ready hint after lock releas
 
 test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches live queues once', async () => {
   const fetchedPaths = [];
+  let feeLookupIds = null;
   const snapshot = await buildStatusInFlightSnapshot({
     generatedAt: '2026-12-12T06:00:00.000Z',
     height: 29_060_100,
@@ -623,10 +624,14 @@ test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches liv
       }
     }),
     loadLatestChainHead: async () => ({ height: 29_060_100, time: '2026-12-12T05:59:58.000Z' }),
+    loadSwapFeesByTxId: async (_client, ids) => {
+      feeLookupIds = ids;
+      return { STREAM1: '28153834925' };
+    },
     fetchThorchain: async (path) => {
       fetchedPaths.push(path);
       if (path === '/thorchain/queue') return { outbound: 1, scheduled_outbound_value: '0' };
-      if (path === '/thorchain/swaps/streaming') return [{ tx_id: 'STREAM1' }];
+      if (path === '/thorchain/swaps/streaming') return [{ tx_id: 'stream1' }];
       if (path === '/thorchain/queue/limit_swaps?limit=200&offset=0') {
         return { limit_swaps: [{ tx_id: 'LIMIT1' }], pagination: { has_next: false } };
       }
@@ -648,11 +653,13 @@ test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches liv
     '/thorchain/swaps/streaming',
     '/thorchain/trade/units'
   ]);
+  assert.deepEqual(feeLookupIds.sort(), ['LIMIT1', 'STREAM1']);
   assert.equal(snapshot.payload.height, 29_060_100);
   assert.equal(snapshot.payload.partial, false);
   assert.equal(snapshot.payload.raw.mimir.ENABLEADVSWAPQUEUE, 1);
   assert.equal(snapshot.payload.raw.streamingSwaps.length, 1);
   assert.equal(snapshot.payload.raw.tradeUnits.length, 1);
+  assert.deepEqual(snapshot.payload.raw.swapFeeRuneE8ByTx, { STREAM1: '28153834925' });
 });
 
 test('runStatusInFlightRefresh publishes status-in-flight:v1 and emits post-commit model_ready', async () => {

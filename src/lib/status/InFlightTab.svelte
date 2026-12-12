@@ -405,14 +405,27 @@
                           </span>
                         {/if}
                       </div>
-                      {#if row.failedCount > 0}
-                        <span
-                          class="if-fail-pill"
-                          title={`${row.failedCount}/${Math.max(row.count, row.failedCount)} attempts failed${row.failedSwapReasons.length > 0 ? ` · ${row.failedSwapReasons.join(' | ')}` : ''}`}
-                        >
-                          {formatFailPct(row.failedPct)} FAILED
-                        </span>
-                      {/if}
+                      <div class="if-swap-meta-right">
+                        {#if row.tcFeeUsd !== null}
+                          <span
+                            class="if-fee-pill"
+                            class:zero={row.tcFeeRune === 0}
+                            title={row.tcFeeRune > 0
+                              ? `Realized THORChain liquidity fees from ${number.format(row.successfulSubSwaps)} successful sub-swap${row.successfulSubSwaps === 1 ? '' : 's'}: ${formatAmount(row.tcFeeRune)} ᚱ (${formatUsd(row.tcFeeUsd)})${row.failedCount > 0 ? ` · excludes ${number.format(row.failedCount)} failed` : ''}`
+                              : `No successful sub-swaps yet${row.failedCount > 0 ? ` (${number.format(row.failedCount)} failed)` : ''}`}
+                          >
+                            TC fee <strong>{formatUsd(row.tcFeeUsd)}</strong>
+                          </span>
+                        {/if}
+                        {#if row.failedCount > 0}
+                          <span
+                            class="if-fail-pill"
+                            title={`${row.failedCount}/${Math.max(row.count, row.failedCount)} attempts failed${row.failedSwapReasons.length > 0 ? ` · ${row.failedSwapReasons.join(' | ')}` : ''}`}
+                          >
+                            {formatFailPct(row.failedPct)} FAILED
+                          </span>
+                        {/if}
+                      </div>
                     </div>
                   </div>
                 {/each}
@@ -565,14 +578,24 @@
                           </span>
                         {/if}
                       </div>
-                      {#if row.failedCount > 0}
-                        <span
-                          class="if-fail-pill"
-                          title={`${row.failedCount}/${Math.max(row.streamingCount, row.failedCount)} attempts failed${row.failedSwapReasons.length > 0 ? ` · ${row.failedSwapReasons.join(' | ')}` : ''}`}
-                        >
-                          {formatFailPct(row.failedPct)} FAILED
-                        </span>
-                      {/if}
+                      <div class="if-swap-meta-right">
+                        {#if row.tcFeeUsd !== null && row.tcFeeRune > 0}
+                          <span
+                            class="if-fee-pill"
+                            title={`Realized THORChain liquidity fees from ${number.format(row.successfulSubSwaps)} successful sub-swap${row.successfulSubSwaps === 1 ? '' : 's'}: ${formatAmount(row.tcFeeRune)} ᚱ (${formatUsd(row.tcFeeUsd)})${row.failedCount > 0 ? ` · excludes ${number.format(row.failedCount)} failed` : ''}`}
+                          >
+                            TC fee <strong>{formatUsd(row.tcFeeUsd)}</strong>
+                          </span>
+                        {/if}
+                        {#if row.failedCount > 0}
+                          <span
+                            class="if-fail-pill"
+                            title={`${row.failedCount}/${Math.max(row.streamingCount, row.failedCount)} attempts failed${row.failedSwapReasons.length > 0 ? ` · ${row.failedSwapReasons.join(' | ')}` : ''}`}
+                          >
+                            {formatFailPct(row.failedPct)} FAILED
+                          </span>
+                        {/if}
+                      </div>
                     </div>
                   </div>
                 {/each}
@@ -1282,11 +1305,42 @@
     color: var(--term-text-5);
     font-size: 10px;
   }
-  .if-swap-meta-left {
+  .if-swap-meta-left,
+  .if-swap-meta-right {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+  }
+  .if-swap-meta-right {
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+  .if-fee-pill {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    padding: 0 5px;
+    border: 1px solid rgba(24, 224, 120, .28);
+    background: rgba(24, 224, 120, .05);
+    color: var(--term-text-4);
+    font-size: 9.5px;
+    line-height: 1.55;
+    white-space: nowrap;
+    cursor: help;
+  }
+  .if-fee-pill strong {
+    color: var(--term-accent, #18e078);
+    font-weight: 700;
+  }
+  .if-fee-pill.zero {
+    border-color: #202020;
+    background: transparent;
+    color: var(--term-text-5);
+  }
+  .if-fee-pill.zero strong {
+    color: var(--term-text-4);
+    font-weight: 600;
   }
   .if-eta-inline { color: var(--term-accent, #18e078); font-weight: 600; }
 

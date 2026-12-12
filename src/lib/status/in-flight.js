@@ -511,6 +511,7 @@ function isChainInSet(chain, haltedSet) {
  *   queueSummary?: any,
  *   blameNodes?: Array<any> | null,
  *   tradeUnits?: Array<any> | null,
+ *   swapFeeRuneE8ByTx?: Record<string, string> | null,
  *   mimir?: Record<string, any> | null,
  *   inboundAddresses?: Array<any> | null,
  *   pools?: Array<any> | null,
@@ -554,6 +555,33 @@ export function buildInFlightModel(input = {}) {
   const rawScheduled = Array.isArray(input.scheduledOutbounds) ? input.scheduledOutbounds : [];
   const rawBlame = Array.isArray(input.blameNodes) ? input.blameNodes : [];
   const rawTradeUnits = Array.isArray(input.tradeUnits) ? input.tradeUnits : [];
+  const swapFeeRuneE8Map = new Map();
+  if (input.swapFeeRuneE8ByTx && typeof input.swapFeeRuneE8ByTx === 'object') {
+    for (const [id, feeE8] of Object.entries(input.swapFeeRuneE8ByTx)) {
+      const normalizedId = String(id || '').trim().toUpperCase();
+      const normalizedFee = String(feeE8 ?? '').trim();
+      if (normalizedId && /^\d+$/.test(normalizedFee)) {
+        swapFeeRuneE8Map.set(normalizedId, normalizedFee);
+      }
+    }
+  }
+
+  function resolveSwapTcFee(txId, successfulSubSwaps, inE8) {
+    const feeE8Str = swapFeeRuneE8Map.get(String(txId || '').trim().toUpperCase());
+    if (feeE8Str !== undefined) {
+      const feeE8Num = Number(feeE8Str);
+      if (Number.isFinite(feeE8Num) && feeE8Num >= 0) {
+        return {
+          tcFeeRune: feeE8Num / E8,
+          tcFeeUsd: priceAssetAmountUsd('THOR.RUNE', feeE8Num, priceMap)
+        };
+      }
+    }
+    if (successfulSubSwaps === 0 && inE8 <= 0) {
+      return { tcFeeRune: 0, tcFeeUsd: 0 };
+    }
+    return { tcFeeRune: null, tcFeeUsd: null };
+  }
 
   // Deduplicate streaming swaps vs standing limit swaps by tx_id
   const limitTxIds = new Set();
@@ -614,10 +642,12 @@ export function buildInFlightModel(input = {}) {
     const failedSwaps = Array.isArray(swap.failed_swaps) ? swap.failed_swaps : [];
     const failedSwapReasons = Array.isArray(swap.failed_swap_reasons) ? swap.failed_swap_reasons : [];
     const failedCount = failedSwaps.length;
+    const successfulSubSwaps = Math.max(0, count - failedCount);
     const attemptCount = Math.max(count, failedCount);
     const failedPct = failedCount > 0 && attemptCount > 0
       ? Math.min(100, (failedCount / attemptCount) * 100)
       : 0;
+    const { tcFeeRune, tcFeeUsd } = resolveSwapTcFee(txId, successfulSubSwaps, inE8);
 
     const tradingHalted =
       (source.chain !== 'THOR' && isChainInSet(source.chain, halts.tradingHaltedChains)) ||
@@ -660,9 +690,12 @@ export function buildInFlightModel(input = {}) {
       outUsd,
       progressPct,
       remainingSubSwaps,
+      successfulSubSwaps,
       failedCount,
       failedPct,
       failedSwapReasons,
+      tcFeeRune,
+      tcFeeUsd,
       tradingHalted,
       stalledBlocks,
       isPaused,
@@ -746,10 +779,16 @@ export function buildInFlightModel(input = {}) {
 
     const streamingCount = Math.max(0, Math.floor(num(streamingMatch?.count ?? state.count)));
     const limitFailedCount = failedSwaps.length;
+    const limitSuccessfulSubSwaps = Math.max(0, streamingCount - limitFailedCount);
     const limitAttemptCount = Math.max(streamingCount, limitFailedCount);
     const limitFailedPct = limitFailedCount > 0 && limitAttemptCount > 0
       ? Math.min(100, (limitFailedCount / limitAttemptCount) * 100)
       : 0;
+    const { tcFeeRune: limitTcFeeRune, tcFeeUsd: limitTcFeeUsd } = resolveSwapTcFee(
+      txId,
+      limitSuccessfulSubSwaps,
+      inE8
+    );
 
     limitRows.push({
       txId,
@@ -770,9 +809,12 @@ export function buildInFlightModel(input = {}) {
       expirySeconds: expiryBlocks * secondsPerBlock,
       isStreaming: Boolean(streamingMatch),
       streamingCount,
+      successfulSubSwaps: limitSuccessfulSubSwaps,
       failedCount: limitFailedCount,
       failedPct: limitFailedPct,
       failedSwapReasons,
+      tcFeeRune: limitTcFeeRune,
+      tcFeeUsd: limitTcFeeUsd,
       tradingHalted
     });
   }

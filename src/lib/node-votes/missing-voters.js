@@ -67,3 +67,57 @@ export function groupActiveVotersByValue(activeNodes, voteValues, nodeVotes) {
 
   return groups;
 }
+
+/**
+ * Collapse a stance group's voters by node operator (`operator_address`),
+ * pinning operators with BP-bonded nodes first, then ordering largest
+ * multi-node operators ahead of single-node operators.
+ *
+ * @param {Array<{ node_address?: string, operator_address?: string }>} voters
+ * @param {Set<string> | null} [bondedNodeSet]
+ */
+export function groupVotersByOperator(voters, bondedNodeSet = null) {
+  const bonded = bondedNodeSet instanceof Set && bondedNodeSet.size > 0 ? bondedNodeSet : null;
+  const byOperator = new Map();
+
+  for (const voter of Array.isArray(voters) ? voters : []) {
+    if (!voter?.node_address) continue;
+    const rawOp = String(voter.operator_address || '').trim();
+    const key = (rawOp || String(voter.node_address)).toLowerCase();
+    if (!byOperator.has(key)) {
+      byOperator.set(key, {
+        key,
+        operator_address: rawOp,
+        nodes: [],
+        bondedCount: 0
+      });
+    }
+    const entry = byOperator.get(key);
+    const isBonded = Boolean(bonded?.has(String(voter.node_address).toLowerCase()));
+    if (isBonded) entry.bondedCount += 1;
+    entry.nodes.push(voter);
+  }
+
+  return [...byOperator.values()]
+    .map((entry) => {
+      const nodes = bonded && entry.bondedCount > 0 && entry.bondedCount < entry.nodes.length
+        ? [
+            ...entry.nodes.filter((v) => bonded.has(String(v.node_address || '').toLowerCase())),
+            ...entry.nodes.filter((v) => !bonded.has(String(v.node_address || '').toLowerCase()))
+          ]
+        : entry.nodes;
+      return {
+        key: entry.key,
+        operator_address: entry.operator_address,
+        nodes,
+        count: nodes.length,
+        bondedCount: entry.bondedCount,
+        hasBonded: entry.bondedCount > 0
+      };
+    })
+    .sort((left, right) => (
+      Number(right.hasBonded) - Number(left.hasBonded)
+      || right.count - left.count
+      || left.key.localeCompare(right.key)
+    ));
+}

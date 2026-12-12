@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   findMissingVoters,
-  groupActiveVotersByValue
+  groupActiveVotersByValue,
+  groupVotersByOperator
 } from '../src/lib/node-votes/missing-voters.js';
 
 test('groupActiveVotersByValue groups every active node by current value with non-voters last', () => {
@@ -78,4 +79,33 @@ test('findMissingVoters prefers complete detail stances over compact value sampl
   }));
 
   assert.deepEqual(findMissingVoters(activeNodes, compactValues, nodeVotes), []);
+});
+
+test('groupVotersByOperator collapses multi-node operators, sorts largest first, and pins BP-bonded operators', () => {
+  const voters = [
+    { node_address: 'thor1node_a1', operator_address: 'thor1op_solo' },
+    { node_address: 'thor1node_z1', operator_address: 'thor1op_zarc' },
+    { node_address: 'thor1node_z2', operator_address: 'thor1op_zarc' },
+    { node_address: 'thor1node_z3', operator_address: 'thor1op_zarc' },
+    { node_address: 'thor1node_m1', operator_address: 'thor1op_mid' },
+    { node_address: 'thor1node_m2', operator_address: 'thor1op_mid' }
+  ];
+
+  const grouped = groupVotersByOperator(voters);
+  assert.deepEqual(
+    grouped.map((g) => ({ op: g.operator_address, count: g.count })),
+    [
+      { op: 'thor1op_zarc', count: 3 },
+      { op: 'thor1op_mid', count: 2 },
+      { op: 'thor1op_solo', count: 1 }
+    ]
+  );
+
+  // Pinning a BP-bonded node moves its operator first and its bonded node first inside the operator.
+  const pinned = groupVotersByOperator(voters, new Set(['thor1node_m2']));
+  assert.equal(pinned[0].operator_address, 'thor1op_mid');
+  assert.equal(pinned[0].hasBonded, true);
+  assert.equal(pinned[0].bondedCount, 1);
+  assert.equal(pinned[0].nodes[0].node_address, 'thor1node_m2');
+  assert.equal(pinned[1].operator_address, 'thor1op_zarc');
 });

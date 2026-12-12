@@ -16,7 +16,7 @@
     voteTrackerKeyFilter,
     voteTrackerSearchWithKey
   } from './node-votes/dashboard-state.js';
-  import { groupActiveVotersByValue } from './node-votes/missing-voters.js';
+  import { groupActiveVotersByValue, groupVotersByOperator } from './node-votes/missing-voters.js';
   import {
     buildNetworkValueRows,
     filterNetworkValueRows,
@@ -65,6 +65,8 @@
   let categoryFilter = 'all';
   let expandedVoteKey = '';
   let expandedNodeAddress = '';
+  /** @type {Record<string, boolean>} */
+  let expandedActiveOperators = {};
   let voteSortMode = 'last-vote';
   let nodeSortMode = 'last-vote';
   let searchTerm = '';
@@ -712,20 +714,47 @@
     });
   }
 
-  function orderedActiveVoters(voters, match) {
-    const list = Array.isArray(voters) ? voters : [];
-    const bonded = match?.nodeAddressSet;
-    if (!bonded || bonded.size === 0) return list;
-    const pinned = [];
-    const rest = [];
-    for (const voter of list) {
-      if (bonded.has(String(voter?.node_address || '').toLowerCase())) {
-        pinned.push(voter);
-      } else {
-        rest.push(voter);
+  function activeOperatorToggleKey(mimirKey, group, operatorKey) {
+    return `${mimirKey}::${group.is_missing ? 'missing' : String(group.value)}::${operatorKey}`;
+  }
+
+  function toggleActiveVoterOperator(toggleKey) {
+    expandedActiveOperators = {
+      ...expandedActiveOperators,
+      [toggleKey]: !expandedActiveOperators[toggleKey]
+    };
+  }
+
+  function setAllActiveVoterOperators(mimirKey, groups, match, expanded) {
+    const next = { ...expandedActiveOperators };
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const opGroups = groupVotersByOperator(group.voters, match?.nodeAddressSet);
+      for (const opGroup of opGroups) {
+        if (opGroup.count > 1) {
+          const key = activeOperatorToggleKey(mimirKey, group, opGroup.key);
+          if (expanded) next[key] = true;
+          else delete next[key];
+        }
       }
     }
-    return [...pinned, ...rest];
+    expandedActiveOperators = next;
+  }
+
+  function countExpandableActiveOperators(mimirKey, groups, match, expandedMap = expandedActiveOperators) {
+    let total = 0;
+    let expanded = 0;
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const opGroups = groupVotersByOperator(group.voters, match?.nodeAddressSet);
+      for (const opGroup of opGroups) {
+        if (opGroup.count > 1) {
+          total += 1;
+          if (expandedMap[activeOperatorToggleKey(mimirKey, group, opGroup.key)]) {
+            expanded += 1;
+          }
+        }
+      }
+    }
+    return { total, expanded };
   }
 
   function formatBpRune(value) {
@@ -1559,14 +1588,37 @@
                           {@const activeVoteGroups = groupActiveVotersByValue(panelNodes, row.values)}
                           {@const notVotedCount = activeVoteGroups.find((group) => group.is_missing)?.count || 0}
                           {@const votedCount = panelNodes.length - notVotedCount}
+                          {@const opExpandStats = countExpandableActiveOperators(row.mimir_key, activeVoteGroups, bpMatch, expandedActiveOperators)}
                           <div class="active-votes-panel">
                             <div class="active-votes-heading">
                               {#if versionRow}
                                 <strong>Active validator versions</strong>
-                                <span>{formatNumber(row.rollout.updated)} updated · {formatNumber(row.rollout.remaining)} not updated · {formatNumber(row.rollout.total)} active</span>
+                                <div class="active-votes-heading-right">
+                                  <span>{formatNumber(row.rollout.updated)} updated · {formatNumber(row.rollout.remaining)} not updated · {formatNumber(row.rollout.total)} active</span>
+                                  {#if opExpandStats.total > 0}
+                                    <button
+                                      type="button"
+                                      class="op-expand-all-btn"
+                                      on:click={() => setAllActiveVoterOperators(row.mimir_key, activeVoteGroups, bpMatch, opExpandStats.expanded < opExpandStats.total)}
+                                    >
+                                      {opExpandStats.expanded < opExpandStats.total ? '[+ expand all]' : '[- collapse all]'}
+                                    </button>
+                                  {/if}
+                                </div>
                               {:else}
                                 <strong>Current validator stances</strong>
-                                <span>{formatNumber(votedCount)} voted · {formatNumber(notVotedCount)} not voted · {formatNumber(activeNodes.length)} active</span>
+                                <div class="active-votes-heading-right">
+                                  <span>{formatNumber(votedCount)} voted · {formatNumber(notVotedCount)} not voted · {formatNumber(activeNodes.length)} active</span>
+                                  {#if opExpandStats.total > 0}
+                                    <button
+                                      type="button"
+                                      class="op-expand-all-btn"
+                                      on:click={() => setAllActiveVoterOperators(row.mimir_key, activeVoteGroups, bpMatch, opExpandStats.expanded < opExpandStats.total)}
+                                    >
+                                      {opExpandStats.expanded < opExpandStats.total ? '[+ expand all]' : '[- collapse all]'}
+                                    </button>
+                                  {/if}
+                                </div>
                               {/if}
                             </div>
                             {#if versionRow}
@@ -1581,34 +1633,80 @@
                             {/if}
                             <div class="active-vote-groups" role="group" aria-label="Active validators for {row.mimir_key}">
                               {#each activeVoteGroups as group}
+                                {@const operatorGroups = groupVotersByOperator(group.voters, bpMatch?.nodeAddressSet)}
                                 <section class:missing={group.is_missing} class="active-vote-group">
                                   <div class="active-vote-group-heading">
                                     <span>{displayActiveVoteValue(row, group.value)}</span>
                                     <strong>{formatNumber(group.count)}</strong>
                                   </div>
                                   <div class="active-voter-list">
-                                    {#each orderedActiveVoters(group.voters, bpMatch) as voter}
-                                      <span
-                                        class="active-voter"
-                                        class:bp-bonded={Boolean(bpMatch?.nodeAddressSet?.has(String(voter.node_address || '').toLowerCase()))}
-                                        title="Operator {voter.operator_address} · Node {voter.node_address}"
-                                      >
-                                        <span>OP</span>
-                                        <a
-                                          href="https://thorchain.net/address/{voter.operator_address}"
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          title="View operator {voter.operator_address} on thorchain.net"
-                                        >{shortAddress(voter.operator_address)}</a>
-                                        <i>·</i>
-                                        <span>NODE</span>
-                                        <a
-                                          href="https://thorchain.net/node/{voter.node_address}"
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          title="View node {voter.node_address} on thorchain.net"
-                                        >{shortAddress(voter.node_address)}</a>
-                                      </span>
+                                    {#each operatorGroups as opGroup (opGroup.key)}
+                                      {#if opGroup.count === 1}
+                                        {@const voter = opGroup.nodes[0]}
+                                        <span
+                                          class="active-voter"
+                                          class:bp-bonded={opGroup.hasBonded}
+                                          title="Operator {voter.operator_address} · Node {voter.node_address}"
+                                        >
+                                          <span>OP</span>
+                                          <a
+                                            href="https://thorchain.net/address/{voter.operator_address}"
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="View operator {voter.operator_address} on thorchain.net"
+                                          >{shortAddress(voter.operator_address)}</a>
+                                          <i>·</i>
+                                          <span>NODE</span>
+                                          <a
+                                            href="https://thorchain.net/node/{voter.node_address}"
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="View node {voter.node_address} on thorchain.net"
+                                          >{shortAddress(voter.node_address)}</a>
+                                        </span>
+                                      {:else}
+                                        {@const opToggleKey = activeOperatorToggleKey(row.mimir_key, group, opGroup.key)}
+                                        {@const isOpExpanded = Boolean(expandedActiveOperators[opToggleKey])}
+                                        <span
+                                          class="active-voter active-voter-op"
+                                          class:expanded={isOpExpanded}
+                                          class:bp-bonded={opGroup.hasBonded}
+                                          title={`Operator ${opGroup.operator_address} · ${opGroup.count} nodes: ${opGroup.nodes.map((n) => shortAddress(n.node_address)).join(', ')}`}
+                                        >
+                                          <span class="active-voter-op-head">
+                                            <span>OP</span>
+                                            <a
+                                              href="https://thorchain.net/address/{opGroup.operator_address}"
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              title="View operator {opGroup.operator_address} on thorchain.net"
+                                            >{shortAddress(opGroup.operator_address)}</a>
+                                            <button
+                                              type="button"
+                                              class="op-toggle-btn"
+                                              aria-expanded={isOpExpanded}
+                                              aria-label="{isOpExpanded ? 'Collapse' : 'Expand'} {opGroup.count} nodes for operator {shortAddress(opGroup.operator_address)}"
+                                              on:click={() => toggleActiveVoterOperator(opToggleKey)}
+                                            >
+                                              {formatNumber(opGroup.count)} nodes{opGroup.bondedCount > 0 ? ` (${opGroup.bondedCount} bonded)` : ''} <em>{isOpExpanded ? '▾' : '▸'}</em>
+                                            </button>
+                                          </span>
+                                          {#if isOpExpanded}
+                                            <span class="active-voter-op-nodes">
+                                              {#each opGroup.nodes as voter (voter.node_address)}
+                                                <a
+                                                  class="op-node-chip"
+                                                  class:bp-bonded={Boolean(bpMatch?.nodeAddressSet?.has(String(voter.node_address || '').toLowerCase()))}
+                                                  href="https://thorchain.net/node/{voter.node_address}"
+                                                  target="_blank"
+                                                  rel="noopener noreferrer"
+                                                  title="View node {voter.node_address} on thorchain.net"
+                                                ><span>NODE</span> {shortAddress(voter.node_address)}</a>
+                                              {/each}
+                                            </span>
+                                          {/if}
+                                        </span>
+                                      {/if}
                                     {/each}
                                   </div>
                                 </section>
@@ -3027,7 +3125,32 @@
     letter-spacing: 0.1em;
   }
 
+  .active-votes-heading-right {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
   .active-votes-heading span {
+    color: var(--accent);
+  }
+
+  .op-expand-all-btn {
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--dim);
+    font: 700 10px/1.2 'JetBrains Mono', monospace;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .op-expand-all-btn:hover,
+  .op-expand-all-btn:focus-visible {
+    border-color: var(--accent);
     color: var(--accent);
   }
 
@@ -3116,6 +3239,90 @@
   .active-voter a:focus-visible {
     color: var(--accent);
     text-decoration: underline;
+  }
+
+  .active-voter-op {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .active-voter-op.expanded {
+    border-color: rgba(0, 204, 102, 0.45);
+    background: #0b0e0c;
+  }
+
+  .active-voter-op-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .active-voter-op-head > span {
+    color: var(--dim);
+  }
+
+  .op-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 3px;
+    padding: 2px 5px;
+    border: 1px solid #222;
+    border-radius: 0;
+    background: #101010;
+    color: var(--dim);
+    font: 700 10px/1 'JetBrains Mono', monospace;
+    cursor: pointer;
+  }
+
+  .op-toggle-btn em {
+    font-style: normal;
+    color: var(--accent);
+  }
+
+  .op-toggle-btn:hover,
+  .op-toggle-btn:focus-visible {
+    border-color: var(--accent);
+    color: var(--text);
+  }
+
+  .active-voter-op-nodes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-top: 4px;
+    border-top: 1px solid #191919;
+    width: 100%;
+  }
+
+  .op-node-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 6px;
+    border: 1px solid #1d1d1d;
+    background: #060606;
+    color: var(--body);
+    font: 700 10.5px/1 'JetBrains Mono', monospace;
+    text-decoration: none;
+  }
+
+  .op-node-chip > span {
+    color: var(--dim);
+  }
+
+  .op-node-chip.bp-bonded {
+    border-color: rgba(0, 204, 102, 0.65);
+    background: rgba(0, 204, 102, 0.12);
+    color: var(--accent);
+  }
+
+  .op-node-chip:hover,
+  .op-node-chip:focus-visible {
+    border-color: var(--accent);
+    color: var(--accent);
+    text-decoration: none;
   }
 
   .detail-grid {
