@@ -983,7 +983,7 @@
 
   @media (max-width: 1024px) {
     main:not(.desktop-app) {
-      --topbar-height: 56px;
+      --topbar-height: 112px;
     }
 
     .sidebar {
@@ -992,52 +992,53 @@
 
     .topbar {
       display: flex;
-      gap: 12px;
-      padding: 0 16px;
+      gap: 18px;
+      padding: 0 24px;
     }
 
     main:not(.desktop-app) .topbar .brand {
       flex-shrink: 0;
-      min-height: 44px;
+      min-height: 64px;
       align-items: center;
-      gap: 7px;
+      gap: 12px;
     }
 
     main:not(.desktop-app) .topbar .brand-prompt,
     main:not(.desktop-app) .topbar .cursor {
-      font-size: 16px;
+      font-size: 30px;
     }
 
     main:not(.desktop-app) .topbar .brand-name {
-      font-size: 17px;
+      font-size: 32px;
     }
 
     main:not(.desktop-app) .topbar-right {
-      gap: 12px;
+      gap: 20px;
     }
 
     main:not(.desktop-app) .topbar-app {
-      font-size: 14px;
+      font-size: 26px;
     }
 
     main:not(.desktop-app) .topbar .bracket-btn {
       flex-shrink: 0;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      min-height: 40px;
-      padding: 8px 14px;
-      border-color: #262626;
-      font-size: 14px;
+      gap: 10px;
+      min-height: 76px;
+      padding: 14px 24px;
+      border-color: #2c2c2c;
+      font-size: 28px;
     }
 
     main:not(.desktop-app) .drop-status {
-      padding: 14px 18px;
+      padding: 20px 24px;
+      gap: 12px;
     }
 
     main:not(.desktop-app) .drop-status .status-text,
     main:not(.desktop-app) .drop-status .status-ver {
-      font-size: 12px;
+      font-size: 20px;
     }
 
     .content {
@@ -1058,6 +1059,49 @@
   @media (max-width: 600px) {
     :root {
       --footer-height: 32px;
+    }
+
+    main:not(.desktop-app) {
+      --topbar-height: 80px;
+    }
+
+    main:not(.desktop-app) .topbar {
+      gap: 12px;
+      padding: 0 16px;
+    }
+
+    main:not(.desktop-app) .topbar .brand {
+      min-height: 48px;
+      gap: 8px;
+    }
+
+    main:not(.desktop-app) .topbar .brand-prompt,
+    main:not(.desktop-app) .topbar .cursor {
+      font-size: 21px;
+    }
+
+    main:not(.desktop-app) .topbar .brand-name {
+      font-size: 22px;
+    }
+
+    main:not(.desktop-app) .topbar-app {
+      display: none;
+    }
+
+    main:not(.desktop-app) .topbar .bracket-btn {
+      gap: 6px;
+      min-height: 54px;
+      padding: 10px 18px;
+      font-size: 20px;
+    }
+
+    main:not(.desktop-app) .drop-status {
+      padding: 16px 18px;
+    }
+
+    main:not(.desktop-app) .drop-status .status-text,
+    main:not(.desktop-app) .drop-status .status-ver {
+      font-size: 14px;
     }
   }
 </style>

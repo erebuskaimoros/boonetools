@@ -109,12 +109,30 @@
   .compact .active .item-index { color: var(--term-accent); }
   .empty { margin: 8px 14px; color: var(--term-text-3); font: 12px/1.6 var(--term-font-mono); overflow-wrap: anywhere; }
   .mobile { flex: none; }
-  .mobile .search-box { min-height: 46px; margin: 14px 16px 6px; padding-left: 12px; }
-  .mobile .search-prompt { font-size: 16px; }
-  .mobile input { font-size: 16px; padding: 11px 0; }
-  .mobile .clear-search { min-width: 44px; min-height: 44px; font-size: 18px; }
-  .mobile .search-note { padding: 6px 18px 8px; font-size: 13px; }
-  .mobile .tool-item { min-height: 48px; gap: 12px; padding: 14px 18px 14px 16px; border-bottom: 1px solid var(--term-border-faint); }
-  .mobile .item-name, .mobile .item-prompt { font-size: 15px; }
-  .mobile .item-description { font-size: 13px; }
+  .mobile .search-box { min-height: 44px; margin: 12px 14px 6px; padding-left: 10px; }
+  .mobile .tool-item { min-height: 42px; padding: 11px 16px 11px 14px; border-bottom: 1px solid var(--term-border-faint); }
+
+  @media (max-width: 1024px) {
+    .mobile .search-box { min-height: 76px; margin: 18px 24px 10px; padding-left: 18px; gap: 12px; }
+    .mobile .search-prompt { font-size: 26px; }
+    .mobile input { font-size: 26px; padding: 16px 0; }
+    .mobile .clear-search { min-width: 64px; min-height: 64px; font-size: 30px; }
+    .mobile .search-note { padding: 8px 24px 12px; font-size: 20px; }
+    .mobile .tool-item { min-height: 78px; gap: 18px; padding: 18px 24px; }
+    .mobile .item-name, .mobile .item-prompt { font-size: 26px; }
+    .mobile .item-prompt { width: 22px; }
+    .mobile .item-description { font-size: 20px; }
+  }
+
+  @media (max-width: 600px) {
+    .mobile .search-box { min-height: 54px; margin: 14px 16px 8px; padding-left: 14px; gap: 8px; }
+    .mobile .search-prompt, .mobile input { font-size: 18px; }
+    .mobile input { padding: 12px 0; }
+    .mobile .clear-search { min-width: 48px; min-height: 48px; font-size: 22px; }
+    .mobile .search-note { padding: 6px 18px 8px; font-size: 14px; }
+    .mobile .tool-item { min-height: 56px; gap: 12px; padding: 14px 18px 14px 16px; }
+    .mobile .item-name, .mobile .item-prompt { font-size: 18px; }
+    .mobile .item-prompt { width: 16px; }
+    .mobile .item-description { font-size: 14px; }
+  }
 </style>
