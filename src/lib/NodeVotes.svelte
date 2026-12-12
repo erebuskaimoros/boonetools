@@ -2310,6 +2310,13 @@
     cursor: pointer;
   }
 
+  .page-tabs button {
+    height: 34px;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+  }
+
   .bracket-button:hover,
   .page-tabs button:hover,
   .page-tabs button.active {
@@ -2530,9 +2537,10 @@
   }
 
   .type-select {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
+    height: 34px;
     border: 1px solid var(--border);
     background: #060606;
     padding: 0 10px;
@@ -2540,25 +2548,51 @@
     font: 800 11px/1 'JetBrains Mono', monospace;
     text-transform: uppercase;
     letter-spacing: 0.08em;
+    cursor: pointer;
+  }
+
+  .type-select:focus-within {
+    border-color: var(--accent);
   }
 
   .type-select select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
     min-width: 118px;
-    height: 34px;
+    flex: 1;
+    height: auto;
+    margin: 0;
+    padding: 9px 18px 9px 0;
     border: 0;
-    background: transparent;
+    background-color: transparent;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath fill='%23b5b5b5' d='M0 0l4.5 6L9 0z'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0 center;
+    background-size: 9px 6px;
     color: var(--text);
     font: 800 11px/1 'JetBrains Mono', monospace;
+    cursor: pointer;
     outline: none;
+  }
+
+  .type-select select::picker-icon {
+    display: none;
+  }
+
+  .type-select select option {
+    background: #0b0b0b;
+    color: var(--text);
   }
 
   input {
     min-width: 280px;
     flex: 1;
+    height: 34px;
     background: #060606;
     border: 1px solid var(--border);
     color: var(--text);
-    padding: 10px 12px;
+    padding: 0 12px;
     font: 600 12px/1 'JetBrains Mono', monospace;
     outline: none;
   }
