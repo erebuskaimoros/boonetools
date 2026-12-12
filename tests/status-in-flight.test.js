@@ -1,0 +1,591 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  buildAssetUsdPriceMap,
+  buildHaltsModel,
+  buildInFlightModel,
+  classifyOutboundMemo,
+  parseInFlightAsset,
+  priceAssetAmountUsd
+} from '../src/lib/status/in-flight.js';
+
+test('parseInFlightAsset handles L1, trade, secured, synth, and contract addresses cleanly', () => {
+  const l1Token = parseInFlightAsset('ETH.DAI-0X6B175474E89094C44DA98B954EEDEAC495271D0F');
+  assert.equal(l1Token.kind, 'L1');
+  assert.equal(l1Token.chain, 'ETH');
+  assert.equal(l1Token.ticker, 'DAI');
+  assert.equal(l1Token.label, 'ETH.DAI');
+  assert.equal(l1Token.poolKey, 'ETH.DAI-0X6B175474E89094C44DA98B954EEDEAC495271D0F');
+
+  const tradeToken = parseInFlightAsset('TRON~USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T');
+  assert.equal(tradeToken.kind, 'TRADE');
+  assert.equal(tradeToken.chain, 'TRON');
+  assert.equal(tradeToken.ticker, 'USDT');
+  assert.equal(tradeToken.label, 'TRON.USDT');
+  assert.equal(tradeToken.poolKey, 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T');
+
+  const securedToken = parseInFlightAsset('AVAX-USDC-0XB97EF9EF8734C71904D8002F8B6BC66DD9C48A6E');
+  assert.equal(securedToken.kind, 'SECURED');
+  assert.equal(securedToken.chain, 'AVAX');
+  assert.equal(securedToken.ticker, 'USDC');
+  assert.equal(securedToken.label, 'AVAX.USDC');
+  assert.equal(securedToken.poolKey, 'AVAX.USDC-0XB97EF9EF8734C71904D8002F8B6BC66DD9C48A6E');
+
+  const rune = parseInFlightAsset('THOR.RUNE');
+  assert.equal(rune.label, 'RUNE');
+  assert.equal(rune.poolKey, 'THOR.RUNE');
+
+  const btc = parseInFlightAsset('BTC~BTC');
+  assert.equal(btc.kind, 'TRADE');
+  assert.equal(btc.label, 'BTC');
+  assert.equal(btc.poolKey, 'BTC.BTC');
+
+  const synth = parseInFlightAsset('ETH/ETH');
+  assert.equal(synth.kind, 'SYNTH');
+  assert.equal(synth.label, 'ETH');
+  assert.equal(synth.poolKey, 'ETH.ETH');
+});
+
+test('priceAssetAmountUsd prices L1, trade, secured, and RUNE using pool map', () => {
+  const priceMap = buildAssetUsdPriceMap(
+    [
+      { asset: 'BTC.BTC', asset_tor_price: '10000000000000' }, // $100,000
+      { asset: 'AVAX.USDC-0XABC', asset_tor_price: '100000000' } // $1.00
+    ],
+    { rune_price_in_tor: '50000000' } // $0.50
+  );
+
+  assert.equal(priceAssetAmountUsd('BTC~BTC', '50000000', priceMap), 50_000);
+  assert.equal(priceAssetAmountUsd('AVAX-USDC-0XABC', '25000000000', priceMap), 250);
+  assert.equal(priceAssetAmountUsd('THOR.RUNE', '10000000000', priceMap), 50);
+  assert.equal(priceAssetAmountUsd('UNKNOWN.FOO', '100000000', priceMap), null);
+});
+
+test('classifyOutboundMemo identifies standard THORChain memo prefixes', () => {
+  assert.equal(classifyOutboundMemo('OUT:ABC123'), 'OUT');
+  assert.equal(classifyOutboundMemo('REFUND:DEF456'), 'REFUND');
+  assert.equal(classifyOutboundMemo('MIGRATE:29050000'), 'MIGRATE');
+  assert.equal(classifyOutboundMemo('CONSOLIDATE:29050000'), 'CONSOLIDATE');
+  assert.equal(classifyOutboundMemo('RAGNAROK:29050000'), 'RAGNAROK');
+  assert.equal(classifyOutboundMemo('CUSTOM:123'), 'OTHER');
+  assert.equal(classifyOutboundMemo(''), 'OTHER');
+});
+
+test('buildHaltsModel excludes config constants, distinguishes expired vs active NODEPAUSECHAINGLOBAL, and handles scheduled halts', () => {
+  const currentHeight = 29_058_000;
+
+  // Expired NODEPAUSECHAINGLOBAL + config constants + active/scheduled halts
+  const expiredModel = buildHaltsModel(
+    {
+      PAUSEONSLASHTHRESHOLD: 50_000_000_000,
+      NODEPAUSECHAINBLOCKS: 720,
+      PAUSECHURNONSIGNINGHALT: 1,
+      NODEPAUSECHAINGLOBAL: 29_055_392,
+      HALTCHURNING: 1,
+      HALTSIGNINGETH: 1,
+      HALTETHTRADING: 29_050_000,
+      HALTBTCTRADING: 29_059_000, // scheduled 1,000 blocks in future
+      'PAUSELPDEPOSIT-ETH-DAI-0X6B175474E89094C44DA98B954EEDEAC495271D0F': 1,
+      'HALTWASMCONTRACT-27DUYT': 1,
+      'HALTWASMCS-J2HVNEPORBXW2R36GEMVNCUODKSI5L6FNMM7OJP2NUPEIWLEE4QA': 1,
+      HALTDOGETRADING: 0
+    },
+    [],
+    currentHeight,
+    6
+  );
+
+  // Active = HALTCHURNING, HALTSIGNINGETH, HALTETHTRADING, PAUSELPDEPOSIT-ETH-DAI, HALTWASMCONTRACT, HALTWASMCS (6)
+  // Scheduled = HALTBTCTRADING (1)
+  // Excluded = PAUSEONSLASHTHRESHOLD, NODEPAUSECHAINBLOCKS, PAUSECHURNONSIGNINGHALT, HALTDOGETRADING(0), expired NODEPAUSECHAINGLOBAL
+  assert.equal(expiredModel.activeCount, 6);
+  assert.equal(expiredModel.scheduledCount, 1);
+  assert.equal(expiredModel.nodePauseCountdowns.length, 0);
+  assert.equal(expiredModel.expiredNodePauses.length, 1);
+  assert.equal(expiredModel.expiredNodePauses[0].key, 'NODEPAUSECHAINGLOBAL');
+  assert.equal(expiredModel.expiredNodePauses[0].expiredBlocksAgo, 2_608);
+
+  assert.equal(expiredModel.scheduledCountdowns.length, 1);
+  assert.equal(expiredModel.scheduledCountdowns[0].key, 'HALTBTCTRADING');
+  assert.equal(expiredModel.scheduledCountdowns[0].remainingBlocks, 1_000);
+  assert.equal(expiredModel.scheduledCountdowns[0].remainingSeconds, 6_000);
+
+  assert.equal(expiredModel.groups.lpDeposits[0].label, 'ETH.DAI LP Deposit');
+  assert.equal(expiredModel.groups.contracts.length, 2);
+  assert.ok(expiredModel.signingHaltedChains.has('ETH'));
+  assert.ok(expiredModel.tradingHaltedChains.has('ETH'));
+  assert.ok(!expiredModel.tradingHaltedChains.has('BTC')); // future scheduled halt is not active yet
+
+  // Active NODEPAUSECHAINGLOBAL countdown
+  const activeNodePause = buildHaltsModel(
+    { NODEPAUSECHAINGLOBAL: 29_058_500 },
+    [],
+    currentHeight,
+    6
+  );
+  assert.equal(activeNodePause.activeCount, 1);
+  assert.equal(activeNodePause.nodePauseCountdowns.length, 1);
+  assert.equal(activeNodePause.nodePauseCountdowns[0].remainingBlocks, 500);
+  assert.equal(activeNodePause.nodePauseCountdowns[0].remainingSeconds, 3_000);
+  assert.ok(activeNodePause.signingHaltedChains.has('*'));
+  assert.ok(activeNodePause.tradingHaltedChains.has('*'));
+});
+
+test('buildInFlightModel deduplicates market vs limit streaming swaps, handles null queues, tags signing halts, and ranks TSS blame', () => {
+  const currentHeight = 29_058_000;
+
+  const model = buildInFlightModel({
+    currentHeight,
+    secondsPerBlock: 6,
+    pools: [
+      { asset: 'BTC.BTC', asset_tor_price: '10000000000000' }, // $100k
+      { asset: 'ETH.ETH', asset_tor_price: '300000000000' }, // $3k
+      { asset: 'ETH.DAI-0X6B17', asset_tor_price: '100000000' }, // $1
+      { asset: 'BSC.USDT-0X55D3', asset_tor_price: '100000000' } // $1
+    ],
+    network: { rune_price_in_tor: '50000000' }, // $0.50
+    mimir: {
+      HALTSIGNINGETH: 1,
+      HALTETHTRADING: 1
+    },
+    inboundAddresses: [
+      { chain: 'BTC', halted: false },
+      { chain: 'ETH', halted: false, chain_trading_paused: true }
+    ],
+    streamingSwaps: [
+      {
+        tx_id: 'MARKET_ACTIVE_1',
+        interval: 2,
+        quantity: 10,
+        count: 4,
+        initial_height: 29_057_990,
+        last_height: 29_057_998,
+        source_asset: 'BTC.BTC',
+        target_asset: 'THOR.RUNE',
+        deposit: '100000000', // 1 BTC = $100,000
+        in: '40000000',
+        out: '8000000000000',
+        failed_swaps: [],
+        failed_swap_reasons: []
+      },
+      {
+        tx_id: 'MARKET_HALTED_2',
+        interval: 1,
+        quantity: 3,
+        count: 1,
+        initial_height: 29_050_000,
+        last_height: 29_050_001,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '10000000', // 0.1 BTC = $10,000
+        in: '3333333',
+        out: '100000000',
+        failed_swaps: [1],
+        failed_swap_reasons: ['emit asset less than price limit']
+      },
+      {
+        tx_id: 'LIMIT_STREAMING_1',
+        interval: 1,
+        quantity: 4,
+        count: 12,
+        initial_height: 29_050_000,
+        last_height: 29_057_999,
+        source_asset: 'BSC.USDT-0X55D3',
+        target_asset: 'BTC.BTC',
+        deposit: '500000000000', // $5,000
+        in: '250000000000',
+        out: '2500000'
+      }
+    ],
+    queueSwaps: [
+      { tx: { id: 'MARKET_ACTIVE_1' } },
+      { tx: { id: 'MARKET_HALTED_2' } },
+      { tx: { id: 'LIMIT_STREAMING_1' }, swap_type: 'limit' },
+      { tx: { id: 'LIMIT_RESTING_2' }, swap_type: 'limit' }
+    ],
+    limitSummary: {
+      total_limit_swaps: '2',
+      total_value_usd: '700000000000', // $7,000
+      asset_pairs: [
+        {
+          source_asset: 'BSC.USDT-0X55D3',
+          target_asset: 'BTC.BTC',
+          count: '2',
+          total_value_usd: '700000000000'
+        }
+      ]
+    },
+    limitSwaps: {
+      limit_swaps: [
+        {
+          swap: {
+            tx: {
+              id: 'LIMIT_STREAMING_1',
+              coins: [{ asset: 'BSC.USDT-0X55D3', amount: '500000000000' }]
+            },
+            target_asset: 'BTC.BTC',
+            trade_target: '5000000',
+            state: { deposit: '500000000000', in: '250000000000', out: '2500000' }
+          },
+          ratio: '1000',
+          blocks_since_created: '500',
+          time_to_expiry_blocks: '42700'
+        },
+        {
+          swap: {
+            tx: {
+              id: 'LIMIT_RESTING_2',
+              coins: [{ asset: 'BSC.USDT-0X55D3', amount: '200000000000' }]
+            },
+            target_asset: 'BTC.BTC',
+            trade_target: '2000000',
+            state: { deposit: '200000000000', in: '0', out: '0' }
+          },
+          ratio: '1000',
+          blocks_since_created: '1200',
+          time_to_expiry_blocks: '42000'
+        }
+      ]
+    },
+    queueSummary: {
+      swap: 4,
+      outbound: 2,
+      internal: 0,
+      scheduled_outbound_value: '0',
+      scheduled_outbound_clout: '0'
+    },
+    outboundQueue: [
+      {
+        height: 29_058_200,
+        vault_pub_key: 'thorpub1xxxxzltm',
+        in_hash: 'IN_ETH_1',
+        chain: 'ETH',
+        to_address: '0x123',
+        coin: { asset: 'ETH.DAI-0X6B17', amount: '400000000000' }, // $4,000
+        memo: 'REFUND:IN_ETH_1'
+      },
+      {
+        height: 29_058_002,
+        vault_pub_key: 'thorpub1xxxx3mfu',
+        in_hash: 'IN_BTC_1',
+        chain: 'BTC',
+        to_address: 'bc1qabc',
+        coin: { asset: 'BTC.BTC', amount: '5000000' }, // 0.05 BTC = $5,000
+        memo: 'OUT:IN_BTC_1'
+      }
+    ],
+    scheduledOutbounds: null, // explicitly verify null handling!
+    blameNodes: [
+      {
+        node_address: 'thor1aaaa0000node1',
+        node_operator_address: 'thor1op0000op1',
+        keygen_blame_count_total: 0,
+        keysign_blame_count_total: 2,
+        keygen_blame_count_since_churn: 0,
+        keysign_blame_count_since_churn: 0
+      },
+      {
+        node_address: 'thor1bbbb0000node2',
+        node_operator_address: 'thor1op0000op2',
+        keygen_blame_count_total: 1,
+        keysign_blame_count_total: 9,
+        keygen_blame_count_since_churn: 1,
+        keysign_blame_count_since_churn: 4
+      }
+    ]
+  });
+
+  // 1A: Market streaming excludes LIMIT_STREAMING_1
+  assert.equal(model.marketStreaming.count, 2);
+  assert.equal(model.marketStreaming.activeCount, 1);
+  assert.equal(model.marketStreaming.activeDepositUsd, 100_000);
+  assert.equal(model.marketStreaming.pausedCount, 1);
+  assert.equal(model.marketStreaming.pausedDepositUsd, 10_000);
+  assert.equal(model.marketStreaming.totalDepositUsd, 110_000);
+  assert.equal(model.marketStreaming.failingCount, 1);
+
+  const activeSwap = model.marketStreaming.rows.find((r) => r.txId === 'MARKET_ACTIVE_1');
+  assert.equal(activeSwap.progressPct, 40);
+  assert.equal(activeSwap.isPaused, false);
+  assert.equal(activeSwap.etaBlocks, 12); // (10 - 4) * 2
+  assert.equal(activeSwap.etaSeconds, 72);
+
+  const haltedSwap = model.marketStreaming.rows.find((r) => r.txId === 'MARKET_HALTED_2');
+  assert.equal(haltedSwap.tradingHalted, true);
+  assert.equal(haltedSwap.isPaused, true);
+  assert.equal(haltedSwap.etaBlocks, null);
+  assert.equal(haltedSwap.failedCount, 1);
+  assert.equal(haltedSwap.failedPct, 100);
+
+  // 1B: Standing limit swaps includes both, priced from remaining unswapped deposit ($2,500 + $2,000 = $4,500)
+  // rather than THORNode's buggy limit_swaps/summary USD field
+  assert.equal(model.limitSwaps.totalCount, 2);
+  assert.equal(model.limitSwaps.streamingCount, 1);
+  assert.equal(model.limitSwaps.totalValueUsd, 4_500);
+  assert.equal(model.limitSwaps.activeCount, 2);
+  assert.equal(model.limitSwaps.activeValueUsd, 4_500);
+  assert.equal(model.limitSwaps.haltedCount, 0);
+  assert.equal(model.limitSwaps.haltedValueUsd, 0);
+  assert.equal(model.limitSwaps.rows[0].txId, 'LIMIT_STREAMING_1');
+  assert.equal(model.limitSwaps.rows[0].isStreaming, true);
+  assert.equal(model.limitSwaps.rows[0].filledPct, 50);
+  assert.equal(model.limitSwaps.rows[1].txId, 'LIMIT_RESTING_2');
+  assert.equal(model.limitSwaps.rows[1].isStreaming, false);
+
+  // 2A: Null scheduledOutbounds handled gracefully
+  assert.equal(model.scheduledOutbounds.count, 0);
+  assert.deepEqual(model.scheduledOutbounds.rows, []);
+
+  // 2B: Immediate outbound queue tags ETH signing halt & BTC scheduled retry without negative age
+  assert.equal(model.outboundQueue.count, 2);
+  assert.equal(model.outboundQueue.signingPausedCount, 1);
+  assert.equal(model.outboundQueue.totalUsd, 9_000);
+  const ethGroup = model.outboundQueue.byChain.find((g) => g.chain === 'ETH');
+  assert.equal(ethGroup.signingHalted, true);
+  assert.equal(ethGroup.items[0].status, 'signing_paused');
+  assert.equal(ethGroup.items[0].memoType, 'REFUND');
+  assert.equal(ethGroup.items[0].vaultShort, '.zltm');
+  const btcGroup = model.outboundQueue.byChain.find((g) => g.chain === 'BTC');
+  assert.equal(btcGroup.signingHalted, false);
+  assert.equal(btcGroup.items[0].status, 'scheduled_retry');
+  assert.equal(btcGroup.items[0].blocksDelta, 2);
+
+  // 2C: TSS blame
+  assert.equal(model.tssBlame.totalNodes, 2);
+  assert.equal(model.tssBlame.nodesWithAnySinceChurn, 1);
+  assert.equal(model.tssBlame.totalKeysignSinceChurn, 4);
+  assert.equal(model.tssBlame.totalKeygenSinceChurn, 1);
+  assert.equal(model.tssBlame.sinceChurnRows[0].nodeShort, '.ode2');
+  assert.equal(model.tssBlame.allTimeRows.length, 2);
+});
+
+test('buildInFlightModel combines scheduled and immediate outbounds by asset with totals and status counts', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_058_000,
+    secondsPerBlock: 6,
+    pools: [
+      { asset: 'BTC.BTC', asset_tor_price: '10000000000000' }, // $100k
+      { asset: 'ETH.DAI-0X6B17', asset_tor_price: '100000000' } // $1
+    ],
+    mimir: { HALTSIGNINGETH: 1 },
+    scheduledOutbounds: [
+      {
+        height: 29_058_050,
+        vault_pub_key: 'thorpub1xxxxfugl',
+        in_hash: 'SCHED_BTC_1',
+        chain: 'BTC',
+        to_address: 'bc1qsched',
+        coin: { asset: 'BTC.BTC', amount: '50000000' }, // 0.5 BTC = $50k
+        memo: 'OUT:SCHED_BTC_1'
+      }
+    ],
+    outboundQueue: [
+      {
+        height: 29_058_001,
+        vault_pub_key: 'thorpub1xxxx3mfu',
+        in_hash: 'IMM_BTC_1',
+        chain: 'BTC',
+        to_address: 'bc1qimm',
+        coin: { asset: 'BTC.BTC', amount: '10000000' }, // 0.1 BTC = $10k
+        memo: 'OUT:IMM_BTC_1'
+      },
+      {
+        height: 29_057_600,
+        vault_pub_key: 'thorpub1xxxxzltm',
+        in_hash: 'IMM_DAI_1',
+        chain: 'ETH',
+        to_address: '0xabc',
+        coin: { asset: 'ETH.DAI-0X6B17', amount: '400000000000' }, // $4k
+        memo: 'REFUND:IMM_DAI_1'
+      }
+    ]
+  });
+
+  assert.equal(model.outboundByAsset.length, 2);
+  // BTC ($60k total) sorts ahead of ETH.DAI ($4k total)
+  const btcGroup = model.outboundByAsset[0];
+  assert.equal(btcGroup.asset.label, 'BTC');
+  assert.equal(btcGroup.scheduledCount, 1);
+  assert.equal(btcGroup.immediateCount, 1);
+  assert.equal(btcGroup.totalCount, 2);
+  assert.equal(Math.round(btcGroup.totalAmount * 100) / 100, 0.6);
+  assert.equal(btcGroup.totalUsd, 60_000);
+  assert.equal(btcGroup.signingHalted, false);
+  assert.equal(btcGroup.soonestScheduledEtaSeconds, 300); // 50 blocks * 6s
+  assert.equal(btcGroup.items[0].queueKind, 'scheduled');
+  assert.equal(btcGroup.items[1].queueKind, 'immediate');
+
+  const daiGroup = model.outboundByAsset[1];
+  assert.equal(daiGroup.asset.label, 'ETH.DAI');
+  assert.equal(daiGroup.scheduledCount, 0);
+  assert.equal(daiGroup.immediateCount, 1);
+  assert.equal(daiGroup.signingHalted, true);
+});
+
+test('buildInFlightModel sorts unhalted streaming and limit swaps ahead of larger halted swaps', () => {
+  const currentHeight = 29_058_000;
+  const model = buildInFlightModel({
+    currentHeight,
+    secondsPerBlock: 6,
+    pools: [
+      { asset: 'BTC.BTC', asset_tor_price: '10000000000000' }, // $100k
+      { asset: 'ETH.ETH', asset_tor_price: '300000000000' }, // $3k
+      { asset: 'SOL.SOL', asset_tor_price: '10000000000' } // $100
+    ],
+    network: { rune_price_in_tor: '50000000' },
+    mimir: { HALTETHTRADING: 1 },
+    streamingSwaps: [
+      {
+        tx_id: 'HALTED_WHALE',
+        interval: 1,
+        quantity: 10,
+        count: 2,
+        initial_height: 29_050_000,
+        last_height: 29_050_002,
+        source_asset: 'ETH.ETH',
+        target_asset: 'BTC.BTC',
+        deposit: '10000000000', // 100 ETH = $300k (halted)
+        in: '2000000000',
+        out: '60000000'
+      },
+      {
+        tx_id: 'UNHALTED_SMALL',
+        interval: 1,
+        quantity: 5,
+        count: 1,
+        initial_height: 29_057_998,
+        last_height: 29_057_999,
+        source_asset: 'SOL.SOL',
+        target_asset: 'THOR.RUNE',
+        deposit: '500000000', // 5 SOL = $500 (unhalted)
+        in: '100000000',
+        out: '20000000000'
+      }
+    ],
+    queueSwaps: [
+      { tx: { id: 'HALTED_WHALE' } },
+      { tx: { id: 'UNHALTED_SMALL' } },
+      { tx: { id: 'LIMIT_HALTED_BIG' }, swap_type: 'limit' },
+      { tx: { id: 'LIMIT_UNHALTED_SMALL' }, swap_type: 'limit' }
+    ],
+    limitSwaps: {
+      limit_swaps: [
+        {
+          swap: {
+            tx: {
+              id: 'LIMIT_HALTED_BIG',
+              coins: [{ asset: 'ETH.ETH', amount: '10000000000' }] // $300k, halted
+            },
+            target_asset: 'BTC.BTC',
+            trade_target: '300000000',
+            state: { deposit: '10000000000', in: '0', out: '0' }
+          },
+          blocks_since_created: '100',
+          time_to_expiry_blocks: '43100'
+        },
+        {
+          swap: {
+            tx: {
+              id: 'LIMIT_UNHALTED_SMALL',
+              coins: [{ asset: 'SOL.SOL', amount: '100000000' }] // $100, unhalted
+            },
+            target_asset: 'THOR.RUNE',
+            trade_target: '20000000000',
+            state: { deposit: '100000000', in: '0', out: '0' }
+          },
+          blocks_since_created: '500',
+          time_to_expiry_blocks: '42700'
+        }
+      ]
+    }
+  });
+
+  assert.equal(model.marketStreaming.rows[0].txId, 'UNHALTED_SMALL');
+  assert.equal(model.marketStreaming.rows[1].txId, 'HALTED_WHALE');
+  assert.equal(model.limitSwaps.rows[0].txId, 'LIMIT_UNHALTED_SMALL');
+  assert.equal(model.limitSwaps.rows[1].txId, 'LIMIT_HALTED_BIG');
+});
+
+test('buildInFlightModel detects rapid swaps (omitted or 0 interval) and computes rapid ETA bounds from Mimir', () => {
+  const currentHeight = 29_058_000;
+  const pools = [{ asset: 'SOL.SOL', asset_tor_price: '10000000000' }];
+
+  const rapidEnabled = buildInFlightModel({
+    currentHeight,
+    secondsPerBlock: 6,
+    pools,
+    mimir: {
+      ENABLEADVSWAPQUEUE: 1,
+      ADVSWAPQUEUERAPIDSWAPMAX: 3
+    },
+    streamingSwaps: [
+      {
+        // interval omitted (proto3 json omitempty for 0)
+        tx_id: 'RAPID_OMITTED',
+        quantity: 44,
+        count: 14,
+        initial_height: 29_057_990,
+        last_height: 29_057_999,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '30000000000'
+      },
+      {
+        tx_id: 'STANDARD_1BLK',
+        interval: 1,
+        quantity: 44,
+        count: 14,
+        initial_height: 29_057_990,
+        last_height: 29_057_999,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '10000000000'
+      }
+    ]
+  });
+
+  assert.equal(rapidEnabled.marketStreaming.rapidCount, 1);
+  assert.equal(rapidEnabled.marketStreaming.rapidSwapMax, 3);
+
+  const rapidRow = rapidEnabled.marketStreaming.rows.find((r) => r.txId === 'RAPID_OMITTED');
+  assert.equal(rapidRow.isRapid, true);
+  assert.equal(rapidRow.interval, 0);
+  assert.equal(rapidRow.rapidMaxPerBlock, 3);
+  assert.equal(rapidRow.etaMinBlocks, 10); // ceil(30 / 3)
+  assert.equal(rapidRow.etaMaxBlocks, 30);
+  assert.equal(rapidRow.etaMinSeconds, 60);
+  assert.equal(rapidRow.etaMaxSeconds, 180);
+
+  const standardRow = rapidEnabled.marketStreaming.rows.find((r) => r.txId === 'STANDARD_1BLK');
+  assert.equal(standardRow.isRapid, false);
+  assert.equal(standardRow.interval, 1);
+  assert.equal(standardRow.rapidMaxPerBlock, 1);
+  assert.equal(standardRow.etaMinBlocks, 30);
+  assert.equal(standardRow.etaMaxBlocks, 30);
+
+  // When adv swap queue is disabled, rapidMaxPerBlock falls back to 1
+  const rapidDisabled = buildInFlightModel({
+    currentHeight,
+    secondsPerBlock: 6,
+    pools,
+    mimir: { ENABLEADVSWAPQUEUE: 0, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+    streamingSwaps: [
+      {
+        tx_id: 'RAPID_ZERO',
+        interval: 0,
+        quantity: 44,
+        count: 14,
+        initial_height: 29_057_990,
+        last_height: 29_057_999,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '30000000000'
+      }
+    ]
+  });
+  assert.equal(rapidDisabled.marketStreaming.rows[0].isRapid, true);
+  assert.equal(rapidDisabled.marketStreaming.rows[0].rapidMaxPerBlock, 1);
+  assert.equal(rapidDisabled.marketStreaming.rows[0].etaMinBlocks, 30);
+  assert.equal(rapidDisabled.marketStreaming.rows[0].etaMaxBlocks, 30);
+});

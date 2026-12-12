@@ -1,0 +1,1105 @@
+/**
+ * Pure data model for the Network Status "In-flight" tab.
+ *
+ * Covers exactly three operational domains:
+ * 1. Swaps & Orders (Market Streaming Swaps + Standing Limit Swaps, deduplicated)
+ * 2. Outbound & Signing Pipeline (Immediate Outbound Queue, Scheduled Outbounds, TSS Blame)
+ * 3. Active Halts, Pauses & Node-Pause Countdowns
+ */
+
+const E8 = 1e8;
+const DEFAULT_SECONDS_PER_BLOCK = 6;
+
+const NON_HALT_CONFIG_KEYS = new Set([
+  'PAUSEONSLASHTHRESHOLD',
+  'NODEPAUSECHAINBLOCKS',
+  'PAUSECHURNONSIGNINGHALT'
+]);
+
+const NON_HALT_SUFFIX_RE = /(?:THRESHOLD|BLOCKS|PERIOD|INTERVAL|WINDOW|MAX|MIN)$/i;
+const OPERATIONAL_HALT_KEY_RE = /^(?:HALT|SOLVENCYHALT|PAUSELP|PAUSELOANS$|STREAMINGSWAPPAUSE$|RUNEPOOLHALT|TCY.*HALT|RAGNAROK-|NODEPAUSECHAIN)/i;
+
+const MEMO_TYPES = new Set(['OUT', 'REFUND', 'MIGRATE', 'CONSOLIDATE', 'RAGNAROK']);
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function num(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} [len]
+ * @returns {string}
+ */
+export function shortSuffix(value, len = 4) {
+  const text = String(value || '').trim();
+  if (!text) return '-';
+  if (text.length <= len) return text;
+  return `.${text.slice(-len)}`;
+}
+
+/**
+ * Parse any THORChain asset notation (L1 `.`, Trade `~`, Synth `/`, Secured `-`).
+ * Strips EVM/TRON contract addresses from display labels while preserving the exact poolKey.
+ *
+ * @param {unknown} rawAsset
+ * @returns {{
+ *   raw: string,
+ *   chain: string,
+ *   ticker: string,
+ *   rest: string,
+ *   kind: 'L1' | 'TRADE' | 'SECURED' | 'SYNTH' | 'UNKNOWN',
+ *   poolKey: string,
+ *   label: string
+ * }}
+ */
+export function parseInFlightAsset(rawAsset) {
+  const raw = String(rawAsset || '').trim();
+  if (!raw) {
+    return {
+      raw: '',
+      chain: 'UNKNOWN',
+      ticker: 'UNKNOWN',
+      rest: '',
+      kind: 'UNKNOWN',
+      poolKey: '',
+      label: 'UNKNOWN'
+    };
+  }
+
+  const upper = raw.toUpperCase();
+  let chain = '';
+  let rest = '';
+  /** @type {'L1' | 'TRADE' | 'SECURED' | 'SYNTH' | 'UNKNOWN'} */
+  let kind = 'UNKNOWN';
+
+  const dotIdx = upper.indexOf('.');
+  const tildeIdx = upper.indexOf('~');
+  const slashIdx = upper.indexOf('/');
+  const dashIdx = upper.indexOf('-');
+
+  if (dotIdx > 0) {
+    chain = upper.slice(0, dotIdx);
+    rest = upper.slice(dotIdx + 1);
+    kind = 'L1';
+  } else if (tildeIdx > 0) {
+    chain = upper.slice(0, tildeIdx);
+    rest = upper.slice(tildeIdx + 1);
+    kind = 'TRADE';
+  } else if (slashIdx > 0) {
+    chain = upper.slice(0, slashIdx);
+    rest = upper.slice(slashIdx + 1);
+    kind = 'SYNTH';
+  } else if (dashIdx > 0) {
+    chain = upper.slice(0, dashIdx);
+    rest = upper.slice(dashIdx + 1);
+    kind = 'SECURED';
+  } else {
+    return {
+      raw,
+      chain: upper,
+      ticker: upper,
+      rest: upper,
+      kind: 'UNKNOWN',
+      poolKey: upper,
+      label: upper
+    };
+  }
+
+  const contractSplit = rest.indexOf('-');
+  const ticker = contractSplit > 0 ? rest.slice(0, contractSplit) : rest;
+  const poolKey = `${chain}.${rest}`;
+
+  let label;
+  if (chain === 'THOR' && ticker === 'RUNE') {
+    label = 'RUNE';
+  } else if (chain === ticker) {
+    label = ticker;
+  } else {
+    label = `${chain}.${ticker}`;
+  }
+
+  return { raw, chain, ticker, rest, kind, poolKey, label };
+}
+
+/**
+ * Build a USD unit-price map from THORNode pools + network payloads.
+ *
+ * @param {Array<any>} [pools]
+ * @param {any} [network]
+ * @returns {Map<string, number>}
+ */
+export function buildAssetUsdPriceMap(pools = [], network = null) {
+  const map = new Map();
+  const runePrice = num(network?.rune_price_in_tor) / E8;
+  if (runePrice > 0) {
+    map.set('THOR.RUNE', runePrice);
+  }
+
+  if (Array.isArray(pools)) {
+    for (const pool of pools) {
+      const key = String(pool?.asset || '').trim().toUpperCase();
+      const price = num(pool?.asset_tor_price) / E8;
+      if (key && price > 0) {
+        map.set(key, price);
+      }
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Price an E8 base-unit asset amount into USD using the pool price map.
+ *
+ * @param {unknown} rawAsset
+ * @param {unknown} amountE8
+ * @param {Map<string, number>} priceMap
+ * @returns {number | null}
+ */
+export function priceAssetAmountUsd(rawAsset, amountE8, priceMap) {
+  if (!priceMap || priceMap.size === 0) return null;
+  const parsed = parseInFlightAsset(rawAsset);
+  const price = priceMap.get(parsed.poolKey) ?? priceMap.get(parsed.raw.toUpperCase()) ?? null;
+  if (price === null || !Number.isFinite(price) || price <= 0) return null;
+  const units = num(amountE8) / E8;
+  if (!Number.isFinite(units) || units < 0) return null;
+  return units * price;
+}
+
+/**
+ * Classify a THORChain outbound memo prefix.
+ *
+ * @param {unknown} memo
+ * @returns {'OUT' | 'REFUND' | 'MIGRATE' | 'CONSOLIDATE' | 'RAGNAROK' | 'OTHER'}
+ */
+export function classifyOutboundMemo(memo) {
+  const text = String(memo || '').trim().toUpperCase();
+  const prefix = text.split(':')[0] || '';
+  if (MEMO_TYPES.has(prefix)) {
+    return /** @type {'OUT' | 'REFUND' | 'MIGRATE' | 'CONSOLIDATE' | 'RAGNAROK'} */ (prefix);
+  }
+  return 'OTHER';
+}
+
+/**
+ * Check if a height-based Mimir (HALT* / SOLVENCYHALT* / PAUSELP*) is currently active.
+ *
+ * @param {number} value
+ * @param {number} currentHeight
+ * @returns {boolean}
+ */
+function isHaltMimirActive(value, currentHeight) {
+  if (value <= 0) return false;
+  if (value === 1) return true;
+  if (currentHeight <= 0) return true;
+  return value <= currentHeight;
+}
+
+/**
+ * Format a concise human-readable label for a Mimir halt/pause key while preserving
+ * the raw Mimir key for hover tooltips.
+ *
+ * @param {string} key
+ * @returns {{ label: string, category: 'global' | 'chains' | 'lpDeposits' | 'contracts', chain: string | null }}
+ */
+function describeHaltMimir(key) {
+  const upper = key.toUpperCase();
+
+  if (upper.startsWith('NODEPAUSECHAIN')) {
+    const suffix = upper.slice('NODEPAUSECHAIN'.length);
+    if (!suffix || suffix === 'GLOBAL') {
+      return { label: 'Global Node Pause', category: 'global', chain: null };
+    }
+    return { label: `${suffix} Node Pause`, category: 'chains', chain: suffix };
+  }
+
+  if (upper.startsWith('PAUSELPDEPOSIT-')) {
+    const rest = upper.slice('PAUSELPDEPOSIT-'.length);
+    const parts = rest.split('-').filter(Boolean);
+    const chain = parts[0] || null;
+    const ticker = parts[1] || '';
+    const label = chain && ticker ? `${chain}.${ticker} LP Deposit` : rest;
+    return { label, category: 'lpDeposits', chain };
+  }
+
+  if (upper.startsWith('HALTWASMCONTRACT-')) {
+    const suffix = upper.slice('HALTWASMCONTRACT-'.length);
+    return { label: `Wasm Contract · ${suffix}`, category: 'contracts', chain: 'THOR' };
+  }
+
+  if (upper.startsWith('HALTWASMCS-')) {
+    const hash = upper.slice('HALTWASMCS-'.length);
+    const shortHash = hash.length > 12 ? `${hash.slice(0, 6)}…${hash.slice(-4)}` : hash;
+    return { label: `Wasm Checksum · ${shortHash}`, category: 'contracts', chain: 'THOR' };
+  }
+
+  if (upper.startsWith('RAGNAROK-')) {
+    const rest = upper.slice('RAGNAROK-'.length);
+    const parts = rest.split('-').filter(Boolean);
+    const chain = parts[0] || null;
+    const ticker = parts[1] || '';
+    const label = chain && ticker ? `Ragnarok ${chain}.${ticker}` : `Ragnarok ${rest}`;
+    return { label, category: 'chains', chain };
+  }
+
+  let match;
+  if ((match = upper.match(/^HALTSIGNING([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} Signing Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALT([A-Z0-9]+)TRADING$/))) {
+    return { label: `${match[1]} Trading Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALT([A-Z0-9]+)CHAIN$/))) {
+    return { label: `${match[1]} Chain Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^SOLVENCYHALT([A-Z0-9]+)CHAIN$/))) {
+    return { label: `${match[1]} Solvency Halt`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALTTRADEWITHDRAW-([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} Trade Withdraw Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALTSECUREDWITHDRAW-([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} Secured Withdraw Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALTTRADEDEPOSIT-([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} Trade Deposit Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^HALTSECUREDDEPOSIT-([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} Secured Deposit Halted`, category: 'chains', chain: match[1] };
+  }
+  if ((match = upper.match(/^PAUSELP([A-Z0-9]+)$/))) {
+    return { label: `${match[1]} LP Actions Paused`, category: 'chains', chain: match[1] };
+  }
+
+  if (upper === 'HALTCHURNING') return { label: 'Validator Churning Halted', category: 'global', chain: null };
+  if (upper === 'HALTTRADING') return { label: 'Global Trading Halted', category: 'global', chain: null };
+  if (upper === 'HALTSIGNING') return { label: 'Global Outbound Signing Halted', category: 'global', chain: null };
+  if (upper === 'HALTCHAINGLOBAL') return { label: 'All Chains Halted', category: 'global', chain: null };
+  if (upper === 'HALTTHORCHAIN') return { label: 'THORChain Halted', category: 'global', chain: null };
+  if (upper === 'PAUSELP') return { label: 'Global LP Actions Paused', category: 'global', chain: null };
+  if (upper === 'PAUSELOANS') return { label: 'Loans Paused', category: 'global', chain: null };
+  if (upper === 'STREAMINGSWAPPAUSE') return { label: 'Streaming Swaps Paused', category: 'global', chain: null };
+
+  return { label: upper, category: 'global', chain: null };
+}
+
+/**
+ * Derive halted signing and trading chains plus categorized active halts/pauses
+ * and node-pause countdowns.
+ *
+ * @param {Record<string, any> | null | undefined} mimir
+ * @param {Array<any> | null | undefined} inboundAddresses
+ * @param {number} currentHeight
+ * @param {number} secondsPerBlock
+ */
+export function buildHaltsModel(mimir = {}, inboundAddresses = [], currentHeight = 0, secondsPerBlock = DEFAULT_SECONDS_PER_BLOCK) {
+  const entries = mimir && typeof mimir === 'object' ? Object.entries(mimir) : [];
+  const mimirUpper = new Map(entries.map(([k, v]) => [String(k).toUpperCase(), num(v)]));
+
+  const activeItems = [];
+  const scheduledItems = [];
+  const nodePauseCountdowns = [];
+  const expiredNodePauses = [];
+
+  for (const [rawKey, rawValue] of entries) {
+    const key = String(rawKey || '').trim().toUpperCase();
+    const value = num(rawValue);
+    if (!key || value <= 0) continue;
+    if (NON_HALT_CONFIG_KEYS.has(key)) continue;
+    if (NON_HALT_SUFFIX_RE.test(key)) continue;
+    if (!OPERATIONAL_HALT_KEY_RE.test(key)) continue;
+
+    const info = describeHaltMimir(key);
+
+    if (key.startsWith('NODEPAUSECHAIN')) {
+      if (currentHeight > 0 && value >= currentHeight) {
+        const remainingBlocks = value - currentHeight;
+        const item = {
+          key,
+          value,
+          label: info.label,
+          category: info.category,
+          chain: info.chain,
+          status: 'countdown',
+          targetHeight: value,
+          remainingBlocks,
+          remainingSeconds: remainingBlocks * secondsPerBlock,
+          sinceHeight: null,
+          elapsedBlocks: null,
+          source: 'mimir'
+        };
+        nodePauseCountdowns.push(item);
+        activeItems.push(item);
+      } else if (currentHeight > 0 && value < currentHeight) {
+        const expiredBlocksAgo = currentHeight - value;
+        expiredNodePauses.push({
+          key,
+          value,
+          label: info.label,
+          expiredHeight: value,
+          expiredBlocksAgo,
+          expiredSecondsAgo: expiredBlocksAgo * secondsPerBlock
+        });
+      }
+      continue;
+    }
+
+    if (value === 1 || (currentHeight > 0 && value <= currentHeight) || currentHeight <= 0) {
+      const sinceHeight = value > 1 ? value : null;
+      const elapsedBlocks = sinceHeight !== null && currentHeight > 0
+        ? Math.max(0, currentHeight - sinceHeight)
+        : null;
+      activeItems.push({
+        key,
+        value,
+        label: info.label,
+        category: info.category,
+        chain: info.chain,
+        status: 'active',
+        targetHeight: null,
+        remainingBlocks: null,
+        remainingSeconds: null,
+        sinceHeight,
+        elapsedBlocks,
+        source: 'mimir'
+      });
+    } else {
+      const remainingBlocks = value - currentHeight;
+      scheduledItems.push({
+        key,
+        value,
+        label: info.label,
+        category: info.category,
+        chain: info.chain,
+        status: 'scheduled',
+        targetHeight: value,
+        remainingBlocks,
+        remainingSeconds: remainingBlocks * secondsPerBlock,
+        sinceHeight: null,
+        elapsedBlocks: null,
+        source: 'mimir'
+      });
+    }
+  }
+
+  // Derive signing & trading halted chain sets consistently with shared/status/model.js
+  const globalChainHalt = isHaltMimirActive(mimirUpper.get('HALTCHAINGLOBAL') || 0, currentHeight);
+  const globalTradingHalt = globalChainHalt || isHaltMimirActive(mimirUpper.get('HALTTRADING') || 0, currentHeight);
+  const globalSigningHalt = globalChainHalt || isHaltMimirActive(mimirUpper.get('HALTSIGNING') || 0, currentHeight);
+  const globalNodePauseActive = nodePauseCountdowns.some((item) => item.key === 'NODEPAUSECHAINGLOBAL');
+
+  const signingHaltedChains = new Set();
+  const tradingHaltedChains = new Set();
+
+  if (globalTradingHalt || globalNodePauseActive) {
+    tradingHaltedChains.add('*');
+  }
+  if (globalSigningHalt || globalNodePauseActive) {
+    signingHaltedChains.add('*');
+  }
+
+  for (const item of activeItems) {
+    if (!item.chain) continue;
+    if (
+      item.key === `HALTSIGNING${item.chain}` ||
+      item.key === `HALT${item.chain}CHAIN` ||
+      item.key === `SOLVENCYHALT${item.chain}CHAIN` ||
+      item.key === `NODEPAUSECHAIN${item.chain}`
+    ) {
+      signingHaltedChains.add(item.chain);
+    }
+    if (
+      item.key === `HALT${item.chain}TRADING` ||
+      item.key === `HALT${item.chain}CHAIN` ||
+      item.key === `SOLVENCYHALT${item.chain}CHAIN` ||
+      item.key === `NODEPAUSECHAIN${item.chain}`
+    ) {
+      tradingHaltedChains.add(item.chain);
+    }
+  }
+
+  const activeKeySet = new Set(activeItems.map((item) => item.key));
+
+  if (Array.isArray(inboundAddresses)) {
+    for (const inbound of inboundAddresses) {
+      const chain = String(inbound?.chain || '').trim().toUpperCase();
+      if (!chain) continue;
+      if (inbound?.halted || inbound?.global_trading_paused || inbound?.chain_trading_paused) {
+        tradingHaltedChains.add(chain);
+        if (
+          inbound?.chain_trading_paused &&
+          !activeKeySet.has(`HALT${chain}TRADING`) &&
+          !activeKeySet.has(`HALT${chain}CHAIN`) &&
+          !activeKeySet.has(`SOLVENCYHALT${chain}CHAIN`) &&
+          !globalTradingHalt &&
+          !globalNodePauseActive
+        ) {
+          activeItems.push({
+            key: `INBOUND:${chain}:TRADING`,
+            value: 1,
+            label: `${chain} Trading Paused`,
+            category: 'chains',
+            chain,
+            status: 'active',
+            targetHeight: null,
+            remainingBlocks: null,
+            remainingSeconds: null,
+            sinceHeight: null,
+            elapsedBlocks: null,
+            source: 'inbound'
+          });
+        }
+      }
+      if (inbound?.halted && !globalChainHalt && !globalNodePauseActive) {
+        signingHaltedChains.add(chain);
+      }
+    }
+  }
+
+  const allFlags = [...activeItems, ...scheduledItems];
+  const sortFlags = (a, b) => {
+    const rank = (item) => (item.status === 'countdown' ? 0 : item.status === 'scheduled' ? 1 : 2);
+    return rank(a) - rank(b) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key);
+  };
+
+  const groups = {
+    global: allFlags.filter((item) => item.category === 'global').sort(sortFlags),
+    chains: allFlags.filter((item) => item.category === 'chains').sort(sortFlags),
+    lpDeposits: allFlags.filter((item) => item.category === 'lpDeposits').sort(sortFlags),
+    contracts: allFlags.filter((item) => item.category === 'contracts').sort(sortFlags)
+  };
+
+  return {
+    activeCount: activeItems.length,
+    scheduledCount: scheduledItems.length,
+    totalCount: allFlags.length,
+    nodePauseCountdowns: nodePauseCountdowns.sort((a, b) => a.remainingBlocks - b.remainingBlocks),
+    scheduledCountdowns: scheduledItems.sort((a, b) => a.remainingBlocks - b.remainingBlocks),
+    expiredNodePauses: expiredNodePauses.sort((a, b) => a.expiredBlocksAgo - b.expiredBlocksAgo),
+    groups,
+    signingHaltedChains,
+    tradingHaltedChains
+  };
+}
+
+/**
+ * @param {string} chain
+ * @param {Set<string>} haltedSet
+ * @returns {boolean}
+ */
+function isChainInSet(chain, haltedSet) {
+  if (!haltedSet || haltedSet.size === 0) return false;
+  if (haltedSet.has('*')) return true;
+  return Boolean(chain) && haltedSet.has(chain.toUpperCase());
+}
+
+/**
+ * Build the complete In-flight dashboard model from raw THORNode payloads.
+ *
+ * @param {{
+ *   streamingSwaps?: Array<any> | null,
+ *   queueSwaps?: Array<any> | null,
+ *   limitSummary?: any,
+ *   limitSwaps?: any,
+ *   outboundQueue?: Array<any> | null,
+ *   scheduledOutbounds?: Array<any> | null,
+ *   queueSummary?: any,
+ *   blameNodes?: Array<any> | null,
+ *   mimir?: Record<string, any> | null,
+ *   inboundAddresses?: Array<any> | null,
+ *   pools?: Array<any> | null,
+ *   network?: any,
+ *   currentHeight?: number,
+ *   secondsPerBlock?: number
+ * }} input
+ */
+export function buildInFlightModel(input = {}) {
+  const currentHeight = num(input.currentHeight);
+  const secondsPerBlock = num(input.secondsPerBlock) > 0
+    ? num(input.secondsPerBlock)
+    : DEFAULT_SECONDS_PER_BLOCK;
+
+  const priceMap = buildAssetUsdPriceMap(input.pools || [], input.network || null);
+  const halts = buildHaltsModel(
+    input.mimir || {},
+    input.inboundAddresses || [],
+    currentHeight,
+    secondsPerBlock
+  );
+
+  const mimirUpper = new Map(
+    input.mimir && typeof input.mimir === 'object'
+      ? Object.entries(input.mimir).map(([k, v]) => [String(k).toUpperCase(), num(v)])
+      : []
+  );
+  const advSwapQueueEnabled = (mimirUpper.get('ENABLEADVSWAPQUEUE') || 0) > 0;
+  const rapidSwapMax = advSwapQueueEnabled
+    ? Math.max(1, Math.floor(mimirUpper.get('ADVSWAPQUEUERAPIDSWAPMAX') || 1))
+    : 1;
+
+  const rawStreaming = Array.isArray(input.streamingSwaps) ? input.streamingSwaps : [];
+  const rawQueueSwaps = Array.isArray(input.queueSwaps) ? input.queueSwaps : [];
+  const rawLimitList = Array.isArray(input.limitSwaps?.limit_swaps)
+    ? input.limitSwaps.limit_swaps
+    : Array.isArray(input.limitSwaps)
+      ? input.limitSwaps
+      : [];
+  const rawOutbound = Array.isArray(input.outboundQueue) ? input.outboundQueue : [];
+  const rawScheduled = Array.isArray(input.scheduledOutbounds) ? input.scheduledOutbounds : [];
+  const rawBlame = Array.isArray(input.blameNodes) ? input.blameNodes : [];
+
+  // Deduplicate streaming swaps vs standing limit swaps by tx_id
+  const limitTxIds = new Set();
+  for (const item of rawQueueSwaps) {
+    if (String(item?.swap_type || '').toLowerCase() === 'limit' && item?.tx?.id) {
+      limitTxIds.add(String(item.tx.id).toUpperCase());
+    }
+  }
+  for (const item of rawLimitList) {
+    const id = item?.swap?.tx?.id;
+    if (id) limitTxIds.add(String(id).toUpperCase());
+  }
+
+  const streamingByTxId = new Map();
+  for (const swap of rawStreaming) {
+    const id = String(swap?.tx_id || '').trim().toUpperCase();
+    if (id) streamingByTxId.set(id, swap);
+  }
+
+  // 1A. Market Streaming Swaps (strictly excluding limit swaps)
+  const marketStreamingRows = [];
+  for (const swap of rawStreaming) {
+    const txId = String(swap?.tx_id || '').trim();
+    if (!txId || limitTxIds.has(txId.toUpperCase())) continue;
+
+    const source = parseInFlightAsset(swap.source_asset);
+    const target = parseInFlightAsset(swap.target_asset);
+    const quantity = Math.max(0, Math.floor(num(swap.quantity)));
+    const count = Math.max(0, Math.floor(num(swap.count)));
+    // THORNode proto3 json:"interval,omitempty" omits interval when interval === 0 (rapid swap).
+    const interval = swap.interval === undefined || swap.interval === null
+      ? 0
+      : Math.max(0, Math.floor(num(swap.interval)));
+    const isRapid = interval === 0;
+    const effectiveInterval = isRapid ? 1 : interval;
+    const rapidMaxPerBlock = isRapid ? rapidSwapMax : 1;
+    const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
+    const lastHeight = Math.max(0, Math.floor(num(swap.last_height)));
+
+    const depositE8 = num(swap.deposit);
+    const inE8 = num(swap.in);
+    const outE8 = num(swap.out);
+    const depositAmount = depositE8 / E8;
+    const inAmount = inE8 / E8;
+    const outAmount = outE8 / E8;
+
+    const depositUsd = priceAssetAmountUsd(source.raw, depositE8, priceMap);
+    const inUsd = priceAssetAmountUsd(source.raw, inE8, priceMap);
+    const outUsd = priceAssetAmountUsd(target.raw, outE8, priceMap);
+
+    const progressPct = quantity > 0
+      ? Math.min(100, Math.round((count / quantity) * 100))
+      : depositE8 > 0
+        ? Math.min(100, Math.round((inE8 / depositE8) * 100))
+        : 0;
+
+    const remainingSubSwaps = Math.max(0, quantity - count);
+    const failedSwaps = Array.isArray(swap.failed_swaps) ? swap.failed_swaps : [];
+    const failedSwapReasons = Array.isArray(swap.failed_swap_reasons) ? swap.failed_swap_reasons : [];
+    const failedCount = failedSwaps.length;
+    const attemptCount = Math.max(count, failedCount);
+    const failedPct = failedCount > 0 && attemptCount > 0
+      ? Math.min(100, (failedCount / attemptCount) * 100)
+      : 0;
+
+    const tradingHalted =
+      (source.chain !== 'THOR' && isChainInSet(source.chain, halts.tradingHaltedChains)) ||
+      (target.chain !== 'THOR' && isChainInSet(target.chain, halts.tradingHaltedChains)) ||
+      halts.tradingHaltedChains.has('*');
+
+    const stalledBlocks = currentHeight > 0 && lastHeight > 0 && remainingSubSwaps > 0
+      ? Math.max(0, currentHeight - (lastHeight + effectiveInterval))
+      : 0;
+
+    const isPaused = tradingHalted || stalledBlocks > Math.max(10, effectiveInterval * 2);
+    const etaMaxBlocks = isPaused ? null : remainingSubSwaps * effectiveInterval;
+    const etaMinBlocks = isPaused
+      ? null
+      : isRapid && rapidMaxPerBlock > 1
+        ? (remainingSubSwaps > 0 ? Math.ceil(remainingSubSwaps / rapidMaxPerBlock) : 0)
+        : etaMaxBlocks;
+    const etaBlocks = etaMaxBlocks;
+    const etaMinSeconds = etaMinBlocks !== null ? etaMinBlocks * secondsPerBlock : null;
+    const etaMaxSeconds = etaMaxBlocks !== null ? etaMaxBlocks * secondsPerBlock : null;
+    const etaSeconds = etaMaxSeconds;
+
+    marketStreamingRows.push({
+      txId,
+      source,
+      target,
+      destination: String(swap.destination || ''),
+      quantity,
+      count,
+      interval,
+      isRapid,
+      rapidMaxPerBlock,
+      initialHeight,
+      lastHeight,
+      depositAmount,
+      inAmount,
+      outAmount,
+      depositUsd,
+      inUsd,
+      outUsd,
+      progressPct,
+      remainingSubSwaps,
+      failedCount,
+      failedPct,
+      failedSwapReasons,
+      tradingHalted,
+      stalledBlocks,
+      isPaused,
+      etaBlocks,
+      etaMinBlocks,
+      etaMaxBlocks,
+      etaSeconds,
+      etaMinSeconds,
+      etaMaxSeconds
+    });
+  }
+
+  const streamingSortRank = (row) => (row.tradingHalted ? 2 : row.isPaused ? 1 : 0);
+  marketStreamingRows.sort((a, b) => {
+    const rankDiff = streamingSortRank(a) - streamingSortRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const usdDiff = (b.depositUsd ?? -1) - (a.depositUsd ?? -1);
+    if (usdDiff !== 0) return usdDiff;
+    return b.initialHeight - a.initialHeight || a.txId.localeCompare(b.txId);
+  });
+
+  const activeStreamingRows = marketStreamingRows.filter((row) => !row.isPaused);
+  const pausedStreamingRows = marketStreamingRows.filter((row) => row.isPaused);
+
+  const marketStreaming = {
+    count: marketStreamingRows.length,
+    activeCount: activeStreamingRows.length,
+    activeDepositUsd: activeStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    pausedCount: pausedStreamingRows.length,
+    pausedDepositUsd: pausedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    rapidCount: marketStreamingRows.filter((row) => row.isRapid).length,
+    rapidSwapMax,
+    totalDepositUsd: marketStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    failingCount: marketStreamingRows.filter((row) => row.failedCount > 0).length,
+    rows: marketStreamingRows
+  };
+
+  // 1B. Standing / Open Limit Swaps (including those currently streaming)
+  const limitRows = [];
+  for (const item of rawLimitList) {
+    const swap = item?.swap;
+    const txId = String(swap?.tx?.id || '').trim();
+    if (!txId) continue;
+
+    const coin = Array.isArray(swap?.tx?.coins) ? swap.tx.coins[0] : null;
+    const source = parseInFlightAsset(coin?.asset);
+    const target = parseInFlightAsset(swap?.target_asset);
+    const state = swap?.state || {};
+    const streamingMatch = streamingByTxId.get(txId.toUpperCase()) || null;
+
+    const depositE8 = num(streamingMatch?.deposit ?? state.deposit ?? coin?.amount);
+    const inE8 = num(streamingMatch?.in ?? state.in);
+    const outE8 = num(streamingMatch?.out ?? state.out);
+    const remainingE8 = Math.max(0, depositE8 - inE8);
+
+    const depositAmount = depositE8 / E8;
+    const inAmount = inE8 / E8;
+    const outAmount = outE8 / E8;
+    const depositUsd = priceAssetAmountUsd(source.raw, depositE8, priceMap);
+    const remainingUsd = priceAssetAmountUsd(source.raw, remainingE8, priceMap);
+    const filledPct = depositE8 > 0 ? Math.min(100, (inE8 / depositE8) * 100) : 0;
+
+    const failedSwaps = Array.isArray(streamingMatch?.failed_swaps)
+      ? streamingMatch.failed_swaps
+      : Array.isArray(state.failed_swaps)
+        ? state.failed_swaps
+        : [];
+    const failedSwapReasons = Array.isArray(streamingMatch?.failed_swap_reasons)
+      ? streamingMatch.failed_swap_reasons
+      : Array.isArray(state.failed_swap_reasons)
+        ? state.failed_swap_reasons
+        : [];
+
+    const tradingHalted =
+      (source.chain !== 'THOR' && isChainInSet(source.chain, halts.tradingHaltedChains)) ||
+      (target.chain !== 'THOR' && isChainInSet(target.chain, halts.tradingHaltedChains)) ||
+      halts.tradingHaltedChains.has('*');
+
+    const ageBlocks = Math.max(0, Math.floor(num(item?.blocks_since_created)));
+    const expiryBlocks = Math.max(0, Math.floor(num(item?.time_to_expiry_blocks)));
+
+    const streamingCount = Math.max(0, Math.floor(num(streamingMatch?.count ?? state.count)));
+    const limitFailedCount = failedSwaps.length;
+    const limitAttemptCount = Math.max(streamingCount, limitFailedCount);
+    const limitFailedPct = limitFailedCount > 0 && limitAttemptCount > 0
+      ? Math.min(100, (limitFailedCount / limitAttemptCount) * 100)
+      : 0;
+
+    limitRows.push({
+      txId,
+      source,
+      target,
+      destination: String(swap?.destination || ''),
+      depositAmount,
+      inAmount,
+      outAmount,
+      depositUsd,
+      remainingUsd,
+      filledPct,
+      tradeTargetAmount: num(swap?.trade_target) / E8,
+      ratio: String(item?.ratio || ''),
+      ageBlocks,
+      ageSeconds: ageBlocks * secondsPerBlock,
+      expiryBlocks,
+      expirySeconds: expiryBlocks * secondsPerBlock,
+      isStreaming: Boolean(streamingMatch),
+      streamingCount,
+      failedCount: limitFailedCount,
+      failedPct: limitFailedPct,
+      failedSwapReasons,
+      tradingHalted
+    });
+  }
+
+  limitRows.sort((a, b) => {
+    if (a.tradingHalted !== b.tradingHalted) return a.tradingHalted ? 1 : -1;
+    if (a.isStreaming !== b.isStreaming) return a.isStreaming ? -1 : 1;
+    const usdDiff = (b.depositUsd ?? -1) - (a.depositUsd ?? -1);
+    if (usdDiff !== 0) return usdDiff;
+    return a.ageBlocks - b.ageBlocks || a.txId.localeCompare(b.txId);
+  });
+
+  // Compute pair totals and USD directly from priced rows rather than THORNode's
+  // /thorchain/queue/limit_swaps/summary total_value_usd, which currently inverts
+  // GetUncappedShare(runeValue, dollarsPerRune, 1e8) by dividing instead of multiplying
+  // by dollarsPerRune.
+  /** @type {Map<string, { source: any, target: any, count: number, valueUsd: number }>} */
+  const pairMap = new Map();
+  for (const row of limitRows) {
+    const key = `${row.source.raw.toUpperCase()}->${row.target.raw.toUpperCase()}`;
+    if (!pairMap.has(key)) {
+      pairMap.set(key, { source: row.source, target: row.target, count: 0, valueUsd: 0 });
+    }
+    const entry = pairMap.get(key);
+    entry.count += 1;
+    entry.valueUsd += row.remainingUsd ?? row.depositUsd ?? 0;
+  }
+
+  const topPairs = [...pairMap.values()]
+    .filter((pair) => pair.count > 0)
+    .sort((a, b) => b.valueUsd - a.valueUsd || b.count - a.count);
+
+  const summaryTotalCount = num(input.limitSummary?.total_limit_swaps);
+  const activeLimitRows = limitRows.filter((row) => !row.tradingHalted);
+  const haltedLimitRows = limitRows.filter((row) => row.tradingHalted);
+  const activeLimitValueUsd = activeLimitRows.reduce((sum, row) => sum + (row.remainingUsd ?? row.depositUsd ?? 0), 0);
+  const haltedLimitValueUsd = haltedLimitRows.reduce((sum, row) => sum + (row.remainingUsd ?? row.depositUsd ?? 0), 0);
+
+  const limitSwaps = {
+    totalCount: summaryTotalCount > 0 ? summaryTotalCount : limitRows.length,
+    loadedCount: limitRows.length,
+    activeCount: activeLimitRows.length,
+    activeValueUsd: activeLimitValueUsd,
+    haltedCount: haltedLimitRows.length,
+    haltedValueUsd: haltedLimitValueUsd,
+    streamingCount: limitRows.filter((row) => row.isStreaming).length,
+    totalValueUsd: activeLimitValueUsd + haltedLimitValueUsd,
+    topPairs,
+    rows: limitRows
+  };
+
+  // 2A. Scheduled Outbounds (Security-Delayed)
+  const scheduledRows = rawScheduled.map((item, idx) => {
+    const chain = String(item?.chain || '').trim().toUpperCase() || 'UNKNOWN';
+    const asset = parseInFlightAsset(item?.coin?.asset);
+    const amountE8 = num(item?.coin?.amount);
+    const releaseHeight = Math.max(0, Math.floor(num(item?.height)));
+    const blocksRemaining = currentHeight > 0 && releaseHeight > 0
+      ? Math.max(0, releaseHeight - currentHeight)
+      : 0;
+    const memoType = classifyOutboundMemo(item?.memo || item?.original_memo);
+    const signingHalted = isChainInSet(chain, halts.signingHaltedChains);
+
+    return {
+      renderKey: `${String(item?.in_hash || '')}:${chain}:${asset.raw}:${releaseHeight}:${idx}`,
+      inHash: String(item?.in_hash || ''),
+      chain,
+      asset,
+      amount: amountE8 / E8,
+      valueUsd: priceAssetAmountUsd(asset.raw, amountE8, priceMap),
+      memoType,
+      memo: String(item?.memo || ''),
+      toAddress: String(item?.to_address || ''),
+      vaultPubKey: String(item?.vault_pub_key || ''),
+      vaultShort: shortSuffix(item?.vault_pub_key, 4),
+      releaseHeight,
+      blocksRemaining,
+      etaSeconds: blocksRemaining * secondsPerBlock,
+      cloutSpentRune: num(item?.clout_spent) / E8,
+      signingHalted
+    };
+  }).sort((a, b) => a.releaseHeight - b.releaseHeight || (b.valueUsd ?? 0) - (a.valueUsd ?? 0));
+
+  const scheduledValueRune = num(input.queueSummary?.scheduled_outbound_value) / E8;
+  const scheduledCloutRune = num(input.queueSummary?.scheduled_outbound_clout) / E8;
+  const scheduledValueUsdFromQueue = scheduledValueRune > 0
+    ? priceAssetAmountUsd('THOR.RUNE', num(input.queueSummary?.scheduled_outbound_value), priceMap)
+    : 0;
+  const scheduledRowsUsd = scheduledRows.reduce((sum, row) => sum + (row.valueUsd || 0), 0);
+
+  const scheduledOutbounds = {
+    count: scheduledRows.length,
+    totalValueUsd: scheduledRowsUsd > 0 ? scheduledRowsUsd : (scheduledValueUsdFromQueue || 0),
+    scheduledValueRune,
+    scheduledCloutRune,
+    rows: scheduledRows
+  };
+
+  // 2B. Immediate Outbound Queue (Waiting for Keysign / Broadcast)
+  const outboundRows = rawOutbound.map((item, idx) => {
+    const chain = String(item?.chain || '').trim().toUpperCase() || 'UNKNOWN';
+    const asset = parseInFlightAsset(item?.coin?.asset);
+    const amountE8 = num(item?.coin?.amount);
+    const targetHeight = Math.max(0, Math.floor(num(item?.height)));
+    const memoType = classifyOutboundMemo(item?.memo || item?.original_memo);
+    const signingHalted = isChainInSet(chain, halts.signingHaltedChains);
+
+    /** @type {'signing_paused' | 'scheduled_retry' | 'delayed' | 'signing'} */
+    let status = 'signing';
+    let blocksDelta = 0;
+    if (signingHalted) {
+      status = 'signing_paused';
+      blocksDelta = currentHeight > 0 && targetHeight > 0 ? targetHeight - currentHeight : 0;
+    } else if (currentHeight > 0 && targetHeight > currentHeight) {
+      status = 'scheduled_retry';
+      blocksDelta = targetHeight - currentHeight;
+    } else if (currentHeight > 0 && targetHeight > 0 && currentHeight - targetHeight > 20) {
+      status = 'delayed';
+      blocksDelta = currentHeight - targetHeight;
+    }
+
+    return {
+      renderKey: `${String(item?.in_hash || '')}:${chain}:${asset.raw}:${targetHeight}:${idx}`,
+      inHash: String(item?.in_hash || ''),
+      chain,
+      asset,
+      amount: amountE8 / E8,
+      valueUsd: priceAssetAmountUsd(asset.raw, amountE8, priceMap),
+      memoType,
+      memo: String(item?.memo || ''),
+      toAddress: String(item?.to_address || ''),
+      vaultPubKey: String(item?.vault_pub_key || ''),
+      vaultShort: shortSuffix(item?.vault_pub_key, 4),
+      targetHeight,
+      signingHalted,
+      status,
+      blocksDelta
+    };
+  });
+
+  /** @type {Map<string, any>} */
+  const outboundByChainMap = new Map();
+  /** @type {Map<string, { type: string, count: number, totalUsd: number }>} */
+  const outboundByMemoMap = new Map();
+
+  for (const row of outboundRows) {
+    if (!outboundByChainMap.has(row.chain)) {
+      outboundByChainMap.set(row.chain, {
+        chain: row.chain,
+        count: 0,
+        totalUsd: 0,
+        signingHalted: row.signingHalted,
+        memoCounts: new Map(),
+        items: []
+      });
+    }
+    const group = outboundByChainMap.get(row.chain);
+    group.count += 1;
+    group.totalUsd += row.valueUsd || 0;
+    group.signingHalted = group.signingHalted || row.signingHalted;
+    group.memoCounts.set(row.memoType, (group.memoCounts.get(row.memoType) || 0) + 1);
+    group.items.push(row);
+
+    if (!outboundByMemoMap.has(row.memoType)) {
+      outboundByMemoMap.set(row.memoType, { type: row.memoType, count: 0, totalUsd: 0 });
+    }
+    const memoBucket = outboundByMemoMap.get(row.memoType);
+    memoBucket.count += 1;
+    memoBucket.totalUsd += row.valueUsd || 0;
+  }
+
+  const outboundByChain = [...outboundByChainMap.values()]
+    .map((group) => {
+      group.items.sort((a, b) => (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || a.targetHeight - b.targetHeight);
+      const memoBreakdown = [...group.memoCounts.entries()]
+        .map(([type, count]) => ({ type, count }))
+        .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type));
+      return {
+        chain: group.chain,
+        count: group.count,
+        totalUsd: group.totalUsd,
+        signingHalted: group.signingHalted,
+        memoBreakdown,
+        items: group.items
+      };
+    })
+    .sort((a, b) => b.count - a.count || b.totalUsd - a.totalUsd || a.chain.localeCompare(b.chain));
+
+  const outboundByMemo = [...outboundByMemoMap.values()]
+    .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type));
+
+  const outboundQueue = {
+    count: outboundRows.length,
+    reportedCount: num(input.queueSummary?.outbound ?? outboundRows.length),
+    totalUsd: outboundRows.reduce((sum, row) => sum + (row.valueUsd || 0), 0),
+    signingPausedCount: outboundRows.filter((row) => row.signingHalted).length,
+    byChain: outboundByChain,
+    byMemo: outboundByMemo,
+    rows: outboundRows
+  };
+
+  // 2B-combined: Unified Outbounds grouped by asset (Scheduled + Immediate)
+  /** @type {Map<string, any>} */
+  const outboundByAssetMap = new Map();
+  const combinedOutbounds = [
+    ...scheduledRows.map((row) => ({ ...row, queueKind: /** @type {'scheduled'} */ ('scheduled') })),
+    ...outboundRows.map((row) => ({ ...row, queueKind: /** @type {'immediate'} */ ('immediate') }))
+  ];
+
+  for (const row of combinedOutbounds) {
+    const key = row.asset.poolKey || row.asset.raw || `${row.chain}.UNKNOWN`;
+    if (!outboundByAssetMap.has(key)) {
+      outboundByAssetMap.set(key, {
+        key,
+        chain: row.chain,
+        asset: row.asset,
+        totalAmount: 0,
+        totalUsd: 0,
+        scheduledCount: 0,
+        immediateCount: 0,
+        totalCount: 0,
+        signingHalted: row.signingHalted,
+        soonestScheduledEtaSeconds: null,
+        memoCounts: new Map(),
+        items: []
+      });
+    }
+    const group = outboundByAssetMap.get(key);
+    group.totalAmount += row.amount || 0;
+    group.totalUsd += row.valueUsd || 0;
+    group.totalCount += 1;
+    group.signingHalted = group.signingHalted || row.signingHalted;
+    if (row.queueKind === 'scheduled') {
+      group.scheduledCount += 1;
+      if (
+        group.soonestScheduledEtaSeconds === null ||
+        row.etaSeconds < group.soonestScheduledEtaSeconds
+      ) {
+        group.soonestScheduledEtaSeconds = row.etaSeconds;
+      }
+    } else {
+      group.immediateCount += 1;
+    }
+    group.memoCounts.set(row.memoType, (group.memoCounts.get(row.memoType) || 0) + 1);
+    group.items.push(row);
+  }
+
+  const outboundByAsset = [...outboundByAssetMap.values()]
+    .map((group) => {
+      group.items.sort((a, b) => {
+        if (a.queueKind !== b.queueKind) return a.queueKind === 'scheduled' ? -1 : 1;
+        if (a.queueKind === 'scheduled') {
+          return a.releaseHeight - b.releaseHeight || (b.valueUsd ?? -1) - (a.valueUsd ?? -1);
+        }
+        return (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || a.targetHeight - b.targetHeight;
+      });
+      const memoBreakdown = [...group.memoCounts.entries()]
+        .map(([type, count]) => ({ type, count }))
+        .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type));
+      return {
+        key: group.key,
+        chain: group.chain,
+        asset: group.asset,
+        totalAmount: group.totalAmount,
+        totalUsd: group.totalUsd,
+        scheduledCount: group.scheduledCount,
+        immediateCount: group.immediateCount,
+        totalCount: group.totalCount,
+        signingHalted: group.signingHalted,
+        soonestScheduledEtaSeconds: group.soonestScheduledEtaSeconds,
+        memoBreakdown,
+        items: group.items
+      };
+    })
+    .sort((a, b) => b.totalUsd - a.totalUsd || b.totalCount - a.totalCount || a.asset.label.localeCompare(b.asset.label));
+
+  // 2C. TSS Blame (Keysign & Keygen)
+  const blameRows = rawBlame.map((node) => {
+    const nodeAddress = String(node?.node_address || '').trim();
+    const operatorAddress = String(node?.node_operator_address || '').trim();
+    const keysignSinceChurn = Math.max(0, Math.floor(num(node?.keysign_blame_count_since_churn)));
+    const keygenSinceChurn = Math.max(0, Math.floor(num(node?.keygen_blame_count_since_churn)));
+    const keysignTotal = Math.max(0, Math.floor(num(node?.keysign_blame_count_total)));
+    const keygenTotal = Math.max(0, Math.floor(num(node?.keygen_blame_count_total)));
+
+    return {
+      nodeAddress,
+      nodeShort: shortSuffix(nodeAddress, 4),
+      operatorAddress,
+      operatorShort: shortSuffix(operatorAddress, 4),
+      keysignSinceChurn,
+      keygenSinceChurn,
+      totalSinceChurn: keysignSinceChurn + keygenSinceChurn,
+      keysignTotal,
+      keygenTotal,
+      totalAllTime: keysignTotal + keygenTotal
+    };
+  }).filter((row) => row.nodeAddress);
+
+  const sortBlame = (a, b) => (
+    b.totalSinceChurn - a.totalSinceChurn ||
+    b.keysignSinceChurn - a.keysignSinceChurn ||
+    b.totalAllTime - a.totalAllTime ||
+    a.nodeAddress.localeCompare(b.nodeAddress)
+  );
+
+  const sinceChurnRows = blameRows.filter((row) => row.totalSinceChurn > 0).sort(sortBlame);
+  const allTimeRows = blameRows.filter((row) => row.totalAllTime > 0).sort(sortBlame);
+
+  const tssBlame = {
+    totalNodes: blameRows.length,
+    nodesWithKeysignSinceChurn: blameRows.filter((row) => row.keysignSinceChurn > 0).length,
+    nodesWithKeygenSinceChurn: blameRows.filter((row) => row.keygenSinceChurn > 0).length,
+    nodesWithAnySinceChurn: sinceChurnRows.length,
+    totalKeysignSinceChurn: blameRows.reduce((sum, row) => sum + row.keysignSinceChurn, 0),
+    totalKeygenSinceChurn: blameRows.reduce((sum, row) => sum + row.keygenSinceChurn, 0),
+    sinceChurnRows,
+    allTimeRows
+  };
+
+  return {
+    currentHeight,
+    secondsPerBlock,
+    marketStreaming,
+    limitSwaps,
+    scheduledOutbounds,
+    outboundQueue,
+    outboundByAsset,
+    tssBlame,
+    halts
+  };
+}

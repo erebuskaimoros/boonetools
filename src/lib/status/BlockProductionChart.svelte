@@ -21,7 +21,7 @@
    * } | null} */
   export let history = null;
 
-  const WIDTH = 1000;
+  const MIN_WIDTH = 320;
   const HEIGHT = 220;
   const LEFT = 52;
   const RIGHT = 18;
@@ -33,6 +33,9 @@
   const TOOLTIP_HEIGHT = 72;
   const RECONCILE_INTERVAL_MS = 15_000;
   const HEALTHY_REPAIR_INTERVAL_MS = 5 * 60_000;
+
+  let containerWidth = 0;
+  $: chartWidth = Math.max(MIN_WIDTH, Math.floor(containerWidth || 960));
 
   /** @type {number | null} */
   let activePointIndex = null;
@@ -97,21 +100,21 @@
   });
   $: yTicks = yScale.ticks;
   $: targetY = chartY(TARGET_SECONDS, yScale);
-  $: xTicks = buildHourlyTicks(startTime, endTime);
+  $: xTicks = buildHourlyTicks(startTime, endTime, chartWidth);
   $: linePath = points.map((point, index) => (
-    `${index === 0 ? 'M' : 'L'} ${chartX(point, index).toFixed(2)} ${chartY(point.seconds, yScale).toFixed(2)}`
+    `${index === 0 ? 'M' : 'L'} ${chartX(point, index, chartWidth).toFixed(2)} ${chartY(point.seconds, yScale).toFixed(2)}`
   )).join(' ');
   $: areaPath = points.length > 1
-    ? `${linePath} L ${chartX(points.at(-1), points.length - 1).toFixed(2)} ${BOTTOM} L ${chartX(points[0], 0).toFixed(2)} ${BOTTOM} Z`
+    ? `${linePath} L ${chartX(points.at(-1), points.length - 1, chartWidth).toFixed(2)} ${BOTTOM} L ${chartX(points[0], 0, chartWidth).toFixed(2)} ${BOTTOM} Z`
     : '';
   $: activePoint = activePointIndex === null ? null : points[activePointIndex] || null;
   $: activePointX = activePoint && activePointIndex !== null
-    ? chartX(activePoint, activePointIndex)
+    ? chartX(activePoint, activePointIndex, chartWidth)
     : 0;
   $: activePointY = activePoint ? chartY(activePoint.seconds, yScale) : 0;
   $: tooltipX = Math.max(
-    LEFT,
-    Math.min(WIDTH - RIGHT - TOOLTIP_WIDTH, activePointX - (TOOLTIP_WIDTH / 2))
+    8,
+    Math.min(chartWidth - RIGHT - TOOLTIP_WIDTH, activePointX - (TOOLTIP_WIDTH / 2))
   );
   $: tooltipY = activePointY - TOOLTIP_HEIGHT - 12 < TOP
     ? activePointY + 12
@@ -210,8 +213,8 @@
     }
   }
 
-  function chartX(point, index) {
-    const plotWidth = WIDTH - LEFT - RIGHT;
+  function chartX(point, index, width = chartWidth) {
+    const plotWidth = width - LEFT - RIGHT;
     if (endTime <= startTime) return LEFT + (plotWidth * (index / Math.max(1, points.length - 1)));
     return LEFT + (((point.timestamp - startTime) / (endTime - startTime)) * plotWidth);
   }
@@ -230,17 +233,28 @@
     return `${Number(value).toFixed(Number(value) < 10 ? 2 : 1)}s`;
   }
 
-  function buildHourlyTicks(start, end) {
+  function buildHourlyTicks(start, end, width = chartWidth) {
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];
+    const plotWidth = Math.max(1, width - LEFT - RIGHT);
+    const totalHours = Math.max(1, (end - start) / (60 * 60 * 1000));
+    const maxLabels = Math.max(2, Math.floor(plotWidth / 48));
+    const steps = [1, 2, 3, 4, 6, 8, 12];
+    const hourStep = steps.find((step) => totalHours / step <= maxLabels) || 12;
+
     const firstHour = new Date(start);
     firstHour.setMinutes(0, 0, 0);
     if (firstHour.getTime() < start) firstHour.setHours(firstHour.getHours() + 1);
+    if (hourStep > 1) {
+      const rem = firstHour.getHours() % hourStep;
+      if (rem !== 0) firstHour.setHours(firstHour.getHours() + (hourStep - rem));
+    }
 
     const ticks = [];
-    for (let time = firstHour.getTime(); time <= end && ticks.length < 72; time += 60 * 60 * 1000) {
+    const stepMs = hourStep * 60 * 60 * 1000;
+    for (let time = firstHour.getTime(); time <= end && ticks.length < 72; time += stepMs) {
       ticks.push({
         time,
-        x: LEFT + (((time - start) / (end - start)) * (WIDTH - LEFT - RIGHT))
+        x: LEFT + (((time - start) / (end - start)) * plotWidth)
       });
     }
     return ticks;
@@ -277,7 +291,7 @@
         pointer.y = event.clientY;
         const chartPointer = pointer.matrixTransform(screenTransform.inverse());
         if (Number.isFinite(chartPointer.x)) {
-          return Math.max(LEFT, Math.min(WIDTH - RIGHT, chartPointer.x));
+          return Math.max(LEFT, Math.min(chartWidth - RIGHT, chartPointer.x));
         }
       }
     } catch {
@@ -286,8 +300,8 @@
 
     const bounds = svg.getBoundingClientRect();
     if (!bounds.width) return LEFT;
-    const x = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
-    return Math.max(LEFT, Math.min(WIDTH - RIGHT, x));
+    const x = ((event.clientX - bounds.left) / bounds.width) * chartWidth;
+    return Math.max(LEFT, Math.min(chartWidth - RIGHT, x));
   }
 
   function updateChartTooltip(event) {
@@ -309,7 +323,7 @@
   }
 
   function timestampAtX(x) {
-    const plotWidth = WIDTH - LEFT - RIGHT;
+    const plotWidth = chartWidth - LEFT - RIGHT;
     return startTime + (((x - LEFT) / plotWidth) * (endTime - startTime));
   }
 
@@ -407,72 +421,74 @@
 
   {#if points.length > 1}
     <div class="chart-scroll">
-      <svg
-        bind:this={chartElement}
-        viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-        role="img"
-        aria-label="Every THORChain block interval in the last 24 hours. Hover anywhere for the nearest block or drag to zoom."
-        on:mousemove={updateChartTooltip}
-      >
-        {#each yTicks as tick}
-          <line class="grid-line" x1={LEFT} x2={WIDTH - RIGHT} y1={chartY(tick, yScale)} y2={chartY(tick, yScale)} />
-          <text class="axis-label y-label" x={LEFT - 9} y={chartY(tick, yScale) + 3}>{formatAxisSeconds(tick)}</text>
-        {/each}
+      <div class="chart-frame" bind:clientWidth={containerWidth}>
+        <svg
+          bind:this={chartElement}
+          viewBox={`0 0 ${chartWidth} ${HEIGHT}`}
+          role="img"
+          aria-label="Every THORChain block interval in the last 24 hours. Hover anywhere for the nearest block or drag to zoom."
+          on:mousemove={updateChartTooltip}
+        >
+          {#each yTicks as tick}
+            <line class="grid-line" x1={LEFT} x2={chartWidth - RIGHT} y1={chartY(tick, yScale)} y2={chartY(tick, yScale)} />
+            <text class="axis-label y-label" x={LEFT - 9} y={chartY(tick, yScale) + 3}>{formatAxisSeconds(tick)}</text>
+          {/each}
 
-        {#each xTicks as tick}
-          <line class="grid-line vertical" x1={tick.x} x2={tick.x} y1={TOP} y2={BOTTOM} />
-          <line class="hour-tick" x1={tick.x} x2={tick.x} y1={BOTTOM} y2={BOTTOM + 4} />
-          <text class="axis-label x-label" x={tick.x} y={HEIGHT - 11}>{formatChartHour(tick.time)}</text>
-        {/each}
+          {#each xTicks as tick}
+            <line class="grid-line vertical" x1={tick.x} x2={tick.x} y1={TOP} y2={BOTTOM} />
+            <line class="hour-tick" x1={tick.x} x2={tick.x} y1={BOTTOM} y2={BOTTOM + 4} />
+            <text class="axis-label x-label" x={tick.x} y={HEIGHT - 11}>{formatChartHour(tick.time)}</text>
+          {/each}
 
-        <line class="target-line" x1={LEFT} x2={WIDTH - RIGHT} y1={targetY} y2={targetY} />
-        <text class="target-label" x={WIDTH - RIGHT - 4} y={targetY - 6}>6S TARGET</text>
+          <line class="target-line" x1={LEFT} x2={chartWidth - RIGHT} y1={targetY} y2={targetY} />
+          <text class="target-label" x={chartWidth - RIGHT - 4} y={targetY - 6}>6S TARGET</text>
 
-        <path class="series-area" d={areaPath}></path>
-        <path class="series-line" d={linePath}></path>
+          <path class="series-area" d={areaPath}></path>
+          <path class="series-line" d={linePath}></path>
 
-        <rect
-          class="zoom-capture"
-          x={LEFT}
-          y={TOP}
-          width={WIDTH - LEFT - RIGHT}
-          height={BOTTOM - TOP}
-          role="application"
-          aria-label="Drag to zoom into a block interval range"
-          on:pointerdown={startZoomSelection}
-          on:pointermove={updateZoomSelection}
-          on:pointerup={finishZoomSelection}
-          on:pointercancel={cancelZoomSelection}
-        ></rect>
+          <rect
+            class="zoom-capture"
+            x={LEFT}
+            y={TOP}
+            width={chartWidth - LEFT - RIGHT}
+            height={BOTTOM - TOP}
+            role="application"
+            aria-label="Drag to zoom into a block interval range"
+            on:pointerdown={startZoomSelection}
+            on:pointermove={updateZoomSelection}
+            on:pointerup={finishZoomSelection}
+            on:pointercancel={cancelZoomSelection}
+          ></rect>
 
-        {#if selecting && selectionWidth > 0}
-          <g class="zoom-selection" aria-hidden="true">
-            <rect x={selectionLeft} y={TOP} width={selectionWidth} height={BOTTOM - TOP}></rect>
-            <line x1={selectionLeft} x2={selectionLeft} y1={TOP} y2={BOTTOM}></line>
-            <line x1={selectionLeft + selectionWidth} x2={selectionLeft + selectionWidth} y1={TOP} y2={BOTTOM}></line>
-            {#if selectionWidth > 90}
-              <text x={selectionLeft + (selectionWidth / 2)} y={TOP + 13}>RELEASE TO ZOOM</text>
-            {/if}
-          </g>
-        {/if}
+          {#if selecting && selectionWidth > 0}
+            <g class="zoom-selection" aria-hidden="true">
+              <rect x={selectionLeft} y={TOP} width={selectionWidth} height={BOTTOM - TOP}></rect>
+              <line x1={selectionLeft} x2={selectionLeft} y1={TOP} y2={BOTTOM}></line>
+              <line x1={selectionLeft + selectionWidth} x2={selectionLeft + selectionWidth} y1={TOP} y2={BOTTOM}></line>
+              {#if selectionWidth > 90}
+                <text x={selectionLeft + (selectionWidth / 2)} y={TOP + 13}>RELEASE TO ZOOM</text>
+              {/if}
+            </g>
+          {/if}
 
-        {#if activePoint}
-          <line class="tooltip-guide" x1={activePointX} x2={activePointX} y1={TOP} y2={BOTTOM}></line>
-          <circle class="tooltip-anchor" cx={activePointX} cy={activePointY} r="4"></circle>
-          <g class="chart-tooltip" transform={`translate(${tooltipX} ${tooltipY})`} aria-hidden="true">
-            <rect width={TOOLTIP_WIDTH} height={TOOLTIP_HEIGHT}></rect>
-            <text class="tooltip-time" x="10" y="18">{formatTooltipTime(activePoint)}</text>
-            <line x1="10" x2={TOOLTIP_WIDTH - 10} y1="28" y2="28"></line>
-            <text class="tooltip-key" x="10" y="44">INTERVAL</text>
-            <text class="tooltip-value accent" x="10" y="63">{formatSeconds(activePoint.seconds)}</text>
-            <text class="tooltip-key" x="108" y="44">BLOCK</text>
-            <text class="tooltip-value" x="108" y="63">{Number(activePoint.height || 0).toLocaleString('en-US')}</text>
-            <text class="tooltip-key" x="205" y="44">SOURCE</text>
-            <text class="tooltip-value" x="205" y="63">header</text>
-          </g>
-        {/if}
+          {#if activePoint}
+            <line class="tooltip-guide" x1={activePointX} x2={activePointX} y1={TOP} y2={BOTTOM}></line>
+            <circle class="tooltip-anchor" cx={activePointX} cy={activePointY} r="4"></circle>
+            <g class="chart-tooltip" transform={`translate(${tooltipX} ${tooltipY})`} aria-hidden="true">
+              <rect width={TOOLTIP_WIDTH} height={TOOLTIP_HEIGHT}></rect>
+              <text class="tooltip-time" x="10" y="18">{formatTooltipTime(activePoint)}</text>
+              <line x1="10" x2={TOOLTIP_WIDTH - 10} y1="28" y2="28"></line>
+              <text class="tooltip-key" x="10" y="44">INTERVAL</text>
+              <text class="tooltip-value accent" x="10" y="63">{formatSeconds(activePoint.seconds)}</text>
+              <text class="tooltip-key" x="108" y="44">BLOCK</text>
+              <text class="tooltip-value" x="108" y="63">{Number(activePoint.height || 0).toLocaleString('en-US')}</text>
+              <text class="tooltip-key" x="205" y="44">SOURCE</text>
+              <text class="tooltip-value" x="205" y="63">header</text>
+            </g>
+          {/if}
 
-      </svg>
+        </svg>
+      </div>
     </div>
   {:else}
     <div class="empty-chart"><span>▓░░░░</span> Collecting block headers...</div>
@@ -536,14 +552,17 @@
   .reset-zoom:hover, .reset-zoom:focus-visible { border-color: #00cc66; color: #00cc66; outline: none; }
 
   .chart-scroll {
-    overflow-x: auto;
+    overflow: hidden;
     padding: 8px 12px 0;
+  }
+
+  .chart-frame {
+    width: 100%;
   }
 
   svg {
     display: block;
-    width: max(100%, 1000px);
-    min-width: 1000px;
+    width: 100%;
     height: 220px;
   }
 

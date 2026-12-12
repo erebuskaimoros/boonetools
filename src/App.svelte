@@ -468,7 +468,7 @@
   }
 
   async function focusNavigationSearch() {
-    const mobile = isDesktopApp || window.matchMedia('(max-width: 768px)').matches;
+    const mobile = isDesktopApp || window.matchMedia('(max-width: 1024px)').matches;
     if (mobile) navOpen = true;
     else if (navCollapsed) toggleCollapsed();
     await tick();
@@ -979,7 +979,7 @@
 
   /* ---- MOBILE: dropdown nav instead of sidebar ---- */
 
-  @media (max-width: 768px) {
+  @media (max-width: 1024px) {
     .sidebar {
       display: none;
     }

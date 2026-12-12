@@ -6,20 +6,33 @@
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchNodeVotesDashboard } from './node-votes/api.js';
   import { formatCountdownTimer } from './nodes/model.js';
-  import { fetchStatusDashboard, fetchStatusLive } from './status/api.js';
+  import { fetchStatusDashboard, fetchStatusInFlight, fetchStatusLive } from './status/api.js';
   import { mergeLiveStatus, statusPresentation, summarizeStatusWarnings } from './status/freshness.js';
   import BlockProductionChart from './status/BlockProductionChart.svelte';
+  import InFlightTab from './status/InFlightTab.svelte';
   import { formatChurnCountdown, getChurnDisplayState } from './status/churn-countdown.js';
   import { groupStuckTransactionsByChain } from './status/stuck-transactions.js';
 
   const DASHBOARD_REFRESH_INTERVAL_MS = 60_000;
   const LIVE_REFRESH_INTERVAL_MS = 15_000;
+  const IN_FLIGHT_REFRESH_INTERVAL_MS = 15_000;
   const SSE_HINT_JITTER_MIN_MS = 100;
   const SSE_HINT_JITTER_MAX_MS = 350;
   const number = new Intl.NumberFormat('en-US');
   const blockLagNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 
   let dashboard = null;
+  let activeTab = 'overview';
+  let inFlightData = null;
+  let inFlightLoading = false;
+  let inFlightRefreshing = false;
+  let inFlightError = '';
+  let inFlightWarnings = [];
+  let inFlightFetchedAtMs = 0;
+  let inFlightRequestInFlight = false;
+  let inFlightRefreshTimer;
+  let inFlightHeightAnchorMs = Date.now();
+  let lastInFlightHeight = 0;
   let liveStatus = null;
   let liveVotesDashboard = null;
   let devUpgradeProposals = null;
@@ -87,6 +100,10 @@
   $: if (thorchainHeight > devUpgradeHeight) {
     devUpgradeHeight = thorchainHeight;
     devUpgradeAnchorMs = Date.now();
+  }
+  $: if (thorchainHeight > lastInFlightHeight) {
+    lastInFlightHeight = thorchainHeight;
+    inFlightHeightAnchorMs = Date.now();
   }
   $: scheduledUpgrade = currentDashboard?.network?.scheduled_upgrade
     || (devUpgradeProposals ? buildScheduledUpgrade(devUpgradeProposals, thorchainHeight, devUpgradeAnchorMs, { secondsPerBlock: currentDashboard?.churn?.secondsPerBlock }) : null);
@@ -196,6 +213,9 @@
     visibilityHandler = () => {
       if (document.visibilityState !== 'visible') return;
       loadLiveStatus({ revalidate: true });
+      if (activeTab === 'in-flight') {
+        loadInFlight({ silent: true });
+      }
       const dashboardAgeMs = Date.now() - Date.parse(dashboard?.as_of || '');
       if (!Number.isFinite(dashboardAgeMs) || dashboardAgeMs >= DASHBOARD_REFRESH_INTERVAL_MS) {
         loadStatus({ silent: true });
@@ -208,6 +228,7 @@
   onDestroy(() => {
     clearInterval(refreshTimer);
     clearInterval(liveRefreshTimer);
+    clearInterval(inFlightRefreshTimer);
     clearInterval(countdownTimer);
     clearTimeout(liveHintTimer);
     clearTimeout(votesHintTimer);
@@ -319,14 +340,60 @@
     }
   }
 
+  function selectTab(nextTab) {
+    if (activeTab === nextTab) return;
+    activeTab = nextTab;
+    clearInterval(inFlightRefreshTimer);
+    inFlightRefreshTimer = null;
+    if (nextTab === 'in-flight') {
+      loadInFlight({ silent: Boolean(inFlightData) });
+      inFlightRefreshTimer = setInterval(() => {
+        if (document.visibilityState === 'visible' && activeTab === 'in-flight') {
+          loadInFlight({ silent: true });
+        }
+      }, IN_FLIGHT_REFRESH_INTERVAL_MS);
+    }
+  }
+
+  async function loadInFlight(options = {}) {
+    if (inFlightRequestInFlight) return;
+    inFlightRequestInFlight = true;
+    if (!options.silent && !inFlightData) {
+      inFlightLoading = true;
+    } else {
+      inFlightRefreshing = true;
+    }
+
+    try {
+      const result = await fetchStatusInFlight({ forceRefresh: Boolean(options.forceRefresh) });
+      inFlightData = result.raw;
+      inFlightWarnings = result.warnings || [];
+      inFlightFetchedAtMs = result.fetchedAtMs || Date.now();
+      inFlightError = '';
+      if (thorchainHeight > 0) {
+        inFlightHeightAnchorMs = Date.now();
+      }
+    } catch (loadError) {
+      inFlightError = loadError?.message || 'In-flight THORNode queues are unavailable.';
+    } finally {
+      inFlightRequestInFlight = false;
+      inFlightLoading = false;
+      inFlightRefreshing = false;
+    }
+  }
+
   async function refreshStatus() {
     if (refreshing) return;
     refreshing = true;
     try {
-      await Promise.all([
+      const jobs = [
         loadStatus({ revalidate: true }),
         loadLiveStatus({ revalidate: true })
-      ]);
+      ];
+      if (activeTab === 'in-flight') {
+        jobs.push(loadInFlight({ forceRefresh: true, silent: true }));
+      }
+      await Promise.all(jobs);
     } finally {
       refreshing = false;
     }
@@ -603,6 +670,31 @@
       </div>
     </section>
 
+    <div class="tab-bar" role="tablist" aria-label="Network status views">
+      <button
+        type="button"
+        role="tab"
+        id="status-tab-overview"
+        aria-selected={activeTab === 'overview'}
+        aria-controls="status-panel-overview"
+        class="tab-btn"
+        class:tab-active={activeTab === 'overview'}
+        on:click={() => selectTab('overview')}
+      >Overview</button>
+      <button
+        type="button"
+        role="tab"
+        id="status-tab-in-flight"
+        aria-selected={activeTab === 'in-flight'}
+        aria-controls="status-panel-in-flight"
+        class="tab-btn"
+        class:tab-active={activeTab === 'in-flight'}
+        on:click={() => selectTab('in-flight')}
+      >In-flight</button>
+    </div>
+
+    {#if activeTab === 'overview'}
+      <div role="tabpanel" id="status-panel-overview" aria-labelledby="status-tab-overview">
     <section class="block chain-block">
       <div class="block-title">
         <h2><span>▌</span> Chain Availability</h2>
@@ -892,6 +984,23 @@
       SSE {streamStatus === 'live' ? 'stream' : streamStatus} · THORNode live state 15s · stuck-tx scan 60s
       {#if lastUpdated}<em>snapshot {formatDateTime(lastUpdated)}</em>{/if}
     </div>
+      </div>
+    {:else}
+      <div role="tabpanel" id="status-panel-in-flight" aria-labelledby="status-tab-in-flight" class="in-flight-panel">
+        <InFlightTab
+          rawData={inFlightData}
+          loading={inFlightLoading}
+          refreshing={inFlightRefreshing}
+          error={inFlightError}
+          warnings={inFlightWarnings}
+          fetchedAtMs={inFlightFetchedAtMs}
+          currentHeight={thorchainHeight}
+          secondsPerBlock={Number(churnStatus?.secondsPerBlock) || 6}
+          {countdownNowMs}
+          heightAnchorMs={inFlightHeightAnchorMs}
+        />
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -901,7 +1010,9 @@
   }
 
   .status-dashboard {
-    width: min(1080px, calc(100% - 32px));
+    container-type: inline-size;
+    container-name: status-dash;
+    width: calc(100% - 48px);
     margin: 0 auto;
     padding: 24px 0 56px;
     color: var(--term-text-body, #e8e8e8);
@@ -1034,7 +1145,9 @@
   .stall-alert p { margin: 4px 0 0; color: var(--term-text-2); }
 
   .network-callout {
+    min-width: 0;
     min-height: 78px;
+    overflow: hidden;
     padding: 14px 16px;
     border: 1px solid #1a1a1a;
     border-left: 2px solid #00cc66;
@@ -1049,13 +1162,14 @@
     gap: 16px;
     margin-bottom: 16px;
   }
-  .network-state { min-width: 168px; gap: 12px; }
+  .network-state { flex: 0 0 auto; min-width: 148px; gap: 12px; }
   .network-state small { display: block; margin-bottom: 3px; color: var(--term-text-4); font: 700 11px/1.4 'JetBrains Mono', monospace; letter-spacing: .14em; }
   .network-state strong { color: var(--term-text, #f5f5f5); font: 800 16px/1.2 'JetBrains Mono', monospace; text-transform: uppercase; }
 
   .network-notes {
-    flex: 1;
-    padding: 0 24px;
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 20px;
     border-left: 1px solid #1a1a1a;
   }
 
@@ -1183,6 +1297,39 @@
     font-weight: 700;
     letter-spacing: .02em;
     white-space: nowrap;
+  }
+
+  .tab-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    padding: 7px 14px;
+    border: 1px solid var(--term-border);
+    border-radius: 0;
+    background: var(--term-surface);
+    color: var(--term-text-3);
+    font: 700 11.5px/1.2 'JetBrains Mono', monospace;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  .tab-btn:hover {
+    color: var(--term-text);
+  }
+  .tab-btn:focus-visible {
+    outline: 1px solid var(--term-accent);
+    outline-offset: 2px;
+  }
+  .tab-btn.tab-active {
+    color: var(--term-accent);
+    border-color: var(--term-accent);
+    background: var(--term-accent-soft);
+  }
+  .in-flight-panel {
+    min-height: 180px;
   }
 
   .block {
@@ -1402,25 +1549,27 @@
   @keyframes cursor-blink { 50% { opacity: 0; } }
   @keyframes loader { 50% { opacity: .35; } }
 
-  @media (max-width: 820px) {
+  @container status-dash (max-width: 960px) {
     .overview-grid { grid-template-columns: 1fr; }
+    .lower-grid { grid-template-columns: 1fr; }
+    .churn-card { justify-content: flex-start; }
+  }
+
+  @container status-dash (max-width: 680px) {
+    .network-callout { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+    .network-notes { order: 3; flex: 0 0 100%; width: 100%; padding: 12px 0 0; border-top: 1px solid #1a1a1a; border-left: 0; }
+    .text-link { margin-left: auto; }
     .metric-grid { grid-template-columns: repeat(2, 1fr); }
     .metric:nth-child(2) { border-right: 0; }
     .metric:nth-child(-n + 2) { border-bottom: 1px solid #1a1a1a; }
-    .lower-grid { grid-template-columns: 1fr; }
-    .network-callout { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
-    .network-notes { order: 3; width: 100%; padding: 12px 0 0; border-top: 1px solid #1a1a1a; border-left: 0; }
-    .text-link { margin-left: auto; }
-    .churn-card { justify-content: flex-start; }
     .stuck-bundle summary { grid-template-columns: minmax(140px, 1fr) 110px 125px minmax(155px, auto); }
     .stuck-bundle-stages { display: none; }
   }
 
-  @media (max-width: 560px) {
-    .status-dashboard { width: min(100% - 20px, 1080px); padding-top: 14px; }
-    .title-row { align-items: flex-start; }
+  @container status-dash (max-width: 520px) {
+    .title-row { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
     h1 { font-size: 23px; }
-    .title-row p { max-width: 280px; font-size: 13px; }
+    .title-row p { max-width: 100%; font-size: 13px; }
     .command-line > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .metric { min-height: 100px; padding: 14px; }
     .metric strong { font-size: 19px; }
@@ -1435,5 +1584,14 @@
     .stuck-bundle-metric:nth-child(4),
     .stuck-bundle-action { justify-self: end; }
     .stuck-bundle-action { grid-column: 1 / -1; width: 100%; padding-top: 8px; border-top: 1px solid #181112; }
+  }
+
+  @container status-dash (max-width: 360px) {
+    .churn-main { flex-direction: column; align-items: stretch; gap: 10px; }
+    .churn-meta { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid #1a1a1a; }
+  }
+
+  @media (max-width: 560px) {
+    .status-dashboard { width: calc(100% - 24px); padding-top: 14px; }
   }
 </style>
