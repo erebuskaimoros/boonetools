@@ -64,7 +64,6 @@
   let activeTab = 'vote';
   let categoryFilter = 'all';
   let expandedVoteKey = '';
-  let activeVotesKey = '';
   let expandedNodeAddress = '';
   let voteSortMode = 'last-vote';
   let nodeSortMode = 'last-vote';
@@ -999,33 +998,16 @@
     });
   }
 
-  async function toggleVoteKey(key) {
+  async function toggleVoteKey(row) {
+    const key = row.mimir_key;
     if (expandedVoteKey === key) {
       expandedVoteKey = '';
       return;
     }
     expandedVoteKey = key;
-    const row = dashboard?.by_vote?.find((candidate) => candidate.mimir_key === key);
-    if (!Array.isArray(row?.vote_history)) {
+    if (!isVersionRow(row) && !Array.isArray(row.vote_history)) {
       await loadVoteDetails(key, false, { revision: lastSummaryRevision });
     }
-  }
-
-  function canInspectActiveVotes(row) {
-    if (isVersionRow(row)) return true;
-    return (
-      activeNodes.length > 0 &&
-      Array.isArray(row?.values) &&
-      row?.current_vote_source !== 'historical-expired'
-    );
-  }
-
-  function toggleActiveVotes(key) {
-    if (activeVotesKey === key) {
-      activeVotesKey = '';
-      return;
-    }
-    activeVotesKey = key;
   }
 
   function displayActiveVoteValue(row, value) {
@@ -1435,7 +1417,7 @@
     {#if activeTab === 'vote'}
       <section class="table-block">
         <div class="block-title"><span></span> Vote-Key Rollup <em>{tableVoteRows.length} rows</em></div>
-        <div class="table-wrap">
+        <div class="table-wrap vote-table-wrap">
           <table>
             <thead>
               <tr>
@@ -1460,7 +1442,8 @@
             <tbody>
               {#each tableVoteRows as row (row.mimir_key)}
                 {@const versionRow = isVersionRow(row)}
-                {@const rowOpen = versionRow ? activeVotesKey === row.mimir_key : expandedVoteKey === row.mimir_key}
+                {@const rowOpen = expandedVoteKey === row.mimir_key}
+                {@const detailId = `vote-details-${row.mimir_key}`}
                 {@const bpRowStances = bpMatch?.nodes?.length ? bondedStancesForVoteRow(row, bpMatch) : null}
                 <tr class:expanded={rowOpen} class:live-flash={flashedVoteKeys.has(row.mimir_key)}>
                   <td class="key-cell">
@@ -1468,9 +1451,10 @@
                       <button
                         class="key-button"
                         aria-expanded={rowOpen}
-                        on:click={() => versionRow ? toggleActiveVotes(row.mimir_key) : toggleVoteKey(row.mimir_key)}
+                        aria-controls={rowOpen ? detailId : undefined}
+                        on:click={() => toggleVoteKey(row)}
                       >
-                        <span>{rowOpen ? '-' : '+'}</span>
+                        <span aria-hidden="true">{rowOpen ? '-' : '+'}</span>
                         <strong>{row.mimir_key}</strong>
                       </button>
                       {#if !versionRow}
@@ -1534,30 +1518,22 @@
                     {/if}
                   </td>
                   <td>
-                    {#if canInspectActiveVotes(row)}
-                      <button
-                        class="active-votes-button"
-                        class:ready={isVoteApproved(row)}
-                        class:active={activeVotesKey === row.mimir_key}
-                        aria-expanded={activeVotesKey === row.mimir_key}
-                        aria-controls="active-votes-{row.mimir_key}"
-                        on:click={() => toggleActiveVotes(row.mimir_key)}
-                        title="Show every active validator grouped by its current vote value"
-                      >
-                        <span>{versionRow
-                          ? (row.rollout.minVersionReached
-                            ? `${formatNumber(row.rollout.remaining)} left`
-                            : `${formatNumber(row.rollout.toSuperMajority)} short`)
-                          : isVoteApproved(row)
-                            ? (isUpgradeVote(row) ? 'APPROVED' : 'PASSED')
-                            : `${formatNumber(row.votes_to_consensus || 0)} short`}</span>
-                        <i aria-hidden="true">{activeVotesKey === row.mimir_key ? '-' : '+'}</i>
-                      </button>
-                    {:else if isVoteApproved(row)}
-                      <strong class="ready">{isUpgradeVote(row) ? 'APPROVED' : 'PASSED'}</strong>
-                    {:else}
-                      <strong>{formatNumber(row.votes_to_consensus || 0)} short</strong>
-                    {/if}
+                    <button
+                      class="threshold-button"
+                      class:ready={isVoteApproved(row)}
+                      aria-expanded={rowOpen}
+                      aria-controls={rowOpen ? detailId : undefined}
+                      on:click={() => toggleVoteKey(row)}
+                      title={versionRow ? 'Toggle validator versions' : 'Toggle vote details'}
+                    >
+                      {versionRow
+                        ? (row.rollout.minVersionReached
+                          ? `${formatNumber(row.rollout.remaining)} left`
+                          : `${formatNumber(row.rollout.toSuperMajority)} short`)
+                        : isVoteApproved(row)
+                          ? (isUpgradeVote(row) ? 'APPROVED' : 'PASSED')
+                          : `${formatNumber(row.votes_to_consensus || 0)} short`}
+                    </button>
                     <small>{versionRow
                       ? (row.rollout.minVersionReached
                         ? `min version set · network at ${formatNumber(row.rollout.total)}`
@@ -1574,261 +1550,254 @@
                     {/if}
                   </td>
                 </tr>
-                {#if activeVotesKey === row.mimir_key}
-                  {@const panelNodes = versionRow ? row.active_nodes : activeNodes}
-                  {@const activeVoteGroups = groupActiveVotersByValue(panelNodes, row.values)}
-                  {@const notVotedCount = activeVoteGroups.find((group) => group.is_missing)?.count || 0}
-                  {@const votedCount = panelNodes.length - notVotedCount}
-                  <tr class="active-votes-row" id="active-votes-{row.mimir_key}">
-                    <td colspan="6">
-                      <div class="active-votes-panel">
-                        <div class="active-votes-heading">
-                          {#if versionRow}
-                            <strong>Active validator versions</strong>
-                            <span>{formatNumber(row.rollout.updated)} updated · {formatNumber(row.rollout.remaining)} not updated · {formatNumber(row.rollout.total)} active</span>
-                          {:else}
-                            <strong>Active validator vote status</strong>
-                            <span>{formatNumber(votedCount)} voted · {formatNumber(notVotedCount)} not voted · {formatNumber(activeNodes.length)} active</span>
-                          {/if}
-                        </div>
-                        <p>
-                          {#if versionRow}
-                            This release has no on-chain proposal; operators update their own nodes.
-                            {#if row.rollout.minVersionReached}
-                              A supermajority runs <strong>{row.rollout.target}</strong>, so it is the minimum version to join. The network moves to it when the remaining {formatNumber(row.rollout.remaining)} validators update or churn out.
-                            {:else}
-                              {formatNumber(row.rollout.toSuperMajority)} more validators on <strong>{row.rollout.target}</strong> make it the minimum version to join ({formatNumber(row.rollout.superMajority)} of {formatNumber(row.rollout.total)}). The network moves to it when every active validator runs it.
-                            {/if}
-                          {:else if isVoteApproved(row)}
-                            Consensus has passed. These are the current active validator stances, grouped by value.
-                          {:else}
-                            {formatNumber(row.votes_to_consensus || 0)} more matching <strong>{row.leader_value || 'leader'}</strong> votes are needed. Every active validator remains listed below.
-                          {/if}
-                        </p>
-                        <div class="active-vote-groups" aria-label="Active validator stances for {row.mimir_key}">
-                          {#each activeVoteGroups as group}
-                            <section class:missing={group.is_missing} class="active-vote-group">
-                              <div class="active-vote-group-heading">
-                                <span>{displayActiveVoteValue(row, group.value)}</span>
-                                <strong>{formatNumber(group.count)}</strong>
-                              </div>
-                              <div class="active-voter-list">
-                                {#each orderedActiveVoters(group.voters, bpMatch) as voter}
-                                  <span
-                                    class="active-voter"
-                                    class:bp-bonded={Boolean(bpMatch?.nodeAddressSet?.has(String(voter.node_address || '').toLowerCase()))}
-                                    title="Operator {voter.operator_address} · Node {voter.node_address}"
-                                  >
-                                    <span>OP</span>
-                                    <a
-                                      href="https://thorchain.net/address/{voter.operator_address}"
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title="View operator {voter.operator_address} on thorchain.net"
-                                    >{shortAddress(voter.operator_address)}</a>
-                                    <i>·</i>
-                                    <span>NODE</span>
-                                    <a
-                                      href="https://thorchain.net/node/{voter.node_address}"
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title="View node {voter.node_address} on thorchain.net"
-                                    >{shortAddress(voter.node_address)}</a>
-                                  </span>
-                                {/each}
-                              </div>
-                            </section>
-                          {/each}
-                        </div>
-                      </div>
-                    </td>
-                  </tr>
-                {/if}
-                {#if expandedVoteKey === row.mimir_key}
-                  {@const historyView = filterVoteHistoryForBondProvider(row.vote_history, bpMatch, { onlyBonded: bpHistoryOnlyBonded })}
-                  <tr class="detail-row">
+                {#if rowOpen}
+                  <tr class="detail-row" id={detailId}>
                     <td colspan="6">
                       <div class="detail-grid">
-                        {#if voteDetailLoading[row.mimir_key] && !row.vote_history?.length}
-                          <div class="empty-detail detail-status">Loading vote details...</div>
-                        {:else if voteDetailErrors[row.mimir_key]}
-                          <div class="empty-detail detail-status err-detail">{voteDetailErrors[row.mimir_key]}</div>
-                        {/if}
-                        <section class="detail-panel">
-                          <div class="detail-title">
-                            <span>{isUpgradeVote(row) ? 'Validator Upgrade Votes' : 'Node Votes'}</span>
-                            <div class="detail-title-right">
-                              {#if bpMatch?.nodes?.length && row.vote_history?.length}
-                                <div class="bp-history-toggle" role="group" aria-label="Filter vote events by bonded nodes">
-                                  <button
-                                    type="button"
-                                    class:active={historyView.filtered}
-                                    disabled={historyView.bondedCount === 0}
-                                    on:click={() => bpHistoryOnlyBonded = true}
-                                    title={historyView.bondedCount === 0 ? 'No bonded-node events in loaded page' : 'Show only events from bonded nodes'}
-                                  >BONDED ({formatNumber(historyView.bondedCount)})</button>
-                                  <button
-                                    type="button"
-                                    class:active={!historyView.filtered}
-                                    on:click={() => bpHistoryOnlyBonded = false}
-                                  >ALL ({formatNumber(historyView.totalCount)})</button>
-                                </div>
+                        {#if versionRow || (activeNodes.length > 0 && Array.isArray(row.values) && row.current_vote_source !== 'historical-expired')}
+                          {@const panelNodes = versionRow ? row.active_nodes : activeNodes}
+                          {@const activeVoteGroups = groupActiveVotersByValue(panelNodes, row.values)}
+                          {@const notVotedCount = activeVoteGroups.find((group) => group.is_missing)?.count || 0}
+                          {@const votedCount = panelNodes.length - notVotedCount}
+                          <div class="active-votes-panel">
+                            <div class="active-votes-heading">
+                              {#if versionRow}
+                                <strong>Active validator versions</strong>
+                                <span>{formatNumber(row.rollout.updated)} updated · {formatNumber(row.rollout.remaining)} not updated · {formatNumber(row.rollout.total)} active</span>
                               {:else}
-                                <em>{formatNumber(row.vote_history?.length || 0)} events</em>
+                                <strong>Current validator stances</strong>
+                                <span>{formatNumber(votedCount)} voted · {formatNumber(notVotedCount)} not voted · {formatNumber(activeNodes.length)} active</span>
                               {/if}
                             </div>
+                            {#if versionRow}
+                              <p>
+                                Operators update their own nodes for this release without an on-chain proposal.
+                                {#if row.rollout.minVersionReached}
+                                  A supermajority runs <strong>{row.rollout.target}</strong>, so it is the minimum version to join. The network moves to it when the remaining {formatNumber(row.rollout.remaining)} validators update or churn out.
+                                {:else}
+                                  {formatNumber(row.rollout.toSuperMajority)} more validators on <strong>{row.rollout.target}</strong> make it the minimum version to join ({formatNumber(row.rollout.superMajority)} of {formatNumber(row.rollout.total)}). The network moves to it when every active validator runs it.
+                                {/if}
+                              </p>
+                            {/if}
+                            <div class="active-vote-groups" role="group" aria-label="Active validators for {row.mimir_key}">
+                              {#each activeVoteGroups as group}
+                                <section class:missing={group.is_missing} class="active-vote-group">
+                                  <div class="active-vote-group-heading">
+                                    <span>{displayActiveVoteValue(row, group.value)}</span>
+                                    <strong>{formatNumber(group.count)}</strong>
+                                  </div>
+                                  <div class="active-voter-list">
+                                    {#each orderedActiveVoters(group.voters, bpMatch) as voter}
+                                      <span
+                                        class="active-voter"
+                                        class:bp-bonded={Boolean(bpMatch?.nodeAddressSet?.has(String(voter.node_address || '').toLowerCase()))}
+                                        title="Operator {voter.operator_address} · Node {voter.node_address}"
+                                      >
+                                        <span>OP</span>
+                                        <a
+                                          href="https://thorchain.net/address/{voter.operator_address}"
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title="View operator {voter.operator_address} on thorchain.net"
+                                        >{shortAddress(voter.operator_address)}</a>
+                                        <i>·</i>
+                                        <span>NODE</span>
+                                        <a
+                                          href="https://thorchain.net/node/{voter.node_address}"
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title="View node {voter.node_address} on thorchain.net"
+                                        >{shortAddress(voter.node_address)}</a>
+                                      </span>
+                                    {/each}
+                                  </div>
+                                </section>
+                              {/each}
+                            </div>
                           </div>
-                          {#if historyView.rows.length}
-                            <div class="mini-table-wrap">
-                              <table class="mini-table vote-history-table">
-                                <thead>
-                                  <tr>
-                                    <th>Node</th>
-                                    <th>Operator</th>
-                                    <th>Vote</th>
-                                    <th>Status</th>
-                                    <th>Time</th>
-                                    <th>Tx</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {#each historyView.rows as vote (voteHistoryEventId(vote))}
-                                    <tr
-                                      class:removed={vote.vote_removed}
-                                      class:bp-bonded-row={Boolean(bpMatch?.nodeAddressSet?.has(String(vote.node_address || '').toLowerCase()))}
-                                      class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}
-                                    >
-                                      <td title={vote.node_address}>
-                                        {#if vote.node_address}
-                                          <a
-                                            class="explorer-link"
-                                            href="https://thorchain.net/node/{vote.node_address}"
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            title="View node {vote.node_address} on thorchain.net"
-                                          >{shortAddress(vote.node_address)}</a>
-                                        {:else}
-                                          -
-                                        {/if}
-                                      </td>
-                                      <td title={vote.operator_address}>
-                                        {#if vote.operator_address}
-                                          <a
-                                            class="explorer-link"
-                                            href="https://thorchain.net/address/{vote.operator_address}"
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            title="View operator {vote.operator_address} on thorchain.net"
-                                          >{shortAddress(vote.operator_address)}</a>
-                                        {:else}
-                                          -
-                                        {/if}
-                                      </td>
-                                      <td><strong>{displayNodeVote(vote)}</strong></td>
-                                      <td>{vote.node_status || '-'}</td>
-                                      <td>
-                                        <strong>{formatDateTime(vote.block_time)}</strong>
-                                        <small>height {formatNumber(vote.height || 0)}</small>
-                                      </td>
-                                      <td title={vote.tx_id}>
-                                        {#if vote.tx_id}
-                                          <a class="tx-link" href={rowTxUrl(vote.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(vote.tx_id)}</a>
-                                        {:else}
-                                          -
-                                        {/if}
-                                      </td>
+                        {/if}
+                        {#if voteDetailLoading[row.mimir_key] && !row.vote_history}
+                          <div class="empty-detail detail-status" role="status">Loading vote history…</div>
+                        {:else if voteDetailErrors[row.mimir_key]}
+                          <div class="empty-detail detail-status err-detail" role="alert">{voteDetailErrors[row.mimir_key]}</div>
+                        {/if}
+                        {#if !versionRow && row.vote_history}
+                          {@const historyView = filterVoteHistoryForBondProvider(row.vote_history, bpMatch, { onlyBonded: bpHistoryOnlyBonded })}
+                          <section class="detail-panel">
+                            <div class="detail-title">
+                              <span>{isUpgradeVote(row) ? 'Validator Upgrade Votes' : 'Node Vote History'}</span>
+                              <div class="detail-title-right">
+                                {#if bpMatch?.nodes?.length && row.vote_history?.length}
+                                  <div class="bp-history-toggle" role="group" aria-label="Filter vote events by bonded nodes">
+                                    <button
+                                      type="button"
+                                      class:active={historyView.filtered}
+                                      disabled={historyView.bondedCount === 0}
+                                      on:click={() => bpHistoryOnlyBonded = true}
+                                      title={historyView.bondedCount === 0 ? 'No bonded-node events in loaded page' : 'Show only events from bonded nodes'}
+                                    >BONDED ({formatNumber(historyView.bondedCount)})</button>
+                                    <button
+                                      type="button"
+                                      class:active={!historyView.filtered}
+                                      on:click={() => bpHistoryOnlyBonded = false}
+                                    >ALL ({formatNumber(historyView.totalCount)})</button>
+                                  </div>
+                                {:else}
+                                  <em>{formatNumber(row.vote_history?.length || 0)} events</em>
+                                {/if}
+                              </div>
+                            </div>
+                            {#if historyView.rows.length}
+                              <div class="mini-table-wrap">
+                                <table class="mini-table vote-history-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Node</th>
+                                      <th>Operator</th>
+                                      <th>Vote</th>
+                                      <th>Status</th>
+                                      <th>Time</th>
+                                      <th>Tx</th>
                                     </tr>
-                                  {/each}
-                                </tbody>
-                              </table>
-                            </div>
-                          {:else}
-                            <div class="empty-detail">No vote events in window.</div>
-                          {/if}
-                          {#if row.detail_pagination?.has_next}
-                            <button
-                              class="detail-load"
-                              disabled={voteDetailLoading[row.mimir_key]}
-                              on:click={() => loadVoteDetails(row.mimir_key, true)}
-                            >{voteDetailLoading[row.mimir_key] ? 'Loading...' : 'Load older events'}</button>
-                          {/if}
-                        </section>
+                                  </thead>
+                                  <tbody>
+                                    {#each historyView.rows as vote (voteHistoryEventId(vote))}
+                                      <tr
+                                        class:removed={vote.vote_removed}
+                                        class:bp-bonded-row={Boolean(bpMatch?.nodeAddressSet?.has(String(vote.node_address || '').toLowerCase()))}
+                                        class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}
+                                      >
+                                        <td title={vote.node_address}>
+                                          {#if vote.node_address}
+                                            <a
+                                              class="explorer-link"
+                                              href="https://thorchain.net/node/{vote.node_address}"
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              title="View node {vote.node_address} on thorchain.net"
+                                            >{shortAddress(vote.node_address)}</a>
+                                          {:else}
+                                            -
+                                          {/if}
+                                        </td>
+                                        <td title={vote.operator_address}>
+                                          {#if vote.operator_address}
+                                            <a
+                                              class="explorer-link"
+                                              href="https://thorchain.net/address/{vote.operator_address}"
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              title="View operator {vote.operator_address} on thorchain.net"
+                                            >{shortAddress(vote.operator_address)}</a>
+                                          {:else}
+                                            -
+                                          {/if}
+                                        </td>
+                                        <td><strong>{displayNodeVote(vote)}</strong></td>
+                                        <td>{vote.node_status || '-'}</td>
+                                        <td>
+                                          <strong>{formatDateTime(vote.block_time)}</strong>
+                                          <small>height {formatNumber(vote.height || 0)}</small>
+                                        </td>
+                                        <td title={vote.tx_id}>
+                                          {#if vote.tx_id}
+                                            <a class="tx-link" href={rowTxUrl(vote.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(vote.tx_id)}</a>
+                                          {:else}
+                                            -
+                                          {/if}
+                                        </td>
+                                      </tr>
+                                    {/each}
+                                  </tbody>
+                                </table>
+                              </div>
+                            {:else}
+                              <div class="empty-detail">No vote events in window.</div>
+                            {/if}
+                            {#if row.detail_pagination?.has_next}
+                              <button
+                                class="detail-load"
+                                disabled={voteDetailLoading[row.mimir_key]}
+                                on:click={() => loadVoteDetails(row.mimir_key, true)}
+                              >{voteDetailLoading[row.mimir_key] ? 'Loading...' : 'Load older events'}</button>
+                            {/if}
+                          </section>
 
-                        <section class="detail-panel">
-                          <div class="detail-title">
-                            <span>{isUpgradeVote(row) ? 'Approval History' : 'Effective Value History'}</span>
-                            <em>{formatNumber(row.effective_history?.length || 0)} changes</em>
-                          </div>
-                          {#if row.effective_history?.length}
-                            <div class="mini-table-wrap">
-                              <table class="mini-table history-table">
-                                <thead>
-                                  <tr>
-                                    <th>Value</th>
-                                    <th>Votes</th>
-                                    <th>Trigger</th>
-                                    <th>Time</th>
-                                    <th>Tx</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {#each row.effective_history as change}
-                                    <tr class:protocol-change={change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct' || change.change_source === 'validator_consensus'}>
-                                      <td><span class="value-chip">{change.effective_value}</span></td>
-                                      <td>
-                                        {#if change.change_source === 'protocol_safety'}
-                                          <strong>Protocol safety event</strong>
-                                          <small>not a validator vote</small>
-                                        {:else if change.change_source === 'protocol_direct'}
-                                          <strong>Direct protocol event</strong>
-                                          <small>not a validator vote</small>
-                                        {:else if change.change_source === 'validator_consensus'}
-                                          <strong>Validator consensus event</strong>
-                                          <small>effective Mimir change</small>
-                                        {:else}
-                                          <strong>{formatNumber(change.leader_count || 0)}</strong>
-                                          <small>of {formatNumber(change.threshold || 0)} threshold</small>
-                                        {/if}
-                                      </td>
-                                      <td title={change.change_source === 'validator_consensus'
-                                        ? 'Authoritative set_mimir emitted with matching node vote'
-                                        : (change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct'
-                                          ? change.security_message
-                                          : change.triggered_by_node)}>
-                                        {#if change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct'}
-                                          <strong>Protocol action</strong>
-                                          <small>{change.security_message || 'Direct protocol Mimir change'}</small>
-                                        {:else if change.change_source === 'validator_consensus'}
-                                          <strong>Consensus transaction</strong>
-                                          <small>matching node-vote threshold reached</small>
-                                        {:else}
-                                          <strong>{shortAddress(change.triggered_by_operator)}</strong>
-                                          <small>{shortAddress(change.triggered_by_node)} voted {change.trigger_vote_value}</small>
-                                        {/if}
-                                      </td>
-                                      <td>
-                                        <strong>{formatDateTime(change.block_time)}</strong>
-                                        <small>height {formatNumber(change.height || 0)}</small>
-                                      </td>
-                                      <td title={change.tx_id}>
-                                        {#if change.tx_id}
-                                          <a class="tx-link" href={rowTxUrl(change.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(change.tx_id)}</a>
-                                        {:else}
-                                          -
-                                        {/if}
-                                      </td>
+                          <section class="detail-panel">
+                            <div class="detail-title">
+                              <span>{isUpgradeVote(row) ? 'Approval History' : 'Effective Value History'}</span>
+                              <em>{formatNumber(row.effective_history?.length || 0)} changes</em>
+                            </div>
+                            {#if row.effective_history?.length}
+                              <div class="mini-table-wrap">
+                                <table class="mini-table history-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Value</th>
+                                      <th>Votes</th>
+                                      <th>Trigger</th>
+                                      <th>Time</th>
+                                      <th>Tx</th>
                                     </tr>
-                                  {/each}
-                                </tbody>
-                              </table>
-                            </div>
-                          {:else}
-                            <div class="empty-detail">
-                              {isUpgradeVote(row) ? 'No approval threshold reached in window.' : 'No effective value changes in window.'}
-                            </div>
-                          {/if}
-                        </section>
-
+                                  </thead>
+                                  <tbody>
+                                    {#each row.effective_history as change}
+                                      <tr class:protocol-change={change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct' || change.change_source === 'validator_consensus'}>
+                                        <td><span class="value-chip">{change.effective_value}</span></td>
+                                        <td>
+                                          {#if change.change_source === 'protocol_safety'}
+                                            <strong>Protocol safety event</strong>
+                                            <small>not a validator vote</small>
+                                          {:else if change.change_source === 'protocol_direct'}
+                                            <strong>Direct protocol event</strong>
+                                            <small>not a validator vote</small>
+                                          {:else if change.change_source === 'validator_consensus'}
+                                            <strong>Validator consensus event</strong>
+                                            <small>effective Mimir change</small>
+                                          {:else}
+                                            <strong>{formatNumber(change.leader_count || 0)}</strong>
+                                            <small>of {formatNumber(change.threshold || 0)} threshold</small>
+                                          {/if}
+                                        </td>
+                                        <td title={change.change_source === 'validator_consensus'
+                                          ? 'Authoritative set_mimir emitted with matching node vote'
+                                          : (change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct'
+                                            ? change.security_message
+                                            : change.triggered_by_node)}>
+                                          {#if change.change_source === 'protocol_safety' || change.change_source === 'protocol_direct'}
+                                            <strong>Protocol action</strong>
+                                            <small>{change.security_message || 'Direct protocol Mimir change'}</small>
+                                          {:else if change.change_source === 'validator_consensus'}
+                                            <strong>Consensus transaction</strong>
+                                            <small>matching node-vote threshold reached</small>
+                                          {:else}
+                                            <strong>{shortAddress(change.triggered_by_operator)}</strong>
+                                            <small>{shortAddress(change.triggered_by_node)} voted {change.trigger_vote_value}</small>
+                                          {/if}
+                                        </td>
+                                        <td>
+                                          <strong>{formatDateTime(change.block_time)}</strong>
+                                          <small>height {formatNumber(change.height || 0)}</small>
+                                        </td>
+                                        <td title={change.tx_id}>
+                                          {#if change.tx_id}
+                                            <a class="tx-link" href={rowTxUrl(change.tx_id)} target="_blank" rel="noopener noreferrer">{rowTxLabel(change.tx_id)}</a>
+                                          {:else}
+                                            -
+                                          {/if}
+                                        </td>
+                                      </tr>
+                                    {/each}
+                                  </tbody>
+                                </table>
+                              </div>
+                            {:else}
+                              <div class="empty-detail">
+                                {isUpgradeVote(row) ? 'No approval threshold reached in window.' : 'No effective value changes in window.'}
+                              </div>
+                            {/if}
+                          </section>
+                        {/if}
                       </div>
                     </td>
                   </tr>
@@ -2831,10 +2800,7 @@
     color: var(--amber);
   }
 
-  .active-votes-button {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
+  .threshold-button {
     padding: 0 0 2px;
     border: 0;
     border-bottom: 1px dashed rgba(212, 160, 23, 0.7);
@@ -2844,28 +2810,14 @@
     cursor: pointer;
   }
 
-  .active-votes-button i {
-    color: var(--dim);
-    font-style: normal;
-  }
-
-  .active-votes-button.ready {
-    border-bottom-color: rgba(0, 204, 102, 0.7);
-    color: var(--accent);
-  }
-
-  .active-votes-button:hover,
-  .active-votes-button:focus-visible,
-  .active-votes-button.active {
+  .threshold-button.ready {
     border-bottom-color: var(--accent);
     color: var(--accent);
-    outline: none;
   }
 
-  .active-votes-button:hover i,
-  .active-votes-button:focus-visible i,
-  .active-votes-button.active i {
-    color: var(--accent);
+  .threshold-button:hover,
+  .threshold-button:focus-visible {
+    border-bottom-style: solid;
   }
 
   td {
@@ -3052,37 +3004,37 @@
     background: #070707;
   }
 
-  .active-votes-row > td {
-    padding: 0;
-    background: #070907;
+  .vote-table-wrap {
+    container-type: inline-size;
   }
 
   .active-votes-panel {
-    padding: 14px;
-    border-top: 1px solid rgba(212, 160, 23, 0.35);
+    grid-column: 1 / -1;
+    min-width: 0;
     border-bottom: 1px solid var(--border);
   }
 
   .active-votes-heading {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 6px 12px;
+    padding: 10px 12px;
     color: var(--text);
-    font: 800 11px/1.3 'JetBrains Mono', monospace;
+    font: 800 11px/1.4 'JetBrains Mono', monospace;
     text-transform: uppercase;
     letter-spacing: 0.1em;
   }
 
   .active-votes-heading span {
     color: var(--accent);
-    white-space: nowrap;
   }
 
   .active-votes-panel p {
-    margin: 8px 0 12px;
+    margin: 0 12px 10px;
     color: var(--dim);
-    font: 600 13px/1.5 'JetBrains Mono', monospace;
+    font: 400 13px/1.5 'DM Sans', sans-serif;
   }
 
   .active-votes-panel p strong {
@@ -3090,28 +3042,28 @@
   }
 
   .active-vote-groups {
-    display: grid;
-    gap: 10px;
+    max-height: 175px;
+    overflow-y: auto;
+    background: var(--term-surface-deep, #050505);
   }
 
   .active-vote-group {
-    border: 1px solid var(--border);
-    background: #050505;
-  }
-
-  .active-vote-group.missing {
-    border-color: rgba(212, 160, 23, 0.32);
+    display: grid;
+    grid-template-columns: 132px minmax(0, 1fr);
+    align-items: start;
+    border-top: 1px solid var(--border);
   }
 
   .active-vote-group-heading {
+    position: sticky;
+    top: 0;
     display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 7px 9px;
-    border-bottom: 1px solid var(--border);
+    gap: 8px;
+    padding: 12px;
+    overflow-wrap: anywhere;
     color: var(--accent);
-    font: 800 11px/1.2 'JetBrains Mono', monospace;
+    font: 800 11px/1.3 'JetBrains Mono', monospace;
   }
 
   .active-vote-group-heading strong {
@@ -3125,8 +3077,9 @@
   .active-voter-list {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    padding: 9px;
+    gap: 5px;
+    padding: 7px 12px;
+    border-left: 1px solid var(--border);
   }
 
   .active-voter {
@@ -3167,9 +3120,11 @@
 
   .detail-grid {
     display: grid;
-    grid-template-columns: minmax(640px, 2fr) minmax(340px, 1fr);
-    gap: 0;
-    border-top: 1px solid rgba(0, 204, 102, 0.28);
+    grid-template-columns: minmax(0, 55fr) minmax(0, 45fr);
+    position: sticky;
+    left: 0;
+    width: 100cqw;
+    border-top: 1px solid var(--term-accent-edge, rgba(0, 204, 102, 0.5));
   }
 
   .detail-panel {
@@ -3191,6 +3146,7 @@
 
   .detail-title {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -3247,13 +3203,17 @@
     overflow-x: auto;
   }
 
+  .detail-grid .mini-table-wrap {
+    max-height: 380px;
+  }
+
   .mini-table {
     min-width: 620px;
     font-size: 11px;
   }
 
   .history-table {
-    min-width: 340px;
+    min-width: 460px;
     table-layout: fixed;
   }
 
@@ -3263,11 +3223,17 @@
     overflow-wrap: anywhere;
   }
 
-  .history-table th:nth-child(1) { width: 17%; }
-  .history-table th:nth-child(2) { width: 16%; }
+  .history-table .value-chip {
+    min-width: min(44px, 100%);
+    max-width: 100%;
+    padding-inline: 4px;
+  }
+
+  .history-table th:nth-child(1) { width: 14%; }
+  .history-table th:nth-child(2) { width: 21%; }
   .history-table th:nth-child(3) { width: 27%; }
-  .history-table th:nth-child(4) { width: 27%; }
-  .history-table th:nth-child(5) { width: 13%; }
+  .history-table th:nth-child(4) { width: 23%; }
+  .history-table th:nth-child(5) { width: 15%; }
 
   .node-history-table {
     min-width: 760px;
@@ -3301,7 +3267,9 @@
 
   .vote-history-table th:nth-child(3),
   .vote-history-table td:nth-child(3) {
-    width: 62px;
+    width: 72px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .vote-history-table th:nth-child(4),
@@ -3316,7 +3284,9 @@
 
   .vote-history-table th:nth-child(6),
   .vote-history-table td:nth-child(6) {
-    width: 96px;
+    width: 114px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .mini-table tr.removed td {
@@ -3451,6 +3421,23 @@
     margin-right: 10px;
   }
 
+  @container (max-width: 1030px) {
+    .detail-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .detail-grid .detail-panel {
+      border-right: 0;
+      border-bottom: 1px solid var(--border);
+    }
+  }
+
+  @container (max-width: 520px) {
+    .active-vote-group {
+      grid-template-columns: 104px minmax(0, 1fr);
+    }
+  }
+
   @media (max-width: 900px) {
     .vote-tracker {
       padding: 18px 12px 40px;
@@ -3484,15 +3471,6 @@
 
     .upgrade-metrics > div:nth-child(1),
     .upgrade-metrics > div:nth-child(3) {
-      border-bottom: 1px solid var(--border);
-    }
-
-    .detail-grid {
-      grid-template-columns: 1fr;
-    }
-
-    .detail-panel {
-      border-right: 0;
       border-bottom: 1px solid var(--border);
     }
 

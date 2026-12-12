@@ -60,10 +60,12 @@ as current consensus after it disappears from the live endpoint.
 
 ## Active vote status
 
-The consensus cell expands into a current active-validator status display for
-both pending and passed votes. Every active node is grouped under its current
-vote value, with nodes that have no current stance placed in a final `NOT
-VOTED` group. The summary payload must therefore retain the complete node list
+The vote key and threshold toggle one shared detail row. Current validator
+stances appear above node votes and effective value or approval history.
+Version rollouts show only the live roster, and expired upgrade proposals
+show only history. Every active node is grouped under its current vote value,
+with nodes that have no current stance placed in a final `NOT VOTED` group.
+The summary payload must therefore retain the complete node list
 for every value; truncating the `values[].nodes` arrays makes the status display
 misclassify omitted voters as non-voters.
 
