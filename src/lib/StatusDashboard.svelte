@@ -3,6 +3,9 @@
   import { onDestroy, onMount } from 'svelte';
 
   import {
+    applyChurnTrackerHeadOverlay
+  } from '../../shared/status/churn-tracker.js';
+  import {
     applyStatusHeadOverlay,
     buildScheduledUpgrade,
     mergeStatusVotesOverlay,
@@ -11,15 +14,18 @@
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchNodeVotesDashboard } from './node-votes/api.js';
   import { formatCountdownTimer } from './nodes/model.js';
-  import { fetchStatusDashboard, fetchStatusInFlight, fetchStatusLive } from './status/api.js';
+  import { fetchStatusChurn, fetchStatusDashboard, fetchStatusInFlight, fetchStatusLive } from './status/api.js';
   import { mergeLiveStatus, statusPresentation, summarizeStatusWarnings } from './status/freshness.js';
   import BlockProductionChart from './status/BlockProductionChart.svelte';
+  import ChurnTrackerPanel from './status/ChurnTrackerPanel.svelte';
   import InFlightTab from './status/InFlightTab.svelte';
   import { formatChurnCountdown, getChurnDisplayState } from './status/churn-countdown.js';
   import { groupStuckTransactionsByChain } from './status/stuck-transactions.js';
 
   const DASHBOARD_REFRESH_INTERVAL_MS = 60_000;
   const LIVE_REFRESH_INTERVAL_MS = 15_000;
+  const CHURN_KEEPALIVE_INTERVAL_MS = 45_000;
+  const CHURN_WARMING_RETRY_MS = 1_500;
   const IN_FLIGHT_FALLBACK_INTERVAL_MS = 30_000;
   const IN_FLIGHT_WARMING_RETRY_MS = 1_500;
   const SSE_HINT_JITTER_MIN_MS = 100;
@@ -50,6 +56,19 @@
   let lastInFlightRevision = null;
   let liveStatus = null;
   let liveVotesDashboard = null;
+  let churnModel = null;
+  let churnSource = 'backend';
+  let churnRequestInFlight = false;
+  let churnRefreshQueued = false;
+  let churnRequestGeneration = 0;
+  let lastChurnRevision = null;
+  let lastChurnModelHeight = 0;
+  let churnHeightAnchorMs = Date.now();
+  let churnRefreshTimer;
+  let churnHintTimer;
+  let churnWarmingTimer;
+  let devPreviewScenario = '';
+  let devPreviewModel = null;
   let devUpgradeProposals = null;
   let devUpgradeHeight = 0;
   let devUpgradeAnchorMs = Date.now();
@@ -168,6 +187,21 @@
         : ''));
   $: churnCountdown = formatChurnCountdown(churnStatus, countdownNowMs, { consensusStalled });
   $: churnDisplayState = getChurnDisplayState(churnStatus, { consensusStalled });
+  $: activeChurnModel = devPreviewModel
+    ? devPreviewModel
+    : applyChurnTrackerHeadOverlay(
+      churnModel,
+      latestHead,
+      Number(latestHead?.time_ms) || Number(churnModel?.anchor_time_ms) || 0
+    );
+  $: if (Number(activeChurnModel?.height) > lastChurnModelHeight) {
+    lastChurnModelHeight = Number(activeChurnModel.height);
+    churnHeightAnchorMs = Number(activeChurnModel?.anchor_time_ms) || Date.now();
+  }
+  $: isChurnTrackerActive = Boolean(activeChurnModel?.active);
+  $: isChurnCardActive = Boolean((isChurnTrackerActive || (!devPreviewModel && churnStatus.isInProgress)) && !consensusStalled);
+  $: churnCardStageTag = formatChurnCardStageTag(activeChurnModel);
+  $: churnCardStageTone = resolveChurnCardStageTone(activeChurnModel);
   $: governanceVotes = currentDashboard?.votes?.governance || [];
   $: statusUpdates = currentDashboard?.votes?.status_updates || [];
   $: stuckDashboard = currentDashboard?.stuck_transactions || null;
@@ -218,9 +252,46 @@
     }, delayMs);
   }
 
+  function scheduleChurnHintRefresh(delayMs = randomJitterMs(80, 260)) {
+    if (devPreviewScenario) return;
+    clearTimeout(churnHintTimer);
+    clearTimeout(churnWarmingTimer);
+    churnHintTimer = setTimeout(() => {
+      churnHintTimer = null;
+      if (document.visibilityState !== 'hidden') {
+        loadChurnStatus({ revalidate: true });
+      }
+    }, delayMs);
+  }
+
   onMount(() => {
+    let pendingPreview = false;
+    if (import.meta.env.DEV && typeof window !== 'undefined') {
+      const previewParam = new URLSearchParams(window.location.search).get('churnPreview');
+      if (previewParam && previewParam.trim()) {
+        const scenario = previewParam.trim().toLowerCase();
+        pendingPreview = true;
+        import('./status/churn-preview.js')
+          .then(({ getChurnPreviewModel }) => {
+            const built = getChurnPreviewModel(scenario);
+            if (built) {
+              devPreviewScenario = scenario;
+              devPreviewModel = built;
+              const nowAnchor = Number(built.anchor_time_ms) || Date.now();
+              churnHeightAnchorMs = nowAnchor;
+              countdownNowMs = nowAnchor;
+            } else {
+              loadChurnStatus({ revalidate: true });
+            }
+          })
+          .catch(() => {
+            loadChurnStatus({ revalidate: true });
+          });
+      }
+    }
+
     liveSubscription = subscribeLiveStream({
-      models: ['status-live:v1', 'node-votes-summary:v1', 'status-in-flight:v1'],
+      models: ['status-live:v1', 'node-votes-summary:v1', 'status-in-flight:v1', 'status-churn:v1'],
       onStateChange: (state) => {
         streamStatus = state?.status || 'closed';
       },
@@ -236,6 +307,22 @@
           && document.visibilityState !== 'hidden'
         ) {
           scheduleInFlightHintRefresh(150);
+        }
+        // In pre-deploy dev fallback mode (when backend /status-churn returns 404),
+        // drive per-block churn refreshes while a churn is active or due.
+        const headHeight = Number(head.height) || 0;
+        const churnDueOrActive = Boolean(
+          churnModel?.active
+          || churnStatus.isInProgress
+          || (churnStatus.nextChurnHeight > 0 && headHeight >= churnStatus.nextChurnHeight && !churnStatus.isPaused)
+        );
+        if (
+          !devPreviewScenario
+          && churnSource === 'direct-fallback'
+          && churnDueOrActive
+          && document.visibilityState !== 'hidden'
+        ) {
+          scheduleChurnHintRefresh(180);
         }
       },
       onModelReady: (event) => {
@@ -253,6 +340,10 @@
           if (activeTab === 'in-flight') {
             scheduleInFlightHintRefresh();
           }
+        } else if (event.model === 'status-churn:v1') {
+          if (event.revision && event.revision === lastChurnRevision) return;
+          lastChurnRevision = event.revision;
+          scheduleChurnHintRefresh();
         }
       },
       onReset: (reset) => {
@@ -264,6 +355,9 @@
           if (document.visibilityState === 'hidden') return;
           loadLiveStatus({ revalidate: true });
           loadVotesOverlay({ forceRefresh: true });
+          if (!devPreviewScenario) {
+            loadChurnStatus({ revalidate: true });
+          }
           if (activeTab === 'in-flight') {
             loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
           }
@@ -272,18 +366,30 @@
     });
     loadStatus();
     loadLiveStatus({ revalidate: true });
+    if (!pendingPreview) {
+      loadChurnStatus({ revalidate: true });
+    }
     refreshTimer = setInterval(() => {
       if (document.visibilityState === 'visible') loadStatus({ silent: true });
     }, DASHBOARD_REFRESH_INTERVAL_MS);
     liveRefreshTimer = setInterval(() => {
       if (document.visibilityState === 'visible') loadLiveStatus({ revalidate: true });
     }, LIVE_REFRESH_INTERVAL_MS);
+    churnRefreshTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || devPreviewScenario) return;
+      if (churnSource === 'backend' || churnModel?.active || churnStatus.isInProgress) {
+        loadChurnStatus({ revalidate: true });
+      }
+    }, CHURN_KEEPALIVE_INTERVAL_MS);
     countdownTimer = setInterval(() => {
       countdownNowMs = Date.now();
     }, 1_000);
     visibilityHandler = () => {
       if (document.visibilityState !== 'visible') return;
       loadLiveStatus({ revalidate: true });
+      if (!devPreviewScenario) {
+        loadChurnStatus({ revalidate: true });
+      }
       if (activeTab === 'in-flight') {
         loadInFlight({ silent: true });
       }
@@ -299,10 +405,13 @@
   onDestroy(() => {
     clearInterval(refreshTimer);
     clearInterval(liveRefreshTimer);
+    clearInterval(churnRefreshTimer);
     clearInterval(inFlightRefreshTimer);
     clearInterval(countdownTimer);
     clearTimeout(liveHintTimer);
     clearTimeout(votesHintTimer);
+    clearTimeout(churnHintTimer);
+    clearTimeout(churnWarmingTimer);
     clearTimeout(inFlightHintTimer);
     clearTimeout(inFlightWarmingTimer);
     clearTimeout(resetResyncTimer);
@@ -485,6 +594,51 @@
     }
   }
 
+  async function loadChurnStatus(options = {}) {
+    if (devPreviewScenario) return;
+    if (churnRequestInFlight) {
+      churnRefreshQueued = true;
+      return;
+    }
+    churnRequestInFlight = true;
+    const generation = ++churnRequestGeneration;
+    clearTimeout(churnWarmingTimer);
+    try {
+      const result = await fetchStatusChurn({
+        forceRefresh: Boolean(options.forceRefresh),
+        revalidate: Boolean(options.revalidate),
+        currentHeight: thorchainHeight || Number(latestHead?.height) || 0,
+        secondsPerBlock: Number(churnStatus?.secondsPerBlock) || 0,
+        previousModel: churnModel
+      });
+      if (generation !== churnRequestGeneration) return;
+      churnModel = result.model;
+      churnSource = result.source || 'backend';
+      if (Number(result.model?.height) > 0) {
+        lastChurnModelHeight = Number(result.model.height);
+        churnHeightAnchorMs = Number(result.model?.anchor_time_ms) || result.fetchedAtMs || Date.now();
+      }
+    } catch (loadError) {
+      if (generation !== churnRequestGeneration) return;
+      if (loadError?.warming) {
+        churnSource = 'backend';
+        churnWarmingTimer = setTimeout(() => {
+          churnWarmingTimer = null;
+          if (document.visibilityState !== 'hidden' && !devPreviewScenario) {
+            loadChurnStatus({ revalidate: true });
+          }
+        }, CHURN_WARMING_RETRY_MS);
+      }
+      // Keep the last authoritative churn state intact on transient refresh errors.
+    } finally {
+      churnRequestInFlight = false;
+      if (churnRefreshQueued && !devPreviewScenario) {
+        churnRefreshQueued = false;
+        loadChurnStatus({ revalidate: true });
+      }
+    }
+  }
+
   async function refreshStatus() {
     if (refreshing) return;
     refreshing = true;
@@ -493,6 +647,9 @@
         loadStatus({ revalidate: true }),
         loadLiveStatus({ revalidate: true })
       ];
+      if (!devPreviewScenario) {
+        jobs.push(loadChurnStatus({ forceRefresh: true, revalidate: true }));
+      }
       if (activeTab === 'in-flight') {
         jobs.push(loadInFlight({ forceRefresh: true, silent: true }));
       }
@@ -500,6 +657,41 @@
     } finally {
       refreshing = false;
     }
+  }
+
+  function formatChurnCardStageTag(model) {
+    if (!model?.active) return '';
+    if (model.stage === 'KEYGEN' && model.keygen) {
+      return `KEYGEN · ${model.keygen.completed_vaults}/${model.keygen.expected_vaults} VAULTS`;
+    }
+    if (model.stage === 'MIGRATING' && model.migration) {
+      if (model.substage === 'MIGRATING_PAUSED') return 'MIGRATING · PAUSED';
+      if (model.substage === 'MIGRATING_GAS_HOLD') {
+        return `R${model.migration.current_round}/${model.migration.configured_rounds} · GAS HOLD`;
+      }
+      return `MIGRATING · R${model.migration.current_round}/${model.migration.configured_rounds}`;
+    }
+    return String(model.stage || '');
+  }
+
+  function resolveChurnCardStageTone(model) {
+    if (!model?.active) return 'ok';
+    if (
+      model.substage === 'KEYGEN_BLAMED'
+      || model.substage === 'MIGRATING_PAUSED'
+      || (model.stage === 'MIGRATING' && model.migration?.chains?.some((c) => c.signing_halted))
+    ) {
+      return 'err';
+    }
+    if (
+      model.substage === 'KEYGEN_RETRYING'
+      || model.substage === 'MIGRATING_GAS_HOLD'
+      || model.substage === 'MIGRATING_DUST_CLEANUP'
+      || model.keygen?.chain_mismatch_warning
+    ) {
+      return 'warn';
+    }
+    return 'ok';
   }
 
   function formatDateTime(value) {
@@ -686,13 +878,22 @@
         </a>
       </section>
 
-      <section class="churn-card" class:paused={churnStatus.isPaused} class:stalled={consensusStalled} aria-label="Validator churn status">
+      <section
+        class="churn-card"
+        class:churning={isChurnCardActive}
+        class:paused={churnStatus.isPaused}
+        class:stalled={consensusStalled}
+        aria-label="Validator churn status"
+      >
         <div class="churn-main">
           <div class="churn-head">
             <span class="churn-dot"></span>
             <div>
               <small>VALIDATOR CHURN</small>
               <strong>{churnDisplayState}</strong>
+              {#if churnCardStageTag}
+                <span class="churn-stage-tag {churnCardStageTone}">{churnCardStageTag}</span>
+              {/if}
               {#if churnStatus.pausedBySigningHalt && !churnStatus.haltChurning}
                 <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt}]</span>
                 {#if churnSigningHaltBadge}
@@ -717,7 +918,7 @@
                 target unavailable
               {/if}
             </small>
-            {#if churnDisplayState === 'CHURNING'}
+            {#if churnDisplayState === 'CHURNING' && !isChurnTrackerActive}
               <a class="churn-link" href="https://churn.thorchain.org/" target="_blank" rel="noopener noreferrer">
                 Track churn <span>↗</span>
               </a>
@@ -808,6 +1009,17 @@
 
     {#if activeTab === 'overview'}
       <div role="tabpanel" id="status-panel-overview" aria-labelledby="status-tab-overview">
+    {#if activeChurnModel?.active}
+      <ChurnTrackerPanel
+        model={activeChurnModel}
+        {countdownNowMs}
+        heightAnchorMs={churnHeightAnchorMs}
+        {consensusStalled}
+        previewScenario={devPreviewScenario}
+        source={churnSource}
+      />
+    {/if}
+
     <section class="block chain-block">
       <div class="block-title">
         <div class="block-title-main">
@@ -1372,25 +1584,54 @@
     border-left: 2px solid #00cc66;
     background: rgba(0, 204, 102, .035);
   }
+  .churn-card.churning { border-color: rgba(24, 224, 120, .35); border-left-color: var(--term-accent, #18e078); background: rgba(24, 224, 120, .06); }
   .churn-card.paused { border-left-color: #d4a017; background: rgba(212, 160, 23, .035); }
+  .churn-card.churning.paused { border-color: rgba(242, 190, 54, .38); border-left-color: var(--term-amber, #f2be36); background: rgba(242, 190, 54, .05); }
   .churn-card.stalled { border-left-color: var(--term-error); background: rgba(220, 53, 69, .035); }
   .churn-main { display: flex; min-width: 0; align-items: center; gap: 14px; }
   .churn-head { min-width: 118px; gap: 10px; }
   .churn-dot { width: 6px; height: 6px; border-radius: 50%; background: #00cc66; box-shadow: 0 0 6px rgba(0, 204, 102, .4); animation: pulse-dot 2s infinite; }
   .churn-card.paused .churn-dot { background: #d4a017; box-shadow: none; animation: none; }
   .churn-card.stalled .churn-dot { background: var(--term-error); box-shadow: none; animation: none; }
+  .churn-card.churning .churn-main { gap: 10px; }
+  .churn-card.churning .churn-head { gap: 8px; flex-shrink: 0; }
+  .churn-card.churning .churn-meta { padding-left: 10px; }
   .churn-head small,
   .churn-meta > span { display: block; color: var(--term-text-4); font: 700 11px/1.4 'JetBrains Mono', monospace; letter-spacing: .12em; }
-  .churn-head strong { color: var(--term-text, #f5f5f5); font: 800 14px/1.2 'JetBrains Mono', monospace; }
+  .churn-head strong { display: block; color: var(--term-text, #f5f5f5); font: 800 14px/1.2 'JetBrains Mono', monospace; }
   .churn-meta { flex: 1; min-width: 0; padding-left: 14px; border-left: 1px solid #1a1a1a; }
   .churn-meta strong { display: block; margin: 3px 0 2px; color: var(--term-text-body); font: 700 11px/1.4 'JetBrains Mono', monospace; white-space: nowrap; }
   .churn-meta .churn-countdown { color: var(--term-text-strong, #fff); font-size: 14px; letter-spacing: .02em; }
-  .churn-meta small { color: var(--term-text-4); font: 11px/1.4 'JetBrains Mono', monospace; white-space: nowrap; }
+  .churn-meta small { display: block; color: var(--term-text-4); font: 11px/1.4 'JetBrains Mono', monospace; white-space: normal; overflow-wrap: break-word; }
   .churn-last { display: block; width: 100%; padding-top: 7px; border-top: 1px solid #1a1a1a; color: var(--term-text-5); font: 10px/1.4 'JetBrains Mono', monospace; white-space: normal; overflow-wrap: anywhere; }
   .churn-link { display: inline-block; margin-top: 4px; color: var(--term-text-3); font: 700 10px/1.4 'JetBrains Mono', monospace; letter-spacing: .06em; text-decoration: none; text-transform: uppercase; white-space: nowrap; }
   .churn-link span,
   .churn-link:hover { color: #00cc66; }
   .churn-mimir { display: block; margin-top: 4px; color: var(--term-text-6); font: 9px/1.3 'JetBrains Mono', monospace; white-space: normal; overflow-wrap: anywhere; }
+  .churn-stage-tag {
+    display: block;
+    width: fit-content;
+    flex-shrink: 0;
+    margin-top: 4px;
+    padding: 1px 5px;
+    border: 1px solid rgba(24, 224, 120, .4);
+    background: rgba(24, 224, 120, .09);
+    color: var(--term-accent, #18e078);
+    font: 700 10px/1.35 'JetBrains Mono', monospace;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .churn-stage-tag.warn {
+    border-color: rgba(242, 190, 54, .45);
+    background: rgba(242, 190, 54, .1);
+    color: var(--term-amber, #f2be36);
+  }
+  .churn-stage-tag.err {
+    border-color: rgba(255, 107, 120, .45);
+    background: rgba(255, 107, 120, .1);
+    color: var(--term-error, #ff6b78);
+  }
 
   .metric-grid {
     display: grid;

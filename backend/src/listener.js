@@ -9,6 +9,7 @@ import {
   getThorNodeCoreSnapshot
 } from './shared/thornode-core-snapshot.js';
 import { notifyWorkWake } from './shared/live-events.js';
+import { STATUS_CHURN_WAKE_KIND } from './shared/status-churn.js';
 import {
   enrichRowsWithNodeMetadata,
   isStatusHaltMimirKey,
@@ -69,6 +70,12 @@ const NEW_BLOCK_TX_GOVERNANCE_EVENT_TYPES = new Set([
   'execute'
 ]);
 const BRUNE_CONTRACT_LOWER = BRUNE_CONTRACT_ADDRESS.toLowerCase();
+const CHURN_DIRECT_EVENT_TYPES = new Set([
+  'tss_keygen_success',
+  'tss_keygen_failure',
+  'ActiveVault',
+  'InactiveVault'
+]);
 
 let lastBlockHeight = 0;
 let lastBlockReceivedAt = 0;
@@ -364,6 +371,78 @@ export function extractNewBlockGovernancePayloads(data, options = {}) {
     finalizeEvents,
     validatorUpdates
   };
+}
+
+function collectChurnLifecycleEventKinds(events, kindsSet) {
+  for (const event of Array.isArray(events) ? events : []) {
+    const type = String(event?.type || '').trim();
+    if (!type) continue;
+
+    if (CHURN_DIRECT_EVENT_TYPES.has(type)) {
+      kindsSet.add(type);
+      continue;
+    }
+
+    if (type === 'UpdateNodeAccountStatus') {
+      const attrs = readEventAttrMap(event);
+      const former = String(attrs['Former:'] ?? attrs.Former ?? attrs.former ?? '').trim().toLowerCase();
+      const current = String(attrs['Current:'] ?? attrs.Current ?? attrs.current ?? '').trim().toLowerCase();
+      if (former === 'ready' || current === 'ready' || former === 'active' || current === 'active') {
+        kindsSet.add('UpdateNodeAccountStatus');
+      }
+      continue;
+    }
+
+    if (type === 'security') {
+      const attrs = readEventAttrMap(event);
+      const text = Object.values(attrs).join(' ').toLowerCase();
+      if ((text.includes('init') && (text.includes('chain') || text.includes('vault')))
+        || (text.includes('vault') && text.includes('mismatch'))) {
+        kindsSet.add('security');
+      }
+      continue;
+    }
+
+    if (type === 'scheduled_outbound') {
+      const attrs = readEventAttrMap(event);
+      const memo = String(attrs.memo ?? attrs.Memo ?? '').trim().toUpperCase();
+      if (memo.startsWith('MIGRATE:')) {
+        kindsSet.add('scheduled_outbound');
+      }
+    }
+  }
+}
+
+/**
+ * Detect THORChain churn lifecycle events inside a CometBFT `NewBlock` payload
+ * across both successful `tx_results` and `finalize_block` / `end_block` events.
+ */
+export function extractNewBlockChurnLifecycleEvents(data) {
+  if (!data || typeof data !== 'object') return [];
+  const kinds = new Set();
+  const finalize = data.result_finalize_block || {};
+  const txResults = Array.isArray(finalize.tx_results)
+    ? finalize.tx_results
+    : (Array.isArray(data.result_deliver_tx) ? data.result_deliver_tx : []);
+
+  for (const txResult of txResults) {
+    if (!txResult || Number(txResult.code || 0) !== 0) continue;
+    collectChurnLifecycleEventKinds(txResult.events, kinds);
+  }
+
+  const finalizeEvents = Array.isArray(finalize.events)
+    ? finalize.events
+    : (Array.isArray(data.result_end_block?.events) ? data.result_end_block.events : []);
+  collectChurnLifecycleEventKinds(finalizeEvents, kinds);
+
+  const validatorUpdates = Array.isArray(finalize.validator_updates)
+    ? finalize.validator_updates
+    : (Array.isArray(data.result_end_block?.validator_updates) ? data.result_end_block.validator_updates : []);
+  if (validatorUpdates.length > 0 && kinds.has('UpdateNodeAccountStatus')) {
+    kinds.add('validator_updates');
+  }
+
+  return [...kinds];
 }
 
 export function createWsSubscriptionState(requests = []) {
@@ -953,6 +1032,7 @@ export async function processConsolidatedBlock(data, deps = {}) {
   const saveReserveFn = deps.saveParsedRujiraReservePaymentBlock || saveParsedRujiraReservePaymentBlock;
   const recordBaseFeesFn = deps.recordRujiraBaseFeeWsBlock || recordRujiraBaseFeeWsBlock;
   const notifyHeadFn = deps.notifyChainHead || notifyChainHead;
+  const notifyWorkWakeFn = deps.notifyWorkWake || notifyWorkWake;
   const logger = deps.log || log;
   const sipolActivationHeight = deps.systemIncomePolActivationHeight ?? config.systemIncomePolActivationHeight;
 
@@ -1188,8 +1268,25 @@ export async function processConsolidatedBlock(data, deps = {}) {
         logger(`Head notification failed at block ${storedHeader.height}: ${error?.message || error}`);
       });
 
+    // Post-commit churn lifecycle wake so status-churn:v1 refreshes within 1 block
+    // on keygen/rotation/migration events even when no browser is watching yet.
+    const churnEventKinds = extractNewBlockChurnLifecycleEvents(data);
+    if (churnEventKinds.length > 0) {
+      await Promise.resolve()
+        .then(() => notifyWorkWakeFn(client, {
+          kind: STATUS_CHURN_WAKE_KIND,
+          height: storedHeader.height,
+          forceWarm: true,
+          churnEvent: true,
+          eventKinds: churnEventKinds
+        }))
+        .catch((error) => {
+          logger(`Churn lifecycle wake failed at block ${storedHeader.height}: ${error?.message || error}`);
+        });
+    }
+
     lastChainError = '';
-    return { parsed, storedHeader, baseFeeResult, writerStatus };
+    return { parsed, storedHeader, baseFeeResult, writerStatus, churnEventKinds };
   } finally {
     client.release?.();
   }

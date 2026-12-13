@@ -11,6 +11,7 @@ const {
 } = await import('../src/shared/vote-live-worker.js');
 const { WORK_WAKE_NOTIFY_CHANNEL } = await import('../src/shared/live-events.js');
 const { CHAIN_HEAD_NOTIFY_CHANNEL } = await import('../src/shared/chain-headers.js');
+const { STATUS_CHURN_WAKE_KIND } = await import('../src/shared/status-churn.js');
 const { STATUS_IN_FLIGHT_WAKE_KIND } = await import('../src/shared/status-in-flight.js');
 
 function createFakeClock(startMs = 1_700_000_000_000) {
@@ -872,4 +873,135 @@ test('vote-live-worker gates periodic timers on liveModelHintsEnabled and poolDi
   assert.equal(affiliatesRuns, 2);
   assert.equal(poolDislocationRuns, 0);
   await spotDisabledWorker.stop();
+});
+
+test('vote-live-worker wires status_churn_watch + chain_head with zero idle load, 60s overdue probes, instant churn-event wakes, and viewer-gated active per-block refreshes', async () => {
+  const clock = createFakeClock();
+  const client = createMockPgClient();
+  const refreshes = [];
+  let simulatedActive = false;
+  let simulatedNextChurn = 29_081_000;
+  let simulatedHalted = false;
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => client,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: { handleWake: () => true, stop: async () => {} },
+    appLayerHandler: { handleWake: () => true, stop: async () => {} },
+    statusInFlightEnabled: false,
+    poolAnalysisRefreshEnabled: false,
+    affiliatesRefreshEnabled: false,
+    poolDislocationLiveSpotEnabled: false,
+    statusChurnHandlerOptions: {
+      now: clock.now,
+      initialChurnActive: false,
+      initialNextChurnHeight: simulatedNextChurn,
+      initialHaltChurning: false,
+      viewerWindowMs: 90_000,
+      minSpacingMs: 2_000,
+      overdueProbeIntervalMs: 60_000,
+      refreshStatusChurn: async ({ height, churnEvent, eventKinds }) => {
+        refreshes.push({ height: height || null, churnEvent: Boolean(churnEvent), eventKinds: eventKinds || [], at: clock.now() });
+        return {
+          ok: true,
+          committed: true,
+          height: height || 29_080_500,
+          active: simulatedActive,
+          stage: simulatedActive ? 'KEYGEN' : 'IDLE',
+          nextChurnHeight: simulatedNextChurn,
+          haltChurning: simulatedHalted,
+          revision: `churn-rev-${refreshes.length}`
+        };
+      }
+    },
+    log: () => {}
+  });
+
+  assert.equal(worker.handlersByKind.has(STATUS_CHURN_WAKE_KIND), true);
+  await worker.start();
+
+  // 1) IDLE before nextChurnHeight -> skips every head with 0 refreshes!
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_080_999, time: '2026-12-13T13:00:00Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, 0);
+  assert.equal(worker.statusChurnHandler.getState().stats.headsSkippedIdle, 1);
+
+  // 2) Overdue & unhalted (height >= nextChurnHeight) -> runs safety-net probe at most once per 60s
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_081_000, time: '2026-12-13T13:00:06Z' })
+  });
+  await clock.advanceBy(100);
+  assert.equal(refreshes.length, 1);
+  assert.equal(worker.statusChurnHandler.getState().stats.overdueProbes, 1);
+
+  // Next block 6s later must NOT probe again inside 60s window
+  await clock.advanceBy(6_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_081_001, time: '2026-12-13T13:00:12Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, 1);
+
+  // 3) Listener emits churn lifecycle event -> wakes IMMEDIATELY even with 0 viewers and activates churn state!
+  simulatedActive = true;
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({
+      kind: STATUS_CHURN_WAKE_KIND,
+      height: 29_081_002,
+      forceWarm: true,
+      churnEvent: true,
+      eventKinds: ['tss_keygen_success']
+    })
+  });
+  await clock.advanceBy(100);
+  assert.equal(refreshes.length, 2);
+  assert.equal(refreshes[1].churnEvent, true);
+  assert.deepEqual(refreshes[1].eventKinds, ['tss_keygen_success']);
+  assert.equal(worker.statusChurnHandler.getState().churnActive, true);
+
+  // Active churn with 0 viewers -> head skips until a viewer connects
+  await clock.advanceBy(6_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_081_003, time: '2026-12-13T13:00:24Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, 2);
+
+  // 4) Viewer heartbeat opens 90s window -> per-block head triggers coalesced refresh!
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: STATUS_CHURN_WAKE_KIND, forceWarm: false })
+  });
+  await clock.advanceBy(2_500);
+  const afterViewerWarm = refreshes.length;
+  await clock.advanceBy(6_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_081_004, time: '2026-12-13T13:00:36Z' })
+  });
+  await clock.advanceBy(100);
+  assert.equal(refreshes.length, afterViewerWarm + 1);
+  assert.equal(refreshes.at(-1).height, 29_081_004);
+
+  // After 90s idle viewer window expires, chain_head stops refreshing again
+  await clock.advanceBy(95_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_081_020, time: '2026-12-13T13:02:15Z' })
+  });
+  await clock.advanceBy(5_000);
+  assert.equal(refreshes.length, afterViewerWarm + 1);
+  assert.equal(worker.statusChurnHandler.getState().viewerActive, false);
+
+  await worker.stop();
 });

@@ -17,6 +17,10 @@ import {
   isStatusHaltMimirKey
 } from './node-votes.js';
 import {
+  STATUS_CHURN_WAKE_KIND,
+  createStatusChurnWakeHandler
+} from './status-churn.js';
+import {
   STATUS_IN_FLIGHT_WAKE_KIND,
   createStatusInFlightWakeHandler
 } from './status-in-flight.js';
@@ -882,6 +886,10 @@ export function createVoteLiveWorker(options = {}) {
   const statusInFlightEnabled = Boolean(
     options.statusInFlightEnabled ?? liveModelHintsEnabled
   );
+  const statusChurnEnabled = Boolean(
+    options.statusChurnEnabled ?? liveModelHintsEnabled
+  );
+  const chainHeadListening = statusInFlightEnabled || statusChurnEnabled;
 
   const handlersByKind = new Map();
   const voteHandler = options.voteHandler || createVoteLiveHandler({
@@ -908,6 +916,15 @@ export function createVoteLiveWorker(options = {}) {
     ...(options.statusInFlightHandlerOptions || {})
   });
   handlersByKind.set(STATUS_IN_FLIGHT_WAKE_KIND, statusInFlightHandler);
+
+  const statusChurnHandler = options.statusChurnHandler || createStatusChurnWakeHandler({
+    enabled: statusChurnEnabled,
+    log,
+    ...(options.setTimeoutFn ? { setTimeoutFn: options.setTimeoutFn } : {}),
+    ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+    ...(options.statusChurnHandlerOptions || {})
+  });
+  handlersByKind.set(STATUS_CHURN_WAKE_KIND, statusChurnHandler);
 
   if (options.handlersByKind) {
     const entries = options.handlersByKind instanceof Map
@@ -1123,7 +1140,7 @@ export function createVoteLiveWorker(options = {}) {
   }
 
   function dispatchChainHeadPayload(rawPayload) {
-    if (!statusInFlightEnabled || !statusInFlightHandler) return false;
+    if (!chainHeadListening) return false;
     let payload;
     try {
       payload = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
@@ -1131,12 +1148,22 @@ export function createVoteLiveWorker(options = {}) {
       return false;
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-    try {
-      return Boolean(statusInFlightHandler.handleHead?.(payload));
-    } catch (error) {
-      log(`Chain head handler failed: ${error?.message || error}`);
-      return false;
+    let handled = false;
+    if (statusInFlightEnabled && statusInFlightHandler) {
+      try {
+        handled = Boolean(statusInFlightHandler.handleHead?.(payload)) || handled;
+      } catch (error) {
+        log(`Chain head in-flight handler failed: ${error?.message || error}`);
+      }
     }
+    if (statusChurnEnabled && statusChurnHandler) {
+      try {
+        handled = Boolean(statusChurnHandler.handleHead?.(payload)) || handled;
+      } catch (error) {
+        log(`Chain head churn handler failed: ${error?.message || error}`);
+      }
+    }
+    return handled;
   }
 
   async function probeSession() {
@@ -1231,14 +1258,14 @@ export function createVoteLiveWorker(options = {}) {
 
         activeSession = session;
         await client.query(`listen ${WORK_WAKE_NOTIFY_CHANNEL}`);
-        if (statusInFlightEnabled) {
+        if (chainHeadListening) {
           await client.query(`listen ${CHAIN_HEAD_NOTIFY_CHANNEL}`);
         }
         if (stopped || session.closed || activeSession !== session) {
           teardownSession(session);
           return;
         }
-        const channels = statusInFlightEnabled
+        const channels = chainHeadListening
           ? `${WORK_WAKE_NOTIFY_CHANNEL}, ${CHAIN_HEAD_NOTIFY_CHANNEL}`
           : WORK_WAKE_NOTIFY_CHANNEL;
         log(`Listening on ${channels} (handlers: ${[...handlersByKind.keys()].join(', ')})`);
@@ -1304,7 +1331,7 @@ export function createVoteLiveWorker(options = {}) {
         const unlistenQueries = [
           Promise.resolve().then(() => session.client.query(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`))
         ];
-        if (statusInFlightEnabled) {
+        if (chainHeadListening) {
           unlistenQueries.push(
             Promise.resolve().then(() => session.client.query(`unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`))
           );
@@ -1364,6 +1391,7 @@ export function createVoteLiveWorker(options = {}) {
     voteHandler,
     appLayerHandler,
     statusInFlightHandler,
+    statusChurnHandler,
     getPeriodicState,
     isConnected: () => Boolean(activeSession && !activeSession.closed)
   };

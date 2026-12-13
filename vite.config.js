@@ -8,7 +8,7 @@ import { createAffiliatesDevPlugin } from './scripts/dev-affiliates.mjs'
 import { createFinancialsDevPlugin } from './scripts/dev-financials.mjs'
 import { createProtocolFeeComparisonDevPlugin } from './scripts/dev-protocol-fee-comparison.mjs'
 import { requestFromProviders } from './shared/provider-client.js'
-import { LIQUIFY_THORNODE, NATIVESWAP_THORNODE, THORNODE_PUBLIC_URLS } from './shared/thorchain-providers.js'
+import { LIQUIFY_THORNODE, NATIVESWAP_THORNODE, RPC_PUBLIC_URLS, THORNODE_PUBLIC_URLS } from './shared/thorchain-providers.js'
 
 const THORNODE_PRIMARY = LIQUIFY_THORNODE
 export const THORNODE_ARCHIVE = LIQUIFY_THORNODE
@@ -211,6 +211,11 @@ function createTreasuryLpProxy() {
 
         if (req.method === 'GET' && req.url?.startsWith('/__thornode_fallback')) {
           await proxyThorNodeRequest(req, res, [NATIVESWAP_THORNODE], '/__thornode_fallback')
+          return
+        }
+
+        if (req.method === 'GET' && req.url?.startsWith('/__rpc_primary')) {
+          await proxyThorNodeRequest(req, res, RPC_PUBLIC_URLS, '/__rpc_primary')
           return
         }
 
@@ -434,6 +439,11 @@ export default defineConfig({
         target: NATIVESWAP_THORNODE,
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/__thornode_fallback/, '')
+      },
+      '/__rpc_primary': {
+        target: RPC_PUBLIC_URLS[0],
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/__rpc_primary/, '')
       }
     }
   },

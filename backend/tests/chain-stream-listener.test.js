@@ -13,6 +13,7 @@ const {
   createGovernanceEventDeduper,
   createWsSubscriptionState,
   deriveTxHashFromBase64,
+  extractNewBlockChurnLifecycleEvents,
   extractNewBlockGovernancePayloads,
   extractTxGovernanceEnvelope,
   parseBondBalanceEvents,
@@ -23,6 +24,7 @@ const {
   resetWsCoverageOnOpen
 } = await import('../src/listener.js');
 const { BRUNE_CONTRACT_ADDRESS } = await import('../src/shared/thornode-core-snapshot.js');
+const { STATUS_CHURN_WAKE_KIND } = await import('../src/shared/status-churn.js');
 const { ingestPoolAnalysisHistory } = await import('../src/shared/pool-analysis-ingestion.js');
 const { POOL_ANALYSIS_WS_SOURCE } = await import('../src/shared/pool-analysis-block-swaps.js');
 
@@ -761,4 +763,129 @@ test('B1: processConsolidatedBlock distinguishes complete_empty, complete_nonemp
   assert.ok(!savedStates[0].stats.complete_writers.includes('financial_rewards'));
   assert.ok(savedStates[0].stats.incomplete_writers.includes('pool_swaps'));
   assert.ok(savedStates[0].stats.incomplete_writers.includes('financial_rewards'));
+});
+
+test('extractNewBlockChurnLifecycleEvents and processConsolidatedBlock emit post-commit status_churn_watch wakes on churn events and ignore non-churn events', async () => {
+  // Non-churn events (Whitelisted->Standby, non-MIGRATE scheduled_outbound, failed tx code!=0) produce zero churn events.
+  const quietBlock = {
+    block: {
+      header: { height: '29080800', time: '2026-12-13T13:00:00.000000000Z' },
+      data: { txs: [] }
+    },
+    result_finalize_block: {
+      tx_results: [
+        {
+          code: 5,
+          events: [{ type: 'tss_keygen_success', attributes: [{ key: 'pubkey', value: 'thorpub1failed' }] }]
+        }
+      ],
+      events: [
+        {
+          type: 'UpdateNodeAccountStatus',
+          attributes: [
+            { key: 'Address', value: 'thor1newbond' },
+            { key: 'Former:', value: 'Whitelisted' },
+            { key: 'Current:', value: 'Standby' }
+          ]
+        },
+        {
+          type: 'scheduled_outbound',
+          attributes: [{ key: 'memo', value: 'OUT:ABCDEF' }]
+        }
+      ]
+    }
+  };
+  assert.deepEqual(extractNewBlockChurnLifecycleEvents(quietBlock), []);
+
+  // Churn lifecycle events across tx_results and finalize_block events trigger a post-commit wake after notifyChainHead.
+  const churnBlock = {
+    block: {
+      header: { height: '29080839', time: '2026-12-13T13:04:00.000000000Z' },
+      data: { txs: [] }
+    },
+    result_finalize_block: {
+      tx_results: [
+        {
+          code: 0,
+          events: [
+            { type: 'tss_keygen_success', attributes: [{ key: 'pubkey', value: 'thorpub1init1' }, { key: 'height', value: '29080830' }] },
+            { type: 'ActiveVault', attributes: [{ key: 'add new asgard vault', value: 'thorpub1init1' }] },
+            { type: 'InactiveVault', attributes: [{ key: 'set asgard vault to inactive', value: 'thorpub1old1' }] },
+            { type: 'security', attributes: [{ key: 'msg', value: 'init vault chains mismatch' }] }
+          ]
+        }
+      ],
+      events: [
+        {
+          type: 'UpdateNodeAccountStatus',
+          attributes: [
+            { key: 'Address', value: 'thor1ready01' },
+            { key: 'Former:', value: 'Standby' },
+            { key: 'Current:', value: 'Ready' }
+          ]
+        },
+        {
+          type: 'scheduled_outbound',
+          attributes: [{ key: 'memo', value: 'MIGRATE:29080839' }]
+        }
+      ]
+    }
+  };
+
+  const detected = extractNewBlockChurnLifecycleEvents(churnBlock);
+  assert.deepEqual(detected.sort(), [
+    'ActiveVault',
+    'InactiveVault',
+    'UpdateNodeAccountStatus',
+    'scheduled_outbound',
+    'security',
+    'tss_keygen_success'
+  ]);
+
+  const order = [];
+  const wakes = [];
+  await processConsolidatedBlock(churnBlock, {
+    getClient: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
+    systemIncomePolActivationHeight: 27636623,
+    upsertChainHeader: async (_client, input) => {
+      order.push('upsertHeader');
+      return { height: input.height, blockTime: input.blockTime };
+    },
+    recordCollectorEventBlock: async () => ({ events: 0 }),
+    saveSystemIncomePolBlock: async () => {},
+    saveFinancialRewardBlocks: async () => {},
+    poolSwapWriter: {
+      writeBlock: async () => ({ status: WRITER_STATUS.COMPLETE_EMPTY }),
+      getStats: () => ({})
+    },
+    affiliateEventWriter: {
+      writeBlock: async () => ({ status: WRITER_STATUS.COMPLETE_EMPTY }),
+      getStats: () => ({})
+    },
+    saveChainStreamState: async () => { order.push('saveStreamState'); },
+    saveParsedRujiraReservePaymentBlock: async () => {},
+    recordRujiraBaseFeeWsBlock: async () => ({ height: 29080839, events: 0, includedEvents: 0 }),
+    notifyChainHead: async () => { order.push('notifyHead'); },
+    notifyWorkWake: async (_client, payload) => {
+      order.push('notifyWorkWake');
+      wakes.push(payload);
+      return { ok: true, notified: true };
+    },
+    log: () => {}
+  });
+
+  assert.deepEqual(order, ['upsertHeader', 'saveStreamState', 'notifyHead', 'notifyWorkWake']);
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].kind, STATUS_CHURN_WAKE_KIND);
+  assert.equal(wakes[0].height, 29080839);
+  assert.equal(wakes[0].forceWarm, true);
+  assert.equal(wakes[0].churnEvent, true);
+  assert.deepEqual(wakes[0].eventKinds.sort(), [
+    'ActiveVault',
+    'InactiveVault',
+    'UpdateNodeAccountStatus',
+    'scheduled_outbound',
+    'security',
+    'tss_keygen_success'
+  ]);
 });

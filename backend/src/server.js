@@ -50,6 +50,7 @@ import { handleRapidSwaps, handleRapidSwapsSummary } from './handlers/rapid-swap
 import { handleRapidSwapsSwapHistory } from './handlers/rapid-swaps-swap-history.js';
 import { handleStockPrices } from './handlers/stock-prices.js';
 import { handleStuckTransactions } from './handlers/stuck-transactions.js';
+import { handleStatusChurn } from './handlers/status-churn.js';
 import { handleStatusDashboard } from './handlers/status-dashboard.js';
 import { handleStatusInFlight } from './handlers/status-in-flight.js';
 import { handleStatusLive } from './handlers/status-live.js';
@@ -76,6 +77,7 @@ const routes = new Map([
   ['/node-votes-summary', route(handleNodeVotesSummary, 1, 64)],
   ['/node-votes/vote', route(handleNodeVoteDetails, 2, 6)],
   ['/node-votes/node', route(handleNodeVoteNodeDetails, 2, 6)],
+  ['/status-churn', route(handleStatusChurn, 1, 64)],
   ['/status-dashboard', route(handleStatusDashboard, 1, 64)],
   ['/status-in-flight', route(handleStatusInFlight, 1, 64)],
   ['/status-live', route(handleStatusLive, 1, 64)],

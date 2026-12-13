@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import {
+  handleStatusChurn,
+  resetStatusChurnWatchThrottle
+} from '../src/handlers/status-churn.js';
 import { handleStatusDashboard } from '../src/handlers/status-dashboard.js';
 import {
   handleStatusInFlight,
@@ -9,6 +13,12 @@ import {
 import { handleStatusLive } from '../src/handlers/status-live.js';
 import { buildStatusDashboardSnapshot } from '../src/jobs/status-dashboard-scheduler.js';
 import { buildStatusLiveSnapshot, runStatusLiveScheduler } from '../src/jobs/status-live-scheduler.js';
+import {
+  STATUS_CHURN_MODEL_KEY,
+  STATUS_CHURN_WAKE_KIND,
+  buildStatusChurnSnapshot,
+  runStatusChurnRefresh
+} from '../src/shared/status-churn.js';
 import {
   STATUS_IN_FLIGHT_MODEL_KEY,
   STATUS_IN_FLIGHT_WAKE_KIND,
@@ -957,4 +967,322 @@ test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC
   assert.equal(snapshot.payload.raw.completedStreamingSwaps.length, 1);
   assert.deepEqual(snapshot.payload.raw.swapFeeRuneE8ByTx, { DONE_SWAP_1: '125000000' });
   assert.equal(snapshot.stats.completed_streaming_swaps, 1);
+});
+
+test('buildStatusChurnSnapshot uses zero-upstream-call IDLE fast-path between churns and skips IDLE->IDLE broadcasts', async () => {
+  let upstreamCalls = 0;
+  const snapshot = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-13T12:00:00.000Z',
+    height: 28_780_000,
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { CHURNINTERVAL: 43_200, HALTCHURNING: 0 },
+        constants: { int_64_values: { ChurnInterval: 43_200, ChurnRetryInterval: 720 } },
+        pools: [],
+        network: { vaults_migrating: false, block_time_ms: 6000 },
+        nodes: [
+          { node_address: 'thor1active0001', status: 'Active', status_since: 28_766_910 }
+        ],
+        lastblock: [{ chain: 'BTC', thorchain: 28_780_000 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 28_780_000, time: '2026-12-13T11:59:59.000Z' }),
+    getPreviousStatusChurn: async () => ({
+      payload: { active: false, stage: 'IDLE', last_churn_height: 28_766_910 }
+    }),
+    fetchThorchain: async () => {
+      upstreamCalls += 1;
+      throw new Error('Must not call THORNode during IDLE fast-path');
+    },
+    fetchThorchainRpc: async () => {
+      upstreamCalls += 1;
+      throw new Error('Must not call RPC during IDLE fast-path');
+    }
+  });
+
+  assert.equal(upstreamCalls, 0);
+  assert.equal(snapshot.payload.active, false);
+  assert.equal(snapshot.payload.stage, 'IDLE');
+  assert.equal(snapshot.metadata.fast_path, true);
+  assert.equal(snapshot.metadata.upstream_calls, 0);
+
+  // IDLE -> IDLE refresh with warm previous payload must NOT emit redundant SSE model_ready.
+  const notifies = [];
+  const refresh = await runStatusChurnRefresh({
+    height: 28_780_001,
+    lockRunner: async (_key, fn) => fn({ name: 'locked' }),
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { CHURNINTERVAL: 43_200, HALTCHURNING: 0 },
+        constants: { int_64_values: { ChurnInterval: 43_200 } },
+        pools: [],
+        network: { vaults_migrating: false, block_time_ms: 6000 },
+        nodes: [{ node_address: 'thor1active0001', status: 'Active', status_since: 28_766_910 }],
+        lastblock: [{ chain: 'BTC', thorchain: 28_780_001 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 28_780_001, time: '2026-12-13T12:00:06.000Z' }),
+    getPreviousStatusChurn: async () => ({
+      payload: { active: false, stage: 'IDLE', last_churn_height: 28_766_910 }
+    }),
+    fetchThorchain: async () => { throw new Error('Should stay on fast-path'); },
+    publish: async (opts) => {
+      const built = await opts.build();
+      return {
+        ok: true,
+        model: {
+          key: opts.modelKey,
+          schemaVersion: opts.schemaVersion,
+          payload: built.payload,
+          generatedAt: built.generatedAt,
+          publishedAt: '2026-12-13T12:00:07.000Z',
+          stale: false
+        }
+      };
+    },
+    notifyModelReady: async (_client, envelope) => {
+      notifies.push(envelope);
+      return { ok: true, notified: true };
+    }
+  });
+
+  assert.equal(refresh.committed, true);
+  assert.equal(refresh.active, false);
+  assert.equal(refresh.notified, false);
+  assert.equal(notifies.length, 0);
+});
+
+test('buildStatusChurnSnapshot stage-gates KEYGEN (tx_search + /vault/{pk}) and MIGRATING (/queue/outbound + cached origin_vaults)', async () => {
+  const thorPaths = [];
+  const rpcQueries = [];
+
+  // 1) KEYGEN stage: never calls /thorchain/keygen/* or /thorchain/queue/scheduled
+  const keygenSnapshot = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-13T13:35:00.000Z',
+    height: 29_081_170,
+    churnEvent: true,
+    eventKinds: ['tss_keygen_success'],
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { CHURNINTERVAL: 43_200, CHURNRETRYINTERVAL: 720, KEYGENRETRYINTERVAL: 100, HALTCHURNING: 0 },
+        constants: { int_64_values: { AsgardSize: 20, DesiredValidatorSet: 120, NumberOfNewNodesPerChurn: 4 } },
+        pools: [],
+        lastblock: [{ chain: 'BTC', thorchain: 29_081_170 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_081_170, time: '2026-12-13T13:34:59.000Z' }),
+    getPreviousStatusChurn: async () => ({ payload: { active: false, stage: 'IDLE' } }),
+    fetchThorchain: async (path) => {
+      thorPaths.push(path);
+      assert.ok(!path.includes('/thorchain/keygen/'), 'must never call broken /thorchain/keygen/*');
+      assert.ok(!path.includes('/thorchain/queue/scheduled'), 'must never call /queue/scheduled');
+      if (path === '/thorchain/network') return { vaults_migrating: false, block_time_ms: 6000 };
+      if (path === '/thorchain/vaults/asgard') {
+        return [
+          { status: 'ActiveVault', pub_key: 'thorpub1act1', status_since: 28_766_910, chains: ['BTC', 'ETH'], coins: [] },
+          { status: 'InactiveVault', pub_key: 'thorpub1def1', status_since: 28_000_000, deficit_count: 1, chains: ['BTC'], coins: [{ asset: 'BTC.BTC', amount: '100' }] }
+        ];
+      }
+      if (path === '/thorchain/nodes') {
+        return [
+          ...Array.from({ length: 20 }, (_, i) => ({
+            node_address: `thor1act${String(i).padStart(4, '0')}`,
+            status: 'Active',
+            status_since: 28_766_910,
+            leave_height: 0,
+            pub_key_set: { secp256k1: `thorpub1secp${i}` }
+          })),
+          {
+            node_address: 'thor1rdy0001',
+            status: 'Ready',
+            status_since: 29_080_830,
+            leave_height: 0,
+            pub_key_set: { secp256k1: 'thorpub1secprdy1' }
+          }
+        ];
+      }
+      if (path === '/thorchain/vault/thorpub1initvm8x') {
+        return {
+          pub_key: 'thorpub1initvm8x',
+          status: 'InitVault',
+          block_height: 29_080_839,
+          membership: ['thorpub1secprdy1'],
+          chains: ['BTC', 'ETH']
+        };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+    fetchThorchainRpc: async (path, params) => {
+      rpcQueries.push({ path, query: params.query || '', data: params.data || '' });
+      if (path === '/abci_query') {
+        return { result: { response: { code: 0, value: '' } } };
+      }
+      if (String(params.query || '').includes('tss_keygen_success')) {
+        return {
+          result: {
+            txs: [{
+              hash: 'KG1',
+              height: '29080839',
+              tx_result: {
+                code: 0,
+                events: [
+                  {
+                    type: 'tss_keygen_success',
+                    attributes: [
+                      { key: 'pubkey', value: 'thorpub1initvm8x' },
+                      { key: 'height', value: '29080830' }
+                    ]
+                  },
+                  {
+                    type: 'tss_keygen',
+                    attributes: [
+                      { key: 'pubkey', value: 'thorpub1initvm8x' },
+                      { key: 'median_duration_ms', value: '48300' }
+                    ]
+                  }
+                ]
+              }
+            }]
+          }
+        };
+      }
+      return { result: { txs: [], total_count: '0' } };
+    }
+  });
+
+  assert.equal(keygenSnapshot.payload.active, true);
+  assert.equal(keygenSnapshot.payload.stage, 'KEYGEN');
+  assert.equal(keygenSnapshot.payload.substage, 'KEYGEN_RETRYING');
+  assert.equal(keygenSnapshot.payload.keygen.completed_vaults, 1);
+  assert.equal(keygenSnapshot.payload.keygen.expected_vaults, 2);
+  assert.equal(keygenSnapshot.payload.keygen.vaults[0].median_duration_ms, 48_300);
+  assert.equal(rpcQueries.length, 4);
+  assert.ok(rpcQueries.some((q) => q.path === '/abci_query' && q.data.startsWith('0x')));
+  assert.ok(rpcQueries.some((q) => q.path === '/tx_search' && q.query.includes('MsgTssPool')));
+  assert.ok(thorPaths.includes('/thorchain/vault/thorpub1initvm8x'));
+
+  // 2) MIGRATING stage caches historical ?height={status_since} origin vault ONCE and reuses it on next block
+  const archiveCalls = [];
+  const baseMigCore = {
+    payload: {
+      mimir: { CHURNMIGRATEROUNDS: 2, FUNDMIGRATIONINTERVAL: 720, HALTCHURNING: 0 },
+      constants: { int_64_values: { SigningTransactionPeriod: 300 } },
+      pools: [{ asset: 'BTC.BTC', balance_rune: '1000000000', balance_asset: '1000000', asset_tor_price: '10000000000000' }],
+      lastblock: [{ chain: 'BTC', thorchain: 29_081_700 }]
+    }
+  };
+  const migFetchThor = async (path, opts) => {
+    if (path.includes('?height=')) {
+      archiveCalls.push({ path, historical: opts?.historical });
+      return { pub_key: 'thorpub1ret1', status_since: 29_081_600, coins: [{ asset: 'BTC.BTC', amount: '1000000000' }] };
+    }
+    if (path === '/thorchain/network') return { vaults_migrating: true, block_time_ms: 6000, rune_price_in_tor: '100000000' };
+    if (path === '/thorchain/vaults/asgard') {
+      return [
+        { status: 'ActiveVault', pub_key: 'thorpub1new1', status_since: 29_081_600, chains: ['BTC'], coins: [{ asset: 'BTC.BTC', amount: '500000000' }] },
+        { status: 'RetiringVault', pub_key: 'thorpub1ret1', status_since: 29_081_600, chains: ['BTC'], coins: [{ asset: 'BTC.BTC', amount: '500000000' }] }
+      ];
+    }
+    if (path === '/thorchain/nodes') return [{ node_address: 'thor1a1', status: 'Active', status_since: 29_081_600, active_block_height: 29_081_600 }];
+    if (path === '/thorchain/queue/outbound') return [{ chain: 'BTC', memo: 'MIGRATE:29081600', vault_pub_key: 'thorpub1ret1', height: 29_081_600 }];
+    throw new Error(`Unexpected path: ${path}`);
+  };
+
+  const mig1 = await buildStatusChurnSnapshot({
+    height: 29_081_700,
+    getThorNodeCoreSnapshot: async () => baseMigCore,
+    loadLatestChainHead: async () => ({ height: 29_081_700 }),
+    getPreviousStatusChurn: async () => null,
+    fetchThorchain: migFetchThor,
+    fetchThorchainRpc: async () => { throw new Error('tx_search must not run during MIGRATING'); }
+  });
+  assert.equal(mig1.payload.stage, 'MIGRATING');
+  assert.equal(mig1.payload.migration.progress_basis, 'origin_vaults');
+  assert.equal(mig1.payload.migration.progress_pct, 50);
+  assert.equal(archiveCalls.length, 1);
+  assert.equal(archiveCalls[0].historical, true);
+
+  // Next block reuses cached origin_vaults with 0 additional archive calls!
+  const mig2 = await buildStatusChurnSnapshot({
+    height: 29_081_701,
+    getThorNodeCoreSnapshot: async () => baseMigCore,
+    loadLatestChainHead: async () => ({ height: 29_081_701 }),
+    getPreviousStatusChurn: async () => ({ payload: mig1.payload }),
+    fetchThorchain: migFetchThor,
+    fetchThorchainRpc: async () => { throw new Error('tx_search must not run during MIGRATING'); }
+  });
+  assert.equal(mig2.payload.migration.progress_basis, 'origin_vaults');
+  assert.equal(archiveCalls.length, 1);
+});
+
+test('handleStatusChurn returns 503 while cold, serves cached 200/304 when warm, and throttles viewer wakes', async () => {
+  resetStatusChurnWatchThrottle();
+  const wakes = [];
+  let nowMs = 1_700_000_000_000;
+  const notifyWorkWake = async (_client, payload) => { wakes.push(payload); };
+
+  const cold = await handleStatusChurn({ headers: {} }, null, {
+    now: () => nowMs,
+    getReadModel: async () => null,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cold.status, 503);
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(wakes[0], { kind: STATUS_CHURN_WAKE_KIND, forceWarm: true });
+
+  // Throttled duplicate cold request
+  const cold2 = await handleStatusChurn({ headers: {} }, null, {
+    now: () => nowMs + 500,
+    getReadModel: async () => null,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cold2.status, 503);
+  assert.equal(wakes.length, 1);
+
+  const warmModel = {
+    key: STATUS_CHURN_MODEL_KEY,
+    schemaVersion: 1,
+    etag: '"churn-etag-1"',
+    generatedAt: '2026-12-13T13:35:00.000Z',
+    sourceUpdatedAt: '2026-12-13T13:35:00.000Z',
+    freshUntil: '2026-12-13T13:36:00.000Z',
+    publishedAt: '2026-12-13T13:35:00.000Z',
+    stale: false,
+    ageSeconds: 1,
+    payload: {
+      schema_version: 1,
+      active: true,
+      stage: 'KEYGEN',
+      substage: 'KEYGEN_RETRYING',
+      height: 29_081_170,
+      warnings: [],
+      as_of: '2026-12-13T13:35:00.000Z'
+    }
+  };
+
+  nowMs += 20_000;
+  const warm = await handleStatusChurn({ headers: {} }, null, {
+    now: () => nowMs,
+    getReadModel: async () => warmModel,
+    notifyWorkWake
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(warm.status, 200);
+  assert.equal(warm.body.stage, 'KEYGEN');
+  assert.equal(wakes.length, 2);
+  assert.deepEqual(wakes[1], { kind: STATUS_CHURN_WAKE_KIND, forceWarm: false });
+
+  const notModified = await handleStatusChurn(
+    { headers: { 'if-none-match': warm.headers.ETag } },
+    null,
+    {
+      now: () => nowMs + 1_000,
+      getReadModel: async () => warmModel,
+      notifyWorkWake
+    }
+  );
+  assert.equal(notModified.status, 304);
+  assert.equal(wakes.length, 2);
 });

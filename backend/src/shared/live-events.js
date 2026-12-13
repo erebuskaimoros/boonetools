@@ -442,6 +442,7 @@ export function getEnabledLiveModels(cfg = {}) {
     );
   }
   models.push(
+    'status-churn:v1',
     'status-in-flight:v1',
     'financials:all:v1',
     'pool-analysis:v2',
