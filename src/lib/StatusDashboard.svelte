@@ -1084,7 +1084,7 @@
   .status-dashboard {
     container-type: inline-size;
     container-name: status-dash;
-    width: calc(100% - 48px);
+    width: min(1600px, calc(100% - 40px));
     margin: 0 auto;
     padding: 24px 0 56px;
     color: var(--term-text-body, #e8e8e8);
@@ -1675,7 +1675,7 @@
     .churn-meta { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid #1a1a1a; }
   }
 
-  @media (max-width: 560px) {
+  @media (max-width: 640px) {
     .status-dashboard { width: calc(100% - 24px); padding-top: 14px; }
   }
 </style>
