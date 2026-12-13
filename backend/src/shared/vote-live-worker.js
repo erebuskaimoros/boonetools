@@ -44,7 +44,7 @@ export const PERIODIC_STOP_TIMEOUT_MS = 5_000;
 
 const HOUR_MS = 60 * 60 * 1000;
 const ALLOWED_TARGET_FIELDS = new Set(TARGETED_THORNODE_CORE_FIELDS);
-const HEAVY_NODE_FIELDS = new Set(['nodes', 'version', 'network']);
+const HEAVY_NODE_FIELDS = new Set(['nodes', 'brune_nodes', 'version', 'network']);
 
 function positiveInt(value, fallback) {
   const parsed = Number(value);
@@ -116,11 +116,21 @@ export function resolveForceFieldsForVoteWake(wake = {}) {
       if (versionFromFinalize || normalized === 'set_version:finalize_block') {
         fields.add('upgrade_proposals');
       }
-    } else if (kind === 'UpdateNodeAccountStatus' || normalized === 'updatenodeaccountstatus') {
+    } else if (
+      kind === 'UpdateNodeAccountStatus'
+      || normalized === 'updatenodeaccountstatus'
+      || normalized === 'validator_updates'
+    ) {
       fields.add('lastblock');
       fields.add('nodes');
       fields.add('version');
       fields.add('network');
+    } else if (normalized === 'bond') {
+      fields.add('lastblock');
+      fields.add('nodes');
+    } else if (normalized === 'brune_execute') {
+      fields.add('lastblock');
+      fields.add('brune_nodes');
     }
   }
 
@@ -148,6 +158,14 @@ export function resolveForceFieldsForVoteWake(wake = {}) {
       fields.add('version');
       fields.add('network');
     }
+    if (wake.bondChanged) {
+      fields.add('lastblock');
+      fields.add('nodes');
+    }
+    if (wake.bruneChanged) {
+      fields.add('lastblock');
+      fields.add('brune_nodes');
+    }
   } else if (hasStatusHaltKey && (eventKinds.some((k) => k.toLowerCase() === 'set_mimir') || wake.statusHaltChanged)) {
     fields.add('inbound_addresses');
   }
@@ -167,6 +185,8 @@ function createEmptyBatch(nowMs) {
       mimirChanged: false,
       statusHaltChanged: false,
       upgradeChanged: false,
+      bondChanged: false,
+      bruneChanged: false,
       truncated: false
     },
     summaryDirty: false,
@@ -320,6 +340,8 @@ export function createVoteLiveHandler(options = {}) {
     pendingBatch.flags.mimirChanged = pendingBatch.flags.mimirChanged || Boolean(flags.mimirChanged);
     pendingBatch.flags.statusHaltChanged = pendingBatch.flags.statusHaltChanged || Boolean(flags.statusHaltChanged);
     pendingBatch.flags.upgradeChanged = pendingBatch.flags.upgradeChanged || Boolean(flags.upgradeChanged);
+    pendingBatch.flags.bondChanged = pendingBatch.flags.bondChanged || Boolean(flags.bondChanged);
+    pendingBatch.flags.bruneChanged = pendingBatch.flags.bruneChanged || Boolean(flags.bruneChanged);
     pendingBatch.flags.truncated = pendingBatch.flags.truncated || Boolean(flags.truncated);
     pendingBatch.summaryDirty = pendingBatch.summaryDirty || Boolean(summaryDirty);
     if (markWakeArrival) {
@@ -515,6 +537,8 @@ export function createVoteLiveHandler(options = {}) {
       mimirChanged: capturedBatch.flags.mimirChanged,
       statusHaltChanged: capturedBatch.flags.statusHaltChanged,
       upgradeChanged: capturedBatch.flags.upgradeChanged,
+      bondChanged: fieldsToFlush.includes('nodes') ? capturedBatch.flags.bondChanged : false,
+      bruneChanged: fieldsToFlush.includes('brune_nodes') ? capturedBatch.flags.bruneChanged : false,
       truncated: capturedBatch.flags.truncated
     };
 
@@ -525,6 +549,8 @@ export function createVoteLiveHandler(options = {}) {
       for (const node of capturedBatch.nodes) nextPending.nodes.add(node);
       nextPending.flags.versionChanged = capturedBatch.flags.versionChanged;
       nextPending.flags.churnChanged = capturedBatch.flags.churnChanged;
+      nextPending.flags.bondChanged = capturedBatch.flags.bondChanged;
+      nextPending.flags.bruneChanged = capturedBatch.flags.bruneChanged;
       nextPending.flags.truncated = capturedBatch.flags.truncated;
       nextPending.lastDirtyAt = capturedBatch.lastDirtyAt;
       pendingBatch = nextPending;
@@ -542,7 +568,7 @@ export function createVoteLiveHandler(options = {}) {
     };
     stats.flushesStarted += 1;
     lastFlushAt = currentMs;
-    if (fieldsToFlush.includes('nodes')) {
+    if (fieldsToFlush.includes('nodes') || fieldsToFlush.includes('brune_nodes')) {
       lastNodesFlushAt = currentMs;
     }
 
@@ -576,7 +602,15 @@ export function createVoteLiveHandler(options = {}) {
 
       // Release boonetools:thornode-core lock BEFORE running runNodeVotesSummary({ force: true })
       // (guaranteed because refreshCoreFieldsFn already resolved and released its lock above).
-      const shouldRunSummary = runSummaryOnly || substantiveRefreshed;
+      // Pure bond / bRUNE refreshes only need thornode-core:v1, not a Node Votes summary rebuild.
+      const hasGovernanceSignal = Boolean(
+        inFlightBatch.flags.mimirChanged
+        || inFlightBatch.flags.statusHaltChanged
+        || inFlightBatch.flags.upgradeChanged
+        || inFlightBatch.flags.versionChanged
+        || inFlightBatch.flags.churnChanged
+      );
+      const shouldRunSummary = runSummaryOnly || (substantiveRefreshed && hasGovernanceSignal);
       if (shouldRunSummary && !stopped) {
         summaryResult = await runSummaryWithRetries();
         const summaryCommitted = Boolean(
@@ -729,10 +763,12 @@ export function createVoteLiveHandler(options = {}) {
       nodes,
       flags: {
         versionChanged: Boolean(wake.versionChanged) || eventKinds.some((k) => k.toLowerCase().startsWith('set_version')),
-        churnChanged: Boolean(wake.churnChanged) || eventKinds.some((k) => k === 'UpdateNodeAccountStatus'),
+        churnChanged: Boolean(wake.churnChanged) || eventKinds.some((k) => k === 'UpdateNodeAccountStatus' || k.toLowerCase() === 'validator_updates'),
         mimirChanged: Boolean(wake.mimirChanged) || eventKinds.some((k) => k === 'set_node_mimir' || k === 'set_mimir'),
         statusHaltChanged: hasStatusHalt,
         upgradeChanged: Boolean(wake.upgradeChanged) || eventKinds.some((k) => k.toLowerCase().endsWith('upgrade')),
+        bondChanged: Boolean(wake.bondChanged) || eventKinds.some((k) => k.toLowerCase() === 'bond'),
+        bruneChanged: Boolean(wake.bruneChanged) || eventKinds.some((k) => k.toLowerCase() === 'brune_execute'),
         truncated: Boolean(wake.truncated)
       },
       summaryDirty: false,

@@ -5,7 +5,6 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
 const { parseConsolidatedChainBlock } = await import('../src/shared/chain-stream.js');
 const {
-  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
   WRITER_STATUS,
   buildRapidSwapHeartbeatStats,
   buildSharedListenerStats,
@@ -13,12 +12,17 @@ const {
   classifyWsControlMessage,
   createGovernanceEventDeduper,
   createWsSubscriptionState,
+  deriveTxHashFromBase64,
+  extractNewBlockGovernancePayloads,
   extractTxGovernanceEnvelope,
-  partitionWsSubscriptionRequests,
+  parseBondBalanceEvents,
+  parseBruneExecuteEvents,
   processConsolidatedBlock,
   processGovernanceEvents,
+  processNewBlockGovernance,
   resetWsCoverageOnOpen
 } = await import('../src/listener.js');
+const { BRUNE_CONTRACT_ADDRESS } = await import('../src/shared/thornode-core-snapshot.js');
 const { ingestPoolAnalysisHistory } = await import('../src/shared/pool-analysis-ingestion.js');
 const { POOL_ANALYSIS_WS_SOURCE } = await import('../src/shared/pool-analysis-block-swaps.js');
 
@@ -333,41 +337,153 @@ test('Pool Analysis Phase 3 routes /health through shared fetchMidgardHealth wit
   assert.equal(sealedRows.find((r) => r.day === '2026-12-03')?.completed_at, now);
 });
 
-test('H2: buildWsSubscriptionRequests subscribes id:7 for set_version.version EXISTS alongside ids 1..6 and partitions within CometBFT 5-sub cap', () => {
+test('H2: buildWsSubscriptionRequests subscribes solely to NewBlock and classifies JSON-RPC ack/error frames', () => {
   const subs = buildWsSubscriptionRequests({ nodeVotesWsIngestionEnabled: true });
-  assert.equal(subs.length, 7);
-  assert.deepEqual(subs.map((s) => s.id), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(subs.length, 1);
+  assert.deepEqual(subs.map((s) => s.id), [1]);
   assert.equal(subs[0].params.query, "tm.event='NewBlock'");
-  assert.equal(subs[5].params.query, "tm.event='Tx' AND set_mimir.key EXISTS");
-  assert.equal(subs[6].params.query, "tm.event='Tx' AND set_version.version EXISTS");
-
-  const batches = partitionWsSubscriptionRequests(subs, MAX_WS_SUBSCRIPTIONS_PER_CLIENT);
-  assert.equal(batches.length, 2);
-  assert.equal(batches[0].length, 5);
-  assert.equal(batches[1].length, 2);
-  assert.deepEqual(batches[0].map((s) => s.id), [1, 2, 3, 4, 5]);
-  assert.deepEqual(batches[1].map((s) => s.id), [6, 7]);
-  assert.equal(batches[1][0].params.query, "tm.event='Tx' AND set_mimir.key EXISTS");
-  assert.equal(batches[1][1].params.query, "tm.event='Tx' AND set_version.version EXISTS");
 
   // Verify JSON-RPC subscription ack and error classification
-  const auxState = createWsSubscriptionState(batches[1]);
-  assert.deepEqual(classifyWsControlMessage({ jsonrpc: '2.0', id: 7, result: {} }, auxState), {
+  const subState = createWsSubscriptionState(subs);
+  assert.deepEqual(classifyWsControlMessage({ jsonrpc: '2.0', id: 1, result: {} }, subState), {
     kind: 'subscribed',
-    id: '7',
-    query: "tm.event='Tx' AND set_version.version EXISTS"
+    id: '1',
+    query: "tm.event='NewBlock'"
   });
   assert.deepEqual(classifyWsControlMessage({
     jsonrpc: '2.0',
-    id: 7,
+    id: 1,
     error: { code: -32603, message: 'Internal error', data: 'max_subscriptions_per_client 5 reached' }
-  }, auxState), {
+  }, subState), {
     kind: 'error',
-    id: '7',
-    query: "tm.event='Tx' AND set_version.version EXISTS",
+    id: '1',
+    query: "tm.event='NewBlock'",
     error: 'Internal error: max_subscriptions_per_client 5 reached'
   });
-  assert.equal(classifyWsControlMessage({ jsonrpc: '2.0', id: 7, result: { data: { value: {} } } }, auxState), null);
+  assert.equal(classifyWsControlMessage({ jsonrpc: '2.0', id: 1, result: { data: { value: {} } } }, subState), null);
+});
+
+test('NewBlock embedded tx_results extracts governance/version/bond/bRUNE/validator_updates with sha256 tx hashes and skips failed txs', async () => {
+  const rawTxSetVersion = Buffer.from('set-version-tx-bytes').toString('base64');
+  const rawTxFailed = Buffer.from('failed-tx-bytes').toString('base64');
+  const rawTxBondAndBrune = Buffer.from('bond-and-brune-tx-bytes').toString('base64');
+  const expectedSetVersionHash = deriveTxHashFromBase64(rawTxSetVersion);
+  const expectedBondHash = deriveTxHashFromBase64(rawTxBondAndBrune);
+  assert.match(expectedSetVersionHash, /^[0-9A-F]{64}$/);
+  assert.notEqual(expectedSetVersionHash, expectedBondHash);
+
+  const newBlockData = {
+    block: {
+      header: { height: '29073539', time: '2026-12-13T05:47:12.000Z' },
+      data: { txs: [rawTxSetVersion, rawTxFailed, rawTxBondAndBrune] }
+    },
+    result_finalize_block: {
+      tx_results: [
+        {
+          code: 0,
+          events: [
+            // Gas fee bond_cost must NOT trigger a bond wake!
+            {
+              type: 'bond',
+              attributes: [
+                { key: 'bond_type', value: 'bond_cost' },
+                { key: 'node_address', value: 'thor1568xker7995aj562a3x0eeezxuhtaxl6wtzhk6' },
+                { key: 'amount', value: '2000000' }
+              ]
+            },
+            {
+              type: 'set_version',
+              attributes: [
+                { key: 'thor_address', value: 'thor1568xker7995aj562a3x0eeezxuhtaxl6wtzhk6' },
+                { key: 'version', value: '3.22.2' }
+              ]
+            }
+          ]
+        },
+        // Failed tx (code != 0) must be skipped completely!
+        {
+          code: 5,
+          events: [
+            {
+              type: 'set_version',
+              attributes: [
+                { key: 'thor_address', value: 'thor1failedvalidatorxxxxxxxxxxxxxxxxxxxx' },
+                { key: 'version', value: '9.9.9' }
+              ]
+            }
+          ]
+        },
+        {
+          code: 0,
+          events: [
+            {
+              type: 'bond',
+              attributes: [
+                { key: 'bond_type', value: 'bond_paid' },
+                { key: 'node_address', value: 'thor1qu2zan5nnlt9l508chgpvyz5q7ecyr0pyfncp3' },
+                { key: 'bond_address', value: 'thor1cqtk4gy47rq265dnjh8zzjnkl7jfmvu8w3p09q' },
+                { key: 'amount', value: '3600000000000' }
+              ]
+            },
+            {
+              type: 'execute',
+              attributes: [
+                { key: '_contract_address', value: 'thor1unrelatedcontract000000000000000000000000000000000000' }
+              ]
+            },
+            {
+              type: 'execute',
+              attributes: [
+                { key: '_contract_address', value: BRUNE_CONTRACT_ADDRESS }
+              ]
+            }
+          ]
+        }
+      ],
+      events: [],
+      validator_updates: [{ pub_key: { ed25519: 'abc' }, power: '100' }]
+    }
+  };
+
+  const extracted = extractNewBlockGovernancePayloads(newBlockData, {
+    blockHeight: 29073539,
+    blockTime: '2026-12-13T05:47:12.000Z'
+  });
+  assert.equal(extracted.txPayloads.length, 2, 'failed tx (code:5) must be skipped');
+  assert.equal(extracted.txPayloads[0].envelope.txId, expectedSetVersionHash);
+  assert.equal(extracted.txPayloads[1].envelope.txId, expectedBondHash);
+  assert.equal(extracted.validatorUpdates.length, 1);
+
+  assert.equal(parseBondBalanceEvents(extracted.txPayloads[0].events, extracted.txPayloads[0].envelope).length, 0, 'bond_cost must be ignored');
+  assert.equal(parseBondBalanceEvents(extracted.txPayloads[1].events, extracted.txPayloads[1].envelope).length, 1, 'bond_paid must be captured');
+  assert.equal(parseBruneExecuteEvents(extracted.txPayloads[1].events, extracted.txPayloads[1].envelope).length, 1, 'only BRUNE_CONTRACT_ADDRESS execute must be captured');
+
+  const wakes = [];
+  const deduper = createGovernanceEventDeduper();
+  const results = await processNewBlockGovernance(newBlockData, {
+    blockHeight: 29073539,
+    blockTime: '2026-12-13T05:47:12.000Z'
+  }, {
+    deduper,
+    recordMetrics: false,
+    voteLiveWakeEnabled: true,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    notifyWorkWake: async (_client, payload) => {
+      wakes.push(payload);
+      return { ok: true, notified: true };
+    },
+    log: () => {}
+  });
+
+  assert.equal(results.length, 3);
+  assert.equal(wakes.length, 3);
+  assert.deepEqual(wakes[0].eventKinds, ['set_version']);
+  assert.equal(wakes[0].versionChanged, true);
+  assert.deepEqual(wakes[1].eventKinds.sort(), ['bond', 'brune_execute']);
+  assert.equal(wakes[1].bondChanged, true);
+  assert.equal(wakes[1].bruneChanged, true);
+  assert.deepEqual(wakes[2].eventKinds, ['validator_updates']);
+  assert.equal(wakes[2].churnChanged, true);
 });
 
 test('B4/H1/H2: processGovernanceEvents deduplicates Tx vs finalize_block, preserves vote persistence when enrichment fails, captures exact set_version/UpdateNodeAccountStatus shapes, and emits wake strictly post-commit', async () => {

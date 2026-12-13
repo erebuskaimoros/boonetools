@@ -1,15 +1,17 @@
+import { createHash } from 'node:crypto';
 import WebSocket from 'ws';
 import { config } from './lib/config.js';
 import { canonicalNodeVoteKey } from './lib/provenance.js';
 import { writeRapidSwapListenerHeartbeat } from './db/rapid-swaps-store.js';
 import { getClient, pool } from './db/pool.js';
-import { getThorNodeCoreSnapshot } from './shared/thornode-core-snapshot.js';
+import {
+  BRUNE_CONTRACT_ADDRESS,
+  getThorNodeCoreSnapshot
+} from './shared/thornode-core-snapshot.js';
 import { notifyWorkWake } from './shared/live-events.js';
 import {
   enrichRowsWithNodeMetadata,
   isStatusHaltMimirKey,
-  NODE_VERSION_EVENT_QUERY,
-  NODE_VOTE_EVENT_QUERIES,
   parseNodeStatusChangeEvents,
   parseNodeVersionEvents,
   parseNodeVoteEvents,
@@ -19,7 +21,6 @@ import {
 } from './shared/node-votes.js';
 import {
   parseProtocolMimirChanges,
-  PROTOCOL_MIMIR_EVENT_QUERY,
   upsertProtocolMimirChanges
 } from './shared/protocol-mimir-changes.js';
 import {
@@ -53,10 +54,19 @@ const HEARTBEAT_INTERVAL_MS = 60000;
 const STALL_CHECK_INTERVAL_MS = 30000;
 const HEADER_REPAIR_INTERVAL_MS = 5 * 60 * 1000;
 const RAPID_SWAP_RECONNECT_REPAIR_MAX_BLOCKS = 150;
-// CometBFT defaults to max_subscriptions_per_client = 5; partition larger
-// subscription sets across sibling WebSocket connections so queries #6+ are
-// never silently rejected.
-export const MAX_WS_SUBSCRIPTIONS_PER_CLIENT = 5;
+const BOND_BALANCE_EVENT_TYPES = new Set(['bond_paid', 'bond_returned']);
+const NEW_BLOCK_TX_GOVERNANCE_EVENT_TYPES = new Set([
+  'set_node_mimir',
+  'set_mimir',
+  'set_version',
+  'propose_upgrade',
+  'approve_upgrade',
+  'reject_upgrade',
+  'UpdateNodeAccountStatus',
+  'bond',
+  'execute'
+]);
+const BRUNE_CONTRACT_LOWER = BRUNE_CONTRACT_ADDRESS.toLowerCase();
 
 let lastBlockHeight = 0;
 let lastBlockReceivedAt = 0;
@@ -65,7 +75,6 @@ let heartbeatTimer = null;
 let stallCheckTimer = null;
 let ws = null;
 let primaryReconnectTimer = null;
-let auxClients = [];
 let shuttingDown = false;
 let reconnectAttempt = 0;
 let pingTimer = null;
@@ -182,8 +191,12 @@ function capUniqueStrings(values, limit = GOVERNANCE_WAKE_LIST_CAP) {
   };
 }
 
-export function buildWsSubscriptionRequests(cfg = config) {
-  const requests = [
+// CometBFT 0.38 `NewBlock` embeds `result_finalize_block.tx_results[]`,
+// `block.data.txs[]`, `result_finalize_block.events[]`, and `validator_updates[]`.
+// Subscribing solely to `tm.event='NewBlock'` eliminates duplicate Tx-stream
+// bandwidth and avoids CometBFT's `max_subscriptions_per_client = 5` cap.
+export function buildWsSubscriptionRequests() {
+  return [
     {
       jsonrpc: '2.0',
       method: 'subscribe',
@@ -191,47 +204,163 @@ export function buildWsSubscriptionRequests(cfg = config) {
       params: { query: "tm.event='NewBlock'" }
     }
   ];
-
-  if (cfg.nodeVotesWsIngestionEnabled) {
-    const voteQueries = Object.values(NODE_VOTE_EVENT_QUERIES);
-    voteQueries.forEach((eventQuery, index) => {
-      requests.push({
-        jsonrpc: '2.0',
-        method: 'subscribe',
-        id: index + 2,
-        params: { query: `tm.event='Tx' AND ${eventQuery}` }
-      });
-    });
-    const protocolId = voteQueries.length + 2;
-    requests.push({
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      id: protocolId,
-      params: { query: `tm.event='Tx' AND ${PROTOCOL_MIMIR_EVENT_QUERY}` }
-    });
-    requests.push({
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      id: protocolId + 1,
-      params: { query: `tm.event='Tx' AND ${NODE_VERSION_EVENT_QUERY}` }
-    });
-  }
-
-  return requests;
 }
 
-export function partitionWsSubscriptionRequests(
-  requests = [],
-  maxPerClient = MAX_WS_SUBSCRIPTIONS_PER_CLIENT
-) {
-  const list = Array.isArray(requests) ? requests : [];
-  const limit = Math.max(1, Math.trunc(Number(maxPerClient) || MAX_WS_SUBSCRIPTIONS_PER_CLIENT));
-  if (list.length === 0) return [];
-  const batches = [];
-  for (let offset = 0; offset < list.length; offset += limit) {
-    batches.push(list.slice(offset, offset + limit));
+export function deriveTxHashFromBase64(rawTxBase64) {
+  if (typeof rawTxBase64 !== 'string' || !rawTxBase64.trim()) return '';
+  try {
+    const bytes = Buffer.from(rawTxBase64, 'base64');
+    if (bytes.length === 0) return '';
+    return createHash('sha256').update(bytes).digest('hex').toUpperCase();
+  } catch {
+    return '';
   }
-  return batches;
+}
+
+function decodeWsEventAttr(value) {
+  if (value === null || value === undefined) return '';
+  const text = String(value);
+  if (!text) return '';
+  if (text.startsWith('thor1') || text.startsWith('bond_') || text.includes('_')) {
+    return text;
+  }
+  if (text.length >= 4 && text.length % 4 === 0 && /^[A-Za-z0-9+/]+=*$/.test(text)) {
+    try {
+      const decoded = Buffer.from(text, 'base64').toString('utf8');
+      if (decoded.length > 0 && /^[\x20-\x7E]*$/.test(decoded) && Buffer.from(decoded, 'utf8').toString('base64') === text) {
+        return decoded;
+      }
+    } catch {
+      // Keep raw text.
+    }
+  }
+  return text;
+}
+
+function readEventAttrMap(event) {
+  const attrs = {};
+  for (const attr of event?.attributes || []) {
+    const key = decodeWsEventAttr(attr?.key).trim();
+    if (!key) continue;
+    attrs[key] = decodeWsEventAttr(attr?.value).trim();
+  }
+  return attrs;
+}
+
+export function parseBondBalanceEvents(events, envelope = {}) {
+  const rows = [];
+  const height = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const txId = String(envelope.txId || envelope.tx_id || '').trim().toUpperCase();
+  const origin = envelope.origin || (txId ? 'tx' : 'finalize_block');
+
+  (events || []).forEach((event, index) => {
+    if (String(event?.type || '') !== 'bond') return;
+    const attrs = readEventAttrMap(event);
+    const bondType = String(attrs.bond_type || '').trim().toLowerCase();
+    // Ignore `bond_cost` (0.02 RUNE tx gas deductions on every validator tx)
+    // and `bond_reward` (emitted at churns already handled by validator updates).
+    if (!BOND_BALANCE_EVENT_TYPES.has(bondType)) return;
+    const nodeAddress = String(attrs.node_address || '').trim();
+    const bondAddress = String(attrs.bond_address || '').trim();
+    const amount = String(attrs.amount || '').trim();
+    rows.push({
+      event_type: 'bond',
+      bond_type: bondType,
+      canonical_key: [
+        'bond',
+        String(height),
+        txId || origin,
+        String(index),
+        bondType,
+        nodeAddress.toLowerCase(),
+        amount
+      ].join(':'),
+      height,
+      tx_id: txId,
+      event_index: index,
+      node_address: nodeAddress,
+      bond_address: bondAddress,
+      amount
+    });
+  });
+
+  return rows;
+}
+
+export function parseBruneExecuteEvents(events, envelope = {}, targetContract = BRUNE_CONTRACT_ADDRESS) {
+  const rows = [];
+  const expectedContract = String(targetContract || BRUNE_CONTRACT_ADDRESS).trim().toLowerCase();
+  if (!expectedContract) return rows;
+  const height = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const txId = String(envelope.txId || envelope.tx_id || '').trim().toUpperCase();
+  const origin = envelope.origin || (txId ? 'tx' : 'finalize_block');
+
+  (events || []).forEach((event, index) => {
+    if (String(event?.type || '') !== 'execute') return;
+    const attrs = readEventAttrMap(event);
+    const contractAddress = String(attrs._contract_address || attrs.contract_address || '').trim();
+    if (!contractAddress || contractAddress.toLowerCase() !== expectedContract) return;
+    rows.push({
+      event_type: 'brune_execute',
+      canonical_key: [
+        'brune-execute',
+        String(height),
+        txId || origin,
+        String(index)
+      ].join(':'),
+      height,
+      tx_id: txId,
+      event_index: index,
+      contract_address: contractAddress
+    });
+  });
+
+  return rows;
+}
+
+export function extractNewBlockGovernancePayloads(data, options = {}) {
+  const blockHeight = Number(options.blockHeight || data?.block?.header?.height || 0) || 0;
+  const blockTime = String(options.blockTime || data?.block?.header?.time || '') || new Date().toISOString();
+  const finalize = data?.result_finalize_block || {};
+  const txResults = Array.isArray(finalize.tx_results)
+    ? finalize.tx_results
+    : (Array.isArray(data?.result_deliver_tx) ? data.result_deliver_tx : []);
+  const rawTxs = Array.isArray(data?.block?.data?.txs) ? data.block.data.txs : [];
+
+  const txPayloads = [];
+  for (let i = 0; i < txResults.length; i += 1) {
+    const txResult = txResults[i];
+    if (!txResult || Number(txResult.code || 0) !== 0) continue;
+    const txEvents = Array.isArray(txResult.events) ? txResult.events : [];
+    if (txEvents.length === 0) continue;
+    const hasRelevantEvent = txEvents.some((event) => NEW_BLOCK_TX_GOVERNANCE_EVENT_TYPES.has(String(event?.type || '')));
+    if (!hasRelevantEvent) continue;
+    const txId = deriveTxHashFromBase64(rawTxs[i]);
+    txPayloads.push({
+      events: txEvents,
+      envelope: {
+        txId,
+        txIndex: i,
+        height: blockHeight,
+        blockTime,
+        origin: 'tx',
+        source: 'ws'
+      }
+    });
+  }
+
+  const finalizeEvents = Array.isArray(finalize.events)
+    ? finalize.events
+    : (Array.isArray(data?.result_end_block?.events) ? data.result_end_block.events : []);
+  const validatorUpdates = Array.isArray(finalize.validator_updates)
+    ? finalize.validator_updates
+    : (Array.isArray(data?.result_end_block?.validator_updates) ? data.result_end_block.validator_updates : []);
+
+  return {
+    txPayloads,
+    finalizeEvents,
+    validatorUpdates
+  };
 }
 
 export function createWsSubscriptionState(requests = []) {
@@ -283,24 +412,12 @@ export function classifyWsControlMessage(message, subState = null) {
 }
 
 function summarizeWsSubscriptions() {
-  const allStates = [primarySubState, ...auxClients.map((client) => client.subState)];
-  let expected = 0;
-  let confirmed = 0;
-  let failed = 0;
-  for (const state of allStates) {
-    if (!state) continue;
-    expected += state.byId.size;
-    confirmed += state.confirmed.size;
-    failed += state.failed.size;
-  }
-  const openAux = auxClients.filter((client) => client.ws?.readyState === WebSocket.OPEN).length;
-  const openTotal = (ws?.readyState === WebSocket.OPEN ? 1 : 0) + openAux;
   return {
-    expected,
-    confirmed,
-    failed,
-    openConnections: openTotal,
-    totalConnections: allStates.length
+    expected: primarySubState?.byId?.size || 0,
+    confirmed: primarySubState?.confirmed?.size || 0,
+    failed: primarySubState?.failed?.size || 0,
+    openConnections: ws?.readyState === WebSocket.OPEN ? 1 : 0,
+    totalConnections: 1
   };
 }
 
@@ -539,18 +656,28 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   const parsedProposals = parseUpgradeProposalEvents(events, envelope);
   const parsedVersions = parseNodeVersionEvents(events, envelope);
   const parsedStatusChanges = parseNodeStatusChangeEvents(events, envelope);
+  const parsedBonds = parseBondBalanceEvents(events, envelope);
+  const parsedBruneExecutes = parseBruneExecuteEvents(events, envelope, BRUNE_CONTRACT_LOWER);
+  const envelopeHeight = Number(envelope.height || envelope.blockHeight || 0) || 0;
+  const validatorUpdatesCount = Math.max(0, Math.trunc(Number(envelope.validatorUpdatesCount) || 0));
+  const validatorUpdatesClaimed = validatorUpdatesCount > 0
+    && deduper.claim(`validator-updates:${envelopeHeight}`);
 
   const voteClaim = claimUniqueEvents(parsedVotes, canonicalNodeVoteKey, deduper);
   const protocolClaim = claimUniqueEvents(parsedProtocol, protocolMimirDedupKey, deduper);
   const proposalClaim = claimUniqueEvents(parsedProposals, (row) => row.canonical_key, deduper);
   const versionClaim = claimUniqueEvents(parsedVersions, (row) => row.canonical_key, deduper);
   const statusClaim = claimUniqueEvents(parsedStatusChanges, (row) => row.canonical_key, deduper);
+  const bondClaim = claimUniqueEvents(parsedBonds, (row) => row.canonical_key, deduper);
+  const bruneClaim = claimUniqueEvents(parsedBruneExecutes, (row) => row.canonical_key, deduper);
 
   const nodeVotes = voteClaim.claimed;
   const protocolChanges = protocolClaim.claimed;
   const upgradeProposals = proposalClaim.claimed;
   const versionEvents = versionClaim.claimed;
   const statusEvents = statusClaim.claimed;
+  const bondEvents = bondClaim.claimed;
+  const bruneEvents = bruneClaim.claimed;
 
   if (
     nodeVotes.length === 0
@@ -558,6 +685,9 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     && upgradeProposals.length === 0
     && versionEvents.length === 0
     && statusEvents.length === 0
+    && bondEvents.length === 0
+    && bruneEvents.length === 0
+    && !validatorUpdatesClaimed
   ) {
     return {
       votesCommitted: 0,
@@ -565,6 +695,9 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
       proposalsObserved: 0,
       versionsObserved: 0,
       statusChangesObserved: 0,
+      bondsObserved: 0,
+      bruneExecutesObserved: 0,
+      validatorUpdatesObserved: 0,
       woke: false,
       wakePayload: null
     };
@@ -631,6 +764,15 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   for (const row of statusEvents) {
     logger(`Node status change detected: ${row.node_address.slice(-6)} ${row.former_status || '?'} -> ${row.current_status || '?'} at block ${row.height}`);
   }
+  for (const row of bondEvents) {
+    logger(`Bond change detected: ${row.bond_type} node=${row.node_address.slice(-6) || '?'} amount=${row.amount || '?'} at block ${row.height}`);
+  }
+  if (bruneEvents.length > 0) {
+    logger(`bRUNE contract execute detected (${bruneEvents.length}) at block ${envelopeHeight}`);
+  }
+  if (validatorUpdatesClaimed) {
+    logger(`Validator set update detected (${validatorUpdatesCount} update(s)) at block ${envelopeHeight}`);
+  }
 
   const eventKindsSet = new Set();
   for (const row of committedVotes) {
@@ -641,6 +783,9 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   if (upgradeProposals.length > 0) eventKindsSet.add('propose_upgrade');
   if (versionEvents.length > 0) eventKindsSet.add('set_version');
   if (statusEvents.length > 0) eventKindsSet.add('UpdateNodeAccountStatus');
+  if (validatorUpdatesClaimed) eventKindsSet.add('validator_updates');
+  if (bondEvents.length > 0) eventKindsSet.add('bond');
+  if (bruneEvents.length > 0) eventKindsSet.add('brune_execute');
 
   if (eventKindsSet.size === 0) {
     return {
@@ -649,6 +794,9 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
       proposalsObserved: 0,
       versionsObserved: 0,
       statusChangesObserved: 0,
+      bondsObserved: 0,
+      bruneExecutesObserved: 0,
+      validatorUpdatesObserved: 0,
       woke: false,
       wakePayload: null,
       votesError,
@@ -657,12 +805,14 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   }
 
   const heights = [
-    Number(envelope.height || envelope.blockHeight || 0) || 0,
+    envelopeHeight,
     ...committedVotes.map((row) => Number(row.height) || 0),
     ...committedProtocol.map((row) => Number(row.height) || 0),
     ...upgradeProposals.map((row) => Number(row.height) || 0),
     ...versionEvents.map((row) => Number(row.height) || 0),
-    ...statusEvents.map((row) => Number(row.height) || 0)
+    ...statusEvents.map((row) => Number(row.height) || 0),
+    ...bondEvents.map((row) => Number(row.height) || 0),
+    ...bruneEvents.map((row) => Number(row.height) || 0)
   ];
   const height = Math.max(0, ...heights);
 
@@ -675,15 +825,18 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     ...committedVotes.map((row) => row.node_address),
     ...upgradeProposals.map((row) => row.node_address),
     ...versionEvents.map((row) => row.node_address),
-    ...statusEvents.map((row) => row.node_address)
+    ...statusEvents.map((row) => row.node_address),
+    ...bondEvents.map((row) => row.node_address)
   ]);
 
   const versionChanged = versionEvents.length > 0;
   const versionFromFinalizeBlock = versionEvents.some((row) => row.origin === 'finalize_block');
-  const churnChanged = statusEvents.length > 0;
+  const churnChanged = statusEvents.length > 0 || validatorUpdatesClaimed;
   const mimirChanged = committedProtocol.length > 0
     || committedVotes.some((row) => row.raw_event?.type === 'set_node_mimir');
   const statusHaltChanged = committedProtocol.some((row) => isStatusHaltMimirKey(row.mimir_key));
+  const bondChanged = bondEvents.length > 0;
+  const bruneChanged = bruneEvents.length > 0;
 
   const wakePayload = {
     kind: 'vote',
@@ -695,6 +848,8 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     churnChanged,
     mimirChanged,
     statusHaltChanged,
+    ...(bondChanged ? { bondChanged: true } : {}),
+    ...(bruneChanged ? { bruneChanged: true } : {}),
     ...(versionFromFinalizeBlock ? { versionFromFinalizeBlock: true } : {}),
     ...(cappedKeys.truncated || cappedNodes.truncated ? { truncated: true } : {})
   };
@@ -713,11 +868,32 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     proposalsObserved: upgradeProposals.length,
     versionsObserved: versionEvents.length,
     statusChangesObserved: statusEvents.length,
+    bondsObserved: bondEvents.length,
+    bruneExecutesObserved: bruneEvents.length,
+    validatorUpdatesObserved: validatorUpdatesClaimed ? validatorUpdatesCount : 0,
     woke,
     wakePayload,
     votesError,
     protocolError
   };
+}
+
+export async function processNewBlockGovernance(data, options = {}, deps = {}) {
+  const { txPayloads, finalizeEvents, validatorUpdates } = extractNewBlockGovernancePayloads(data, options);
+  const results = [];
+  for (const payload of txPayloads) {
+    results.push(await processGovernanceEvents(payload.events, payload.envelope, deps));
+  }
+  if (finalizeEvents.length > 0 || validatorUpdates.length > 0) {
+    results.push(await processGovernanceEvents(finalizeEvents, {
+      height: Number(options.blockHeight || data?.block?.header?.height || 0) || 0,
+      blockTime: String(options.blockTime || data?.block?.header?.time || '') || new Date().toISOString(),
+      origin: 'finalize_block',
+      source: 'ws',
+      validatorUpdatesCount: validatorUpdates.length
+    }, deps));
+  }
+  return results;
 }
 
 function classifyFinancialRewardsStatus(parsedRewards) {
@@ -1155,13 +1331,8 @@ function handleMessage(message, { subState = primarySubState, slotLabel = 'prima
     lastStreamingSwapEventAt = Date.now();
   }
 
-  if (config.nodeVotesWsIngestionEnabled && events.length > 0) {
-    processGovernanceEvents(events, {
-      height: blockHeight,
-      blockTime,
-      origin: 'finalize_block',
-      source: 'ws'
-    }).catch((error) => {
+  if (config.nodeVotesWsIngestionEnabled) {
+    processNewBlockGovernance(data, { blockHeight, blockTime }).catch((error) => {
       log(`Error processing governance block ${blockHeight}: ${error.message}`);
     });
   }
@@ -1180,97 +1351,6 @@ function scheduleReconnect() {
     primaryReconnectTimer = null;
     connect();
   }, delay);
-}
-
-function closeAuxClients() {
-  for (const client of auxClients) {
-    client.disposed = true;
-    clearTimeout(client.reconnectTimer);
-    clearInterval(client.pingTimer);
-    if (client.ws) {
-      client.ws.removeAllListeners();
-      client.ws.close();
-    }
-  }
-  auxClients = [];
-}
-
-function connectAuxClient(client) {
-  if (shuttingDown || client.disposed) return;
-  const rpcWsUrl = getActiveRpcWsUrl();
-  let opened = false;
-  client.subState = createWsSubscriptionState(client.subscriptions);
-  log(`Connecting auxiliary WebSocket [${client.slotLabel}] to ${rpcWsUrl} (${client.subscriptions.length} subscriptions)...`);
-  const socket = new WebSocket(rpcWsUrl, {
-    headers: {
-      'x-client-id': config.providerClientId
-    }
-  });
-  client.ws = socket;
-
-  socket.on('open', () => {
-    opened = true;
-    client.reconnectAttempt = 0;
-    for (const subscription of client.subscriptions) {
-      socket.send(JSON.stringify(subscription));
-    }
-    clearInterval(client.pingTimer);
-    client.pingTimer = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.ping();
-      }
-    }, PING_INTERVAL_MS);
-  });
-
-  socket.on('message', (data) => {
-    try {
-      handleMessage(JSON.parse(data.toString()), {
-        subState: client.subState,
-        slotLabel: client.slotLabel
-      });
-    } catch {
-      // Ignore parse failures for non-JSON frames.
-    }
-  });
-
-  socket.on('close', (code, reason) => {
-    clearInterval(client.pingTimer);
-    if (shuttingDown || client.disposed) return;
-    log(`Auxiliary WebSocket [${client.slotLabel}] closed: ${code} ${reason || ''}`);
-    const delay = Math.min(
-      RECONNECT_BASE_MS * Math.pow(2, client.reconnectAttempt),
-      RECONNECT_MAX_MS
-    );
-    client.reconnectAttempt += 1;
-    clearTimeout(client.reconnectTimer);
-    client.reconnectTimer = setTimeout(() => {
-      client.reconnectTimer = null;
-      connectAuxClient(client);
-    }, opened ? delay : Math.max(delay, RECONNECT_BASE_MS));
-  });
-
-  socket.on('error', (error) => {
-    if (shuttingDown || client.disposed) return;
-    log(`Auxiliary WebSocket [${client.slotLabel}] error: ${error.message}`);
-  });
-}
-
-function syncAuxClients(extraBatches) {
-  closeAuxClients();
-  auxClients = extraBatches.map((subscriptions, index) => {
-    const client = {
-      slotLabel: `aux-${index + 1}`,
-      subscriptions,
-      subState: createWsSubscriptionState(subscriptions),
-      ws: null,
-      pingTimer: null,
-      reconnectTimer: null,
-      reconnectAttempt: 0,
-      disposed: false
-    };
-    connectAuxClient(client);
-    return client;
-  });
 }
 
 function getRpcWsUrls() {
@@ -1294,17 +1374,11 @@ function rotateRpcWsUrl() {
 function connect() {
   if (shuttingDown) return;
   const rpcWsUrl = getActiveRpcWsUrl();
-  const batches = partitionWsSubscriptionRequests(
-    buildWsSubscriptionRequests(config),
-    MAX_WS_SUBSCRIPTIONS_PER_CLIENT
-  );
-  const primarySubscriptions = batches[0] || [];
-  const auxBatches = batches.slice(1);
-  primarySubState = createWsSubscriptionState(primarySubscriptions);
+  const subscriptions = buildWsSubscriptionRequests(config);
+  primarySubState = createWsSubscriptionState(subscriptions);
 
   let opened = false;
   connectionHasFreshBlock = false;
-  closeAuxClients();
   log(`Connecting to ${rpcWsUrl}...`);
   ws = new WebSocket(rpcWsUrl, {
     headers: {
@@ -1313,16 +1387,13 @@ function connect() {
   });
 
   ws.on('open', () => {
-    log(`Connected. Subscribing to ${primarySubscriptions.length} primary streams${auxBatches.length > 0 ? ` (+ ${auxBatches.reduce((sum, b) => sum + b.length, 0)} across ${auxBatches.length} auxiliary connection(s))` : ''}...`);
+    log(`Connected. Subscribing to ${subscriptions.length} stream(s) (NewBlock with embedded tx_results)...`);
     opened = true;
     connectedAt = Date.now();
     chainProcessQueue = chainProcessQueue.catch(() => {}).then(() => resetWsCoverageOnOpen());
 
-    for (const subscription of primarySubscriptions) {
+    for (const subscription of subscriptions) {
       ws.send(JSON.stringify(subscription));
-    }
-    if (auxBatches.length > 0) {
-      syncAuxClients(auxBatches);
     }
 
     startHeartbeat();
@@ -1352,7 +1423,6 @@ function connect() {
     clearInterval(pingTimer);
     stopHeartbeat();
     stopStallWatchdog();
-    closeAuxClients();
     connectedAt = 0;
     if (!opened) {
       rotateRpcWsUrl();
@@ -1373,7 +1443,6 @@ export function shutdownRapidSwapListener(signal) {
   stopHeartbeat();
   stopStallWatchdog();
   stopHeaderRepair();
-  closeAuxClients();
   if (ws) {
     ws.removeAllListeners();
     ws.close();

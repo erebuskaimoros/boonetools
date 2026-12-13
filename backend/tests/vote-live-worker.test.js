@@ -164,6 +164,86 @@ test('resolveForceFieldsForVoteWake maps all 6 governance/membership paths accur
     }).sort(),
     ['lastblock', 'network', 'nodes', 'version']
   );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['validator_updates'],
+      churnChanged: true
+    }).sort(),
+    ['lastblock', 'network', 'nodes', 'version']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['bond'],
+      bondChanged: true
+    }).sort(),
+    ['lastblock', 'nodes']
+  );
+
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({
+      eventKinds: ['brune_execute'],
+      bruneChanged: true
+    }).sort(),
+    ['brune_nodes', 'lastblock']
+  );
+
+  // Flag fallbacks without eventKinds
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ bondChanged: true }).sort(),
+    ['lastblock', 'nodes']
+  );
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ bruneChanged: true }).sort(),
+    ['brune_nodes', 'lastblock']
+  );
+});
+
+test('pure bond and brune_execute wakes refresh thornode-core without rebuilding node-votes-summary', async () => {
+  const clock = createFakeClock();
+  const coreCalls = [];
+  let summaryCalls = 0;
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields, minimumHeight }) => {
+      coreCalls.push({ fields: [...forceFields].sort(), minimumHeight });
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: `rev-${clock.now()}`,
+        height: minimumHeight,
+        observedSourceHeight: minimumHeight,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: []
+      };
+    },
+    runNodeVotesSummary: async () => {
+      summaryCalls += 1;
+      return { ok: true, committed: true };
+    },
+    notifyModelReady: async () => ({ ok: true, notified: true })
+  });
+
+  handler.handleWake({
+    kind: 'vote',
+    height: 29074000,
+    eventKinds: ['bond', 'brune_execute'],
+    bondChanged: true,
+    bruneChanged: true
+  });
+  await clock.advanceBy(2_000);
+
+  assert.equal(coreCalls.length, 1);
+  assert.deepEqual(coreCalls[0].fields, ['brune_nodes', 'lastblock', 'nodes']);
+  assert.equal(summaryCalls, 0, 'pure bond/bRUNE wakes must not trigger Node Votes summary rebuild');
+  await handler.stop();
 });
 
 test('vote-live handler coalesces bursts with trailing debounce + maxBatchAge, releases core lock before summary, caps meta lists, and triggers status-live only on halt/churn', async () => {

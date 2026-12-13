@@ -73,7 +73,7 @@ test('durable core snapshot staggers fields by their volatility', async () => {
 
   const secondCalls = [];
   const second = await buildThorNodeCoreSnapshot({
-    now: () => new Date(START.getTime() + 15_001),
+    now: () => new Date(START.getTime() + 60_001),
     previousSnapshot: first,
     fetchThorchain: async (path) => {
       secondCalls.push(path);
@@ -89,12 +89,12 @@ test('durable core snapshot staggers fields by their volatility', async () => {
       throw new Error('scanners should not be due');
     }
   });
-  assert.deepEqual(secondCalls, ['/thorchain/lastblock']);
+  assert.deepEqual(secondCalls, ['/thorchain/lastblock', '/thorchain/inbound_addresses']);
   assert.equal(second.stale, false);
   assert.deepEqual(second.nodes, first.nodes);
 });
 
-test('upgrade proposals join the core snapshot every five minutes and store no proposal as empty', async () => {
+test('upgrade proposals join the core snapshot on their 30m safety-net cadence and store no proposal as empty', async () => {
   const fetchAll = (calls) => async (path) => {
     calls.push(path);
     return path === '/thorchain/upgrade_proposals' ? null : payloadFor(path);
@@ -109,7 +109,7 @@ test('upgrade proposals join the core snapshot every five minutes and store no p
   assert.equal(minuteCalls.includes('/thorchain/upgrade_proposals'), false);
   const laterCalls = [];
   await buildThorNodeCoreSnapshot({ ...providers, previousSnapshot: minute,
-    now: () => new Date(START.getTime() + 300_001), fetchThorchain: fetchAll(laterCalls) });
+    now: () => new Date(START.getTime() + 1_800_001), fetchThorchain: fetchAll(laterCalls) });
   assert.equal(laterCalls.includes('/thorchain/upgrade_proposals'), true);
 });
 
@@ -122,7 +122,7 @@ test('durable core snapshot preserves values but marks provider-total failure st
     fetchBifrostScannerInfo: async () => scannerPayload()
   });
   const failed = await buildThorNodeCoreSnapshot({
-    now: () => new Date(START.getTime() + 15_001),
+    now: () => new Date(START.getTime() + 60_001),
     previousSnapshot: first,
     fetchThorchain: async () => { throw new Error('temporarily blocked'); },
     fetchMidgardChurns: async () => [],
@@ -355,7 +355,7 @@ test('field failures on the verified source cannot fall back to an unverified so
   };
   try {
     const current = await buildThorNodeCoreSnapshot({
-      now: () => new Date(START.getTime() + 60001),
+      now: () => new Date(START.getTime() + 600_001),
       previousSnapshot: previous,
       thornodeBases: [primaryBase, fallbackBase],
       sharedCooldown: false,
@@ -384,17 +384,19 @@ test('normal RPC head advances preserve field cadences and allow two blocks of R
   });
   const calls = [];
   const current = await buildThorNodeCoreSnapshot({
-    now: () => new Date(START.getTime() + 15001),
+    now: () => new Date(START.getTime() + 60_001),
     previousSnapshot: previous,
     loadLatestChainHead: async () => ({ height: 27957815 }),
     fetchThorchain: async path => {
       calls.push(path);
-      return [{ chain: 'BTC', thorchain: 27957813 }];
+      return path === '/thorchain/lastblock'
+        ? [{ chain: 'BTC', thorchain: 27957813 }]
+        : payloadFor(path);
     },
     ...dependencies
   });
   assert.equal(current.stale, false);
-  assert.deepEqual(calls, ['/thorchain/lastblock']);
+  assert.deepEqual(calls, ['/thorchain/lastblock', '/thorchain/inbound_addresses']);
   assert.equal(current.field_meta.mimir.status, 'cached');
 });
 
@@ -568,14 +570,18 @@ test('H7: core snapshot configures Liquify-first providerMode fallback while pre
     assert.equal(call.providerMode, 'fallback', `expected fallback mode for ${call.path}`);
   }
   const byKey = new Map(THORNODE_CORE_FIELDS.map((field) => [field.key, field.cadenceMs]));
-  assert.equal(byKey.get('mimir'), 60_000);
-  assert.equal(byKey.get('node_mimirs'), 60_000);
+  assert.equal(byKey.get('lastblock'), 60_000);
+  assert.equal(byKey.get('mimir'), 600_000);
+  assert.equal(byKey.get('node_mimirs'), 600_000);
+  assert.equal(byKey.get('rune_supply'), 300_000);
   assert.equal(byKey.get('inbound_addresses'), 60_000);
   assert.equal(byKey.get('pools'), 120_000);
   assert.equal(byKey.get('network'), 120_000);
   assert.equal(byKey.get('nodes'), 300_000);
-  assert.equal(byKey.get('upgrade_proposals'), 300_000);
-  assert.equal(byKey.get('version'), 900_000);
+  assert.equal(byKey.get('brune_nodes'), 900_000);
+  assert.equal(byKey.get('upgrade_proposals'), 1_800_000);
+  assert.equal(byKey.get('constants'), 1_800_000);
+  assert.equal(byKey.get('version'), 1_800_000);
 });
 
 test('B4/H7: refreshThorNodeCoreFields fetches ONLY requested THORNode fields, bypasses overdue Midgard/scanners, reports per-field status, and notifies post-commit', async () => {

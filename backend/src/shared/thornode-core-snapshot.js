@@ -22,6 +22,7 @@ export const TARGETED_THORNODE_CORE_FIELDS = Object.freeze([
   'node_mimirs',
   'upgrade_proposals',
   'nodes',
+  'brune_nodes',
   'version',
   'network',
   'inbound_addresses'
@@ -36,21 +37,21 @@ export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr
 export const BRUNE_STATE_QUERY_PATH = `/cosmwasm/wasm/v1/contract/${BRUNE_CONTRACT_ADDRESS}/smart/eyJzdGF0ZSI6e319`;
 
 export const THORNODE_CORE_FIELDS = Object.freeze([
-  { key: 'lastblock', path: '/thorchain/lastblock', cadenceMs: 15_000, valid: lastblockValue, provider: 'thornode' },
+  { key: 'lastblock', path: '/thorchain/lastblock', cadenceMs: 60_000, valid: lastblockValue, provider: 'thornode' },
   { key: 'inbound_addresses', path: '/thorchain/inbound_addresses', cadenceMs: 60_000, valid: Array.isArray, provider: 'thornode' },
-  { key: 'mimir', path: '/thorchain/mimir', cadenceMs: 60_000, valid: objectValue, provider: 'thornode' },
-  { key: 'rune_supply', path: '/cosmos/bank/v1beta1/supply/by_denom?denom=rune', cadenceMs: 60_000, valid: runeSupplyValue, provider: 'thornode' },
-  { key: 'node_mimirs', path: '/thorchain/mimir/nodes_all', cadenceMs: 60_000, valid: objectOrArray, provider: 'thornode' },
+  { key: 'mimir', path: '/thorchain/mimir', cadenceMs: 600_000, valid: objectValue, provider: 'thornode' },
+  { key: 'rune_supply', path: '/cosmos/bank/v1beta1/supply/by_denom?denom=rune', cadenceMs: 300_000, valid: runeSupplyValue, provider: 'thornode' },
+  { key: 'node_mimirs', path: '/thorchain/mimir/nodes_all', cadenceMs: 600_000, valid: objectOrArray, provider: 'thornode' },
   { key: 'network', path: '/thorchain/network', cadenceMs: 120_000, valid: objectValue, provider: 'thornode' },
   { key: 'midgard_network', path: '/network', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: objectValue, provider: 'midgard' },
   { key: 'pools', path: '/thorchain/pools', cadenceMs: 120_000, valid: Array.isArray, provider: 'thornode' },
   { key: 'oracle_prices', path: '/thorchain/oracle/prices', cadenceMs: 120_000, valid: oraclePricesValue, provider: 'thornode' },
   { key: 'nodes', path: '/thorchain/nodes', cadenceMs: 300_000, valid: Array.isArray, provider: 'thornode' },
-  { key: 'brune_nodes', path: BRUNE_STATE_QUERY_PATH, cadenceMs: 300_000, normalize: bruneNodesValue, valid: isBruneNodesValue, provider: 'thornode' },
-  { key: 'upgrade_proposals', path: '/thorchain/upgrade_proposals', cadenceMs: 300_000, normalize: upgradeProposalsValue, valid: Array.isArray, provider: 'thornode' },
+  { key: 'brune_nodes', path: BRUNE_STATE_QUERY_PATH, cadenceMs: 900_000, normalize: bruneNodesValue, valid: isBruneNodesValue, provider: 'thornode' },
+  { key: 'upgrade_proposals', path: '/thorchain/upgrade_proposals', cadenceMs: 1_800_000, normalize: upgradeProposalsValue, valid: Array.isArray, provider: 'thornode' },
   { key: 'bifrost_scanners', path: '/api/nodesInfo', cadenceMs: 300_000, valid: isBifrostScannerInfo, provider: BIFROST_SCANNER_PROVIDER },
-  { key: 'constants', path: '/thorchain/constants', cadenceMs: 900_000, valid: objectValue, provider: 'thornode' },
-  { key: 'version', path: '/thorchain/version', cadenceMs: 900_000, valid: objectValue, provider: 'thornode' },
+  { key: 'constants', path: '/thorchain/constants', cadenceMs: 1_800_000, valid: objectValue, provider: 'thornode' },
+  { key: 'version', path: '/thorchain/version', cadenceMs: 1_800_000, valid: objectValue, provider: 'thornode' },
   { key: 'churns', path: '/churns', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: Array.isArray, provider: 'midgard' }
 ]);
 
