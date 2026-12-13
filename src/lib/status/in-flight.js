@@ -499,10 +499,102 @@ function isChainInSet(chain, haltedSet) {
 }
 
 /**
+ * Fallback 1-block carry-over for environments where the upstream payload does
+ * not yet supply `raw.completedStreamingSwaps` (e.g. direct THORNode fallback).
+ *
+ * @param {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }} prevState
+ * @param {Record<string, any> | null | undefined} nextRaw
+ * @param {number} nextHeight
+ * @returns {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }}
+ */
+export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextHeight) {
+  const height = Math.max(0, Math.floor(num(nextHeight)));
+  if (!nextRaw || typeof nextRaw !== 'object') {
+    return { height: 0, raw: null, completedStreamingSwaps: [] };
+  }
+  if (nextRaw === prevState?.raw) {
+    return prevState;
+  }
+  if (Array.isArray(nextRaw.completedStreamingSwaps)) {
+    return {
+      height,
+      raw: nextRaw,
+      completedStreamingSwaps: nextRaw.completedStreamingSwaps
+    };
+  }
+
+  const prevHeight = Math.max(0, Math.floor(num(prevState?.height)));
+  if (height > 0 && prevHeight > 0 && height === prevHeight) {
+    return {
+      height,
+      raw: nextRaw,
+      completedStreamingSwaps: Array.isArray(prevState?.completedStreamingSwaps)
+        ? prevState.completedStreamingSwaps
+        : []
+    };
+  }
+
+  const nextStreaming = Array.isArray(nextRaw.streamingSwaps) ? nextRaw.streamingSwaps : [];
+  const nextLimitList = Array.isArray(nextRaw.limitSwaps?.limit_swaps)
+    ? nextRaw.limitSwaps.limit_swaps
+    : Array.isArray(nextRaw.limitSwaps)
+      ? nextRaw.limitSwaps
+      : [];
+  const nextStreamingIds = new Set(
+    nextStreaming.map((swap) => String(swap?.tx_id || '').trim().toUpperCase()).filter(Boolean)
+  );
+  const nextLimitIds = new Set(
+    nextLimitList
+      .map((entry) => String(entry?.swap?.tx?.id || entry?.tx_id || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+
+  const completed = [];
+  if (height > 0 && prevHeight > 0 && height === prevHeight + 1 && prevState?.raw) {
+    const prevStreaming = Array.isArray(prevState.raw.streamingSwaps) ? prevState.raw.streamingSwaps : [];
+    const prevLimitList = Array.isArray(prevState.raw.limitSwaps?.limit_swaps)
+      ? prevState.raw.limitSwaps.limit_swaps
+      : Array.isArray(prevState.raw.limitSwaps)
+        ? prevState.raw.limitSwaps
+        : [];
+    const prevLimitIds = new Set(
+      prevLimitList
+        .map((entry) => String(entry?.swap?.tx?.id || entry?.tx_id || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+
+    for (const prevSwap of prevStreaming) {
+      const txId = String(prevSwap?.tx_id || '').trim().toUpperCase();
+      if (!txId || nextStreamingIds.has(txId) || nextLimitIds.has(txId) || prevLimitIds.has(txId)) {
+        continue;
+      }
+      const quantity = Math.max(0, Math.floor(num(prevSwap?.quantity)));
+      if (quantity <= 1) continue;
+      const count = Math.max(Math.floor(num(prevSwap?.count)), quantity);
+      completed.push({
+        ...prevSwap,
+        tx_id: txId,
+        quantity,
+        count,
+        last_height: height,
+        completed_height: height
+      });
+    }
+  }
+
+  return {
+    height,
+    raw: nextRaw,
+    completedStreamingSwaps: completed
+  };
+}
+
+/**
  * Build the complete In-flight dashboard model from raw THORNode payloads.
  *
  * @param {{
  *   streamingSwaps?: Array<any> | null,
+ *   completedStreamingSwaps?: Array<any> | null,
  *   queueSwaps?: Array<any> | null,
  *   limitSummary?: any,
  *   limitSwaps?: any,
@@ -545,6 +637,9 @@ export function buildInFlightModel(input = {}) {
     : 1;
 
   const rawStreaming = Array.isArray(input.streamingSwaps) ? input.streamingSwaps : [];
+  const rawCompletedStreaming = Array.isArray(input.completedStreamingSwaps)
+    ? input.completedStreamingSwaps
+    : [];
   const rawQueueSwaps = Array.isArray(input.queueSwaps) ? input.queueSwaps : [];
   const rawLimitList = Array.isArray(input.limitSwaps?.limit_swaps)
     ? input.limitSwaps.limit_swaps
@@ -704,11 +799,103 @@ export function buildInFlightModel(input = {}) {
       etaMaxBlocks,
       etaSeconds,
       etaMinSeconds,
-      etaMaxSeconds
+      etaMaxSeconds,
+      isCompleted: false,
+      isRefunded: false,
+      completedHeight: 0
     });
   }
 
-  const streamingSortRank = (row) => (row.tradingHalted ? 2 : row.isPaused ? 1 : 0);
+  const seenMarketStreamingTxIds = new Set(
+    marketStreamingRows.map((row) => row.txId.toUpperCase())
+  );
+
+  for (const swap of rawCompletedStreaming) {
+    const txId = String(swap?.tx_id || '').trim();
+    const txUpper = txId.toUpperCase();
+    if (!txId || limitTxIds.has(txUpper) || seenMarketStreamingTxIds.has(txUpper)) continue;
+    seenMarketStreamingTxIds.add(txUpper);
+
+    const source = parseInFlightAsset(swap.source_asset);
+    const target = parseInFlightAsset(swap.target_asset);
+    const quantity = Math.max(0, Math.floor(num(swap.quantity)));
+    const rawCount = Math.max(0, Math.floor(num(swap.count)));
+    const count = rawCount > 0 ? rawCount : quantity;
+    const interval = swap.interval === undefined || swap.interval === null
+      ? 0
+      : Math.max(0, Math.floor(num(swap.interval)));
+    const isRapid = interval === 0;
+    const rapidMaxPerBlock = isRapid ? rapidSwapMax : 1;
+    const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
+    const lastHeight = Math.max(0, Math.floor(num(swap.last_height)));
+    const completedHeight = Math.max(0, Math.floor(num(swap.completed_height || lastHeight || currentHeight)));
+
+    const depositE8 = num(swap.deposit);
+    const inE8 = num(swap.in);
+    const outE8 = num(swap.out);
+    const depositAmount = depositE8 / E8;
+    const inAmount = inE8 / E8;
+    const outAmount = outE8 / E8;
+
+    const depositUsd = priceAssetAmountUsd(source.raw, depositE8, priceMap);
+    const inUsd = priceAssetAmountUsd(source.raw, inE8, priceMap);
+    const outUsd = priceAssetAmountUsd(target.raw, outE8, priceMap);
+
+    const failedSwaps = Array.isArray(swap.failed_swaps) ? swap.failed_swaps : [];
+    const failedSwapReasons = Array.isArray(swap.failed_swap_reasons) ? swap.failed_swap_reasons : [];
+    const failedCount = failedSwaps.length;
+    const successfulSubSwaps = Math.max(0, count - failedCount);
+    const attemptCount = Math.max(count, failedCount);
+    const failedPct = failedCount > 0 && attemptCount > 0
+      ? Math.min(100, (failedCount / attemptCount) * 100)
+      : 0;
+    const isRefunded = failedCount > 0 && failedCount >= Math.max(count, 1) && outE8 <= 0;
+    const { tcFeeRune, tcFeeUsd } = resolveSwapTcFee(txId, successfulSubSwaps, inE8);
+
+    marketStreamingRows.push({
+      txId,
+      source,
+      target,
+      destination: String(swap.destination || ''),
+      quantity,
+      count,
+      interval,
+      isRapid,
+      rapidMaxPerBlock,
+      initialHeight,
+      lastHeight,
+      depositAmount,
+      inAmount,
+      outAmount,
+      depositUsd,
+      inUsd,
+      outUsd,
+      progressPct: 100,
+      remainingSubSwaps: 0,
+      successfulSubSwaps,
+      failedCount,
+      failedPct,
+      failedSwapReasons,
+      tcFeeRune,
+      tcFeeUsd,
+      tradingHalted: false,
+      stalledBlocks: 0,
+      isPaused: false,
+      etaBlocks: null,
+      etaMinBlocks: null,
+      etaMaxBlocks: null,
+      etaSeconds: null,
+      etaMinSeconds: null,
+      etaMaxSeconds: null,
+      isCompleted: true,
+      isRefunded,
+      completedHeight
+    });
+  }
+
+  const streamingSortRank = (row) => (
+    row.isCompleted ? 0 : row.tradingHalted ? 2 : row.isPaused ? 1 : 0
+  );
   marketStreamingRows.sort((a, b) => {
     const rankDiff = streamingSortRank(a) - streamingSortRank(b);
     if (rankDiff !== 0) return rankDiff;
@@ -717,19 +904,23 @@ export function buildInFlightModel(input = {}) {
     return b.initialHeight - a.initialHeight || a.txId.localeCompare(b.txId);
   });
 
-  const activeStreamingRows = marketStreamingRows.filter((row) => !row.isPaused);
-  const pausedStreamingRows = marketStreamingRows.filter((row) => row.isPaused);
+  const openStreamingRows = marketStreamingRows.filter((row) => !row.isCompleted);
+  const completedStreamingRows = marketStreamingRows.filter((row) => row.isCompleted);
+  const activeStreamingRows = openStreamingRows.filter((row) => !row.isPaused);
+  const pausedStreamingRows = openStreamingRows.filter((row) => row.isPaused);
 
   const marketStreaming = {
-    count: marketStreamingRows.length,
+    count: openStreamingRows.length,
     activeCount: activeStreamingRows.length,
     activeDepositUsd: activeStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
     pausedCount: pausedStreamingRows.length,
     pausedDepositUsd: pausedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
-    rapidCount: marketStreamingRows.filter((row) => row.isRapid).length,
+    completedCount: completedStreamingRows.length,
+    completedDepositUsd: completedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    rapidCount: openStreamingRows.filter((row) => row.isRapid).length,
     rapidSwapMax,
-    totalDepositUsd: marketStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
-    failingCount: marketStreamingRows.filter((row) => row.failedCount > 0).length,
+    totalDepositUsd: openStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    failingCount: openStreamingRows.filter((row) => row.failedCount > 0).length,
     rows: marketStreamingRows
   };
 

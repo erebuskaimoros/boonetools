@@ -1,4 +1,7 @@
-import { parseChainHeaderFromNewBlock } from './chain-headers.js';
+import {
+  parseChainHeaderFromNewBlock,
+  parseCompletedStreamingSwapsFromNewBlock
+} from './chain-headers.js';
 import { parseRujiraBaseFeeBlock } from './rujira-base-fees.js';
 import { parseRujiraReservePaymentBlock } from './rujira-reserve-payments.js';
 import { observeSystemIncomeBurnBlock } from './burn-tracker-blocks.js';
@@ -43,10 +46,12 @@ export function parseConsolidatedChainBlock(input = {}) {
   let affiliateEventsError = '';
   try { affiliateEvents = parseAffiliatesBlock(data, header.height); }
   catch (error) { affiliateEventsError = error.message; }
+  const completedStreamingSwaps = parseCompletedStreamingSwapsFromNewBlock(data, header.height);
   return {
     header,
     data,
     events: baseFeePayload.result.finalize_block_events,
+    completedStreamingSwaps,
     incomeBurnE8: incomeBurn.burnE8,
     incomeBurnObserved: incomeBurn.observed,
     systemIncomePol,

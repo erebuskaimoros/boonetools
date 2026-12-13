@@ -11,6 +11,233 @@ const RPC_BLOCKCHAIN_PAGE_SIZE = 20;
 const RPC_REPAIR_CONCURRENCY = 4;
 const RPC_REPAIR_BATCH_DELAY_MS = 25;
 const UPSERT_CHUNK_SIZE = 500;
+const RECENT_STREAMING_COMPLETION_MAX_ENTRIES = 50;
+const STREAMING_COMPLETION_PLAINTEXT_KEYS = new Set([
+  'tx_id',
+  'tx_hash',
+  'txid',
+  'interval',
+  'quantity',
+  'count',
+  'last_height',
+  'deposit',
+  'in',
+  'out',
+  'failed_swaps',
+  'failed_swap_reasons',
+  'reason',
+  'block_height'
+]);
+
+function tryCanonicalBase64Decode(value) {
+  const text = String(value ?? '');
+  if (!text || text.length % 4 !== 0) return null;
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
+    return null;
+  }
+  try {
+    const decoded = Buffer.from(text, 'base64').toString('utf8');
+    if (decoded && /^[\x20-\x7e\r\n\t]+$/.test(decoded) && Buffer.from(decoded, 'utf8').toString('base64') === text) {
+      return decoded;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function decodeStreamingEventAttributes(event) {
+  const raw = Array.isArray(event?.attributes) ? event.attributes : [];
+  let legacyBase64 = false;
+  const hasPlaintext = raw.some((item) => STREAMING_COMPLETION_PLAINTEXT_KEYS.has(String(item?.key ?? '')));
+  if (!hasPlaintext) {
+    legacyBase64 = raw.some((item) => {
+      const decodedKey = tryCanonicalBase64Decode(item?.key);
+      return Boolean(decodedKey && STREAMING_COMPLETION_PLAINTEXT_KEYS.has(decodedKey));
+    });
+  }
+  /** @type {Record<string, string>} */
+  const attrs = {};
+  for (const item of raw) {
+    const rawKey = String(item?.key ?? '');
+    const rawVal = String(item?.value ?? '');
+    const key = legacyBase64 ? (tryCanonicalBase64Decode(rawKey) ?? rawKey) : rawKey;
+    const value = legacyBase64 ? (tryCanonicalBase64Decode(rawVal) ?? rawVal) : rawVal;
+    attrs[key] = value;
+  }
+  return attrs;
+}
+
+function parseStreamingEventCoin(value) {
+  const match = /^(\d+)\s+(\S+)$/.exec(String(value ?? '').trim());
+  if (!match) return null;
+  return {
+    amount: BigInt(match[1]).toString(),
+    asset: match[2].trim()
+  };
+}
+
+function parseStreamingFailedSwaps(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return [];
+  const list = [];
+  for (const token of text.split(/[\s,]+/)) {
+    if (!token || !/^\d+$/.test(token)) continue;
+    const parsed = Number(token);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      list.push(parsed);
+    }
+  }
+  return list;
+}
+
+function parseStreamingFailedSwapReasons(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return [];
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Extract completed market streaming swaps from a finalized CometBFT `NewBlock`
+ * payload (`result_finalize_block.events`). Excludes limit swaps (matched via
+ * `limit_swap_close` events in the same block) and non-streaming `quantity <= 1`
+ * swaps so the Status In-flight panel can retain completed cards for 1 block.
+ */
+export function parseCompletedStreamingSwapsFromNewBlock(data = {}, height = 0) {
+  const blockHeight = Math.max(0, finiteInteger(height || data?.block?.header?.height));
+  if (blockHeight <= 0) return [];
+  const finalize = data?.result_finalize_block || data?.result_end_block || {};
+  const finalizeEvents = Array.isArray(finalize.events) ? finalize.events : [];
+  const txResults = Array.isArray(finalize.tx_results)
+    ? finalize.tx_results
+    : Array.isArray(finalize.txs_results)
+      ? finalize.txs_results
+      : [];
+
+  const limitCloseTxIds = new Set();
+  for (const event of finalizeEvents) {
+    if (String(event?.type || '').toLowerCase() !== 'limit_swap_close') continue;
+    const attrs = decodeStreamingEventAttributes(event);
+    const txId = String(attrs.txid || attrs.tx_id || '').trim().toUpperCase();
+    if (txId) limitCloseTxIds.add(txId);
+  }
+  for (const txResult of txResults) {
+    if (Number(txResult?.code ?? 0) !== 0) continue;
+    for (const event of Array.isArray(txResult?.events) ? txResult.events : []) {
+      if (String(event?.type || '').toLowerCase() !== 'limit_swap_close') continue;
+      const attrs = decodeStreamingEventAttributes(event);
+      const txId = String(attrs.txid || attrs.tx_id || '').trim().toUpperCase();
+      if (txId) limitCloseTxIds.add(txId);
+    }
+  }
+
+  /** @type {Map<string, Record<string, any>>} */
+  const byTxId = new Map();
+  let scheduleDepth = 0;
+  for (const event of finalizeEvents) {
+    const type = String(event?.type || '').toLowerCase();
+    if (type === 'schedule_start') {
+      scheduleDepth += 1;
+      continue;
+    }
+    if (type === 'schedule_end') {
+      scheduleDepth = Math.max(0, scheduleDepth - 1);
+      continue;
+    }
+    if (scheduleDepth > 0 || type !== 'streaming_swap') continue;
+
+    const attrs = decodeStreamingEventAttributes(event);
+    const txId = String(attrs.tx_id || attrs.tx_hash || '').trim().toUpperCase();
+    if (!txId || limitCloseTxIds.has(txId)) continue;
+
+    const quantity = Math.max(0, finiteInteger(attrs.quantity));
+    if (quantity <= 1) continue;
+
+    const count = Math.max(0, finiteInteger(attrs.count));
+    const interval = Math.max(0, finiteInteger(attrs.interval));
+    const lastHeight = Math.max(0, finiteInteger(attrs.last_height)) || blockHeight;
+    const depositCoin = parseStreamingEventCoin(attrs.deposit);
+    const inCoin = parseStreamingEventCoin(attrs.in);
+    const outCoin = parseStreamingEventCoin(attrs.out);
+    const sourceAsset = depositCoin?.asset || inCoin?.asset || '';
+    const targetAsset = outCoin?.asset || '';
+    if (!sourceAsset) continue;
+
+    byTxId.set(txId, {
+      tx_id: txId,
+      interval,
+      quantity,
+      count: count > 0 ? count : quantity,
+      last_height: lastHeight,
+      source_asset: sourceAsset,
+      target_asset: targetAsset,
+      deposit: depositCoin?.amount || inCoin?.amount || '0',
+      in: inCoin?.amount || '0',
+      out: outCoin?.amount || '0',
+      failed_swaps: parseStreamingFailedSwaps(attrs.failed_swaps),
+      failed_swap_reasons: parseStreamingFailedSwapReasons(attrs.failed_swap_reasons),
+      completed_height: blockHeight
+    });
+  }
+
+  return [...byTxId.values()];
+}
+
+export function mergeRecentStreamingCompletions(
+  existing = [],
+  blockCompletions = [],
+  currentHeight = 0,
+  options = {}
+) {
+  const height = Math.max(0, finiteInteger(currentHeight));
+  if (height <= 0) return [];
+  const retainBlocks = Math.max(1, finiteInteger(options.retainBlocks) || 2);
+  const minHeight = Math.max(1, height - retainBlocks + 1);
+  const maxEntries = Math.max(1, finiteInteger(options.maxEntries) || RECENT_STREAMING_COMPLETION_MAX_ENTRIES);
+
+  /** @type {Map<string, Record<string, any>>} */
+  const merged = new Map();
+  for (const list of [existing, blockCompletions]) {
+    for (const item of Array.isArray(list) ? list : []) {
+      const txId = String(item?.tx_id || '').trim().toUpperCase();
+      const completedHeight = Math.max(0, finiteInteger(item?.completed_height));
+      if (!txId || completedHeight < minHeight || completedHeight > height) continue;
+      merged.set(txId, {
+        ...item,
+        tx_id: txId,
+        completed_height: completedHeight
+      });
+    }
+  }
+
+  return [...merged.values()]
+    .sort((a, b) => b.completed_height - a.completed_height || a.tx_id.localeCompare(b.tx_id))
+    .slice(0, maxEntries);
+}
+
+export async function loadRecentStreamingCompletions(client, options = {}) {
+  if (!client || typeof client.query !== 'function') {
+    return { lastSeenHeight: 0, completions: [] };
+  }
+  const streamKey = String(options.streamKey || 'thorchain-mainnet');
+  const result = await client.query(
+    `select last_seen_height,
+            stats_json->'recent_streaming_completions' as recent_streaming_completions
+     from chain_stream_state
+     where stream_key = $1`,
+    [streamKey]
+  );
+  const row = result?.rows?.[0];
+  return {
+    lastSeenHeight: Math.max(0, finiteInteger(row?.last_seen_height)),
+    completions: Array.isArray(row?.recent_streaming_completions)
+      ? row.recent_streaming_completions
+      : []
+  };
+}
 
 function finiteInteger(value) {
   const numeric = Number(value);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  advanceCompletedStreamingFallbackState,
   buildAssetUsdPriceMap,
   buildHaltsModel,
   buildInFlightModel,
@@ -693,4 +694,150 @@ test('buildInFlightModel attaches realized TC fees for successful subswaps only 
   assert.equal(unindexed.successfulSubSwaps, 2);
   assert.equal(unindexed.tcFeeRune, null);
   assert.equal(unindexed.tcFeeUsd, null);
+});
+
+test('buildInFlightModel renders 1-block completed streaming swaps ahead of halted swaps without inflating active totals', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_080_101,
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3, HALTETHTRADING: 1 },
+    network: { rune_price_in_tor: '50000000' }, // $0.50
+    pools: [
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' }, // $50,000
+      { asset: 'SOL.SOL', status: 'Available', asset_tor_price: '6000000000' }, // $60
+      { asset: 'ETH.ETH', status: 'Available', asset_tor_price: '150000000000' } // $1,500
+    ],
+    swapFeeRuneE8ByTx: {
+      DONE_3_OF_3: '200000000' // 2 RUNE = $1.00
+    },
+    streamingSwaps: [
+      {
+        tx_id: 'HALTED_ETH_SWAP',
+        interval: 10,
+        quantity: 309,
+        count: 280,
+        initial_height: 29_070_000,
+        last_height: 29_079_000,
+        source_asset: 'ETH.ETH',
+        target_asset: 'BTC.BTC',
+        deposit: '10000000000', // 100 ETH ($150k)
+        in: '9000000000',
+        out: '270000000'
+      },
+      {
+        tx_id: 'ACTIVE_SOL_SWAP',
+        interval: 0,
+        quantity: 10,
+        count: 4,
+        initial_height: 29_080_099,
+        last_height: 29_080_101,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '10000000000', // 100 SOL ($6,000)
+        in: '4000000000',
+        out: '4800000'
+      }
+    ],
+    completedStreamingSwaps: [
+      {
+        tx_id: 'DONE_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        initial_height: 29_080_100,
+        last_height: 29_080_101,
+        completed_height: 29_080_101,
+        source_asset: 'BTC~BTC',
+        target_asset: 'SOL~SOL',
+        deposit: '1000000', // 0.01 BTC ($500)
+        in: '1000000',
+        out: '830000000',
+        failed_swaps: [],
+        failed_swap_reasons: []
+      },
+      {
+        tx_id: 'REFUNDED_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: 29_080_101,
+        completed_height: 29_080_101,
+        source_asset: 'SOL~SOL',
+        target_asset: 'BTC~BTC',
+        deposit: '500000000', // 5 SOL ($300)
+        in: '0',
+        out: '0',
+        failed_swaps: [1, 2, 3],
+        failed_swap_reasons: ['slip limit', 'slip limit', 'slip limit']
+      }
+    ]
+  });
+
+  // Live in-flight totals exclude completed cards; completedCount tracks them separately.
+  assert.equal(model.marketStreaming.count, 2);
+  assert.equal(model.marketStreaming.activeCount, 1);
+  assert.equal(model.marketStreaming.pausedCount, 1);
+  assert.equal(model.marketStreaming.completedCount, 2);
+  assert.equal(model.marketStreaming.rows.length, 4);
+
+  // Ordering: active + completed (by USD desc) ahead of halted swaps.
+  assert.deepEqual(
+    model.marketStreaming.rows.map((r) => r.txId),
+    ['ACTIVE_SOL_SWAP', 'DONE_3_OF_3', 'REFUNDED_3_OF_3', 'HALTED_ETH_SWAP']
+  );
+
+  const done = model.marketStreaming.rows.find((r) => r.txId === 'DONE_3_OF_3');
+  assert.equal(done.isCompleted, true);
+  assert.equal(done.isRefunded, false);
+  assert.equal(done.progressPct, 100);
+  assert.equal(done.count, 3);
+  assert.equal(done.quantity, 3);
+  assert.equal(done.remainingSubSwaps, 0);
+  assert.equal(done.etaSeconds, null);
+  assert.equal(done.tcFeeRune, 2);
+  assert.equal(done.tcFeeUsd, 1);
+  assert.equal(done.completedHeight, 29_080_101);
+
+  const refunded = model.marketStreaming.rows.find((r) => r.txId === 'REFUNDED_3_OF_3');
+  assert.equal(refunded.isCompleted, true);
+  assert.equal(refunded.isRefunded, true);
+  assert.equal(refunded.progressPct, 100);
+  assert.equal(refunded.failedPct, 100);
+  assert.equal(refunded.tcFeeUsd, 0);
+});
+
+test('advanceCompletedStreamingFallbackState carries over disappeared swaps for 1 block and defers to backend array when present', () => {
+  const block100 = {
+    streamingSwaps: [
+      { tx_id: 'SWAP_A', quantity: 3, count: 2, source_asset: 'BTC~BTC', target_asset: 'SOL~SOL', deposit: '1000', in: '666', out: '500' }
+    ],
+    limitSwaps: { limit_swaps: [] }
+  };
+  let state = { height: 0, raw: null, completedStreamingSwaps: [] };
+  state = advanceCompletedStreamingFallbackState(state, block100, 100);
+  assert.equal(state.completedStreamingSwaps.length, 0);
+
+  // Block 101: SWAP_A vanishes -> held for 1 block as 3/3 completed.
+  const block101 = { streamingSwaps: [], limitSwaps: { limit_swaps: [] } };
+  state = advanceCompletedStreamingFallbackState(state, block101, 101);
+  assert.equal(state.completedStreamingSwaps.length, 1);
+  assert.equal(state.completedStreamingSwaps[0].tx_id, 'SWAP_A');
+  assert.equal(state.completedStreamingSwaps[0].count, 3);
+  assert.equal(state.completedStreamingSwaps[0].completed_height, 101);
+
+  // Same rawData reference on height tick keeps state intact until next payload arrives.
+  const sameRef = advanceCompletedStreamingFallbackState(state, block101, 102);
+  assert.equal(sameRef.completedStreamingSwaps.length, 1);
+
+  // Block 102 payload arrives -> clears SWAP_A after exactly 1 block.
+  const block102 = { streamingSwaps: [], limitSwaps: { limit_swaps: [] } };
+  state = advanceCompletedStreamingFallbackState(state, block102, 102);
+  assert.equal(state.completedStreamingSwaps.length, 0);
+
+  // Authoritative backend completedStreamingSwaps array always wins directly.
+  const backendPayload = {
+    streamingSwaps: [],
+    completedStreamingSwaps: [{ tx_id: 'BACKEND_DONE', quantity: 3, count: 3, completed_height: 103 }]
+  };
+  state = advanceCompletedStreamingFallbackState(state, backendPayload, 103);
+  assert.deepEqual(state.completedStreamingSwaps, backendPayload.completedStreamingSwaps);
 });

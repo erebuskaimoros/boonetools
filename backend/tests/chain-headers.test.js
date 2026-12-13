@@ -7,9 +7,11 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:5432/test';
 const {
   listMissingHeaderRanges,
   loadBlockIntervalSeries,
+  mergeRecentStreamingCompletions,
   normalizeChainHeader,
   notifyChainHead,
   parseChainHeaderFromNewBlock,
+  parseCompletedStreamingSwapsFromNewBlock,
   repairChainHeaderGaps,
   serializeChainHead,
   upsertChainHeaders
@@ -581,4 +583,126 @@ test('live-events typed emitters, byte-guard fallbacks, and payload parser enfor
   assert.equal(parseLiveNotificationPayload({ event: 'model_ready', model: 'x' }), null);
   assert.equal(parseLiveNotificationPayload({ event: 'rapid_swap_preview', height: 1 }), null);
   assert.equal(parseLiveNotificationPayload({ event: 'app_layer_preview', height: 1 }), null);
+});
+
+test('parseCompletedStreamingSwapsFromNewBlock extracts market completions, excludes limit closes, and prunes ring buffer', () => {
+  const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
+  const blockData = newBlockData(29_080_101, '2026-12-13T17:15:00Z', {
+    events: [
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'tx_market_done' },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '3' },
+          { key: 'count', value: '3' },
+          { key: 'last_height', value: '29080101' },
+          { key: 'deposit', value: '978000 BTC~BTC' },
+          { key: 'in', value: '978000 BTC~BTC' },
+          { key: 'out', value: '802530000 SOL~SOL' },
+          { key: 'failed_swaps', value: '2' },
+          { key: 'failed_swap_reasons', value: 'emit asset less than price limit' }
+        ]
+      },
+      // Limit swap closed in finalize_block must be excluded.
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'TX_LIMIT_CLOSED' },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '10' },
+          { key: 'count', value: '4' },
+          { key: 'deposit', value: '50000000 ETH.USDT' },
+          { key: 'in', value: '20000000 ETH.USDT' },
+          { key: 'out', value: '20000000 ETH.USDC' }
+        ]
+      },
+      {
+        type: 'limit_swap_close',
+        attributes: [
+          { key: 'txid', value: 'TX_LIMIT_CLOSED' },
+          { key: 'reason', value: 'completed' },
+          { key: 'block_height', value: '29080101' }
+        ]
+      },
+      // Single-shot swap (quantity=1) must be excluded.
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'TX_SINGLE_SHOT' },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '1' },
+          { key: 'count', value: '1' },
+          { key: 'deposit', value: '100000 BTC.BTC' },
+          { key: 'in', value: '100000 BTC.BTC' },
+          { key: 'out', value: '500000 ETH.ETH' }
+        ]
+      },
+      // Nested scheduled event must be ignored.
+      { type: 'schedule_start', attributes: [] },
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'TX_NESTED_IGNORED' },
+          { key: 'quantity', value: '3' },
+          { key: 'count', value: '3' },
+          { key: 'deposit', value: '100 BTC.BTC' },
+          { key: 'out', value: '100 ETH.ETH' }
+        ]
+      },
+      { type: 'schedule_end', attributes: [] },
+      // Legacy base64 encoded streaming_swap event still decodes cleanly.
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: b64('tx_id'), value: b64('TX_B64_DONE') },
+          { key: b64('interval'), value: b64('1') },
+          { key: b64('quantity'), value: b64('4') },
+          { key: b64('count'), value: b64('4') },
+          { key: b64('last_height'), value: b64('29080101') },
+          { key: b64('deposit'), value: b64('1000000 LTC~LTC') },
+          { key: b64('in'), value: b64('1000000 LTC~LTC') },
+          { key: b64('out'), value: b64('500000 ZEC~ZEC') }
+        ]
+      }
+    ],
+    txResults: [
+      {
+        code: 0,
+        events: [
+          {
+            type: 'limit_swap_close',
+            attributes: [{ key: 'txid', value: 'TX_LIMIT_CANCELLED' }]
+          }
+        ]
+      }
+    ]
+  });
+
+  const parsed = parseCompletedStreamingSwapsFromNewBlock(blockData);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], {
+    tx_id: 'TX_MARKET_DONE',
+    interval: 0,
+    quantity: 3,
+    count: 3,
+    last_height: 29_080_101,
+    source_asset: 'BTC~BTC',
+    target_asset: 'SOL~SOL',
+    deposit: '978000',
+    in: '978000',
+    out: '802530000',
+    failed_swaps: [2],
+    failed_swap_reasons: ['emit asset less than price limit'],
+    completed_height: 29_080_101
+  });
+  assert.equal(parsed[1].tx_id, 'TX_B64_DONE');
+  assert.equal(parsed[1].quantity, 4);
+  assert.equal(parsed[1].source_asset, 'LTC~LTC');
+  assert.equal(parsed[1].target_asset, 'ZEC~ZEC');
+
+  const retainedAtNextBlock = mergeRecentStreamingCompletions(parsed, [], 29_080_102);
+  assert.equal(retainedAtNextBlock.length, 2);
+  const prunedAfterTwoBlocks = mergeRecentStreamingCompletions(retainedAtNextBlock, [], 29_080_103);
+  assert.equal(prunedAfterTwoBlocks.length, 0);
 });

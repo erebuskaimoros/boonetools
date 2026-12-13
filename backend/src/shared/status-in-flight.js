@@ -1,6 +1,9 @@
 import { withAdvisoryLock } from '../db/lock.js';
 import { config } from '../lib/config.js';
-import { loadLatestChainHead } from './chain-headers.js';
+import {
+  loadLatestChainHead,
+  loadRecentStreamingCompletions
+} from './chain-headers.js';
 import { notifyModelReady } from './live-events.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
@@ -78,6 +81,136 @@ async function defaultLoadSwapFeesByTxId(client, txIds) {
   return map;
 }
 
+function extractLimitSwapTxIds(limitSwapsPayload) {
+  const ids = new Set();
+  const list = Array.isArray(limitSwapsPayload?.limit_swaps)
+    ? limitSwapsPayload.limit_swaps
+    : Array.isArray(limitSwapsPayload)
+      ? limitSwapsPayload
+      : [];
+  for (const entry of list) {
+    const id = String(entry?.swap?.tx?.id || entry?.tx_id || '').trim().toUpperCase();
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * Resolve market streaming swaps that completed on the current block `height`
+ * so viewers see the finished state (e.g. `3/3`) for exactly 1 block before
+ * the card clears on `height + 1`.
+ */
+export function resolveCompletedStreamingSwaps({
+  currentStreamingSwaps = [],
+  currentLimitSwaps = null,
+  previousPayload = null,
+  recentCompletions = [],
+  recentCompletionsHeight = 0,
+  height = 0
+} = {}) {
+  const currentList = Array.isArray(currentStreamingSwaps) ? currentStreamingSwaps : [];
+  const currentHeight = positiveInt(height, 0);
+  if (currentHeight <= 0) {
+    return { streamingSwaps: currentList, completedStreamingSwaps: [] };
+  }
+
+  const prevHeight = positiveInt(previousPayload?.height, 0);
+  const prevRaw = previousPayload?.raw && typeof previousPayload.raw === 'object'
+    ? previousPayload.raw
+    : null;
+  const currentLimitTxIds = extractLimitSwapTxIds(currentLimitSwaps);
+  const prevLimitTxIds = extractLimitSwapTxIds(prevRaw?.limitSwaps);
+
+  const currentByTxId = new Map();
+  for (const swap of currentList) {
+    const id = String(swap?.tx_id || '').trim().toUpperCase();
+    if (id) currentByTxId.set(id, swap);
+  }
+
+  const prevByTxId = new Map();
+  for (const swap of Array.isArray(prevRaw?.streamingSwaps) ? prevRaw.streamingSwaps : []) {
+    const id = String(swap?.tx_id || '').trim().toUpperCase();
+    if (id) prevByTxId.set(id, swap);
+  }
+
+  /** @type {Map<string, Record<string, any>>} */
+  const completedByTxId = new Map();
+
+  // Same-block re-reads preserve completions from this exact block height.
+  if (prevHeight > 0 && currentHeight === prevHeight && Array.isArray(prevRaw?.completedStreamingSwaps)) {
+    for (const swap of prevRaw.completedStreamingSwaps) {
+      const id = String(swap?.tx_id || '').trim().toUpperCase();
+      const completedHeight = positiveInt(swap?.completed_height, 0);
+      if (!id || completedHeight !== currentHeight) continue;
+      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      completedByTxId.set(id, { ...swap, tx_id: id, completed_height: currentHeight });
+    }
+  }
+
+  const wsCompletionsHeight = positiveInt(recentCompletionsHeight, 0);
+  if (wsCompletionsHeight >= currentHeight) {
+    for (const item of Array.isArray(recentCompletions) ? recentCompletions : []) {
+      const id = String(item?.tx_id || '').trim().toUpperCase();
+      const completedHeight = positiveInt(item?.completed_height, 0);
+      const quantity = positiveInt(item?.quantity, 0);
+      if (!id || completedHeight !== currentHeight || quantity <= 1) continue;
+      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+
+      const prior = prevByTxId.get(id) || currentByTxId.get(id) || null;
+      const count = positiveInt(item?.count, 0) || quantity;
+      const interval = Number.isFinite(Number(item?.interval)) && Number(item.interval) >= 0
+        ? Math.trunc(Number(item.interval))
+        : (Number.isFinite(Number(prior?.interval)) && Number(prior.interval) >= 0 ? Math.trunc(Number(prior.interval)) : 0);
+
+      completedByTxId.set(id, {
+        tx_id: id,
+        interval,
+        quantity,
+        count,
+        initial_height: positiveInt(prior?.initial_height, 0) || positiveInt(item?.initial_height, 0),
+        last_height: positiveInt(item?.last_height, 0) || currentHeight,
+        source_asset: String(item?.source_asset || prior?.source_asset || '').trim(),
+        target_asset: String(item?.target_asset || prior?.target_asset || '').trim(),
+        destination: String(prior?.destination || item?.destination || ''),
+        deposit: String(item?.deposit ?? prior?.deposit ?? '0'),
+        in: String(item?.in ?? '0'),
+        out: String(item?.out ?? '0'),
+        failed_swaps: Array.isArray(item?.failed_swaps) ? item.failed_swaps : [],
+        failed_swap_reasons: Array.isArray(item?.failed_swap_reasons) ? item.failed_swap_reasons : [],
+        completed_height: currentHeight
+      });
+    }
+  } else if (prevHeight > 0 && currentHeight === prevHeight + 1) {
+    // Fallback when WS completions are unavailable: carry forward market
+    // streaming swaps that disappeared between immediately consecutive blocks.
+    for (const [id, prevSwap] of prevByTxId.entries()) {
+      if (currentByTxId.has(id) || currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      const quantity = positiveInt(prevSwap?.quantity, 0);
+      if (quantity <= 1) continue;
+      const prevCount = positiveInt(prevSwap?.count, 0);
+      completedByTxId.set(id, {
+        ...prevSwap,
+        tx_id: id,
+        quantity,
+        count: Math.max(prevCount, quantity),
+        last_height: currentHeight,
+        completed_height: currentHeight
+      });
+    }
+  }
+
+  // If finalized consensus already completed a swap at `height`, strip any
+  // lagging REST duplicate from the active list so it renders once as finished.
+  const filteredStreamingSwaps = completedByTxId.size > 0
+    ? currentList.filter((swap) => !completedByTxId.has(String(swap?.tx_id || '').trim().toUpperCase()))
+    : currentList;
+
+  return {
+    streamingSwaps: filteredStreamingSwaps,
+    completedStreamingSwaps: [...completedByTxId.values()]
+  };
+}
+
 /**
  * Build a shared per-block snapshot of live THORNode queues + trade asset depths.
  * Reuses the shared `thornode-core:v1` snapshot for `pools`, `mimir`,
@@ -90,17 +223,32 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     || (() => getThorNodeCoreSnapshot({ client: options.client, allowStale: true, cache: false }));
   const loadHead = options.loadLatestChainHead
     || (typeof options.client?.query === 'function' ? loadLatestChainHead : async () => null);
+  const loadPrevious = options.getPreviousStatusInFlight
+    || (typeof options.client?.query === 'function'
+      ? () => getStatusInFlightReadModel({ client: options.client, allowStale: true, cache: false })
+      : async () => null);
+  const loadCompletions = options.loadRecentStreamingCompletions
+    || (typeof options.client?.query === 'function'
+      ? () => loadRecentStreamingCompletions(options.client)
+      : async () => ({ lastSeenHeight: 0, completions: [] }));
   const loadSwapFees = options.loadSwapFeesByTxId || defaultLoadSwapFeesByTxId;
   const generatedAt = options.generatedAt || new Date().toISOString();
 
-  const [coreResult, headResult] = await Promise.allSettled([
+  const [coreResult, headResult, previousResult, completionsResult] = await Promise.allSettled([
     loadCore(),
-    loadHead(options.client)
+    loadHead(options.client),
+    loadPrevious(),
+    loadCompletions()
   ]);
 
   const coreRecord = coreResult.status === 'fulfilled' ? coreResult.value : null;
   const corePayload = coreRecord?.payload || coreRecord || null;
   const latestHead = headResult.status === 'fulfilled' ? headResult.value : null;
+  const previousRecord = previousResult.status === 'fulfilled' ? previousResult.value : null;
+  const previousPayload = previousRecord?.payload || previousRecord || null;
+  const streamCompletions = completionsResult.status === 'fulfilled' && completionsResult.value
+    ? completionsResult.value
+    : { lastSeenHeight: 0, completions: [] };
 
   const thorOptions = {
     timeoutMs: positiveInt(options.timeoutMs, QUEUE_REQUEST_TIMEOUT_MS),
@@ -181,10 +329,33 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     }
   }
 
+  const height = Math.max(
+    Number(options.height) || 0,
+    Number(latestHead?.height) || 0,
+    extractThorHeight(corePayload?.lastblock) || 0
+  ) || null;
+
+  const resolvedStreaming = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: raw.streamingSwaps,
+    currentLimitSwaps: raw.limitSwaps,
+    previousPayload,
+    recentCompletions: streamCompletions.completions,
+    recentCompletionsHeight: streamCompletions.lastSeenHeight,
+    height
+  });
+  if (Array.isArray(raw.streamingSwaps)) {
+    raw.streamingSwaps = resolvedStreaming.streamingSwaps;
+  }
+  raw.completedStreamingSwaps = resolvedStreaming.completedStreamingSwaps;
+
   // Attach realized THORChain liquidity fees (from successful finalized sub-swaps only)
   // via a single primary-key lookup on financials_swap_candidates.
   const feeLookupTxIds = new Set();
   for (const swap of Array.isArray(raw.streamingSwaps) ? raw.streamingSwaps : []) {
+    const id = String(swap?.tx_id || '').trim().toUpperCase();
+    if (id) feeLookupTxIds.add(id);
+  }
+  for (const swap of raw.completedStreamingSwaps) {
     const id = String(swap?.tx_id || '').trim().toUpperCase();
     if (id) feeLookupTxIds.add(id);
   }
@@ -200,12 +371,6 @@ export async function buildStatusInFlightSnapshot(options = {}) {
   } catch {
     raw.swapFeeRuneE8ByTx = {};
   }
-
-  const height = Math.max(
-    Number(options.height) || 0,
-    Number(latestHead?.height) || 0,
-    extractThorHeight(corePayload?.lastblock) || 0
-  ) || null;
 
   const payload = {
     as_of: generatedAt,
@@ -230,6 +395,7 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     stats: {
       height,
       streaming_swaps: Array.isArray(raw.streamingSwaps) ? raw.streamingSwaps.length : 0,
+      completed_streaming_swaps: raw.completedStreamingSwaps.length,
       limit_swaps: Array.isArray(raw.limitSwaps?.limit_swaps) ? raw.limitSwaps.limit_swaps.length : 0,
       outbounds: Array.isArray(raw.outboundQueue) ? raw.outboundQueue.length : 0,
       scheduled: Array.isArray(raw.scheduledOutbounds) ? raw.scheduledOutbounds.length : 0,

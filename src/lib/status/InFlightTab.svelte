@@ -1,7 +1,10 @@
 <script>
   import { getAssetLogo, getChainLogo } from '../constants/assets.js';
   import { formatLocalDateTime } from '../utils/datetime.js';
-  import { buildInFlightModel } from './in-flight.js';
+  import {
+    advanceCompletedStreamingFallbackState,
+    buildInFlightModel
+  } from './in-flight.js';
 
   /** @type {Record<string, any> | null} */
   export let rawData = null;
@@ -47,9 +50,20 @@
   /** @type {Record<string, boolean>} */
   let outboundAssetShowAll = {};
 
+  /** @type {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }} */
+  let completedFallbackState = { height: 0, raw: null, completedStreamingSwaps: [] };
+
+  $: effectiveSnapshotHeight = snapshotHeight || currentHeight || 0;
+  $: completedFallbackState = advanceCompletedStreamingFallbackState(
+    completedFallbackState,
+    rawData,
+    effectiveSnapshotHeight
+  );
+
   $: model = rawData
     ? buildInFlightModel({
         ...rawData,
+        completedStreamingSwaps: completedFallbackState.completedStreamingSwaps,
         currentHeight,
         secondsPerBlock
       })
@@ -307,11 +321,18 @@
                   <strong class="tone-warn">{formatUsd(model.marketStreaming.pausedDepositUsd)}</strong>
                   <em class="if-bar-cnt">({number.format(model.marketStreaming.pausedCount)})</em>
                 </div>
-                {#if model.marketStreaming.rapidCount > 0}
-                  <em class="if-rapid-count bar-right" title={`interval=0 rapid swaps (up to ${model.marketStreaming.rapidSwapMax} sub-swaps/blk)`}>
-                    {model.marketStreaming.rapidCount} rapid
-                  </em>
-                {/if}
+                <div class="if-bar-meta-right">
+                  {#if model.marketStreaming.completedCount > 0}
+                    <em class="if-done-count" title="Market streaming swaps completed in the latest block · shown for 1 block">
+                      +{number.format(model.marketStreaming.completedCount)} done
+                    </em>
+                  {/if}
+                  {#if model.marketStreaming.rapidCount > 0}
+                    <em class="if-rapid-count" title={`interval=0 rapid swaps (up to ${model.marketStreaming.rapidSwapMax} sub-swaps/blk)`}>
+                      {model.marketStreaming.rapidCount} rapid
+                    </em>
+                  {/if}
+                </div>
               {:else}
                 <div class="if-total-item">
                   <span>Active</span>
@@ -327,6 +348,11 @@
                     </em>
                   {/if}
                 </div>
+                {#if model.marketStreaming.completedCount > 0}
+                  <em class="if-done-count bar-right" title="Market streaming swaps completed in the latest block · shown for 1 block">
+                    +{number.format(model.marketStreaming.completedCount)} done
+                  </em>
+                {/if}
               {/if}
             </div>
 
@@ -335,7 +361,12 @@
             {:else}
               <div class="if-swap-list">
                 {#each visibleStreamingRows as row (row.txId)}
-                  <div class="if-swap-item" class:item-warn={row.isPaused || row.failedCount > 0}>
+                  <div
+                    class="if-swap-item"
+                    class:item-completed={row.isCompleted && !row.isRefunded}
+                    class:item-refunded={row.isCompleted && row.isRefunded}
+                    class:item-warn={!row.isCompleted && (row.isPaused || row.failedCount > 0)}
+                  >
                     <div class="if-swap-top">
                       <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
                         <span class="if-amt">{formatAmount(row.depositAmount)}</span>
@@ -367,8 +398,18 @@
                     </div>
 
                     <div class="if-prog-row">
-                      <div class="if-prog-bar"><i style={`width: ${row.progressPct}%`} class:warn={row.isPaused}></i></div>
-                      <span class="if-prog-pct">{row.progressPct}%</span>
+                      <div class="if-prog-bar">
+                        <i
+                          style={`width: ${row.progressPct}%`}
+                          class:warn={row.isPaused || row.isRefunded}
+                          class:done={row.isCompleted && !row.isRefunded}
+                        ></i>
+                      </div>
+                      <span
+                        class="if-prog-pct"
+                        class:done={row.isCompleted && !row.isRefunded}
+                        class:warn={row.isRefunded}
+                      >{row.progressPct}%</span>
                       <span class="if-prog-cnt">({number.format(row.count)}/{number.format(row.quantity)})</span>
                     </div>
 
@@ -386,7 +427,23 @@
                         {:else}
                           <span>{row.interval} blk/swap</span>
                         {/if}
-                        {#if row.tradingHalted}
+                        {#if row.isCompleted}
+                          {#if row.isRefunded}
+                            <span class="if-badge warn mini" title="All sub-swaps failed; input refunded · shown for 1 block">
+                              REFUNDED
+                            </span>
+                          {:else}
+                            <span
+                              class="if-badge ok mini"
+                              title={`Completed ${number.format(row.count)}/${number.format(row.quantity)} sub-swaps · shown for 1 block`}
+                            >
+                              ✓ COMPLETED
+                            </span>
+                          {/if}
+                          {#if row.completedHeight > 0}
+                            <span class="if-done-height">blk #{number.format(row.completedHeight)}</span>
+                          {/if}
+                        {:else if row.tradingHalted}
                           <span class="if-badge warn mini">TRADING HALTED</span>
                         {:else if row.isPaused}
                           <span
@@ -1200,11 +1257,23 @@
     font-size: 10.5px;
     font-weight: 700;
   }
+  .if-done-count {
+    font-style: normal;
+    color: var(--term-accent, #18e078);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .if-bar-meta-right {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 10px;
+    margin-left: auto;
+  }
   .bar-right { margin-left: auto; }
   .if-bar-sep { color: #2a2a2a; }
   .bar-seg { margin-left: auto; }
 
-  /* Swap Card-Rows (10 per page) */
+  /* Swap Card-Rows (6 per page) */
   .if-swap-list {
     display: flex;
     flex-direction: column;
@@ -1216,6 +1285,16 @@
   .if-swap-item:last-child { border-bottom: 0; }
   .if-swap-item:hover { background: #0d0d0d; }
   .if-swap-item.item-warn { background: rgba(242, 190, 54, .018); }
+  .if-swap-item.item-completed {
+    padding-left: 12px;
+    border-left: 2px solid var(--term-accent, #18e078);
+    background: rgba(24, 224, 120, .045);
+  }
+  .if-swap-item.item-refunded {
+    padding-left: 12px;
+    border-left: 2px solid var(--term-amber, #f2be36);
+    background: rgba(242, 190, 54, .04);
+  }
   .if-swap-item.item-streaming { background: rgba(24, 224, 120, .02); }
 
   .if-swap-top {
@@ -1283,11 +1362,18 @@
     background: var(--term-accent, #18e078);
   }
   .if-prog-bar i.warn { background: var(--term-amber, #f2be36); }
+  .if-prog-bar i.done { box-shadow: 0 0 6px rgba(24, 224, 120, .35); }
   .if-prog-pct {
     color: var(--term-text-2);
     font-size: 10.5px;
     font-weight: 700;
     white-space: nowrap;
+  }
+  .if-prog-pct.done { color: var(--term-accent, #18e078); }
+  .if-prog-pct.warn { color: var(--term-amber, #f2be36); }
+  .if-done-height {
+    color: var(--term-text-5);
+    font-size: 9.5px;
   }
   .if-prog-cnt {
     color: var(--term-text-5);

@@ -24,6 +24,7 @@ import {
   upsertProtocolMimirChanges
 } from './shared/protocol-mimir-changes.js';
 import {
+  mergeRecentStreamingCompletions,
   notifyChainHead,
   repairChainHeaderGaps,
   saveChainStreamState,
@@ -84,6 +85,7 @@ let connectionHasFreshBlock = false;
 let messagesReceived = 0;
 let eventsSeen = 0;
 let streamingSwapEventsSeen = 0;
+let recentStreamingCompletions = [];
 let lastEventAt = 0;
 let lastStreamingSwapEventAt = 0;
 let nodeVoteEventsSeen = 0;
@@ -1131,6 +1133,11 @@ export async function processConsolidatedBlock(data, deps = {}) {
       .map(([name]) => name);
 
     persistedHeaders += 1;
+    recentStreamingCompletions = mergeRecentStreamingCompletions(
+      recentStreamingCompletions,
+      parsed.completedStreamingSwaps || [],
+      storedHeader.height
+    );
     await saveStreamStateFn(client, {
       lastSeenHeight: storedHeader.height,
       lastSeenBlockTime: storedHeader.blockTime,
@@ -1140,6 +1147,7 @@ export async function processConsolidatedBlock(data, deps = {}) {
         writer_status: writerStatus,
         complete_writers: completeWriters,
         incomplete_writers: incompleteWriters,
+        recent_streaming_completions: recentStreamingCompletions,
         ...activePoolSwapWriter.getStats(),
         ...(typeof activeAffiliateEventWriter.getStats === 'function' ? activeAffiliateEventWriter.getStats() : {})
       }

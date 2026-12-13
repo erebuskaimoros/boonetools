@@ -13,6 +13,7 @@ import {
   STATUS_IN_FLIGHT_MODEL_KEY,
   STATUS_IN_FLIGHT_WAKE_KIND,
   buildStatusInFlightSnapshot,
+  resolveCompletedStreamingSwaps,
   runStatusInFlightRefresh
 } from '../src/shared/status-in-flight.js';
 import { buildStatusDashboardReadModel, buildStatusNetworkReadModel } from '../../shared/status/model.js';
@@ -773,4 +774,187 @@ test('handleStatusInFlight returns 503 while cold, serves cached 200/304 when wa
   );
   assert.equal(notModified.status, 304);
   assert.equal(wakes.length, 2);
+});
+
+test('resolveCompletedStreamingSwaps holds finished market swaps for exactly 1 block and strips lagging REST duplicates', () => {
+  const prevPayload = {
+    height: 29_080_100,
+    raw: {
+      streamingSwaps: [
+        {
+          tx_id: 'SWAP_3_OF_3',
+          interval: 0,
+          quantity: 3,
+          count: 2,
+          initial_height: 29_080_099,
+          last_height: 29_080_100,
+          source_asset: 'BTC~BTC',
+          target_asset: 'SOL~SOL',
+          destination: 'thor1dest',
+          deposit: '978000',
+          in: '652000',
+          out: '535020000'
+        },
+        {
+          tx_id: 'STILL_ACTIVE',
+          interval: 1,
+          quantity: 10,
+          count: 4,
+          source_asset: 'ETH.ETH',
+          target_asset: 'BTC.BTC',
+          deposit: '1000000000',
+          in: '400000000',
+          out: '10000000'
+        }
+      ],
+      limitSwaps: { limit_swaps: [{ swap: { tx: { id: 'LIMIT_ONLY' } } }] },
+      completedStreamingSwaps: []
+    }
+  };
+
+  // Block H (29_080_101): WS reports SWAP_3_OF_3 completed at 3/3 even while a lagging REST node still returns 2/3.
+  const wsCompletion = {
+    tx_id: 'SWAP_3_OF_3',
+    interval: 0,
+    quantity: 3,
+    count: 3,
+    last_height: 29_080_101,
+    source_asset: 'BTC~BTC',
+    target_asset: 'SOL~SOL',
+    deposit: '978000',
+    in: '978000',
+    out: '802530000',
+    failed_swaps: [],
+    failed_swap_reasons: [],
+    completed_height: 29_080_101
+  };
+  const atCompletionBlock = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [
+      prevPayload.raw.streamingSwaps[0], // lagging REST copy
+      prevPayload.raw.streamingSwaps[1]
+    ],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload: prevPayload,
+    recentCompletions: [wsCompletion],
+    recentCompletionsHeight: 29_080_101,
+    height: 29_080_101
+  });
+
+  assert.deepEqual(atCompletionBlock.streamingSwaps.map((s) => s.tx_id), ['STILL_ACTIVE']);
+  assert.equal(atCompletionBlock.completedStreamingSwaps.length, 1);
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].tx_id, 'SWAP_3_OF_3');
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].count, 3);
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].quantity, 3);
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].out, '802530000');
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].initial_height, 29_080_099);
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].destination, 'thor1dest');
+  assert.equal(atCompletionBlock.completedStreamingSwaps[0].completed_height, 29_080_101);
+
+  // Same-block re-read at H preserves the 1-block completed swap.
+  const sameBlockReread = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [prevPayload.raw.streamingSwaps[1]],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload: {
+      height: 29_080_101,
+      raw: {
+        streamingSwaps: atCompletionBlock.streamingSwaps,
+        completedStreamingSwaps: atCompletionBlock.completedStreamingSwaps
+      }
+    },
+    recentCompletions: [wsCompletion],
+    recentCompletionsHeight: 29_080_101,
+    height: 29_080_101
+  });
+  assert.equal(sameBlockReread.completedStreamingSwaps.length, 1);
+
+  // Next block H + 1 (29_080_102): completed swap from block H clears cleanly.
+  const nextBlock = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [prevPayload.raw.streamingSwaps[1]],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload: {
+      height: 29_080_101,
+      raw: {
+        streamingSwaps: atCompletionBlock.streamingSwaps,
+        completedStreamingSwaps: atCompletionBlock.completedStreamingSwaps
+      }
+    },
+    recentCompletions: [wsCompletion],
+    recentCompletionsHeight: 29_080_102,
+    height: 29_080_102
+  });
+  assert.equal(nextBlock.completedStreamingSwaps.length, 0);
+
+  // Consecutive-block fallback works when WS completions are unavailable,
+  // but never resurrects swaps across a multi-block gap.
+  const fallbackConsecutive = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [prevPayload.raw.streamingSwaps[1]],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload: prevPayload,
+    recentCompletions: [],
+    recentCompletionsHeight: 0,
+    height: 29_080_101
+  });
+  assert.equal(fallbackConsecutive.completedStreamingSwaps.length, 1);
+  assert.equal(fallbackConsecutive.completedStreamingSwaps[0].count, 3);
+
+  const fallbackMultiBlockGap = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [prevPayload.raw.streamingSwaps[1]],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload: prevPayload,
+    recentCompletions: [],
+    recentCompletionsHeight: 0,
+    height: 29_080_105
+  });
+  assert.equal(fallbackMultiBlockGap.completedStreamingSwaps.length, 0);
+});
+
+test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC fee lookup', async () => {
+  const feeLookupIds = [];
+  const snapshot = await buildStatusInFlightSnapshot({
+    height: 29_080_101,
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { ENABLEADVSWAPQUEUE: 1 },
+        inbound_addresses: [{ chain: 'BTC' }],
+        pools: [{ asset: 'BTC.BTC', status: 'Available' }],
+        network: { rune_price_in_tor: '50000000' }
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_080_101, time: '2026-12-13T17:15:00.000Z' }),
+    loadRecentStreamingCompletions: async () => ({
+      lastSeenHeight: 29_080_101,
+      completions: [
+        {
+          tx_id: 'DONE_SWAP_1',
+          interval: 0,
+          quantity: 3,
+          count: 3,
+          last_height: 29_080_101,
+          source_asset: 'BTC~BTC',
+          target_asset: 'SOL~SOL',
+          deposit: '978000',
+          in: '978000',
+          out: '802530000',
+          failed_swaps: [],
+          failed_swap_reasons: [],
+          completed_height: 29_080_101
+        }
+      ]
+    }),
+    loadSwapFeesByTxId: async (_client, ids) => {
+      feeLookupIds.push(...ids);
+      return { DONE_SWAP_1: '125000000' };
+    },
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/queue') return { outbound: 0, scheduled_outbound_value: '0' };
+      if (path === '/thorchain/swaps/streaming') return [];
+      if (path.includes('limit_swaps')) return { limit_swaps: [], pagination: { has_next: false } };
+      return [];
+    }
+  });
+
+  assert.deepEqual(feeLookupIds, ['DONE_SWAP_1']);
+  assert.equal(snapshot.payload.raw.completedStreamingSwaps.length, 1);
+  assert.deepEqual(snapshot.payload.raw.swapFeeRuneE8ByTx, { DONE_SWAP_1: '125000000' });
+  assert.equal(snapshot.stats.completed_streaming_swaps, 1);
 });
