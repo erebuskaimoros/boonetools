@@ -1167,7 +1167,7 @@ export function createVoteLiveWorker(options = {}) {
   }
 
   async function probeSession() {
-    if (stopped || !activeSession || activeSession.closed || activeSession.probing) {
+    if (stopped || !activeSession || activeSession.closed || !activeSession.ready || activeSession.probing) {
       return null;
     }
     const session = activeSession;
@@ -1177,6 +1177,7 @@ export function createVoteLiveWorker(options = {}) {
 
     const queryPromise = Promise.resolve().then(() => session.client.query('select 1'));
     queryPromise.catch(() => {});
+    session.probePromise = queryPromise;
 
     try {
       await Promise.race([
@@ -1203,6 +1204,7 @@ export function createVoteLiveWorker(options = {}) {
       return false;
     } finally {
       if (timeoutHandle != null) clearTimeoutFn(timeoutHandle);
+      if (session.probePromise === queryPromise) session.probePromise = null;
     }
   }
 
@@ -1215,7 +1217,9 @@ export function createVoteLiveWorker(options = {}) {
         id: ++sessionSeq,
         client: null,
         closed: false,
+        ready: false,
         probing: false,
+        probePromise: null,
         onNotification: null,
         onError: null,
         onEnd: null
@@ -1265,6 +1269,7 @@ export function createVoteLiveWorker(options = {}) {
           teardownSession(session);
           return;
         }
+        session.ready = true;
         const channels = chainHeadListening
           ? `${WORK_WAKE_NOTIFY_CHANNEL}, ${CHAIN_HEAD_NOTIFY_CHANNEL}`
           : WORK_WAKE_NOTIFY_CHANNEL;
@@ -1327,26 +1332,39 @@ export function createVoteLiveWorker(options = {}) {
       session.closed = true;
       detachSessionListeners(session);
       let timeoutHandle = null;
+      let timedOut = false;
       try {
-        const unlistenQueries = [
-          Promise.resolve().then(() => session.client.query(`unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`))
-        ];
-        if (chainHeadListening) {
-          unlistenQueries.push(
-            Promise.resolve().then(() => session.client.query(`unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`))
-          );
+        if (session.ready) {
+          const unlistenChannels = chainHeadListening
+            ? [WORK_WAKE_NOTIFY_CHANNEL, CHAIN_HEAD_NOTIFY_CHANNEL]
+            : [WORK_WAKE_NOTIFY_CHANNEL];
+          const unlisten = (async () => {
+            if (session.probePromise) {
+              await session.probePromise.catch(() => {});
+            }
+            for (const channel of unlistenChannels) {
+              if (timedOut) break;
+              try {
+                await session.client.query(`unlisten ${channel}`);
+              } catch {
+                // Best-effort cleanup on shutdown.
+              }
+            }
+          })();
+          unlisten.catch(() => {});
+          await Promise.race([
+            unlisten,
+            new Promise((resolve) => {
+              timeoutHandle = setTimeoutFn(() => {
+                timedOut = true;
+                resolve();
+              }, unlistenTimeoutMs);
+            })
+          ]);
         }
-        const unlisten = Promise.allSettled(unlistenQueries);
-        unlisten.catch(() => {});
-        await Promise.race([
-          unlisten,
-          new Promise((resolve) => {
-            timeoutHandle = setTimeoutFn(resolve, unlistenTimeoutMs);
-          })
-        ]);
       } finally {
         if (timeoutHandle != null) clearTimeoutFn(timeoutHandle);
-        closeClient(session.client);
+        closeClient(session.client, { forceDestroy: timedOut });
       }
     }
 

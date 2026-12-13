@@ -79,10 +79,8 @@ export async function buildStatusLiveSnapshot(options = {}) {
       ? loadLatestChainHead
       : async () => null
   );
-  const [networkSnapshot, storedBlock] = await Promise.all([
-    loadNetwork(),
-    loadLatestBlock(options.client)
-  ]);
+  const storedBlock = await loadLatestBlock(options.client);
+  const networkSnapshot = await loadNetwork();
   const loadRpcHead = options.loadRpcHead || (
     typeof options.client?.query === 'function' ? fetchCurrentRpcHead : async () => null
   );

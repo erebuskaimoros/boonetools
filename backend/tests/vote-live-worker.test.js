@@ -1005,3 +1005,64 @@ test('vote-live-worker wires status_churn_watch + chain_head with zero idle load
 
   await worker.stop();
 });
+
+test('vote-live-worker stop executes unlisten queries sequentially without overlapping an active probe', async () => {
+  const clock = createFakeClock();
+  let active = 0;
+  let maxActive = 0;
+  let releaseProbe = null;
+  const queries = [];
+  const baseClient = createMockPgClient();
+  const client = Object.assign(baseClient, {
+    async query(sql) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      queries.push(sql);
+      try {
+        if (sql === 'select 1') {
+          await new Promise((resolve) => {
+            releaseProbe = resolve;
+          });
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return { rows: [] };
+      } finally {
+        active -= 1;
+      }
+    }
+  });
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => client,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: { handleWake: () => true, stop: async () => {} },
+    appLayerHandler: { handleWake: () => true, stop: async () => {} },
+    poolAnalysisRefreshEnabled: false,
+    affiliatesRefreshEnabled: false,
+    poolDislocationLiveSpotEnabled: false,
+    log: () => {}
+  });
+
+  await worker.start();
+  const probePromise = worker.probeSession();
+  await Promise.resolve();
+  assert.ok(releaseProbe, 'select 1 probe should be in flight');
+
+  const stopPromise = worker.stop();
+  await Promise.resolve();
+  assert.equal(maxActive, 1, 'stop must wait for in-flight probe before unlisten');
+
+  releaseProbe();
+  await Promise.all([probePromise, stopPromise]);
+
+  assert.equal(maxActive, 1, 'vote-live-worker LISTEN client must never execute overlapping queries');
+  assert.deepEqual(queries.slice(-3), [
+    'select 1',
+    `unlisten ${WORK_WAKE_NOTIFY_CHANNEL}`,
+    `unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`
+  ]);
+});

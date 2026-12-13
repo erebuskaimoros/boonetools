@@ -14,6 +14,9 @@ const {
   invalidateReadModelRequestCache
 } = await import('../src/shared/read-models.js');
 const {
+  CHAIN_HEAD_NOTIFY_CHANNEL
+} = await import('../src/shared/chain-headers.js');
+const {
   MODEL_REVISIONS_NOTIFY_CHANNEL
 } = await import('../src/shared/live-events.js');
 const {
@@ -922,4 +925,46 @@ test('notifications arriving during PG reconnect LISTEN+refresh are buffered and
   assert.equal(newEvents[2].data.revision, 'rev-buffered');
 
   await broker.stop();
+});
+
+test('chain-event-broker stop executes unlisten queries sequentially without overlapping', async () => {
+  const clock = createFakeClock();
+  let active = 0;
+  let maxActive = 0;
+  const queries = [];
+  const pgClient = new FakeDedicatedPgClient({
+    queryHandler: async (sql) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      queries.push(sql);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return { rows: [] };
+      } finally {
+        active -= 1;
+      }
+    }
+  });
+
+  const broker = createChainEventBroker({
+    createClient: () => pgClient,
+    query: async () => ({ rows: [] }),
+    loadLatest: async () => null,
+    invalidateCache: () => [],
+    clearCache: () => {},
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn
+  });
+
+  await broker.start();
+  await broker.stop();
+
+  assert.equal(maxActive, 1, 'chain-event-broker LISTEN client must never execute overlapping queries');
+  assert.deepEqual(queries.slice(-2), [
+    `unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`,
+    `unlisten ${MODEL_REVISIONS_NOTIFY_CHANNEL}`
+  ]);
 });

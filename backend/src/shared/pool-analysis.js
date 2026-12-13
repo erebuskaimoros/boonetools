@@ -593,15 +593,13 @@ export async function buildPoolAnalysisReadModel(client, options = {}) {
   const nowValue = typeof options.now === 'function' ? options.now() : options.now;
   const now = nowValue instanceof Date ? nowValue : new Date(nowValue || Date.now());
   const currentDay = now.toISOString().slice(0, 10);
-  const [core, aggregates, syncStates] = await Promise.all([
-    (options.getCoreSnapshot || getThorNodeCoreSnapshot)({ client, allowStale: true }),
-    (options.loadAggregates || loadPoolAnalysisRollingAggregates)(
-      client,
-      now.toISOString(),
-      POOL_ANALYSIS_TABLE_PERIODS
-    ),
-    (options.loadSyncStates || loadPoolAnalysisSyncStates)(client)
-  ]);
+  const core = await (options.getCoreSnapshot || getThorNodeCoreSnapshot)({ client, allowStale: true });
+  const aggregates = await (options.loadAggregates || loadPoolAnalysisRollingAggregates)(
+    client,
+    now.toISOString(),
+    POOL_ANALYSIS_TABLE_PERIODS
+  );
+  const syncStates = await (options.loadSyncStates || loadPoolAnalysisSyncStates)(client);
   const pools = coreSnapshotValue(core, 'pools', []);
   const oraclePayload = coreSnapshotValue(core, 'oracle_prices', {});
   const networkPayload = coreSnapshotValue(core, 'network', {});

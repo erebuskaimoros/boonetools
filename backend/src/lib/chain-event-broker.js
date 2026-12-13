@@ -450,7 +450,7 @@ export function createChainEventBroker(options = {}) {
   }
 
   async function probeListenerSession() {
-    if (stopped || draining || !activeSession || activeSession.closed || activeSession.probing) {
+    if (stopped || draining || !activeSession || activeSession.closed || !activeSession.ready || activeSession.probing) {
       return null;
     }
     const session = activeSession;
@@ -460,6 +460,7 @@ export function createChainEventBroker(options = {}) {
 
     const queryPromise = Promise.resolve().then(() => session.client.query('select 1'));
     queryPromise.catch(() => {});
+    session.probePromise = queryPromise;
 
     try {
       await Promise.race([
@@ -486,6 +487,7 @@ export function createChainEventBroker(options = {}) {
       return false;
     } finally {
       if (timeoutHandle != null) clearTimeoutFn(timeoutHandle);
+      if (session.probePromise === queryPromise) session.probePromise = null;
     }
   }
 
@@ -537,9 +539,11 @@ export function createChainEventBroker(options = {}) {
         id: ++sessionSeq,
         client: null,
         closed: false,
+        ready: false,
         buffering: true,
         buffered: [],
         probing: false,
+        probePromise: null,
         onNotification: null,
         onError: null,
         onEnd: null
@@ -615,6 +619,7 @@ export function createChainEventBroker(options = {}) {
 
         hasConnectedOnce = true;
         hadConnectionLoss = false;
+        session.ready = true;
         session.buffering = false;
         const queued = session.buffered.splice(0);
         for (const message of queued) {
@@ -818,22 +823,33 @@ export function createChainEventBroker(options = {}) {
       const client = session.client;
       let timeoutHandle = null;
       let timedOut = false;
-      const unlistenPromise = Promise.allSettled([
-        Promise.resolve().then(() => client.query(`unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`)),
-        Promise.resolve().then(() => client.query(`unlisten ${MODEL_REVISIONS_NOTIFY_CHANNEL}`))
-      ]);
-      try {
-        await Promise.race([
-          unlistenPromise,
-          new Promise((resolve) => {
-            timeoutHandle = setTimeoutFn(() => {
-              timedOut = true;
-              resolve();
-            }, unlistenTimeoutMs);
-          })
-        ]);
-      } finally {
-        if (timeoutHandle != null) clearTimeoutFn(timeoutHandle);
+      if (session.ready) {
+        const unlistenPromise = (async () => {
+          if (session.probePromise) {
+            await session.probePromise.catch(() => {});
+          }
+          for (const channel of [CHAIN_HEAD_NOTIFY_CHANNEL, MODEL_REVISIONS_NOTIFY_CHANNEL]) {
+            if (timedOut) break;
+            try {
+              await client.query(`unlisten ${channel}`);
+            } catch {
+              // Best-effort cleanup on shutdown.
+            }
+          }
+        })();
+        try {
+          await Promise.race([
+            unlistenPromise,
+            new Promise((resolve) => {
+              timeoutHandle = setTimeoutFn(() => {
+                timedOut = true;
+                resolve();
+              }, unlistenTimeoutMs);
+            })
+          ]);
+        } finally {
+          if (timeoutHandle != null) clearTimeoutFn(timeoutHandle);
+        }
       }
       closeClient(client, { forceDestroy: timedOut });
     }

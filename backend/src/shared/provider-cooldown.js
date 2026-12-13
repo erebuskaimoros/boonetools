@@ -1,4 +1,5 @@
 import { config } from '../lib/config.js';
+import { serializePgClient } from '../db/lock.js';
 import { ProviderCooldownError, providerCooldownKeys, PAYLOAD_SIZE_PATTERN,
   providerErrorMessage as errorMessage, isProviderRateLimitError,
   isProviderGatewayRateLimitError, shouldRecordServiceFailure } from '../../../shared/provider-policy.js';
@@ -12,7 +13,7 @@ function enabled(options) {
 }
 
 function database(options = {}) {
-  if (options.client?.query) return options.client;
+  if (options.client?.query) return serializePgClient(options.client);
   return {
     async query(...args) {
       const { query } = await import('../db/pool.js');

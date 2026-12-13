@@ -1,8 +1,71 @@
+const serializedClients = new WeakMap();
+
+export function isPoolLike(client) {
+  return Boolean(
+    client
+    && typeof client.connect === 'function'
+    && typeof client.release !== 'function'
+    && typeof client.totalCount === 'number'
+  );
+}
+
+/**
+ * Serialize overlapping `.query()` calls on a single `pg.Client` (e.g. an
+ * advisory-lock session connection or a client shared across concurrent
+ * provider-cooldown checks). `pg@8` emits a DeprecationWarning on concurrent
+ * queries against the same `Client`, and `pg@9` removes its internal client
+ * query queue. Pool instances are returned unchanged.
+ */
+export function serializePgClient(client) {
+  if (!client || typeof client.query !== 'function' || isPoolLike(client)) {
+    return client;
+  }
+  const existing = serializedClients.get(client);
+  if (existing) return existing;
+
+  let inFlight = null;
+  const enqueueQuery = (...args) => {
+    const previous = inFlight;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    inFlight = gate;
+    const done = () => {
+      if (inFlight === gate) inFlight = null;
+      release();
+    };
+    const execute = () => client.query(...args);
+    if (!previous) {
+      try {
+        return Promise.resolve(execute()).finally(done);
+      } catch (error) {
+        done();
+        return Promise.reject(error);
+      }
+    }
+    return previous.then(execute).finally(done);
+  };
+
+  const proxy = new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'query') return enqueueQuery;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
+
+  serializedClients.set(client, proxy);
+  serializedClients.set(proxy, proxy);
+  return proxy;
+}
+
 export async function withAdvisoryLock(lockKey, callback) {
   // Resolve the configured pool only when a job actually takes a lock. Pure
   // builders can then be imported without production database credentials.
   const { pool } = await import('./pool.js');
-  const client = await pool.connect();
+  const rawClient = await pool.connect();
+  const client = serializePgClient(rawClient);
   let locked = false;
 
   try {
@@ -22,7 +85,7 @@ export async function withAdvisoryLock(lockKey, callback) {
     if (locked) {
       await client.query('select pg_advisory_unlock(hashtext($1))', [lockKey]).catch(() => {});
     }
-    client.release();
+    rawClient.release();
   }
 }
 

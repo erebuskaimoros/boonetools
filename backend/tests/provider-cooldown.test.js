@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from '../src/lib/config.js';
+import { serializePgClient } from '../src/db/lock.js';
 
 import {
   ProviderCooldownError,
@@ -239,4 +240,55 @@ test('pruned historical RPC height errors do not open service or global circuit 
   await recordProviderFailure('https://gateway.liquify.com/chain/thorchain_rpc', throttled, { client, enabled: true });
   assert.equal(queries.length, 1);
   assert.equal(queries[0].params[0], 'global:gateway.liquify.com');
+});
+
+test('serializePgClient and provider cooldown serialize concurrent queries on a single pg client without stalling on errors', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+  const rawClient = {
+    async query(sql, params) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push(`start:${params?.[0] || sql}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1;
+      order.push(`end:${params?.[0] || sql}`);
+      if (sql === 'fail-once') throw new Error('boom');
+      return { rows: [] };
+    }
+  };
+
+  const wrapped = serializePgClient(rawClient);
+  assert.equal(serializePgClient(wrapped), wrapped);
+  assert.equal(serializePgClient(rawClient), wrapped);
+
+  // Pool-like objects are left untouched so pool queries remain concurrent.
+  const fakePool = { connect: async () => rawClient, totalCount: 4, query: async () => ({ rows: [] }) };
+  assert.equal(serializePgClient(fakePool), fakePool);
+
+  const settled = await Promise.allSettled([
+    wrapped.query('select 1', ['q1']),
+    wrapped.query('fail-once', ['q2']),
+    assertProviderAvailable('https://gateway.liquify.com/chain/thorchain_api', { client: rawClient, enabled: true }),
+    assertProviderAvailable('https://thornode.ninerealms.com', { client: wrapped, enabled: true }),
+    recordProviderFailure(
+      'https://gateway.liquify.com/chain/thorchain_rpc',
+      Object.assign(new Error('HTTP 503 Service Unavailable'), { status: 503 }),
+      { client: rawClient, enabled: true }
+    ),
+    recordProviderSuccess('https://thornode.ninerealms.com', { client: wrapped, enabled: true })
+  ]);
+
+  assert.equal(maxActive, 1, 'single pg.Client must never execute overlapping queries');
+  assert.equal(settled[0].status, 'fulfilled');
+  assert.equal(settled[1].status, 'rejected');
+  assert.equal(settled[2].status, 'fulfilled');
+  assert.equal(settled[3].status, 'fulfilled');
+  assert.equal(settled[4].status, 'fulfilled');
+  assert.equal(settled[5].status, 'fulfilled');
+  assert.equal(order[0], 'start:q1');
+  assert.equal(order[1], 'end:q1');
+  assert.equal(order[2], 'start:q2');
+  assert.equal(order[3], 'end:q2');
 });
