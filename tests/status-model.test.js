@@ -8,9 +8,11 @@ import {
   buildStatusNetworkReadModel,
   getGovernanceVotes,
   getRecentStatusUpdates,
+  isChainPausedExcludingPoolLp,
   isHeightMimirActive,
   isLiveHeadRecentForSigning,
   mergeStatusVotesOverlay,
+  selectVisibleChainStatuses,
   summarizeNetwork
 } from '../shared/status/model.js';
 
@@ -902,4 +904,39 @@ test('status and nodes compute identical upgrade and churn ETAs from observed po
   });
   assert.equal(overlaidStatus.network.scheduled_upgrade.eta_ms, overlaidNodes.nextUpgrade.etaMs);
   assert.equal(overlaidStatus.churn.nextChurnTimestampMs, overlaidNodes.churn.nextChurnEtaMs);
+});
+
+test('selectVisibleChainStatuses defaults to paused chains only while ignoring pool LP pauses', () => {
+  const chains = buildChainStatuses(
+    [
+      { chain: 'AVAX', halted: false }, // pool LP pause only -> partial -> NOT paused
+      { chain: 'BTC', halted: false, chain_trading_paused: true }, // trading paused -> paused
+      { chain: 'ETH', halted: false }, // outbound signing paused via mimir -> paused
+      { chain: 'LTC', halted: false, chain_lp_actions_paused: true }, // chain-level LP pause -> paused
+      { chain: 'SOL', halted: false } // fully enabled -> NOT paused
+    ],
+    {
+      'PAUSELPDEPOSIT-AVAX-AVAX': 1,
+      HALTSIGNINGETH: 1
+    },
+    [{ chain: 'BTC', thorchain: 29_080_000 }]
+  );
+
+  const byChain = new Map(chains.map((c) => [c.chain, c]));
+  assert.equal(byChain.get('AVAX').lpActions, 'partial');
+  assert.equal(isChainPausedExcludingPoolLp(byChain.get('AVAX')), false);
+  assert.equal(isChainPausedExcludingPoolLp(byChain.get('BTC')), true);
+  assert.equal(isChainPausedExcludingPoolLp(byChain.get('ETH')), true);
+  assert.equal(isChainPausedExcludingPoolLp(byChain.get('LTC')), true);
+  assert.equal(isChainPausedExcludingPoolLp(byChain.get('SOL')), false);
+
+  const collapsed = selectVisibleChainStatuses(chains, false);
+  assert.equal(collapsed.totalCount, 5);
+  assert.equal(collapsed.pausedCount, 3);
+  assert.equal(collapsed.hiddenCount, 2);
+  assert.deepEqual(collapsed.visible.map((c) => c.chain), ['BTC', 'ETH', 'LTC']);
+
+  const expanded = selectVisibleChainStatuses(chains, true);
+  assert.equal(expanded.hiddenCount, 0);
+  assert.deepEqual(expanded.visible.map((c) => c.chain), ['AVAX', 'BTC', 'ETH', 'LTC', 'SOL']);
 });

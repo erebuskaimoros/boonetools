@@ -163,6 +163,38 @@ export function buildChainStatuses(
     .sort((left, right) => left.chain.localeCompare(right.chain));
 }
 
+/**
+ * Returns true when a chain has a chain-level pause (trading, outbound signing,
+ * or full chain LP actions paused), explicitly ignoring pool-level LP deposit
+ * pauses (`lpActions === 'partial'`).
+ */
+export function isChainPausedExcludingPoolLp(chain) {
+  if (!chain || typeof chain !== 'object') return false;
+  return (
+    chain.trading === 'paused' ||
+    chain.signing === 'paused' ||
+    chain.lpActions === 'paused'
+  );
+}
+
+/**
+ * Resolve visible rows for the collapsible Chain Availability section.
+ * Defaults to showing only chains with a chain-level pause (ignoring pool LP
+ * pauses); expanding reveals all chains.
+ */
+export function selectVisibleChainStatuses(chains = [], expanded = false) {
+  const all = Array.isArray(chains) ? chains : [];
+  const paused = all.filter(isChainPausedExcludingPoolLp);
+  return {
+    all,
+    paused,
+    visible: expanded ? all : paused,
+    totalCount: all.length,
+    pausedCount: paused.length,
+    hiddenCount: expanded ? 0 : Math.max(0, all.length - paused.length)
+  };
+}
+
 export function summarizeNetwork(chains = []) {
   const total = chains.length;
   const tradingEnabled = chains.filter((chain) => chain.trading === 'enabled').length;

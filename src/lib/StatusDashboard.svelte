@@ -2,7 +2,12 @@
   import { formatLocalDateTime } from './utils/datetime.js';
   import { onDestroy, onMount } from 'svelte';
 
-  import { applyStatusHeadOverlay, buildScheduledUpgrade, mergeStatusVotesOverlay } from '../../shared/status/model.js';
+  import {
+    applyStatusHeadOverlay,
+    buildScheduledUpgrade,
+    mergeStatusVotesOverlay,
+    selectVisibleChainStatuses
+  } from '../../shared/status/model.js';
   import { subscribeLiveStream } from './api/chain-stream.js';
   import { fetchNodeVotesDashboard } from './node-votes/api.js';
   import { formatCountdownTimer } from './nodes/model.js';
@@ -24,6 +29,8 @@
 
   let dashboard = null;
   let activeTab = 'overview';
+  let chainsExpanded = false;
+  let allPausedChainsCollapsed = false;
   let inFlightData = null;
   let inFlightLoading = false;
   let inFlightRefreshing = false;
@@ -79,6 +86,20 @@
   $: votesMergedDashboard = mergeStatusVotesOverlay(baseDashboard, liveVotesDashboard);
   $: currentDashboard = applyStatusHeadOverlay(votesMergedDashboard, latestHead, countdownNowMs);
   $: chainStatuses = currentDashboard?.chains || [];
+  $: chainView = selectVisibleChainStatuses(chainStatuses, chainsExpanded);
+  $: allChainsPaused = chainView.totalCount > 0 && chainView.pausedCount === chainView.totalCount;
+  $: isChainsExpanded = allChainsPaused ? !allPausedChainsCollapsed : chainsExpanded;
+  $: visibleChainStatuses = allChainsPaused
+    ? (allPausedChainsCollapsed ? [] : chainView.all)
+    : chainView.visible;
+
+  function toggleChainsExpanded() {
+    if (allChainsPaused) {
+      allPausedChainsCollapsed = !allPausedChainsCollapsed;
+    } else {
+      chainsExpanded = !chainsExpanded;
+    }
+  }
   $: networkSummary = currentDashboard?.network?.summary || {
     total: 0,
     tradingEnabled: 0,
@@ -766,34 +787,91 @@
       <div role="tabpanel" id="status-panel-overview" aria-labelledby="status-tab-overview">
     <section class="block chain-block">
       <div class="block-title">
-        <h2><span>▌</span> Chain Availability</h2>
-        <a href="https://thorchain.net/network" target="_blank" rel="noopener noreferrer">[DETAILS ↗]</a>
+        <div class="block-title-main">
+          <h2>
+            <button
+              type="button"
+              class="chain-toggle"
+              aria-expanded={isChainsExpanded}
+              aria-controls="chain-availability-body"
+              on:click={toggleChainsExpanded}
+              title={isChainsExpanded
+                ? (allChainsPaused || chainView.pausedCount === 0
+                  ? 'Collapse chain availability'
+                  : 'Show only paused chains')
+                : `Show all ${chainView.totalCount} chains`}
+            >
+              <span class="marker">▌</span>
+              <span class="caret" aria-hidden="true">{isChainsExpanded ? '▾' : '▸'}</span>
+              <span>Chain Availability</span>
+            </button>
+          </h2>
+          {#if chainView.totalCount > 0}
+            <span class="chain-count-pill" class:warn={chainView.pausedCount > 0} class:ok={chainView.pausedCount === 0}>
+              {#if chainView.pausedCount > 0}
+                {chainView.pausedCount} PAUSED
+              {:else}
+                ALL {chainView.totalCount} ENABLED
+              {/if}
+            </span>
+          {/if}
+        </div>
+        <div class="block-title-actions">
+          {#if chainView.totalCount > 0}
+            <button
+              type="button"
+              class="chain-expand-btn"
+              aria-expanded={isChainsExpanded}
+              aria-controls="chain-availability-body"
+              on:click={toggleChainsExpanded}
+            >
+              {#if isChainsExpanded}
+                <span>[-]</span> {allChainsPaused || chainView.pausedCount === 0 ? 'collapse' : 'paused only'}
+              {:else}
+                <span>[+]</span> show all {chainView.totalCount}
+              {/if}
+            </button>
+          {/if}
+          <a href="https://thorchain.net/network" target="_blank" rel="noopener noreferrer">[DETAILS ↗]</a>
+        </div>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Chain</th>
-              <th>Trading</th>
-              <th>LP Actions</th>
-              <th>Outbound Signing</th>
-              <th>Last Observed</th>
-              <th title="Mean Bifrost scanner lag across active validators for each chain">Avg Blocks Behind Tip</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each chainStatuses as chain}
-              <tr class:degraded={chain.degraded}>
-                <td class="chain-cell"><span>{chain.chain.slice(0, 2)}</span><strong>{chain.chain}</strong></td>
-                <td><span class="state {chain.trading}"><i></i>{stateLabel(chain.trading)}</span></td>
-                <td><span class="state {chain.lpActions}"><i></i>{stateLabel(chain.lpActions)}</span></td>
-                <td><span class="state {chain.signing}"><i></i>{stateLabel(chain.signing)}</span></td>
-                <td class="height">{number.format(chain.lastObservedIn)}</td>
-                <td class="lag" title={blockLagTitle(chain)}>{formatAverageBlockLag(chain)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+      <div id="chain-availability-body">
+        {#if visibleChainStatuses.length === 0 && chainView.totalCount > 0}
+          <div class="chain-collapsed-summary" class:warn={allChainsPaused}>
+            {#if allChainsPaused}
+              <span>!</span>{chainView.pausedCount} of {chainView.totalCount} chains paused — expand to view chain table.
+            {:else}
+              <span>✓</span>All {chainView.totalCount} chains operational (no trading, outbound signing, or chain LP pauses).
+            {/if}
+          </div>
+        {:else}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Chain</th>
+                  <th>Trading</th>
+                  <th>LP Actions</th>
+                  <th>Outbound Signing</th>
+                  <th>Last Observed</th>
+                  <th title="Mean Bifrost scanner lag across active validators for each chain">Avg Blocks Behind Tip</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each visibleChainStatuses as chain (chain.chain)}
+                  <tr class:degraded={chain.degraded}>
+                    <td class="chain-cell"><span>{chain.chain.slice(0, 2)}</span><strong>{chain.chain}</strong></td>
+                    <td><span class="state {chain.trading}"><i></i>{stateLabel(chain.trading)}</span></td>
+                    <td><span class="state {chain.lpActions}"><i></i>{stateLabel(chain.lpActions)}</span></td>
+                    <td><span class="state {chain.signing}"><i></i>{stateLabel(chain.signing)}</span></td>
+                    <td class="height">{number.format(chain.lastObservedIn)}</td>
+                    <td class="lag" title={blockLagTitle(chain)}>{formatAverageBlockLag(chain)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       </div>
     </section>
 
@@ -1431,9 +1509,70 @@
     color: var(--term-text-4);
     font: 13px/1.55 'JetBrains Mono', monospace;
   }
-  .block-title { justify-content: space-between; min-height: 44px; padding: 0 16px; border-bottom: 1px solid #1a1a1a; }
+  .block-title { justify-content: space-between; gap: 12px; min-height: 44px; padding: 0 16px; border-bottom: 1px solid #1a1a1a; }
+  .block-title-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .block-title-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
   .block-title h2 { margin: 0; color: var(--term-text-3); font: 700 12px/1.4 'JetBrains Mono', monospace; letter-spacing: .08em; text-transform: uppercase; }
-  .block-title h2 span { color: #00cc66; }
+  .block-title h2 > span { color: #00cc66; }
+  .chain-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    cursor: pointer;
+  }
+  .chain-toggle .marker { color: #00cc66; }
+  .chain-toggle .caret { color: var(--term-text-4); font-size: 10px; line-height: 1; }
+  .chain-toggle:hover { color: var(--term-text-strong, #fff); }
+  .chain-toggle:hover .caret { color: #00cc66; }
+  .chain-toggle:focus-visible { outline: 1px solid #00cc66; outline-offset: 3px; }
+  .chain-count-pill {
+    padding: 2px 7px;
+    border: 1px solid #1a1a1a;
+    color: var(--term-text-3);
+    font: 700 10px/1.3 'JetBrains Mono', monospace;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .chain-count-pill.warn {
+    border-color: rgba(212, 160, 23, .38);
+    color: #f2be36;
+    background: rgba(212, 160, 23, .06);
+  }
+  .chain-count-pill.ok {
+    border-color: rgba(24, 224, 120, .3);
+    color: #18e078;
+    background: rgba(24, 224, 120, .05);
+  }
+  .chain-expand-btn {
+    padding: 3px 8px;
+    border: 1px solid #1a1a1a;
+    border-radius: 0;
+    background: transparent;
+    color: var(--term-text-3);
+    font: 600 10.5px/1.35 'JetBrains Mono', monospace;
+    letter-spacing: .04em;
+    text-transform: lowercase;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .chain-expand-btn span { color: #00cc66; }
+  .chain-expand-btn:hover { border-color: #00cc66; color: #00cc66; }
+  .chain-expand-btn:focus-visible { outline: 1px solid #00cc66; outline-offset: 2px; }
+  .chain-collapsed-summary {
+    padding: 12px 16px;
+    color: var(--term-text-3);
+    font: 11px/1.5 'JetBrains Mono', monospace;
+  }
+  .chain-collapsed-summary span { margin-right: 8px; color: #00cc66; font-weight: 800; }
+  .chain-collapsed-summary.warn span { color: #f2be36; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-family: 'JetBrains Mono', monospace; }
   .chain-block table { min-width: 820px; }
