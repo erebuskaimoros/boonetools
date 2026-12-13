@@ -5,12 +5,16 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
 const { parseConsolidatedChainBlock } = await import('../src/shared/chain-stream.js');
 const {
+  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
   WRITER_STATUS,
   buildRapidSwapHeartbeatStats,
   buildSharedListenerStats,
   buildWsSubscriptionRequests,
+  classifyWsControlMessage,
   createGovernanceEventDeduper,
+  createWsSubscriptionState,
   extractTxGovernanceEnvelope,
+  partitionWsSubscriptionRequests,
   processConsolidatedBlock,
   processGovernanceEvents,
   resetWsCoverageOnOpen
@@ -329,13 +333,41 @@ test('Pool Analysis Phase 3 routes /health through shared fetchMidgardHealth wit
   assert.equal(sealedRows.find((r) => r.day === '2026-12-03')?.completed_at, now);
 });
 
-test('H2: buildWsSubscriptionRequests subscribes id:7 for set_version.version EXISTS alongside ids 1..6', () => {
+test('H2: buildWsSubscriptionRequests subscribes id:7 for set_version.version EXISTS alongside ids 1..6 and partitions within CometBFT 5-sub cap', () => {
   const subs = buildWsSubscriptionRequests({ nodeVotesWsIngestionEnabled: true });
   assert.equal(subs.length, 7);
   assert.deepEqual(subs.map((s) => s.id), [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(subs[0].params.query, "tm.event='NewBlock'");
   assert.equal(subs[5].params.query, "tm.event='Tx' AND set_mimir.key EXISTS");
   assert.equal(subs[6].params.query, "tm.event='Tx' AND set_version.version EXISTS");
+
+  const batches = partitionWsSubscriptionRequests(subs, MAX_WS_SUBSCRIPTIONS_PER_CLIENT);
+  assert.equal(batches.length, 2);
+  assert.equal(batches[0].length, 5);
+  assert.equal(batches[1].length, 2);
+  assert.deepEqual(batches[0].map((s) => s.id), [1, 2, 3, 4, 5]);
+  assert.deepEqual(batches[1].map((s) => s.id), [6, 7]);
+  assert.equal(batches[1][0].params.query, "tm.event='Tx' AND set_mimir.key EXISTS");
+  assert.equal(batches[1][1].params.query, "tm.event='Tx' AND set_version.version EXISTS");
+
+  // Verify JSON-RPC subscription ack and error classification
+  const auxState = createWsSubscriptionState(batches[1]);
+  assert.deepEqual(classifyWsControlMessage({ jsonrpc: '2.0', id: 7, result: {} }, auxState), {
+    kind: 'subscribed',
+    id: '7',
+    query: "tm.event='Tx' AND set_version.version EXISTS"
+  });
+  assert.deepEqual(classifyWsControlMessage({
+    jsonrpc: '2.0',
+    id: 7,
+    error: { code: -32603, message: 'Internal error', data: 'max_subscriptions_per_client 5 reached' }
+  }, auxState), {
+    kind: 'error',
+    id: '7',
+    query: "tm.event='Tx' AND set_version.version EXISTS",
+    error: 'Internal error: max_subscriptions_per_client 5 reached'
+  });
+  assert.equal(classifyWsControlMessage({ jsonrpc: '2.0', id: 7, result: { data: { value: {} } } }, auxState), null);
 });
 
 test('B4/H1/H2: processGovernanceEvents deduplicates Tx vs finalize_block, preserves vote persistence when enrichment fails, captures exact set_version/UpdateNodeAccountStatus shapes, and emits wake strictly post-commit', async () => {

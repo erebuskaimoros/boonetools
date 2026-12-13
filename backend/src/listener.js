@@ -53,6 +53,10 @@ const HEARTBEAT_INTERVAL_MS = 60000;
 const STALL_CHECK_INTERVAL_MS = 30000;
 const HEADER_REPAIR_INTERVAL_MS = 5 * 60 * 1000;
 const RAPID_SWAP_RECONNECT_REPAIR_MAX_BLOCKS = 150;
+// CometBFT defaults to max_subscriptions_per_client = 5; partition larger
+// subscription sets across sibling WebSocket connections so queries #6+ are
+// never silently rejected.
+export const MAX_WS_SUBSCRIPTIONS_PER_CLIENT = 5;
 
 let lastBlockHeight = 0;
 let lastBlockReceivedAt = 0;
@@ -60,6 +64,9 @@ let blocksProcessed = 0;
 let heartbeatTimer = null;
 let stallCheckTimer = null;
 let ws = null;
+let primaryReconnectTimer = null;
+let auxClients = [];
+let shuttingDown = false;
 let reconnectAttempt = 0;
 let pingTimer = null;
 let activeRpcWsIndex = 0;
@@ -73,6 +80,9 @@ let lastStreamingSwapEventAt = 0;
 let nodeVoteEventsSeen = 0;
 let nodeVoteEventsUpserted = 0;
 let lastNodeVoteAt = 0;
+let wsSubscriptionErrors = 0;
+let lastSubscriptionError = '';
+let primarySubState = createWsSubscriptionState([]);
 let headerRepairTimer = null;
 let headerRepairStartTimer = null;
 let headerRepairInFlight = null;
@@ -210,6 +220,90 @@ export function buildWsSubscriptionRequests(cfg = config) {
   return requests;
 }
 
+export function partitionWsSubscriptionRequests(
+  requests = [],
+  maxPerClient = MAX_WS_SUBSCRIPTIONS_PER_CLIENT
+) {
+  const list = Array.isArray(requests) ? requests : [];
+  const limit = Math.max(1, Math.trunc(Number(maxPerClient) || MAX_WS_SUBSCRIPTIONS_PER_CLIENT));
+  if (list.length === 0) return [];
+  const batches = [];
+  for (let offset = 0; offset < list.length; offset += limit) {
+    batches.push(list.slice(offset, offset + limit));
+  }
+  return batches;
+}
+
+export function createWsSubscriptionState(requests = []) {
+  const byId = new Map();
+  for (const req of Array.isArray(requests) ? requests : []) {
+    if (req && req.id !== undefined) {
+      byId.set(String(req.id), String(req.params?.query || ''));
+    }
+  }
+  return {
+    byId,
+    confirmed: new Set(),
+    failed: new Map(),
+    loggedAllConfirmed: false
+  };
+}
+
+export function classifyWsControlMessage(message, subState = null) {
+  if (!message || typeof message !== 'object') return null;
+  if (message.result?.data) return null;
+
+  const idKey = message.id !== undefined && message.id !== null ? String(message.id) : null;
+  const query = idKey && subState?.byId?.has(idKey) ? subState.byId.get(idKey) : '';
+
+  if (message.error) {
+    const errObj = message.error;
+    const detail = [
+      errObj?.message,
+      errObj?.data
+    ].filter((part) => typeof part === 'string' && part.trim()).join(': ')
+      || (typeof errObj === 'string' ? errObj : JSON.stringify(errObj));
+    return {
+      kind: 'error',
+      id: idKey,
+      query,
+      error: detail
+    };
+  }
+
+  if (message.result !== undefined && idKey && subState?.byId?.has(idKey)) {
+    return {
+      kind: 'subscribed',
+      id: idKey,
+      query
+    };
+  }
+
+  return { kind: 'ack', id: idKey, query };
+}
+
+function summarizeWsSubscriptions() {
+  const allStates = [primarySubState, ...auxClients.map((client) => client.subState)];
+  let expected = 0;
+  let confirmed = 0;
+  let failed = 0;
+  for (const state of allStates) {
+    if (!state) continue;
+    expected += state.byId.size;
+    confirmed += state.confirmed.size;
+    failed += state.failed.size;
+  }
+  const openAux = auxClients.filter((client) => client.ws?.readyState === WebSocket.OPEN).length;
+  const openTotal = (ws?.readyState === WebSocket.OPEN ? 1 : 0) + openAux;
+  return {
+    expected,
+    confirmed,
+    failed,
+    openConnections: openTotal,
+    totalConnections: allStates.length
+  };
+}
+
 function log(message) {
   const timestamp = new Date().toISOString().slice(11, 19);
   console.log(`[${timestamp}] ${message}`);
@@ -292,6 +386,7 @@ async function sendHeartbeat() {
     }).catch(() => {});
   }
 
+  const subSummary = summarizeWsSubscriptions();
   await writeNodeVoteListenerHeartbeat({
     started_at: new Date().toISOString(),
     finished_at: new Date().toISOString(),
@@ -307,6 +402,13 @@ async function sendHeartbeat() {
       node_vote_events_seen: nodeVoteEventsSeen,
       node_vote_events_upserted: nodeVoteEventsUpserted,
       last_node_vote_at: lastNodeVoteAt > 0 ? new Date(lastNodeVoteAt).toISOString() : null,
+      ws_subscriptions_expected: subSummary.expected,
+      ws_subscriptions_confirmed: subSummary.confirmed,
+      ws_subscriptions_failed: subSummary.failed,
+      ws_subscription_errors: wsSubscriptionErrors,
+      ws_last_subscription_error: lastSubscriptionError || null,
+      ws_connections_open: subSummary.openConnections,
+      ws_connections_total: subSummary.totalConnections,
       uptime_seconds: Math.floor(process.uptime())
     }
   }).catch(() => {});
@@ -959,10 +1061,27 @@ export function extractTxGovernanceEnvelope(message, data, options = {}) {
   };
 }
 
-function handleMessage(message) {
+function handleMessage(message, { subState = primarySubState, slotLabel = 'primary' } = {}) {
   messagesReceived += 1;
 
-  if (message.result && !message.result.data) {
+  const control = classifyWsControlMessage(message, subState);
+  if (control) {
+    if (control.kind === 'error') {
+      wsSubscriptionErrors += 1;
+      const queryLabel = control.query ? ` (${control.query})` : '';
+      lastSubscriptionError = `[${slotLabel}] sub #${control.id ?? '?'}${queryLabel}: ${control.error}`;
+      if (control.id && subState?.failed) {
+        subState.failed.set(control.id, control.error);
+      }
+      log(`WebSocket subscription error ${lastSubscriptionError}`);
+    } else if (control.kind === 'subscribed' && subState?.confirmed) {
+      subState.confirmed.add(control.id);
+      subState.failed.delete(control.id);
+      if (!subState.loggedAllConfirmed && subState.confirmed.size === subState.byId.size && subState.byId.size > 0) {
+        subState.loggedAllConfirmed = true;
+        log(`WebSocket [${slotLabel}] confirmed all ${subState.confirmed.size} subscriptions`);
+      }
+    }
     return;
   }
 
@@ -1049,13 +1168,109 @@ function handleMessage(message) {
 }
 
 function scheduleReconnect() {
+  if (shuttingDown) return;
+  clearTimeout(primaryReconnectTimer);
   const delay = Math.min(
     RECONNECT_BASE_MS * Math.pow(2, reconnectAttempt),
     RECONNECT_MAX_MS
   );
   reconnectAttempt += 1;
   log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempt})...`);
-  setTimeout(connect, delay);
+  primaryReconnectTimer = setTimeout(() => {
+    primaryReconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+function closeAuxClients() {
+  for (const client of auxClients) {
+    client.disposed = true;
+    clearTimeout(client.reconnectTimer);
+    clearInterval(client.pingTimer);
+    if (client.ws) {
+      client.ws.removeAllListeners();
+      client.ws.close();
+    }
+  }
+  auxClients = [];
+}
+
+function connectAuxClient(client) {
+  if (shuttingDown || client.disposed) return;
+  const rpcWsUrl = getActiveRpcWsUrl();
+  let opened = false;
+  client.subState = createWsSubscriptionState(client.subscriptions);
+  log(`Connecting auxiliary WebSocket [${client.slotLabel}] to ${rpcWsUrl} (${client.subscriptions.length} subscriptions)...`);
+  const socket = new WebSocket(rpcWsUrl, {
+    headers: {
+      'x-client-id': config.providerClientId
+    }
+  });
+  client.ws = socket;
+
+  socket.on('open', () => {
+    opened = true;
+    client.reconnectAttempt = 0;
+    for (const subscription of client.subscriptions) {
+      socket.send(JSON.stringify(subscription));
+    }
+    clearInterval(client.pingTimer);
+    client.pingTimer = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.ping();
+      }
+    }, PING_INTERVAL_MS);
+  });
+
+  socket.on('message', (data) => {
+    try {
+      handleMessage(JSON.parse(data.toString()), {
+        subState: client.subState,
+        slotLabel: client.slotLabel
+      });
+    } catch {
+      // Ignore parse failures for non-JSON frames.
+    }
+  });
+
+  socket.on('close', (code, reason) => {
+    clearInterval(client.pingTimer);
+    if (shuttingDown || client.disposed) return;
+    log(`Auxiliary WebSocket [${client.slotLabel}] closed: ${code} ${reason || ''}`);
+    const delay = Math.min(
+      RECONNECT_BASE_MS * Math.pow(2, client.reconnectAttempt),
+      RECONNECT_MAX_MS
+    );
+    client.reconnectAttempt += 1;
+    clearTimeout(client.reconnectTimer);
+    client.reconnectTimer = setTimeout(() => {
+      client.reconnectTimer = null;
+      connectAuxClient(client);
+    }, opened ? delay : Math.max(delay, RECONNECT_BASE_MS));
+  });
+
+  socket.on('error', (error) => {
+    if (shuttingDown || client.disposed) return;
+    log(`Auxiliary WebSocket [${client.slotLabel}] error: ${error.message}`);
+  });
+}
+
+function syncAuxClients(extraBatches) {
+  closeAuxClients();
+  auxClients = extraBatches.map((subscriptions, index) => {
+    const client = {
+      slotLabel: `aux-${index + 1}`,
+      subscriptions,
+      subState: createWsSubscriptionState(subscriptions),
+      ws: null,
+      pingTimer: null,
+      reconnectTimer: null,
+      reconnectAttempt: 0,
+      disposed: false
+    };
+    connectAuxClient(client);
+    return client;
+  });
 }
 
 function getRpcWsUrls() {
@@ -1077,9 +1292,19 @@ function rotateRpcWsUrl() {
 }
 
 function connect() {
+  if (shuttingDown) return;
   const rpcWsUrl = getActiveRpcWsUrl();
+  const batches = partitionWsSubscriptionRequests(
+    buildWsSubscriptionRequests(config),
+    MAX_WS_SUBSCRIPTIONS_PER_CLIENT
+  );
+  const primarySubscriptions = batches[0] || [];
+  const auxBatches = batches.slice(1);
+  primarySubState = createWsSubscriptionState(primarySubscriptions);
+
   let opened = false;
   connectionHasFreshBlock = false;
+  closeAuxClients();
   log(`Connecting to ${rpcWsUrl}...`);
   ws = new WebSocket(rpcWsUrl, {
     headers: {
@@ -1088,13 +1313,16 @@ function connect() {
   });
 
   ws.on('open', () => {
-    log('Connected. Subscribing to NewBlock and enabled tx event streams...');
+    log(`Connected. Subscribing to ${primarySubscriptions.length} primary streams${auxBatches.length > 0 ? ` (+ ${auxBatches.reduce((sum, b) => sum + b.length, 0)} across ${auxBatches.length} auxiliary connection(s))` : ''}...`);
     opened = true;
     connectedAt = Date.now();
     chainProcessQueue = chainProcessQueue.catch(() => {}).then(() => resetWsCoverageOnOpen());
 
-    for (const subscription of buildWsSubscriptionRequests(config)) {
+    for (const subscription of primarySubscriptions) {
       ws.send(JSON.stringify(subscription));
+    }
+    if (auxBatches.length > 0) {
+      syncAuxClients(auxBatches);
     }
 
     startHeartbeat();
@@ -1110,7 +1338,10 @@ function connect() {
 
   ws.on('message', (data) => {
     try {
-      handleMessage(JSON.parse(data.toString()));
+      handleMessage(JSON.parse(data.toString()), {
+        subState: primarySubState,
+        slotLabel: 'primary'
+      });
     } catch {
       // Ignore parse failures for non-JSON frames.
     }
@@ -1121,6 +1352,7 @@ function connect() {
     clearInterval(pingTimer);
     stopHeartbeat();
     stopStallWatchdog();
+    closeAuxClients();
     connectedAt = 0;
     if (!opened) {
       rotateRpcWsUrl();
@@ -1134,11 +1366,14 @@ function connect() {
 }
 
 export function shutdownRapidSwapListener(signal) {
+  shuttingDown = true;
   log(`Received ${signal}, shutting down...`);
+  clearTimeout(primaryReconnectTimer);
   clearInterval(pingTimer);
   stopHeartbeat();
   stopStallWatchdog();
   stopHeaderRepair();
+  closeAuxClients();
   if (ws) {
     ws.removeAllListeners();
     ws.close();
