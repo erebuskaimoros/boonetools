@@ -667,9 +667,9 @@
     if (model.stage === 'MIGRATING' && model.migration) {
       if (model.substage === 'MIGRATING_PAUSED') return 'MIGRATING · PAUSED';
       if (model.substage === 'MIGRATING_GAS_HOLD') {
-        return `R${model.migration.current_round}/${model.migration.configured_rounds} · GAS HOLD`;
+        return `R${model.migration.current_round} · GAS HOLD`;
       }
-      return `MIGRATING · R${model.migration.current_round}/${model.migration.configured_rounds}`;
+      return `MIGRATING · R${model.migration.current_round}`;
     }
     return String(model.stage || '');
   }

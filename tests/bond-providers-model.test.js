@@ -14,7 +14,8 @@ import {
   buildBondHistoryOption,
   buildConcentrationCurveOption,
   normalizeBondHistoryPoints,
-  sliceBondHistoryRange
+  sliceBondHistoryRange,
+  summarizeBondHistoryWindow
 } from '../src/lib/bond-providers/charts.js';
 import {
   buildBondSources,
@@ -450,4 +451,30 @@ test('bond history normalizer, range slicer, and dual-axis chart builder track T
   assert.equal(usdOnly.series[0].id, 'bondUsd');
   assert.equal(usdOnly.yAxis[0].show, false);
   assert.equal(usdOnly.yAxis[1].show, true);
+
+  // Zoom window configures inside dataZoom + drag-zoom toolbox, rescales Y axes to visible slice, and updates stats.
+  assert.equal(totalOption.toolbox.show, true);
+  assert.equal(totalOption.dataZoom.length, 1);
+  assert.equal(totalOption.dataZoom[0].startValue, 0);
+  assert.equal(totalOption.dataZoom[0].endValue, slice1yTotal.points.length - 1);
+
+  const zoomedWindow = { startDay: '2026-12-10', endDay: '2026-12-11' };
+  const zoomedOption = buildBondHistoryOption(slice1yTotal.points, {
+    mode: 'total',
+    showRune: true,
+    showUsd: true,
+    window: zoomedWindow
+  });
+  assert.equal(zoomedOption.dataZoom[0].startValue, 4);
+  assert.equal(zoomedOption.dataZoom[0].endValue, 5);
+  assert.ok(zoomedOption.yAxis[0].min > totalOption.yAxis[0].min, 'zoomed RUNE y-axis tightens to visible window');
+  const zoomedTooltipHtml = zoomedOption.tooltip.formatter([{ axisValue: '2026-12-10', dataIndex: 0 }]);
+  assert.match(zoomedTooltipHtml, /Dec 10, 26/);
+  assert.match(zoomedTooltipHtml, /TOTAL BOND \(RUNE\): 99,500,000/);
+
+  const zoomedStats = summarizeBondHistoryWindow(slice1yTotal.points, zoomedWindow);
+  assert.equal(zoomedStats.startDay, '2026-12-10');
+  assert.equal(zoomedStats.endDay, '2026-12-11');
+  assert.equal(zoomedStats.observedDays, 2);
+  assert.ok(Math.abs(zoomedStats.deltaRunePct - ((100_400_000 - 99_500_000) / 99_500_000) * 100) < 1e-6);
 });

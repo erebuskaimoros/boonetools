@@ -194,7 +194,7 @@
         index: '03',
         label: 'MIGRATION',
         status: isMigrating ? (current.substage === 'MIGRATING_PAUSED' ? 'err' : current.substage === 'MIGRATING_GAS_HOLD' ? 'warn' : 'active') : 'pending',
-        summary: isMigrating ? `Round ${current.migration?.current_round || 1}/${current.migration?.configured_rounds || 2}` : 'Pending rotation'
+        summary: isMigrating ? `R${current.migration?.current_round || 1}` : 'Pending rotation'
       }
     ];
   }
@@ -247,8 +247,7 @@
       if (currentSubstage === 'MIGRATING_GAS_SWEEP') return 'MIGRATING · GAS SWEEP';
       if (currentSubstage === 'MIGRATING_DUST_CLEANUP') return 'MIGRATING · DUST SWEEP';
       const round = Number(currentMigration?.current_round) || 1;
-      const total = Number(currentMigration?.configured_rounds) || 2;
-      return `MIGRATING · R${round}/${total}`;
+      return `MIGRATING · R${round}`;
     }
     return currentStage;
   }
@@ -723,7 +722,13 @@
             <strong class="ct-step-label">{step.label}</strong>
             <span class="ct-step-state {step.status}">{stepStatusGlyph(step.status)}</span>
           </div>
-          <div class="ct-step-summary">{step.summary}</div>
+          <div class="ct-step-summary">
+            {#if step.id === 'migration' && stage === 'MIGRATING' && migration && substage !== 'MIGRATING_PAUSED'}
+              R{number.format(migration.current_round)} · {migrationPct.toFixed(1)}%
+            {:else}
+              {step.summary}
+            {/if}
+          </div>
           {#if index < steps.length - 1}
             <span class="ct-step-arrow" aria-hidden="true">→</span>
           {/if}
@@ -854,7 +859,7 @@
           <span class="ct-cell-label">MIGRATION ROUND</span>
           <div class="ct-val-inline">
             <strong class="ct-cell-val">
-              R{number.format(migration.current_round)}/{number.format(migration.configured_rounds)}
+              R{number.format(migration.current_round)}
             </strong>
             <span class="ct-badge {migrationRoundBadge.tone}">{migrationRoundBadge.label}</span>
           </div>

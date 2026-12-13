@@ -1404,7 +1404,6 @@ function buildMigrationSteps({
   enteringCount,
   leavingCount,
   currentRound,
-  configuredRounds,
   progressPct,
   hasSigningHaltOnRetiring,
   hasStalledChain
@@ -1414,7 +1413,7 @@ function buildMigrationSteps({
     : (substage === 'MIGRATING_GAS_HOLD' || hasStalledChain ? 'warn' : 'active');
   const migrationSummary = substage === 'MIGRATING_PAUSED'
     ? 'Paused (interval=0)'
-    : `R${currentRound}/${configuredRounds} · ${progressPct.toFixed(1)}%`;
+    : `R${currentRound} · ${progressPct.toFixed(1)}%`;
 
   return [
     {
@@ -3048,7 +3047,6 @@ export function buildChurnTrackerModel(input = {}) {
       enteringCount: rotatedIn.length,
       leavingCount: rotatedOut.length,
       currentRound,
-      configuredRounds,
       progressPct,
       hasSigningHaltOnRetiring: retiringSigningHaltedChains.length > 0,
       hasStalledChain
@@ -3265,7 +3263,6 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
         enteringCount: Array.isArray(model.validators?.entering) ? model.validators.entering.length : 0,
         leavingCount: Array.isArray(model.validators?.leaving) ? model.validators.leaving.length : 0,
         currentRound,
-        configuredRounds,
         progressPct: numberValue(mig.progress_pct, 0),
         hasSigningHaltOnRetiring,
         hasStalledChain

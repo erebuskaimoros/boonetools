@@ -5,7 +5,13 @@
  */
 
 import { TERMINAL_CHART_PALETTE as palette } from '../charts/terminal.js';
-import { TIME_SERIES_FONT, timeSeriesTooltip, utcDayLabel } from '../charts/time-series.js';
+import {
+  TIME_SERIES_FONT,
+  TIME_SERIES_ZOOM_ID,
+  timeSeriesTooltip,
+  utcDayLabel
+} from '../charts/time-series.js';
+import { utcDayIndices } from '../charts/viewport.js';
 
 const CURVE_COLOR = '#18e078';
 const BOND_RUNE_COLOR = '#78b0ff';
@@ -165,14 +171,13 @@ export function normalizeBondHistoryPoints(rawPoints = [], {
 }
 
 /**
- * Slices normalized bond history to the selected range (`30d`, `90d`, `180d`, `1y`, `all`)
- * and returns period summary stats for the compact chart header.
+ * Computes period summary stats (start/end day, observed count, RUNE & USD deltas)
+ * over the full slice or an active `{ startDay, endDay }` zoom window.
  */
-export function sliceBondHistoryRange(points = [], rangeId = '1y') {
+export function summarizeBondHistoryWindow(points = [], window = null) {
   const list = Array.isArray(points) ? points : [];
   if (!list.length) {
     return {
-      points: [],
       observedDays: 0,
       startDay: '',
       endDay: '',
@@ -182,6 +187,40 @@ export function sliceBondHistoryRange(points = [], rangeId = '1y') {
       firstUsd: null,
       lastUsd: null,
       deltaUsdPct: null
+    };
+  }
+  const { start, end } = utcDayIndices(list, window);
+  const visible = list.slice(start, end + 1);
+  const withRune = visible.filter((row) => row.bondRune != null);
+  const withUsd = visible.filter((row) => row.bondUsd != null);
+  const firstRune = withRune[0]?.bondRune ?? null;
+  const lastRune = withRune.at(-1)?.bondRune ?? null;
+  const firstUsd = withUsd[0]?.bondUsd ?? null;
+  const lastUsd = withUsd.at(-1)?.bondUsd ?? null;
+
+  return {
+    observedDays: withRune.length,
+    startDay: visible[0]?.day || '',
+    endDay: visible.at(-1)?.day || '',
+    firstRune,
+    lastRune,
+    deltaRunePct: firstRune > 0 && lastRune != null ? ((lastRune - firstRune) / firstRune) * 100 : null,
+    firstUsd,
+    lastUsd,
+    deltaUsdPct: firstUsd > 0 && lastUsd != null ? ((lastUsd - firstUsd) / firstUsd) * 100 : null
+  };
+}
+
+/**
+ * Slices normalized bond history to the selected range (`30d`, `90d`, `180d`, `1y`, `all`)
+ * and returns period summary stats for the compact chart header.
+ */
+export function sliceBondHistoryRange(points = [], rangeId = '1y') {
+  const list = Array.isArray(points) ? points : [];
+  if (!list.length) {
+    return {
+      points: [],
+      ...summarizeBondHistoryWindow([], null)
     };
   }
 
@@ -197,35 +236,25 @@ export function sliceBondHistoryRange(points = [], rangeId = '1y') {
   const firstValidIdx = sliced.findIndex((row) => row.bondRune != null);
   sliced = firstValidIdx >= 0 ? sliced.slice(firstValidIdx) : [];
 
-  const withRune = sliced.filter((row) => row.bondRune != null);
-  const withUsd = sliced.filter((row) => row.bondUsd != null);
-  const firstRune = withRune[0]?.bondRune ?? null;
-  const lastRune = withRune.at(-1)?.bondRune ?? null;
-  const firstUsd = withUsd[0]?.bondUsd ?? null;
-  const lastUsd = withUsd.at(-1)?.bondUsd ?? null;
-
   return {
     points: sliced,
-    observedDays: withRune.length,
-    startDay: sliced[0]?.day || '',
-    endDay: sliced.at(-1)?.day || '',
-    firstRune,
-    lastRune,
-    deltaRunePct: firstRune > 0 && lastRune != null ? ((lastRune - firstRune) / firstRune) * 100 : null,
-    firstUsd,
-    lastUsd,
-    deltaUsdPct: firstUsd > 0 && lastUsd != null ? ((lastUsd - firstUsd) / firstUsd) * 100 : null
+    ...summarizeBondHistoryWindow(sliced, null)
   };
 }
 
 /**
  * Compact dual-axis ECharts option plotting daily Total or Active Bond in RUNE
  * (left axis, terminal blue) and USD (right axis, terminal amber) over time.
+ * Supports drag-to-zoom, pinch-to-zoom, and dynamic Y-axis rescaling for any
+ * active `{ startDay, endDay }` zoom window.
  */
 export function buildBondHistoryOption(points = [], {
   mode = 'total',
   showRune = true,
-  showUsd = true
+  showUsd = true,
+  window = null,
+  zoom = true,
+  zoomId = TIME_SERIES_ZOOM_ID
 } = {}) {
   const list = Array.isArray(points) ? points : [];
   const labelPrefix = mode === 'active' ? 'ACTIVE BOND' : 'TOTAL BOND';
@@ -233,8 +262,11 @@ export function buildBondHistoryOption(points = [], {
   const days = list.map((pt) => pt.day);
   const runeValues = list.map((pt) => pt.bondRune);
   const usdValues = list.map((pt) => pt.bondUsd);
-  const runeBounds = paddedBounds(runeValues);
-  const usdBounds = paddedBounds(usdValues);
+  const { start, end } = utcDayIndices(list, zoom ? window : null);
+  const visibleSlice = list.slice(start, end + 1);
+  const runeBounds = paddedBounds(visibleSlice.map((pt) => pt.bondRune));
+  const usdBounds = paddedBounds(visibleSlice.map((pt) => pt.bondUsd));
+  const rightPadding = showUsd ? 62 : 16;
 
   return {
     animation: false,
@@ -242,8 +274,8 @@ export function buildBondHistoryOption(points = [], {
     textStyle: { fontFamily: TIME_SERIES_FONT },
     grid: {
       left: showRune ? 66 : 16,
-      right: showUsd ? 62 : 16,
-      top: 14,
+      right: rightPadding,
+      top: zoom ? 26 : 14,
       bottom: 24
     },
     tooltip: {
@@ -258,7 +290,7 @@ export function buildBondHistoryOption(points = [], {
       axisPointer: { type: 'line', lineStyle: { color: palette.muted, type: 'dashed', width: 1 } },
       formatter: (items) => {
         const first = Array.isArray(items) ? items[0] : items;
-        const pt = list[first?.dataIndex];
+        const pt = list.find((point) => point.day === first?.axisValue) ?? list[first?.dataIndex];
         if (!pt) return '';
         /** @type {Array<string | { id: string, color: string, text: string }>} */
         const lines = [
@@ -284,6 +316,45 @@ export function buildBondHistoryOption(points = [], {
         return timeSeriesTooltip(lines);
       }
     },
+    toolbox: {
+      show: zoom,
+      right: rightPadding,
+      top: 0,
+      itemSize: 12,
+      itemGap: 10,
+      iconStyle: { borderColor: palette.muted },
+      emphasis: {
+        iconStyle: { borderColor: BOND_RUNE_COLOR },
+        textStyle: { fontFamily: TIME_SERIES_FONT, fontSize: 11 }
+      },
+      feature: zoom ? {
+        dataZoom: {
+          xAxisIndex: 0,
+          yAxisIndex: 'none',
+          title: { zoom: 'Drag to zoom', back: 'Undo zoom' },
+          brushStyle: {
+            color: 'rgba(120, 176, 255, 0.14)',
+            borderColor: BOND_RUNE_COLOR,
+            borderWidth: 1
+          }
+        }
+      } : {}
+    },
+    dataZoom: zoom ? [{
+      id: zoomId,
+      type: 'inside',
+      xAxisIndex: 0,
+      startValue: start,
+      endValue: end,
+      rangeMode: ['value', 'value'],
+      minValueSpan: Math.min(1, Math.max(0, list.length - 1)),
+      filterMode: 'filter',
+      zoomOnMouseWheel: false,
+      moveOnMouseWheel: false,
+      moveOnMouseMove: false,
+      preventDefaultMouseMove: false,
+      throttle: 0
+    }] : [],
     xAxis: {
       type: 'category',
       data: days,

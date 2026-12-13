@@ -23,8 +23,10 @@
     buildBondHistoryOption,
     buildConcentrationCurveOption,
     normalizeBondHistoryPoints,
-    sliceBondHistoryRange
+    sliceBondHistoryRange,
+    summarizeBondHistoryWindow
   } from './bond-providers/charts.js';
+  import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { fetchBondHistory, fetchLiveBondModuleRune } from './bond-providers/api.js';
   import {
     buildBondSources,
@@ -81,6 +83,8 @@
   let bondHistoryShowRune = true;
   let bondHistoryShowUsd = true;
   let bondHistoryCollapsed = false;
+  let bondHistoryZoom = null;
+  let bondHistoryChart = null;
   let liveBondModuleRune = null;
   let bondHistoryController = null;
   let bondHistorySeq = 0;
@@ -305,6 +309,8 @@
     if (event.key === 'Escape') {
       if (searchTerm || quickFilter !== 'all' || tierFilter) {
         clearFilters();
+      } else if (bondHistoryZoom) {
+        resetBondHistoryZoom();
       } else if (expandedBps.size > 0) {
         expandedBps = new Set();
       }
@@ -364,14 +370,21 @@
   function selectBondHistoryMode(nextMode) {
     if (nextMode !== 'total' && nextMode !== 'active') return;
     bondHistoryMode = nextMode;
+    bondHistoryZoom = null;
     savePrefs();
   }
 
   function selectBondHistoryRange(nextRange) {
     bondHistoryRange = nextRange;
+    bondHistoryZoom = null;
     if (nextRange === 'all' && !bondHistoryLoadedAll) {
       void loadBondHistory('all');
     }
+  }
+
+  function resetBondHistoryZoom() {
+    bondHistoryZoom = null;
+    bondHistoryChart?.resetZoom();
   }
 
   function toggleBondHistorySeries(seriesId) {
@@ -513,13 +526,20 @@
     liveDay: model?.asOf ? String(model.asOf).slice(0, 10) : ''
   });
   $: bondHistorySlice = sliceBondHistoryRange(normalizedBondHistory, bondHistoryRange);
-  $: bondHistoryOption = bondHistorySlice.points.length
-    ? buildBondHistoryOption(bondHistorySlice.points, {
-      mode: bondHistoryMode,
-      showRune: bondHistoryShowRune,
-      showUsd: bondHistoryShowUsd
-    })
-    : null;
+  $: bondHistoryStats = bondHistoryZoom
+    ? summarizeBondHistoryWindow(bondHistorySlice.points, bondHistoryZoom)
+    : bondHistorySlice;
+  $: bondHistoryHiddenSeries = [
+    ...(!bondHistoryShowRune ? ['bondRune'] : []),
+    ...(!bondHistoryShowUsd ? ['bondUsd'] : [])
+  ];
+  $: bondHistoryChartOptions = {
+    mode: bondHistoryMode,
+    metric: bondHistoryMode,
+    showRune: bondHistoryShowRune,
+    showUsd: bondHistoryShowUsd,
+    hidden: bondHistoryHiddenSeries
+  };
 
   $: scopeLabel = scope === 'all' ? 'All Bonded' : 'Active';
   $: activeTierObj = tierFilter ? WALLET_SIZE_TIERS.find((t) => t.id === tierFilter) : null;
@@ -849,28 +869,31 @@
               <span>{bondHistoryModeMeta.title}</span>
             </button>
           </h2>
-          {#if bondHistorySlice.observedDays > 0}
+          {#if bondHistoryStats.observedDays > 0}
             <div class="bond-history-stats">
               <span class="bh-stat rune">
-                <strong>{formatCompact(bondHistorySlice.lastRune)} ᚱ</strong>
-                {#if bondHistorySlice.deltaRunePct != null}
-                  <small class:pos={bondHistorySlice.deltaRunePct >= 0} class:neg={bondHistorySlice.deltaRunePct < 0}>
-                    {formatSignedPct(bondHistorySlice.deltaRunePct)}
+                <strong>{formatCompact(bondHistoryStats.lastRune)} ᚱ</strong>
+                {#if bondHistoryStats.deltaRunePct != null}
+                  <small class:pos={bondHistoryStats.deltaRunePct >= 0} class:neg={bondHistoryStats.deltaRunePct < 0}>
+                    {formatSignedPct(bondHistoryStats.deltaRunePct)}
                   </small>
                 {/if}
               </span>
               <span class="sep">·</span>
               <span class="bh-stat usd">
-                <strong>{formatCompactUsd(bondHistorySlice.lastUsd)}</strong>
-                {#if bondHistorySlice.deltaUsdPct != null}
-                  <small class:pos={bondHistorySlice.deltaUsdPct >= 0} class:neg={bondHistorySlice.deltaUsdPct < 0}>
-                    {formatSignedPct(bondHistorySlice.deltaUsdPct)}
+                <strong>{formatCompactUsd(bondHistoryStats.lastUsd)}</strong>
+                {#if bondHistoryStats.deltaUsdPct != null}
+                  <small class:pos={bondHistoryStats.deltaUsdPct >= 0} class:neg={bondHistoryStats.deltaUsdPct < 0}>
+                    {formatSignedPct(bondHistoryStats.deltaUsdPct)}
                   </small>
                 {/if}
               </span>
               <span class="bh-span">
-                {formatShortUtcDay(bondHistorySlice.startDay)} → {formatShortUtcDay(bondHistorySlice.endDay)} ({bondHistorySlice.observedDays}d)
+                {formatShortUtcDay(bondHistoryStats.startDay)} → {formatShortUtcDay(bondHistoryStats.endDay)} ({bondHistoryStats.observedDays}d)
               </span>
+              {#if bondHistoryZoom}
+                <span class="bh-zoom-pill">ZOOMED</span>
+              {/if}
             </div>
           {/if}
         </div>
@@ -915,11 +938,36 @@
                 <button
                   type="button"
                   class="bh-range-btn"
-                  class:active={bondHistoryRange === r.id}
-                  aria-pressed={bondHistoryRange === r.id}
+                  class:active={!bondHistoryZoom && bondHistoryRange === r.id}
+                  aria-pressed={!bondHistoryZoom && bondHistoryRange === r.id}
                   on:click={() => selectBondHistoryRange(r.id)}
                 >[{r.label}]</button>
               {/each}
+            </div>
+            <div class="bh-zoom-controls" role="group" aria-label="Bond history zoom controls">
+              <button
+                type="button"
+                class="bh-zoom-btn"
+                aria-label="Zoom in"
+                title="Zoom in"
+                disabled={bondHistorySlice.points.length < 2}
+                on:click={() => bondHistoryChart?.zoomBy(0.65)}
+              >[+]</button>
+              <button
+                type="button"
+                class="bh-zoom-btn"
+                aria-label="Zoom out"
+                title="Zoom out"
+                disabled={!bondHistoryZoom}
+                on:click={() => bondHistoryChart?.zoomBy(1.5)}
+              >[−]</button>
+              <button
+                type="button"
+                class="bh-zoom-btn reset"
+                class:active={Boolean(bondHistoryZoom)}
+                disabled={!bondHistoryZoom}
+                on:click={resetBondHistoryZoom}
+              >[RESET ZOOM]</button>
             </div>
           </div>
         {/if}
@@ -927,22 +975,35 @@
 
       {#if !bondHistoryCollapsed}
         <div id="bond-history-body">
-          {#if bondHistoryError && !bondHistoryOption}
+          {#if bondHistoryError && !bondHistorySlice.points.length}
             <div class="bond-history-state err">
               <span>ERR · {bondHistoryError}</span>
               <button type="button" class="bracket-btn" on:click={() => loadBondHistory(bondHistoryRange, { forceRefresh: true })}>
                 <span class="b-char">[</span><span class="b-key">R</span><span class="b-char">]</span> retry
               </button>
             </div>
-          {:else if bondHistoryLoading && !bondHistoryOption}
+          {:else if bondHistoryLoading && !bondHistorySlice.points.length}
             <div class="bond-history-state" aria-live="polite">▓░░░░ LOADING BOND HISTORY…</div>
-          {:else if bondHistoryOption}
-            <div
-              class="bond-history-canvas"
-              role="img"
-              aria-label={`Daily THORChain ${bondHistoryMode === 'active' ? 'active' : 'total'} bond in RUNE and US dollars from ${bondHistorySlice.startDay} to ${bondHistorySlice.endDay}`}
-              use:echartsPlot={{ option: bondHistoryOption }}
-            ></div>
+          {:else if bondHistorySlice.points.length}
+            <TimeSeriesChart
+              bind:this={bondHistoryChart}
+              points={bondHistorySlice.points}
+              options={bondHistoryChartOptions}
+              buildOption={buildBondHistoryOption}
+              zoomWindow={bondHistoryZoom}
+              onZoom={(window) => { bondHistoryZoom = window; }}
+              loading={bondHistoryLoading}
+              hasData={bondHistorySlice.points.length > 0}
+              tools={false}
+              height="205px"
+              narrowHeight="170px"
+              ariaLabel={`Daily THORChain ${bondHistoryMode === 'active' ? 'active' : 'total'} bond in RUNE and US dollars from ${bondHistoryStats.startDay} to ${bondHistoryStats.endDay}. Drag horizontally to zoom; double-click to reset.`}
+            />
+            <div class="bh-zoom-hint">
+              {bondHistoryZoom
+                ? 'ZOOM ACTIVE · DRAG AGAIN OR DOUBLE-CLICK TO RESET'
+                : 'DRAG TO ZOOM · PINCH ON TOUCH · DOUBLE-CLICK TO RESET'}
+            </div>
           {:else}
             <div class="bond-history-state">NO BOND HISTORY OBSERVATIONS AVAILABLE</div>
           {/if}
@@ -2164,6 +2225,16 @@
     color: var(--term-text-4);
     letter-spacing: 0.04em;
   }
+  .bh-zoom-pill {
+    padding: 1px 5px;
+    border: 1px solid rgba(120, 176, 255, 0.45);
+    background: rgba(120, 176, 255, 0.12);
+    color: var(--term-info);
+    font-family: var(--term-font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+  }
   .bond-history-controls {
     display: flex;
     flex-wrap: wrap;
@@ -2250,12 +2321,52 @@
     border-color: var(--term-border);
     color: var(--term-accent);
   }
-  .bond-history-canvas {
-    width: 100%;
-    height: 185px;
+  .bh-zoom-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-left: 10px;
+    border-left: 1px solid var(--term-border);
+  }
+  .bh-zoom-btn {
+    min-height: 26px;
+    padding: 3px 6px;
+    border: 1px solid var(--term-border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--term-text-3);
+    font-family: var(--term-font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    cursor: pointer;
+    transition: color var(--term-transition), border-color var(--term-transition), background var(--term-transition);
+  }
+  .bh-zoom-btn:hover:not(:disabled),
+  .bh-zoom-btn:focus-visible:not(:disabled) {
+    border-color: var(--term-info);
+    color: var(--term-info);
+    outline: none;
+  }
+  .bh-zoom-btn.reset.active {
+    border-color: rgba(120, 176, 255, 0.45);
+    background: rgba(120, 176, 255, 0.1);
+    color: var(--term-info);
+  }
+  .bh-zoom-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+  .bh-zoom-hint {
+    margin-top: 4px;
+    text-align: right;
+    font-family: var(--term-font-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--term-text-5, #666);
   }
   .bond-history-state {
-    height: 185px;
+    height: 205px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2267,8 +2378,10 @@
   }
   .bond-history-state.err { color: var(--term-error); }
   @media (max-width: 640px) {
-    .bond-history-canvas, .bond-history-state { height: 155px; }
+    .bond-history-state { height: 170px; }
     .bh-legend { padding-right: 0; border-right: 0; }
+    .bh-zoom-controls { padding-left: 0; border-left: 0; }
+    .bh-zoom-hint { text-align: left; }
   }
 
   /* Breakdown tab */
