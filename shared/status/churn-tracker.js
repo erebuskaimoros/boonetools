@@ -2879,21 +2879,37 @@ export function buildChurnTrackerModel(input = {}) {
         : 100;
 
       const oldestMigrate = oldestMigrateHeightByChain.get(entry.chain) || Infinity;
-      const migrateOverdue = currentHeight > 0 && oldestMigrate < Infinity
-        && (currentHeight - oldestMigrate) >= config.signingTransactionPeriod;
-      const pendingTxOverdue = currentHeight > 0 && entry.oldestPendingVaultHeight < Infinity
-        && (currentHeight - entry.oldestPendingVaultHeight) >= config.signingTransactionPeriod;
+      const oldestMigrateHeight = oldestMigrate < Infinity ? oldestMigrate : null;
+      const oldestMigrateAgeBlocks = oldestMigrateHeight != null && currentHeight > 0
+        ? Math.max(0, currentHeight - oldestMigrateHeight)
+        : null;
+      const migrateOverdue = oldestMigrateAgeBlocks != null
+        && oldestMigrateAgeBlocks >= config.signingTransactionPeriod;
       const pastGasSweepWithFunds = intervalBlocks > 0
         && currentRound > configuredRounds + 1
         && entry.remainingAssets > 0
         && !entry.allRemainingSubDust;
+      // Note: Do NOT derive per-chain stalls from vault.pending_tx_block_heights,
+      // because that array is vault-wide and a signing halt on one chain (e.g. ETH)
+      // would falsely mark unrelated chains in the same retiring vault as stalled.
       const stalled = entry.remainingAssets > 0 && Boolean(
         signingHalted
         || intervalBlocks <= 0
         || migrateOverdue
-        || pendingTxOverdue
         || pastGasSweepWithFunds
       );
+      let stallReason = '';
+      if (stalled) {
+        if (signingHalted) {
+          stallReason = `Outbound signing is halted on ${entry.chain}`;
+        } else if (intervalBlocks <= 0) {
+          stallReason = 'FUNDMIGRATIONINTERVAL=0 (migration rounds paused)';
+        } else if (migrateOverdue) {
+          stallReason = `${pendingMigrates} MIGRATE outbound${pendingMigrates === 1 ? '' : 's'} queued ${oldestMigrateAgeBlocks} blks since #${oldestMigrateHeight} (>${config.signingTransactionPeriod} blk signing window)`;
+        } else if (pastGasSweepWithFunds) {
+          stallReason = `Non-dust funds still remain in Round ${currentRound} (past Round ${configuredRounds + 1} gas sweep)`;
+        }
+      }
 
       return {
         chain: entry.chain,
@@ -2902,9 +2918,13 @@ export function buildChurnTrackerModel(input = {}) {
         active_value_usd: round2(entry.activeUsd),
         remaining_assets: entry.remainingAssets,
         pending_migrates: pendingMigrates,
+        oldest_migrate_height: oldestMigrateHeight,
+        oldest_migrate_age_blocks: oldestMigrateAgeBlocks,
+        all_remaining_sub_dust: Boolean(entry.remainingAssets > 0 && entry.allRemainingSubDust),
         signing_halted: signingHalted,
         gas_hold: entry.gasHold,
-        stalled
+        stalled,
+        stall_reason: stallReason
       };
     })
     .filter((row) => row.remaining_assets > 0 || row.pending_migrates > 0 || row.active_value_usd > 0)

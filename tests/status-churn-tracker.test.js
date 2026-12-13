@@ -722,20 +722,39 @@ test('MIGRATING computes rounds, active_share vs origin_vaults progress (clamped
   assert.equal(paused.steps[2].status, 'err');
 
   // 7) Signing halt on retiring chain + overdue MIGRATE outbound past SigningTransactionPeriod
+  // Also verify vault-wide pending_tx_block_heights from a halted chain (ETH) does NOT falsely
+  // mark unrelated chains (e.g. DOGE with 0 pending migrates) as stalled.
+  const retiringWithExtraChain = [{
+    ...retiringVaults[0],
+    chains: ['BTC', 'ETH', 'DOGE'],
+    coins: [
+      ...retiringVaults[0].coins,
+      { asset: 'DOGE.DOGE', amount: '50000000000' }
+    ],
+    pending_tx_block_heights: [rotationHeight] // vault-wide height > 300 blocks old from ETH halt
+  }];
   const signingHalt = buildChurnTrackerModel({
     height: rotationHeight + 350, // > 300 SigningTransactionPeriod
     network: { ...SAMPLE_NETWORK, vaults_migrating: true },
     mimir: { ...MAINNET_MIMIR, HALTSIGNINGETH: 1 },
     constants: MAINNET_CONSTANTS,
-    vaults: [...activeVaults, ...retiringVaults],
+    vaults: [...activeVaults, ...retiringWithExtraChain],
     nodes,
     pools: SAMPLE_POOLS,
     outboundQueue
   });
   assert.deepEqual(signingHalt.signing_halted_chains, ['ETH']);
-  assert.equal(signingHalt.migration.chains.find((c) => c.chain === 'ETH').signing_halted, true);
-  assert.equal(signingHalt.migration.chains.find((c) => c.chain === 'ETH').stalled, true);
-  assert.equal(signingHalt.migration.chains.find((c) => c.chain === 'BTC').stalled, true); // overdue migrate >= 300 blocks
+  const ethRow = signingHalt.migration.chains.find((c) => c.chain === 'ETH');
+  const btcRow = signingHalt.migration.chains.find((c) => c.chain === 'BTC');
+  const dogeRow = signingHalt.migration.chains.find((c) => c.chain === 'DOGE');
+  assert.equal(ethRow.signing_halted, true);
+  assert.equal(ethRow.stalled, true);
+  assert.match(ethRow.stall_reason, /signing is halted on ETH/i);
+  assert.equal(btcRow.stalled, true); // overdue migrate >= 300 blocks
+  assert.equal(btcRow.oldest_migrate_age_blocks, 350);
+  assert.match(btcRow.stall_reason, /1 MIGRATE outbound queued 350 blks/i);
+  assert.equal(dogeRow.stalled, false); // NOT contaminated by vault-wide pending_tx_block_heights!
+  assert.equal(dogeRow.stall_reason, '');
   assert.equal(signingHalt.steps[2].status, 'err');
   assert.ok(signingHalt.warnings.some((w) => /ETH/.test(w)));
 });

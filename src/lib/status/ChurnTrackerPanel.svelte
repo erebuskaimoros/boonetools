@@ -541,13 +541,50 @@
    * @param {Record<string, any>} row
    */
   function chainMigrationBadge(row) {
-    if (row.signing_halted) return { label: 'SIGNING HALT', tone: 'err' };
-    if (row.stalled) return { label: 'STALLED?', tone: 'warn' };
-    if (row.gas_hold) return { label: 'GAS HOLD', tone: 'warn' };
-    if (row.remaining_assets === 0 && Number(row.pending_migrates || 0) === 0) {
-      return { label: 'DRAINED', tone: 'ok' };
+    if (row.signing_halted) {
+      return {
+        label: 'SIGNING HALT',
+        tone: 'err',
+        title: row.stall_reason || `Outbound signing is halted on ${row.chain}`
+      };
     }
-    return { label: 'MIGRATING', tone: 'ok' };
+    if (row.stalled) {
+      const hasOverdueQueue = Number(row.pending_migrates || 0) > 0 && row.oldest_migrate_age_blocks != null;
+      return {
+        label: hasOverdueQueue ? 'OVERDUE' : 'STALLED',
+        tone: 'warn',
+        title: row.stall_reason || 'Migration appears delayed past expected protocol window'
+      };
+    }
+    if (row.gas_hold) {
+      const sweepRound = (Number(migration?.configured_rounds) || 2) + 1;
+      return {
+        label: 'GAS HOLD',
+        tone: 'warn',
+        title: `Gas asset deferred until the Round ${sweepRound} gas sweep so token migrates have gas to pay fees`
+      };
+    }
+    if (row.all_remaining_sub_dust && Number(row.pending_migrates || 0) === 0) {
+      return {
+        label: 'SUB-DUST',
+        tone: 'info',
+        title: `Only sub-dust gas remainders left on ${row.chain}; burned once migration completes`
+      };
+    }
+    if (row.remaining_assets === 0 && Number(row.pending_migrates || 0) === 0) {
+      return {
+        label: 'DRAINED',
+        tone: 'ok',
+        title: `All retiring vault balances on ${row.chain} have migrated`
+      };
+    }
+    return {
+      label: 'MIGRATING',
+      tone: 'ok',
+      title: Number(row.pending_migrates || 0) > 0
+        ? `${number.format(row.pending_migrates)} MIGRATE outbound${row.pending_migrates === 1 ? '' : 's'} currently signing on ${row.chain}`
+        : `Remaining ${row.chain} balance scheduled for the next migration round`
+    };
   }
 
   /**
@@ -1405,7 +1442,11 @@
                           </span>
                         </td>
                         <td>
-                          <span class="ct-badge {statusBadge.tone}">{statusBadge.label}</span>
+                          <span
+                            class="ct-badge {statusBadge.tone}"
+                            class:ct-badge-tip={Boolean(statusBadge.title)}
+                            title={statusBadge.title}
+                          >{statusBadge.label}</span>
                         </td>
                       </tr>
                     {/each}
@@ -2350,6 +2391,9 @@
   }
   .ct-chains-val {
     color: var(--term-text-3, #e0e0e0);
+    cursor: help;
+  }
+  .ct-badge-tip {
     cursor: help;
   }
   .ct-explain {
