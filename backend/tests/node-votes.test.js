@@ -1379,9 +1379,9 @@ test('buildNodeVotesSummaryPayload publishes 2/3-consensus operator response met
 
   const cr = result.payload.consensus_response;
   assert.ok(cr);
-  assert.equal(cr.methodology_version, 3);
+  assert.equal(cr.methodology_version, 4);
   assert.equal(cr.tracked_proposals, 1);
-  assert.deepEqual(cr.breakdown, { upgrade: 1, adr: 0, economic: 0 });
+  assert.deepEqual(cr.breakdown, { upgrade: 1, adr: 0, economic: 0, version: 0 });
   assert.equal(cr.by_operator.thor1op0.avg_response_ms, 0);
   assert.equal(cr.by_operator.thor1op5.avg_response_ms, 5 * 3_600_000);
   // thor1op10 was active at launch (28,900,000 <= 29,000,000) and abstained -> penalized until UPGRADE-3.22.0 passed (8/11 votes = 7h).
@@ -1389,4 +1389,112 @@ test('buildNodeVotesSummaryPayload publishes 2/3-consensus operator response met
   assert.equal(cr.by_operator.thor1op10.missed_proposals, 1);
   assert.equal(cr.by_operator.thor1op10.eligible_proposals, 1);
   assert.equal(cr.by_operator.thor1op10.avg_response_ms, 7 * 3_600_000);
+});
+
+test('parseNodeVersionTxSearchTx, upsertNodeVersionUpdates, and buildNodeVotesSummaryPayload include rolling version updates', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { parseNodeVersionTxSearchTx, upsertNodeVersionUpdates } = await import('../src/shared/node-votes.js');
+  const { buildNodeVotesSummaryPayload } = await import('../src/handlers/node-votes.js');
+
+  const parsed = parseNodeVersionTxSearchTx({
+    hash: 'abc123',
+    height: '29073244',
+    tx_result: {
+      events: [
+        {
+          type: 'set_version',
+          attributes: [
+            { key: Buffer.from('thor_address').toString('base64'), value: Buffer.from('thor1node0').toString('base64') },
+            { key: Buffer.from('version').toString('base64'), value: Buffer.from('3.22.2').toString('base64') }
+          ]
+        }
+      ]
+    }
+  }, '2026-12-13T04:00:00.000Z');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].tx_id, 'ABC123');
+  assert.equal(parsed[0].version, '3.22.2');
+  assert.equal(parsed[0].origin, 'tx');
+
+  const sqlCalls = [];
+  const upsertCount = await upsertNodeVersionUpdates(
+    {
+      query: async (sql, params) => {
+        sqlCalls.push({ sql, params });
+        return { rows: [] };
+      }
+    },
+    [
+      { ...parsed[0], node_operator_address: 'thor1op0', node_status: 'Active' },
+      // Duplicate canonical_key in same batch must be deduplicated cleanly.
+      { ...parsed[0], node_operator_address: 'thor1op0', node_status: 'Active' }
+    ]
+  );
+  assert.equal(upsertCount, 1);
+  assert.equal(sqlCalls.length, 1);
+  assert.match(sqlCalls[0].sql, /insert into node_version_updates/i);
+
+  const baseMs = Date.UTC(2026, 11, 13, 4, 0, 0);
+  const versionRows = Array.from({ length: 10 }, (_, i) => ({
+    canonical_key: `set-version:${29_073_244 + i}:thor1node${i}:3.22.2`,
+    tx_id: `TXV${i}`,
+    height: 29_073_244 + i,
+    block_time: new Date(baseMs + i * 1_800_000).toISOString(),
+    event_index: 0,
+    node_address: `thor1node${i}`,
+    node_operator_address: `thor1op${i}`,
+    node_status: 'Active',
+    version: '3.22.2',
+    origin: 'tx',
+    source: 'backfill',
+    observed_at: new Date(baseMs + i * 1_800_000).toISOString()
+  }));
+
+  const fakeClient = {
+    async query(sql) {
+      if (sql.includes('from node_version_updates')) return { rows: versionRows };
+      return { rows: [] };
+    }
+  };
+
+  const result = await buildNodeVotesSummaryPayload(fakeClient, {
+    now: new Date(baseMs + 10 * 3_600_000),
+    chainState: {
+      currentMimirValues: {},
+      currentMimirValuesAvailable: true,
+      currentConstants: {},
+      currentConstantsAvailable: true,
+      currentVersion: '3.22.2',
+      currentNodeMimirsByKey: {},
+      currentNodeMimirsAvailable: true,
+      currentUpgradeVotesByKey: {},
+      currentUpgradeProposalsByKey: {},
+      currentUpgradeVotesAvailable: true,
+      upgradeProposals: [],
+      activeNodeCount: 11,
+      activeNodes: Array.from({ length: 11 }, (_, i) => ({
+        node_address: `thor1node${i}`,
+        operator_address: `thor1op${i}`
+      })),
+      nodeOperatorsByNode: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`thor1node${i}`, `thor1op${i}`])),
+      nodeTenures: Array.from({ length: 11 }, (_, i) => ({
+        node_address: `thor1node${i}`,
+        operator_address: `thor1op${i}`,
+        status: 'Active',
+        is_active: true,
+        active_block_height: 29_000_000
+      })),
+      source: 'test'
+    }
+  });
+
+  const cr = result.payload.consensus_response;
+  assert.equal(cr.methodology_version, 4);
+  assert.equal(cr.tracked_proposals, 1);
+  assert.deepEqual(cr.breakdown, { upgrade: 0, adr: 0, economic: 0, version: 1 });
+  assert.equal(cr.by_operator.thor1op0.avg_response_ms, 0);
+  assert.equal(cr.by_operator.thor1op4.avg_response_ms, 2 * 3_600_000);
+  // 8th active node (index 7) updated at 7 * 30m = 3.5h -> missed penalty for thor1op10 = 3.5h.
+  assert.equal(cr.by_operator.thor1op10.missed_proposals, 1);
+  assert.equal(cr.by_operator.thor1op10.avg_response_ms, 7 * 1_800_000);
 });

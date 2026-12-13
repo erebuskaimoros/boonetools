@@ -87,7 +87,7 @@ test('buildConsensusVoteResponse isolates 2/3 votes, splits economic value campa
   });
 
   assert.equal(result.tracked_proposals, 4);
-  assert.deepEqual(result.breakdown, { upgrade: 1, adr: 1, economic: 2 });
+  assert.deepEqual(result.breakdown, { upgrade: 1, adr: 1, economic: 2, version: 0 });
 
   // opA earliest delays: MEMOLESSTXNCOST=200000 (4h), MEMOLESSTXNCOST=2000000 (0h), ADR032 (0h), UPGRADE-3.22.0 (2h)
   // Mean = (4 + 0 + 0 + 2) / 4 = 1.5h = 5,400,000 ms; Median = (0 + 2) / 2 = 1h = 3,600,000 ms
@@ -167,7 +167,7 @@ test('buildConsensusVoteResponse penalizes missed votes when active at launch an
   ];
 
   const res = buildConsensusVoteResponse({ rows, byVote, nodes, minNodes: 3, nowMs });
-  assert.equal(res.methodology_version, 3);
+  assert.equal(res.methodology_version, 4);
   assert.equal(res.missed_penalty_rule, 'until-passed-or-uncapped');
 
   // Verify passed vs unpassed penalty durations directly on proposals
@@ -684,4 +684,86 @@ test('buildOperatorsModel excludes external BP dust (< 10 RUNE) while always cou
   assert.equal(rZero.uniqueDustBpCount, 1);
   assert.equal(rZero.whitelistedZeroCount, 0);
   assert.equal(rZero.nodes[0].fundedBpCount, 2);
+});
+
+test('buildConsensusVoteResponse counts rolling network version updates while excluding hard forks, finalize_block auto-bumps, and pre-window tails', () => {
+  const baseMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const hour = 3_600_000;
+  // 6 active nodes -> 2/3 threshold = ceil(4) = 4; 5 existed before v3.22.2 launch (height 29,000,000), 1 joined later.
+  const nodes = [
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', status: 'Active', active_block_height: 28_500_000 },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', status: 'Active', active_block_height: 28_500_000 },
+    { node_address: 'thor1n2', node_operator_address: 'thor1op2', status: 'Active', active_block_height: 28_500_000 },
+    { node_address: 'thor1n3', node_operator_address: 'thor1op3', status: 'Active', active_block_height: 28_500_000 },
+    { node_address: 'thor1n4', node_operator_address: 'thor1op4', status: 'Active', active_block_height: 28_500_000 },
+    { node_address: 'thor1n5', node_operator_address: 'thor1op5', status: 'Active', active_block_height: 29_050_000 }
+  ];
+
+  const versionRows = [
+    // Rolling patch 3.22.2: 4 of 5 active-at-launch nodes update at +0h, +1h, +3h, +5h -> reaches 2/3 (4) at +5h.
+    // thor1op4 misses 3.22.2 -> penalized +5h (time to 2/3 adoption).
+    // thor1op5 joined later -> not-active, not penalized.
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.22.2', height: 29_000_000, block_time: new Date(baseMs).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', node_status: 'Active', version: '3.22.2', height: 29_000_600, block_time: new Date(baseMs + 1 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n2', node_operator_address: 'thor1op2', node_status: 'Active', version: '3.22.2', height: 29_001_800, block_time: new Date(baseMs + 3 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n3', node_operator_address: 'thor1op3', node_status: 'Active', version: '3.22.2', height: 29_003_000, block_time: new Date(baseMs + 5 * hour).toISOString(), origin: 'tx' },
+    // Duplicate rebroadcast by n0 later must not worsen n0's delay.
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.22.2', height: 29_006_000, block_time: new Date(baseMs + 10 * hour).toISOString(), origin: 'tx' },
+
+    // Newer rolling patch 3.22.3 actively rolling out (2 nodes >= minNodes=2, > 3.22.2, < threshold=4) -> OPEN, uncapped penalty!
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.22.3', height: 29_060_000, block_time: new Date(baseMs + 20 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', node_status: 'Active', version: '3.22.3', height: 29_060_600, block_time: new Date(baseMs + 22 * hour).toISOString(), origin: 'tx' },
+
+    // Scheduled hard fork 3.22.0 (also present in upgradeProposals) -> MUST be excluded from version subtype.
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.22.0', height: 28_800_000, block_time: new Date(baseMs - 48 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', node_status: 'Active', version: '3.22.0', height: 28_800_010, block_time: new Date(baseMs - 47 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n2', node_operator_address: 'thor1op2', node_status: 'Active', version: '3.22.0', height: 28_800_020, block_time: new Date(baseMs - 46 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n3', node_operator_address: 'thor1op3', node_status: 'Active', version: '3.22.0', height: 28_800_030, block_time: new Date(baseMs - 45 * hour).toISOString(), origin: 'tx' },
+
+    // Pre-window lower version tail 3.20.3 (only 2 nodes < threshold=4 and < 3.22.2) -> MUST be excluded.
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.20.3', height: 28_600_000, block_time: new Date(baseMs - 72 * hour).toISOString(), origin: 'tx' },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', node_status: 'Active', version: '3.20.3', height: 28_600_100, block_time: new Date(baseMs - 71 * hour).toISOString(), origin: 'tx' },
+
+    // Finalize-block auto-bump for 3.22.4 -> MUST be excluded.
+    { node_address: 'thor1n0', node_operator_address: 'thor1op0', node_status: 'Active', version: '3.22.4', height: 29_070_000, block_time: new Date(baseMs + 25 * hour).toISOString(), origin: 'finalize_block' },
+    { node_address: 'thor1n1', node_operator_address: 'thor1op1', node_status: 'Active', version: '3.22.4', height: 29_070_000, block_time: new Date(baseMs + 25 * hour).toISOString(), origin: 'finalize_block' }
+  ];
+
+  const nowMs = baseMs + 30 * hour; // 10h after 3.22.3 launched
+  const res = buildConsensusVoteResponse({
+    rows: [],
+    versionRows,
+    upgradeProposals: [{ name: '3.22.0', height: 28_800_000, approved: true }],
+    activeNodeCount: 6,
+    currentVersion: '3.22.2',
+    nodes,
+    minNodes: 2,
+    nowMs
+  });
+
+  assert.equal(res.methodology_version, 4);
+  assert.equal(res.tracked_proposals, 2);
+  assert.deepEqual(res.breakdown, { upgrade: 0, adr: 0, economic: 0, version: 2 });
+
+  const v3222 = res.proposals.find((p) => p.id === 'VERSION-3.22.2');
+  const v3223 = res.proposals.find((p) => p.id === 'VERSION-3.22.3');
+  assert.ok(v3222 && v3222.passed === true && v3222.label === 'v3.22.2');
+  assert.equal(v3222.missed_penalty_ms, 5 * hour);
+  assert.ok(v3223 && v3223.passed === false && v3223.label === 'v3.22.3');
+  assert.equal(v3223.missed_penalty_ms, 10 * hour);
+
+  // op0 updated first on both -> avg 0
+  assert.equal(res.by_operator.thor1op0.avg_response_ms, 0);
+  assert.equal(res.by_operator.thor1op0.by_subtype.version.count, 2);
+  // op1 updated +1h on 3.22.2 and +2h on 3.22.3 -> avg 1.5h
+  assert.equal(res.by_operator.thor1op1.avg_response_ms, 1.5 * hour);
+  // op4 missed both -> penalized 5h (adopted) + 10h (open uncapped) -> avg 7.5h
+  assert.equal(res.by_operator.thor1op4.voted_proposals, 0);
+  assert.equal(res.by_operator.thor1op4.missed_proposals, 2);
+  assert.equal(res.by_operator.thor1op4.avg_response_ms, 7.5 * hour);
+  // op5 joined after 3.22.2 (29,050,000 > 29,000,000), before 3.22.3 (29,050,000 <= 29,060,000) -> only eligible for 3.22.3!
+  assert.equal(res.by_operator.thor1op5.eligible_proposals, 1);
+  assert.equal(res.by_operator.thor1op5.missed_proposals, 1);
+  assert.equal(res.by_operator.thor1op5.avg_response_ms, 10 * hour);
+  assert.equal(res.by_operator.thor1op5.proposals['VERSION-3.22.2'].status, 'not-active');
 });

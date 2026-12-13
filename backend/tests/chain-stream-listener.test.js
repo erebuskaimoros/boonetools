@@ -459,6 +459,7 @@ test('NewBlock embedded tx_results extracts governance/version/bond/bRUNE/valida
   assert.equal(parseBruneExecuteEvents(extracted.txPayloads[1].events, extracted.txPayloads[1].envelope).length, 1, 'only BRUNE_CONTRACT_ADDRESS execute must be captured');
 
   const wakes = [];
+  const persistedVersions = [];
   const deduper = createGovernanceEventDeduper();
   const results = await processNewBlockGovernance(newBlockData, {
     blockHeight: 29073539,
@@ -467,6 +468,12 @@ test('NewBlock embedded tx_results extracts governance/version/bond/bRUNE/valida
     deduper,
     recordMetrics: false,
     voteLiveWakeEnabled: true,
+    getClient: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
+    enrichRowsWithNodeMetadata: async (rows) => rows,
+    upsertNodeVersionUpdates: async (_client, rows) => {
+      persistedVersions.push(...rows);
+      return rows.length;
+    },
     notifyClient: { query: async () => ({ rows: [] }) },
     notifyWorkWake: async (_client, payload) => {
       wakes.push(payload);
@@ -476,6 +483,8 @@ test('NewBlock embedded tx_results extracts governance/version/bond/bRUNE/valida
   });
 
   assert.equal(results.length, 3);
+  assert.equal(persistedVersions.length, 1);
+  assert.equal(persistedVersions[0].version, '3.22.2');
   assert.equal(wakes.length, 3);
   assert.deepEqual(wakes[0].eventKinds, ['set_version']);
   assert.equal(wakes[0].versionChanged, true);

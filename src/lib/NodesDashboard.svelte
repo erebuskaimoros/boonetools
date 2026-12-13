@@ -1465,11 +1465,12 @@
                       {/if}
                     </span>
                   </td>
-                  <td class="col-op" title={node.operatorCensorFlag ? node.operatorCensorFlag.tooltip : node.operatorAddress}>
+                  <td class="col-op" title={node.operatorCensorFlag ? undefined : node.operatorAddress}>
                     {#if node.operatorCensorFlag}
                       <span
                         role="note"
                         class="op-short censor-op"
+                        aria-label={node.operatorCensorFlag.tooltip}
                         on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(node))}
                         on:mouseleave={hideTooltip}
                       >.{node.operatorShort}</span>
@@ -1645,7 +1646,8 @@
                                     href="https://thorchain.net/address/{node.operatorAddress}"
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    title={node.operatorCensorFlag ? node.operatorCensorFlag.tooltip : `View operator on thorchain.net: ${node.operatorAddress}`}
+                                    title={node.operatorCensorFlag ? undefined : `View operator on thorchain.net: ${node.operatorAddress}`}
+                                    aria-label={node.operatorCensorFlag ? node.operatorCensorFlag.tooltip : undefined}
                                     on:mouseenter={(e) => node.operatorCensorFlag && showTooltip(e, censorOperatorTooltip(node))}
                                     on:mouseleave={hideTooltip}
                                   >

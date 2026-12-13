@@ -51,6 +51,8 @@ test('the vote job advances successful empty lanes and resumes a failed upgrade 
       return { rows: [], total: 0, txs: [], startHeight: 10000, endHeight: 12000, endTime: end };
     },
     enrichRows: async (rows) => rows, upsertVotes: async () => 0,
+    fetchVersionRows: async (_start, end) => ({ rows: [], total: 0, txs: [], startHeight: 10000, endHeight: 12000, endTime: end }),
+    upsertVersionUpdates: async () => 0,
     runProtocolBackfill: async () => ({ event_count: 0 })
   };
   await runNodeVoteBackfill(client, options);
@@ -87,6 +89,8 @@ function failingPrimaryOptions(overrides = {}) {
     fetchRpcRows: async () => { throw new Error('RPC unavailable'); },
     enrichRows: async (rows) => rows, upsertVotes: async () => 0,
     fetchUpgradeRows: async () => ({ rows: [], total: 0, txs: [], startHeight: 100, endHeight: 200, endTime: '2026-09-02T11:59:00Z' }),
+    fetchVersionRows: async () => ({ rows: [], total: 0, txs: [], startHeight: 100, endHeight: 200, endTime: '2026-09-02T11:59:00Z' }),
+    upsertVersionUpdates: async () => 0,
     runProtocolBackfill: async () => ({ event_count: 0 }), ...overrides };
 }
 
@@ -160,7 +164,7 @@ test('independent vote lanes share one provider-specific status observation per 
   const { runNodeVoteBackfill } = await import('../src/shared/node-votes.js');
   const { saveVoteScan } = await import('../src/shared/node-vote-acquisition.js');
   const client = scanClient();
-  for (const lane of ['mimir', 'upgrades']) {
+  for (const lane of ['mimir', 'upgrades', 'versions']) {
     await saveVoteScan(client, lane, { startHeight: 1, endHeight: 700, startTime: '2026-09-01T00:00:00Z', endTime: '2026-09-02T11:00:00Z' });
   }
   let statuses = 0;
@@ -169,14 +173,46 @@ test('independent vote lanes share one provider-specific status observation per 
   });
   await runNodeVoteBackfill(client, {
     endTime: '2026-09-02T12:00:00Z', fetchStatus: async () => { statuses++; return rpcStatus(1000); },
-    fetchRpcRows: rangeResult, fetchUpgradeRows: rangeResult,
-    enrichRows: async (rows) => rows, upsertVotes: async () => 0,
+    fetchRpcRows: rangeResult, fetchUpgradeRows: rangeResult, fetchVersionRows: rangeResult,
+    enrichRows: async (rows) => rows, upsertVotes: async () => 0, upsertVersionUpdates: async () => 0,
     runProtocolBackfill: async (_client, options) => {
       await options.resolveHeightRange('2026-09-02T10:30:00Z', '2026-09-02T12:00:00Z', { client, startHeight: 200 });
       return { event_count: 0 };
     }
   });
   assert.equal(statuses, 1);
+});
+
+test('version update scan lane persists rows independently and degrades gracefully on failure', async () => {
+  const { runNodeVoteBackfill } = await import('../src/shared/node-votes.js');
+  const { loadVoteScan } = await import('../src/shared/node-vote-acquisition.js');
+  const client = scanClient();
+  const stored = [];
+  const first = await runNodeVoteBackfill(client, failingPrimaryOptions({
+    fetchVersionRows: async (_start, end) => ({
+      rows: [{ canonical_key: 'set-version:150:thor1a:3.22.2', height: 150, node_address: 'thor1a', version: '3.22.2', origin: 'tx' }],
+      total: 1,
+      txs: [{ hash: 'V1', height: '150' }],
+      startHeight: 100,
+      endHeight: 200,
+      endTime: end
+    }),
+    upsertVersionUpdates: async (_client, rows) => {
+      stored.push(...rows);
+      return rows.length;
+    }
+  }));
+  assert.equal(stored.length, 1);
+  assert.equal(first.version_upserted, 1);
+  assert.equal(first.version_history_status, 'complete');
+  assert.equal((await loadVoteScan(client, 'versions')).endHeight, 200);
+
+  const failed = await runNodeVoteBackfill(client, failingPrimaryOptions({
+    fetchVersionRows: async () => { throw new Error('version archive timeout'); }
+  }));
+  assert.equal(failed.version_history_status, 'degraded');
+  assert.match(failed.version_error, /version archive timeout/);
+  assert.equal((await loadVoteScan(client, 'versions')).endHeight, 200);
 });
 
 test('when all archives are pruned, vote scanning uses the best retained range and records the older gap', async () => {

@@ -6,45 +6,72 @@
  * frontend Operators dashboard (as a seamless fallback when reading legacy
  * `/node-votes` payloads).
  *
- * Scope & Methodology (v3 — active-at-launch eligibility + pass-time / uncapped missed penalty):
- * - Includes ONLY votes requiring 2/3 validator consensus:
- *   `economic` Mimirs, ADRs (`ADR*`), and scheduled `upgrade` proposals (`UPGRADE-*`).
- *   Excludes 3-vote `operational` Mimirs.
+ * Scope & Methodology (v4 — 2/3 governance votes + rolling network version updates):
+ * - Includes votes requiring 2/3 validator consensus:
+ *   `economic` Mimirs, ADRs (`ADR*`), scheduled `upgrade` proposals (`UPGRADE-*`),
+ *   AND rolling network `version` updates (`MsgSetVersion` / `set_version`, e.g.
+ *   `v3.22.2`). Excludes 3-vote `operational` Mimirs and hard-fork `set_version`
+ *   auto-bumps already tracked via `UPGRADE-*` proposals.
  * - Groups proposals by:
  *   - `mimir_key` for `upgrade` proposals and `ADR*` keys (all stances share one
  *     governance campaign, e.g. approve/reject or yes/no).
  *   - `${mimir_key}=${vote_value}` for other `economic` Mimirs so separate
  *     value-change campaigns months apart (e.g. `MEMOLESSTXNCOST=200000` vs
  *     `MEMOLESSTXNCOST=2000000`) are measured against their own campaign start.
- * - Filters out low-participation noise/typo keys below `minNodes` distinct
- *   voting nodes (default: 10).
+ *   - `VERSION-${semver}` for rolling network version updates (`set_version`).
+ * - Qualification filters:
+ *   - Governance votes require at least `minNodes` distinct voting nodes (default: 10).
+ *   - Network version updates exclude any semver matching a scheduled `UPGRADE-*`
+ *     hard-fork proposal, require valid `X.Y.Z` semver, and must either reach
+ *     2/3 validator adoption (`>= versionConsensusThreshold` distinct nodes) OR
+ *     be actively rolling out above the highest adopted network version with at
+ *     least `minNodes` distinct nodes.
  * - Eligibility & missed-vote penalty:
  *   - A proposal is **eligible** for a node (or operator) if the node (or at
  *     least one of the operator's active nodes) was already active when the
  *     proposal went live (`active_block_height <= proposal.first_vote_height`),
- *     OR if the node actually voted on the proposal and already existed as a
- *     voting validator before launch (`known_since_height <= proposal.first_vote_height`,
+ *     OR if the node actually participated and already existed as a validator
+ *     before launch (`known_since_height <= proposal.first_vote_height`,
  *     preserving history for veteran nodes that churned out and back in).
- *   - If an eligible active node/operator **voted**, its delay is
- *     `earliestNodeVoteMs - proposal.firstVoteMs` (weighting every proposal
+ *   - If an eligible active node/operator **voted / updated**, its delay is
+ *     `earliestNodeEventMs - proposal.firstVoteMs` (weighting every proposal
  *     equally per operator regardless of fleet size).
- *   - If an eligible active node/operator **did not vote**, the missed vote
+ *   - If an eligible active node/operator **did not vote / update**, the miss
  *     counts against its average & median:
- *     - If the proposal **succeeded (passed)**, penalty is `passedAtMs - firstVoteMs`
- *       (how long the vote took to reach consensus).
+ *     - If the proposal **succeeded (passed)** (or reached 2/3 adoption for
+ *       version updates), penalty is `passedAtMs - firstVoteMs`.
  *     - If the proposal **never succeeded**, penalty is uncapped: `nowMs - firstVoteMs`
- *       (full elapsed time since the proposal went live).
+ *       (full elapsed time since launch).
  *   - Proposals that went live *before* a newly-activated node existed do not
- *     penalize that node (and late helpful votes on pre-existing proposals are
- *     marked `pre-active` rather than distorting the operator's average).
+ *     penalize that node (and late helpful votes/updates on pre-existing items
+ *     are marked `pre-active` rather than distorting the operator's average).
  */
 
 import { adrNumber } from './keys.js';
 
-export const CONSENSUS_RESPONSE_METHODOLOGY_VERSION = 3;
+export const CONSENSUS_RESPONSE_METHODOLOGY_VERSION = 4;
 export const DEFAULT_SUPERMAJORITY_MIN_NODES = 10;
 
 const REMOVAL_VALUES = new Set(['-1', 'remove', 'removed', 'unset', 'clear']);
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/i;
+
+function normalizeSemver(value) {
+  const match = String(value ?? '').trim().match(SEMVER_RE);
+  if (!match) return '';
+  return `${Number(match[1])}.${Number(match[2])}.${Number(match[3])}`;
+}
+
+function compareSemver(a, b) {
+  const pa = normalizeSemver(a).split('.').map(Number);
+  const pb = normalizeSemver(b).split('.').map(Number);
+  if (pa.length !== 3 && pb.length !== 3) return 0;
+  if (pa.length !== 3) return -1;
+  if (pb.length !== 3) return 1;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
 
 function normalizeKey(value) {
   return String(value ?? '').trim().toUpperCase();
@@ -88,6 +115,7 @@ function meanOf(values) {
 export function classifyConsensusVoteSubtype(mimirKey, category) {
   const key = normalizeKey(mimirKey);
   const cat = String(category || '').trim().toLowerCase();
+  if (cat === 'version' || key.startsWith('VERSION-')) return 'version';
   if (cat === 'upgrade' || key.startsWith('UPGRADE-')) return 'upgrade';
   if (cat !== 'economic') return null;
   if (adrNumber(key) !== null) return 'adr';
@@ -98,6 +126,12 @@ export function proposalIdForVote(mimirKey, category, voteValue) {
   const key = normalizeKey(mimirKey);
   const subtype = classifyConsensusVoteSubtype(key, category);
   if (!subtype) return null;
+  if (subtype === 'version') {
+    const version = normalizeSemver(voteValue || key.replace(/^VERSION-/i, ''));
+    if (!version) return null;
+    const id = `VERSION-${version}`;
+    return { id, key: id, subtype: 'version', label: `v${version}`, value: version };
+  }
   if (subtype === 'upgrade' || subtype === 'adr') {
     return { id: key, key, subtype, label: key, value: null };
   }
@@ -321,12 +355,17 @@ function summarizeDelays(delays, votedDelays, votedCount, missedCount, eligibleC
 }
 
 /**
- * Compute 2/3-consensus vote response metrics by operator and by node,
- * applying active-at-launch eligibility and missed-vote penalties.
+ * Compute 2/3-consensus vote & rolling version-update response metrics by
+ * operator and by node, applying active-at-launch eligibility and missed-item
+ * penalties.
  *
  * @param {object} input
  * @param {Array<object>} [input.rows] Raw `node_votes` history rows.
  * @param {Array<object>} [input.byVote] `by_vote` groups (used for passed metadata and as event source when `rows` is omitted).
+ * @param {Array<object>} [input.versionRows] Raw `node_version_updates` (`set_version`) rows.
+ * @param {Array<object>} [input.upgradeProposals] Optional upgrade proposal records (to exclude scheduled hard forks from `versionRows`).
+ * @param {number} [input.activeNodeCount] Active validator count (used to compute 2/3 version adoption threshold).
+ * @param {string} [input.currentVersion] Current network version (fallback floor for filtering stale pre-window version tails).
  * @param {Array<object>} [input.nodes] Full THORNode `nodes` array (preferred: carries `status` & `active_block_height`).
  * @param {Map<string, string>|Record<string, string>|Array<object>} [input.nodeToOperator] Optional node -> operator fallback mapping.
  * @param {number} [input.minNodes] Minimum distinct voting nodes required for a proposal to qualify.
@@ -336,6 +375,10 @@ function summarizeDelays(delays, votedDelays, votedCount, missedCount, eligibleC
 export function buildConsensusVoteResponse({
   rows = [],
   byVote = [],
+  versionRows = [],
+  upgradeProposals = [],
+  activeNodeCount = 0,
+  currentVersion = '',
   nodes = [],
   nodeToOperator = null,
   minNodes = DEFAULT_SUPERMAJORITY_MIN_NODES,
@@ -349,6 +392,25 @@ export function buildConsensusVoteResponse({
   const { events, groupMetaByKey, earliestVoteHeightByNode } = extractCandidateEvents({ rows, byVote });
 
   const proposalsById = new Map();
+  const scheduledUpgradeVersions = new Set();
+
+  const recordUpgradeVersion = (rawKeyOrName) => {
+    const text = String(rawKeyOrName || '').trim();
+    if (!text) return;
+    const stripped = text.replace(/^UPGRADE-/i, '');
+    const semver = normalizeSemver(stripped);
+    if (semver) scheduledUpgradeVersions.add(semver);
+  };
+
+  for (const prop of Array.isArray(upgradeProposals) ? upgradeProposals : []) {
+    recordUpgradeVersion(prop?.name || prop?.upgrade_name || prop?.mimir_key);
+  }
+  for (const group of Array.isArray(byVote) ? byVote : []) {
+    const key = normalizeKey(group?.mimir_key || group?.vote_key);
+    if (key.startsWith('UPGRADE-') || String(group?.mimir_category || group?.vote_category || '').toLowerCase() === 'upgrade') {
+      recordUpgradeVersion(group?.upgrade_name || key);
+    }
+  }
 
   for (const evt of events) {
     if (isRemovalEvent(evt)) continue;
@@ -360,8 +422,11 @@ export function buildConsensusVoteResponse({
 
     const key = normalizeKey(evt?.mimir_key || evt?.vote_key);
     const category = evt?.mimir_category || evt?.vote_category || '';
+    if (key.startsWith('UPGRADE-') || String(category).toLowerCase() === 'upgrade') {
+      recordUpgradeVersion(key);
+    }
     const descriptor = proposalIdForVote(key, category, evt?.vote_value);
-    if (!descriptor) continue;
+    if (!descriptor || descriptor.subtype === 'version') continue;
 
     let proposal = proposalsById.get(descriptor.id);
     if (!proposal) {
@@ -395,7 +460,79 @@ export function buildConsensusVoteResponse({
     }
   }
 
-  const qualifiedProposals = [...proposalsById.values()]
+  // Ingest rolling network version updates (`set_version` / MsgSetVersion),
+  // skipping protocol finalize_block auto-bumps and scheduled UPGRADE-* hard forks.
+  const versionProposalsById = new Map();
+  for (const evt of Array.isArray(versionRows) ? versionRows : []) {
+    const origin = String(evt?.origin || 'tx').trim().toLowerCase();
+    if (origin === 'finalize_block') continue;
+    const nodeAddress = normalizeAddress(evt?.node_address);
+    if (!nodeAddress) continue;
+    const timeMs = parseTimeMs(evt?.block_time);
+    if (!timeMs) continue;
+    const height = toPosInt(evt?.block_height ?? evt?.height);
+    if (height > 0) {
+      const prevH = earliestVoteHeightByNode.get(nodeAddress);
+      if (!prevH || height < prevH) earliestVoteHeightByNode.set(nodeAddress, height);
+    }
+
+    const version = normalizeSemver(evt?.version ?? evt?.vote_value);
+    if (!version || scheduledUpgradeVersions.has(version)) continue;
+
+    const descriptor = proposalIdForVote(`VERSION-${version}`, 'version', version);
+    if (!descriptor) continue;
+
+    let proposal = versionProposalsById.get(descriptor.id);
+    if (!proposal) {
+      proposal = {
+        ...descriptor,
+        firstByNode: new Map(),
+        firstVoteHeight: Infinity
+      };
+      versionProposalsById.set(descriptor.id, proposal);
+    }
+
+    if (height > 0 && height < proposal.firstVoteHeight) {
+      proposal.firstVoteHeight = height;
+    }
+
+    const dirEntry = nodeDirectory.get(nodeAddress);
+    const opAddress = dirEntry?.operatorAddress
+      || normalizeAddress(evt?.operator_address || evt?.node_operator_address)
+      || '';
+    const wasActive = String(evt?.node_status || '').trim().toLowerCase() === 'active';
+
+    const prev = proposal.firstByNode.get(nodeAddress);
+    if (!prev || timeMs < prev.timeMs) {
+      proposal.firstByNode.set(nodeAddress, {
+        timeMs,
+        height,
+        operatorAddress: opAddress,
+        voteValue: version,
+        wasActive: Boolean(dirEntry?.isActive || wasActive)
+      });
+    } else {
+      if (!prev.operatorAddress && opAddress) prev.operatorAddress = opAddress;
+      if (dirEntry?.isActive || wasActive) prev.wasActive = true;
+    }
+  }
+
+  const activeDirCount = [...nodeDirectory.values()].filter((n) => n.isActive).length;
+  const effectiveActiveCount = toPosInt(activeNodeCount) || activeDirCount;
+  const versionConsensusThreshold = effectiveActiveCount > 0
+    ? Math.max(1, Math.ceil((2 / 3) * effectiveActiveCount))
+    : safeMinNodes;
+
+  let highestAdoptedVersion = normalizeSemver(currentVersion);
+  for (const vp of versionProposalsById.values()) {
+    if (vp.firstByNode.size >= versionConsensusThreshold) {
+      if (!highestAdoptedVersion || compareSemver(vp.value, highestAdoptedVersion) > 0) {
+        highestAdoptedVersion = vp.value;
+      }
+    }
+  }
+
+  const qualifiedVoteProposals = [...proposalsById.values()]
     .filter((proposal) => proposal.firstByNode.size >= safeMinNodes)
     .map((proposal) => {
       let firstVoteMs = Infinity;
@@ -428,11 +565,59 @@ export function buildConsensusVoteResponse({
         firstVoteAt: new Date(firstVoteMs).toISOString(),
         lastVoteAt: new Date(lastVoteMs).toISOString()
       };
+    });
+
+  const qualifiedVersionProposals = [...versionProposalsById.values()]
+    .filter((proposal) => {
+      const reachedConsensus = proposal.firstByNode.size >= versionConsensusThreshold;
+      const rollingOutNewer = proposal.firstByNode.size >= safeMinNodes
+        && (!highestAdoptedVersion || compareSemver(proposal.value, highestAdoptedVersion) > 0);
+      return reachedConsensus || rollingOutNewer;
     })
+    .map((proposal) => {
+      let firstVoteMs = Infinity;
+      let lastVoteMs = 0;
+      let firstHeight = proposal.firstVoteHeight;
+      const sortedEntries = [...proposal.firstByNode.values()].sort((a, b) => a.timeMs - b.timeMs);
+      for (const entry of sortedEntries) {
+        if (entry.timeMs < firstVoteMs) firstVoteMs = entry.timeMs;
+        if (entry.timeMs > lastVoteMs) lastVoteMs = entry.timeMs;
+        if (entry.height > 0 && entry.height < firstHeight) firstHeight = entry.height;
+      }
+      const spanMs = Math.max(0, lastVoteMs - firstVoteMs);
+      const ageMs = Math.max(0, refNowMs - firstVoteMs);
+      const passed = sortedEntries.length >= versionConsensusThreshold;
+      let passedAtMs = null;
+      if (passed) {
+        const activeEntries = sortedEntries.filter((entry) => entry.wasActive);
+        const pool = activeEntries.length >= versionConsensusThreshold ? activeEntries : sortedEntries;
+        passedAtMs = pool[versionConsensusThreshold - 1]?.timeMs ?? lastVoteMs;
+      }
+      const missedPenaltyMs = passed && passedAtMs !== null
+        ? Math.round(Math.max(0, passedAtMs - firstVoteMs))
+        : Math.round(ageMs);
+
+      return {
+        ...proposal,
+        passed,
+        passedAtMs,
+        passedAt: passedAtMs ? new Date(passedAtMs).toISOString() : null,
+        nodeCount: proposal.firstByNode.size,
+        firstVoteMs,
+        lastVoteMs,
+        firstVoteHeight: Number.isFinite(firstHeight) ? firstHeight : 0,
+        spanMs,
+        missedPenaltyMs,
+        firstVoteAt: new Date(firstVoteMs).toISOString(),
+        lastVoteAt: new Date(lastVoteMs).toISOString()
+      };
+    });
+
+  const qualifiedProposals = [...qualifiedVoteProposals, ...qualifiedVersionProposals]
     .sort((a, b) => b.firstVoteMs - a.firstVoteMs || a.id.localeCompare(b.id));
 
   const trackedProposals = qualifiedProposals.length;
-  const breakdown = { upgrade: 0, adr: 0, economic: 0 };
+  const breakdown = { upgrade: 0, adr: 0, economic: 0, version: 0 };
   for (const proposal of qualifiedProposals) {
     breakdown[proposal.subtype] = (breakdown[proposal.subtype] || 0) + 1;
   }
@@ -554,7 +739,8 @@ export function buildConsensusVoteResponse({
     const subAcc = {
       upgrade: { delays: [], voted: 0, missed: 0 },
       adr: { delays: [], voted: 0, missed: 0 },
-      economic: { delays: [], voted: 0, missed: 0 }
+      economic: { delays: [], voted: 0, missed: 0 },
+      version: { delays: [], voted: 0, missed: 0 }
     };
     const proposalsDetail = {};
 
@@ -639,7 +825,7 @@ export function buildConsensusVoteResponse({
     if (eligibleCount === 0 && Object.keys(proposalsDetail).length === 0) continue;
 
     const bySubtype = Object.fromEntries(
-      ['upgrade', 'adr', 'economic'].map((st) => {
+      ['upgrade', 'adr', 'economic', 'version'].map((st) => {
         const s = subAcc[st];
         const sortedSub = [...s.delays].sort((a, b) => a - b);
         return [st, {

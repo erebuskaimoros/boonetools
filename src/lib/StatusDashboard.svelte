@@ -143,6 +143,12 @@
   $: churnStatus = currentDashboard?.churn || {
     isPaused: false,
     isInProgress: false,
+    haltChurning: false,
+    pausedBySigningHalt: false,
+    pauseChurnOnSigningHalt: 0,
+    signingHaltGlobal: false,
+    signingHaltedChains: [],
+    pauseReason: null,
     mimirValue: 0,
     lastChurnHeight: 0,
     lastChurnTimestampMs: 0,
@@ -153,6 +159,13 @@
     blocksRemaining: 0,
     estimated: true
   };
+  $: churnSigningHaltBadge = churnStatus.signingHaltGlobal
+    ? '[HALTSIGNING=1]'
+    : (Array.isArray(churnStatus.signingHaltedChains) && churnStatus.signingHaltedChains.length === 1
+      ? `[HALTSIGNING${churnStatus.signingHaltedChains[0]}=1]`
+      : (Array.isArray(churnStatus.signingHaltedChains) && churnStatus.signingHaltedChains.length > 1
+        ? `[HALTSIGNING: ${churnStatus.signingHaltedChains.join(', ')}]`
+        : ''));
   $: churnCountdown = formatChurnCountdown(churnStatus, countdownNowMs, { consensusStalled });
   $: churnDisplayState = getChurnDisplayState(churnStatus, { consensusStalled });
   $: governanceVotes = currentDashboard?.votes?.governance || [];
@@ -680,7 +693,17 @@
             <div>
               <small>VALIDATOR CHURN</small>
               <strong>{churnDisplayState}</strong>
-              <span class="churn-mimir">[HALTCHURNING={churnStatus.mimirValue}]</span>
+              {#if churnStatus.pausedBySigningHalt && !churnStatus.haltChurning}
+                <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt}]</span>
+                {#if churnSigningHaltBadge}
+                  <span class="churn-mimir">{churnSigningHaltBadge}</span>
+                {/if}
+              {:else}
+                <span class="churn-mimir">[HALTCHURNING={churnStatus.mimirValue}]</span>
+                {#if churnStatus.pausedBySigningHalt && churnSigningHaltBadge}
+                  <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt} · {churnSigningHaltBadge.slice(1, -1)}]</span>
+                {/if}
+              {/if}
             </div>
           </div>
           <div class="churn-meta">
@@ -1367,7 +1390,7 @@
   .churn-link { display: inline-block; margin-top: 4px; color: var(--term-text-3); font: 700 10px/1.4 'JetBrains Mono', monospace; letter-spacing: .06em; text-decoration: none; text-transform: uppercase; white-space: nowrap; }
   .churn-link span,
   .churn-link:hover { color: #00cc66; }
-  .churn-mimir { display: block; margin-top: 4px; color: var(--term-text-6); font: 9px/1.3 'JetBrains Mono', monospace; white-space: nowrap; }
+  .churn-mimir { display: block; margin-top: 4px; color: var(--term-text-6); font: 9px/1.3 'JetBrains Mono', monospace; white-space: normal; overflow-wrap: anywhere; }
 
   .metric-grid {
     display: grid;

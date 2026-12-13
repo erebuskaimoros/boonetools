@@ -270,6 +270,27 @@ function buildConsensusStatus(latestBlock, nowMs, currentHeight, stallThresholdM
   };
 }
 
+function resolveConfigInt64(mimirByKey, constants, mimirKey, constantName) {
+  const rawMimir = mimirByKey.get(mimirKey);
+  if (rawMimir !== undefined && rawMimir !== null && rawMimir !== '') {
+    const parsedMimir = Number(rawMimir);
+    if (Number.isFinite(parsedMimir) && parsedMimir >= 0) {
+      return Math.trunc(parsedMimir);
+    }
+  }
+  const int64Values = constants?.int_64_values && typeof constants.int_64_values === 'object'
+    ? constants.int_64_values
+    : constants;
+  const rawConstant = int64Values?.[constantName];
+  if (rawConstant !== undefined && rawConstant !== null && rawConstant !== '') {
+    const parsedConstant = Number(rawConstant);
+    if (Number.isFinite(parsedConstant)) {
+      return Math.trunc(parsedConstant);
+    }
+  }
+  return 0;
+}
+
 export function buildChurnStatus(
   mimir = {},
   currentHeight = 0,
@@ -278,13 +299,14 @@ export function buildChurnStatus(
   nowMs = Date.now(),
   network = {},
   midgardNetwork = {},
-  nodes = []
+  nodes = [],
+  options = {}
 ) {
   const mimirByKey = new Map(
     Object.entries(mimir || {}).map(([key, value]) => [key.toUpperCase(), value])
   );
   const height = numberValue(currentHeight);
-  const isPaused = isHeightMimirActive(mimirByKey.get('HALTCHURNING'), height);
+  const haltChurning = isHeightMimirActive(mimirByKey.get('HALTCHURNING'), height);
   const latestChurn = [...(Array.isArray(churns) ? churns : [])]
     .filter((row) => numberValue(row?.height) > 0)
     .sort((left, right) => numberValue(right.height) - numberValue(left.height))[0];
@@ -343,9 +365,41 @@ export function buildChurnStatus(
       numberValue(node?.status_since) > lastChurnHeight &&
       numberValue(node?.status_since) <= height
     ));
+  const isInProgress = network?.vaults_migrating === true || readyKeygenInProgress;
+  // Matches ThorNode ValidatorMgr.BeginBlock (PauseChurnOnSigningHalt):
+  // when > 0, churn start is skipped while HALTSIGNING or HALTSIGNING<CHAIN>
+  // covers an active external vault chain. HALTOUTBOUND does not pause churn.
+  const pauseChurnOnSigningHalt = resolveConfigInt64(
+    mimirByKey,
+    options?.constants,
+    'PAUSECHURNONSIGNINGHALT',
+    'PauseChurnOnSigningHalt'
+  );
+  const connectedChains = [...new Set(
+    (Array.isArray(options?.chains) ? options.chains : [])
+      .map((entry) => String(typeof entry === 'string' ? entry : (entry?.chain || '')).trim().toUpperCase())
+      .filter((chain) => chain && chain !== 'THOR')
+  )].sort((left, right) => left.localeCompare(right));
+  const signingHaltGlobal = isHeightMimirActive(mimirByKey.get('HALTSIGNING'), height);
+  const signingHaltedChains = connectedChains.filter((chain) => (
+    isHeightMimirActive(mimirByKey.get(`HALTSIGNING${chain}`), height)
+  ));
+  const hasSigningHalt = signingHaltGlobal || signingHaltedChains.length > 0;
+  const pausedBySigningHalt = pauseChurnOnSigningHalt > 0 && !isInProgress && hasSigningHalt;
+  const isPaused = haltChurning || pausedBySigningHalt;
+  const pauseReason = haltChurning
+    ? 'halt_churning'
+    : (pausedBySigningHalt ? 'signing_halt' : null);
+
   return {
     isPaused,
-    isInProgress: network?.vaults_migrating === true || readyKeygenInProgress,
+    isInProgress,
+    haltChurning,
+    pausedBySigningHalt,
+    pauseChurnOnSigningHalt,
+    signingHaltGlobal,
+    signingHaltedChains,
+    pauseReason,
     mimirValue: numberValue(mimirByKey.get('HALTCHURNING')),
     lastChurnHeight,
     lastChurnTimestampMs,
@@ -367,6 +421,7 @@ function updateDescription(key, value) {
   if (normalized === 'HALTSIGNING') return enabled ? 'Global outbound signing resumed' : 'Global outbound signing halted';
   if (normalized === 'HALTCHAINGLOBAL') return enabled ? 'All chains resumed' : 'All chains halted';
   if (normalized === 'HALTCHURNING') return enabled ? 'Validator churning resumed' : 'Validator churning paused';
+  if (normalized === 'PAUSECHURNONSIGNINGHALT') return enabled ? 'Pause churn on signing halt disabled' : 'Pause churn on signing halt enabled';
   if (normalized === 'PAUSELP') return enabled ? 'LP deposits and withdrawals resumed' : 'LP deposits and withdrawals paused';
   let match = normalized.match(/^HALT(.+)TRADING$/);
   if (match) return `${match[1]} trading ${enabled ? 'resumed' : 'halted'}`;
@@ -558,7 +613,11 @@ export function buildStatusNetworkReadModel(input = {}) {
     anchorTimeMs,
     networkSnapshot.network,
     networkSnapshot.midgard_network,
-    nodes
+    nodes,
+    {
+      constants: networkSnapshot.constants,
+      chains
+    }
   );
   return {
     schema_version: 2,

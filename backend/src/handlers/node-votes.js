@@ -1184,11 +1184,22 @@ export async function loadCurrentNodeVoteChainState(options = {}) {
     lastChurnTimestampMs
   });
 
+  const currentVersion = String(core?.version?.current || '').trim() || (() => {
+    const counts = new Map();
+    for (const node of nodes) {
+      if (node?.status !== 'Active') continue;
+      const ver = String(node?.version || '').trim();
+      if (ver) counts.set(ver, (counts.get(ver) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  })();
+
   return {
     currentMimirValues,
     currentMimirValuesAvailable,
     currentConstants: constants,
     currentConstantsAvailable,
+    currentVersion,
     mimirUpdatedAt: core?.field_meta?.mimir?.fetched_at || null,
     constantsUpdatedAt: core?.field_meta?.constants?.fetched_at || null,
     currentNodeMimirsByKey: nodeMimirs
@@ -1384,14 +1395,48 @@ async function loadProtocolMimirChangesByKey(client, since) {
   return byKey;
 }
 
+async function loadNodeVersionUpdateRows(client, since) {
+  try {
+    const result = await client.query(
+      `select canonical_key, tx_id, height, block_time, event_index, node_address,
+              node_operator_address, node_status, version, origin, source, observed_at
+       from node_version_updates
+       where block_time is null or block_time >= $1
+       order by block_time desc nulls last, height desc, tx_id desc, event_index desc
+       limit $2`,
+      [since, MAX_ROWS]
+    );
+    return (result.rows || []).map((row) => ({
+      canonical_key: String(row.canonical_key || ''),
+      tx_id: String(row.tx_id || ''),
+      height: Number(row.height) || 0,
+      block_time: toIsoString(row.block_time),
+      event_index: Number(row.event_index) || 0,
+      node_address: String(row.node_address || '').trim(),
+      node_operator_address: String(row.node_operator_address || '').trim(),
+      node_status: String(row.node_status || '').trim(),
+      version: String(row.version || '').trim(),
+      origin: String(row.origin || 'tx').trim(),
+      source: String(row.source || '').trim(),
+      observed_at: toIsoString(row.observed_at)
+    }));
+  } catch (error) {
+    if (error?.code === '42P01' || /node_version_updates/i.test(String(error?.message || ''))) {
+      return [];
+    }
+    throw error;
+  }
+}
+
 async function buildNodeVotesPayload(client, options = {}) {
   const now = options.now instanceof Date ? options.now : new Date();
   const days = Math.min(366, Math.max(1, Number(options.days) || DEFAULT_DAYS));
   const backend = await loadBackendState(client);
   const since = options.since || backend.sync?.start_time || subtractMonths(now, 6).toISOString();
-  const [rows, protocolMimirChangesByKey] = await Promise.all([
+  const [rows, protocolMimirChangesByKey, versionRows] = await Promise.all([
     loadNodeVoteRows(client, since),
-    loadProtocolMimirChangesByKey(client, since)
+    loadProtocolMimirChangesByKey(client, since),
+    loadNodeVersionUpdateRows(client, since)
   ]);
   let chainState = options.chainState || null;
   if (!chainState && options.allowProvider === true) {
@@ -1429,6 +1474,11 @@ async function buildNodeVotesPayload(client, options = {}) {
   const consensusResponse = buildConsensusVoteResponse({
     rows,
     byVote,
+    versionRows,
+    upgradeProposals: chainState.upgradeProposals
+      || Object.values(chainState.currentUpgradeProposalsByKey || {}),
+    activeNodeCount: Number(chainState.activeNodeCount) || 0,
+    currentVersion: chainState.currentVersion || '',
     nodes: chainState.nodeTenures || [],
     nodeToOperator: chainState.nodeOperatorsByNode || chainState.activeNodes || [],
     nowMs: now.getTime()

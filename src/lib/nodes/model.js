@@ -365,6 +365,7 @@ export function resolveGovernanceParams(mimir = {}, constants = {}) {
   const minimumNodesForBFT = constNum('MinimumNodesForBFT', 4);
   const maxBondProviders = mimirNum('MAXBONDPROVIDERS') ?? constNum('MaxBondProviders', 100);
   const haltChurningVal = mimirNum('HALTCHURNING') ?? 0;
+  const pauseChurnOnSigningHalt = mimirNum('PAUSECHURNONSIGNINGHALT') ?? constNum('PauseChurnOnSigningHalt', 0);
 
   return {
     minimumBondE8: minBondE8,
@@ -380,7 +381,8 @@ export function resolveGovernanceParams(mimir = {}, constants = {}) {
     maxMissingBlockChurnOut,
     minimumNodesForBFT,
     maxBondProviders,
-    haltChurning: haltChurningVal >= 1
+    haltChurning: haltChurningVal >= 1,
+    pauseChurnOnSigningHalt
   };
 }
 
@@ -717,8 +719,24 @@ function resolveChurnSummary({ snapshot, statusLive, currentHeight, anchorTimeMs
     || toPositiveInt(snapshot?.network?.next_churn_height)
     || (lastChurnHeight > 0 ? lastChurnHeight + churnInterval : 0);
 
-  const isPaused = Boolean(governance.haltChurning || statusChurn?.isPaused);
   const vaultsMigrating = Boolean(snapshot?.network?.vaults_migrating);
+  const mimirByKey = new Map(
+    Object.entries(snapshot?.mimir || {}).map(([key, value]) => [key.toUpperCase(), Number(value)])
+  );
+  const isMimirHeightActive = (val) => Number.isFinite(val) && val > 0 && (currentHeight <= 0 || val <= currentHeight);
+  const fallbackSigningGlobal = isMimirHeightActive(mimirByKey.get('HALTSIGNING'));
+  const fallbackSigningChains = [...new Set(
+    (Array.isArray(snapshot?.inbound_addresses) ? snapshot.inbound_addresses : [])
+      .map((entry) => String(entry?.chain || '').trim().toUpperCase())
+      .filter((chain) => chain && chain !== 'THOR')
+  )].filter((chain) => isMimirHeightActive(mimirByKey.get(`HALTSIGNING${chain}`))).sort();
+  const fallbackPausedBySigningHalt = (governance.pauseChurnOnSigningHalt || 0) > 0
+    && !vaultsMigrating
+    && (fallbackSigningGlobal || fallbackSigningChains.length > 0);
+  const pausedBySigningHalt = statusChurn?.pausedBySigningHalt !== undefined
+    ? Boolean(statusChurn.pausedBySigningHalt)
+    : fallbackPausedBySigningHalt;
+  const isPaused = Boolean(governance.haltChurning || statusChurn?.isPaused || pausedBySigningHalt);
 
   const elapsedBlocks = lastChurnHeight > 0 && currentHeight > lastChurnHeight
     ? currentHeight - lastChurnHeight
@@ -756,6 +774,7 @@ function resolveChurnSummary({ snapshot, statusLive, currentHeight, anchorTimeMs
 
   return {
     isPaused,
+    pausedBySigningHalt,
     vaultsMigrating,
     isOverdue,
     lastChurnHeight,

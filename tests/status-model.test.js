@@ -537,6 +537,119 @@ test('churn status keeps an exact-height target available as due now', () => {
   assert.equal(status.nextChurnSource, 'midgard');
 });
 
+test('churn status pauses when PauseChurnOnSigningHalt=1 and a connected chain has HALTSIGNING active', () => {
+  const now = Date.UTC(2026, 11, 13, 12);
+  const baseConstants = { int_64_values: { PauseChurnOnSigningHalt: 1 } };
+  const chains = [{ chain: 'BTC' }, { chain: 'ETH' }];
+
+  const pausedByChain = buildChurnStatus(
+    { HALTCHURNING: 0, HALTSIGNINGBTC: 1 },
+    29_080_000,
+    [{ height: 29_000_000, date: String((now - 300_000) * 1_000_000) }],
+    [],
+    now,
+    { vaults_migrating: false },
+    { nextChurnHeight: '29080500' },
+    [],
+    { constants: baseConstants, chains }
+  );
+  assert.equal(pausedByChain.isPaused, true);
+  assert.equal(pausedByChain.haltChurning, false);
+  assert.equal(pausedByChain.pausedBySigningHalt, true);
+  assert.equal(pausedByChain.pauseChurnOnSigningHalt, 1);
+  assert.equal(pausedByChain.signingHaltGlobal, false);
+  assert.deepEqual(pausedByChain.signingHaltedChains, ['BTC']);
+  assert.equal(pausedByChain.pauseReason, 'signing_halt');
+
+  // Mimir override PAUSECHURNONSIGNINGHALT=0 disables the constant default of 1.
+  const disabledByMimir = buildChurnStatus(
+    { HALTCHURNING: 0, HALTSIGNINGBTC: 1, PAUSECHURNONSIGNINGHALT: 0 },
+    29_080_000,
+    [],
+    [],
+    now,
+    { vaults_migrating: false },
+    {},
+    [],
+    { constants: baseConstants, chains }
+  );
+  assert.equal(disabledByMimir.isPaused, false);
+  assert.equal(disabledByMimir.pausedBySigningHalt, false);
+  assert.equal(disabledByMimir.pauseChurnOnSigningHalt, 0);
+
+  // Global HALTSIGNING pauses churn; HALTOUTBOUND and unconnected chains do not.
+  const pausedByGlobal = buildChurnStatus(
+    { HALTCHURNING: 0, HALTSIGNING: 1 },
+    29_080_000,
+    [],
+    [],
+    now,
+    { vaults_migrating: false },
+    {},
+    [],
+    { constants: baseConstants, chains }
+  );
+  assert.equal(pausedByGlobal.isPaused, true);
+  assert.equal(pausedByGlobal.signingHaltGlobal, true);
+  assert.equal(pausedByGlobal.pausedBySigningHalt, true);
+
+  const notPausedByOutboundOrUnconnected = buildChurnStatus(
+    { HALTCHURNING: 0, HALTOUTBOUNDBTC: 1, HALTSIGNINGTERRA: 1, HALTSIGNINGBTC: 29_080_001 },
+    29_080_000,
+    [],
+    [],
+    now,
+    { vaults_migrating: false },
+    {},
+    [],
+    { constants: baseConstants, chains }
+  );
+  assert.equal(notPausedByOutboundOrUnconnected.isPaused, false);
+  assert.equal(notPausedByOutboundOrUnconnected.pausedBySigningHalt, false);
+
+  // An already-migrating churn is not overridden as paused by PauseChurnOnSigningHalt.
+  const migrating = buildChurnStatus(
+    { HALTCHURNING: 0, HALTSIGNINGBTC: 1 },
+    29_080_000,
+    [],
+    [],
+    now,
+    { vaults_migrating: true },
+    {},
+    [],
+    { constants: baseConstants, chains }
+  );
+  assert.equal(migrating.isInProgress, true);
+  assert.equal(migrating.isPaused, false);
+  assert.equal(migrating.pausedBySigningHalt, false);
+});
+
+test('status network read model propagates PauseChurnOnSigningHalt from networkSnapshot constants', () => {
+  const model = buildStatusNetworkReadModel({
+    generatedAt: '2026-12-13T12:00:00Z',
+    networkSnapshot: {
+      inbound_addresses: [
+        { chain: 'BTC', halted: true, chain_trading_paused: true, chain_lp_actions_paused: false },
+        { chain: 'ETH', halted: false, chain_trading_paused: false, chain_lp_actions_paused: false }
+      ],
+      mimir: { HALTCHURNING: 0, HALTSIGNINGBTC: 1 },
+      constants: { int_64_values: { PauseChurnOnSigningHalt: 1 } },
+      lastblock: [
+        { chain: 'BTC', thorchain: 29_080_000, last_observed_in: 980_000, last_signed_out: 979_999 },
+        { chain: 'ETH', thorchain: 29_080_000, last_observed_in: 26_622_000, last_signed_out: 26_622_000 }
+      ],
+      nodes: [{ status: 'Active', version: '3.22.2', status_since: 28_766_910 }],
+      network: { vaults_migrating: false },
+      churns: [{ height: '28766910', date: String(Date.UTC(2026, 10, 21, 0) * 1_000_000) }]
+    }
+  });
+
+  assert.equal(model.churn.isPaused, true);
+  assert.equal(model.churn.pausedBySigningHalt, true);
+  assert.deepEqual(model.churn.signingHaltedChains, ['BTC']);
+  assert.equal(model.churn.pauseChurnOnSigningHalt, 1);
+});
+
 test('status updates translate effective halt values into plain language', () => {
   const updates = getRecentStatusUpdates([
     {

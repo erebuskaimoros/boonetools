@@ -343,7 +343,13 @@ export function buildOperatorsModel(snapshot = {}, {
   });
   const voteProposalsCatalog = Array.isArray(voteStats?.proposals) ? voteStats.proposals : [];
   const trackedProposalCount = Number(voteStats?.tracked_proposals) || voteProposalsCatalog.length;
-  const voteBreakdown = voteStats?.breakdown || { upgrade: 0, adr: 0, economic: 0 };
+  const voteBreakdown = {
+    upgrade: 0,
+    adr: 0,
+    economic: 0,
+    version: 0,
+    ...(voteStats?.breakdown || {})
+  };
 
   const leaderboardByNode = new Map();
   for (const row of Array.isArray(leaderboard?.rows) ? leaderboard.rows : []) {
@@ -556,10 +562,12 @@ export function buildOperatorsModel(snapshot = {}, {
       eligibleProposalCount,
       trackedProposalCount,
       voteParticipationPct: opVote?.participation_pct ?? (eligibleProposalCount > 0 ? (votedProposalCount / eligibleProposalCount) * 100 : 0),
-      voteBySubtype: opVote?.by_subtype || {
+      voteBySubtype: {
         upgrade: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
         adr: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
-        economic: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null }
+        economic: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
+        version: { count: 0, missed: 0, eligible: 0, avg_ms: null, median_ms: null },
+        ...(opVote?.by_subtype || {})
       },
       voteProposals,
       nodes: enrichedNodes

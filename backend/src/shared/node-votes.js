@@ -10,7 +10,7 @@ import {
   selectPreferredEventRows,
   withEventTransaction
 } from '../lib/provenance.js';
-import { sleep } from '../lib/utils.js';
+import { chunkArray, sleep } from '../lib/utils.js';
 import { fetchThorchainRpc } from './rpc.js';
 import { fetchThorchain } from './thornode.js';
 import { resolveThorchainBlockTime } from './chain-data.js';
@@ -407,6 +407,106 @@ export function parseNodeVoteTxSearchTx(tx, blockTime = null) {
     blockTime,
     source: 'backfill'
   });
+}
+
+export function parseNodeVersionTxSearchTx(tx, blockTime = null) {
+  return parseNodeVersionEvents(tx?.tx_result?.events || [], {
+    txId: tx?.hash || '',
+    height: Number(tx?.height || 0),
+    blockTime,
+    origin: 'tx',
+    source: 'backfill'
+  });
+}
+
+export async function upsertNodeVersionUpdates(client, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return 0;
+  }
+
+  const deduped = new Map();
+  const nowIso = new Date().toISOString();
+  for (const row of rows) {
+    const height = Math.trunc(Number(row?.height) || 0);
+    const nodeAddress = String(row?.node_address || '').trim();
+    const version = String(row?.version || '').trim();
+    if (height <= 0 || !nodeAddress || !version) continue;
+    const canonicalKey = String(row?.canonical_key || '').trim()
+      || ['set-version', String(height), nodeAddress.toLowerCase(), version].join(':');
+    const normalized = {
+      canonical_key: canonicalKey,
+      tx_id: String(row?.tx_id || '').trim().toUpperCase(),
+      height,
+      block_time: toIsoOrNull(row?.block_time),
+      event_index: Math.max(0, Math.trunc(Number(row?.event_index) || 0)),
+      node_address: nodeAddress,
+      node_operator_address: String(row?.node_operator_address || '').trim(),
+      node_status: normalizeNodeStatus(row?.node_status || ''),
+      version,
+      origin: String(row?.origin || 'tx').trim() || 'tx',
+      source: String(row?.source || 'rpc').trim() || 'rpc',
+      observed_at: toIsoOrNull(row?.observed_at) || nowIso,
+      updated_at: nowIso
+    };
+    const prev = deduped.get(canonicalKey);
+    if (!prev) {
+      deduped.set(canonicalKey, normalized);
+    } else {
+      deduped.set(canonicalKey, {
+        ...prev,
+        tx_id: prev.tx_id || normalized.tx_id,
+        block_time: prev.block_time || normalized.block_time,
+        node_operator_address: prev.node_operator_address || normalized.node_operator_address,
+        node_status: prev.node_status || normalized.node_status,
+        origin: prev.origin === 'tx' ? prev.origin : normalized.origin
+      });
+    }
+  }
+
+  const records = [...deduped.values()];
+  if (records.length === 0) return 0;
+
+  for (const chunk of chunkArray(records, 250)) {
+    const values = [];
+    const tuples = chunk.map((record) => {
+      const start = values.length + 1;
+      values.push(
+        record.canonical_key,
+        record.tx_id,
+        record.height,
+        record.block_time,
+        record.event_index,
+        record.node_address,
+        record.node_operator_address,
+        record.node_status,
+        record.version,
+        record.origin,
+        record.source,
+        record.observed_at,
+        record.updated_at
+      );
+      return `($${start}, $${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, $${start + 7}, $${start + 8}, $${start + 9}, $${start + 10}, $${start + 11}, $${start + 12})`;
+    });
+    await client.query(
+      `insert into node_version_updates (
+         canonical_key, tx_id, height, block_time, event_index,
+         node_address, node_operator_address, node_status, version,
+         origin, source, observed_at, updated_at
+       ) values ${tuples.join(', ')}
+       on conflict (canonical_key) do update set
+         tx_id = case when node_version_updates.tx_id <> '' then node_version_updates.tx_id else excluded.tx_id end,
+         block_time = coalesce(node_version_updates.block_time, excluded.block_time),
+         node_operator_address = case when excluded.node_operator_address <> '' then excluded.node_operator_address else node_version_updates.node_operator_address end,
+         node_status = case when excluded.node_status <> '' then excluded.node_status else node_version_updates.node_status end,
+         origin = case when node_version_updates.origin = 'tx' then node_version_updates.origin else excluded.origin end,
+         source = excluded.source,
+         observed_at = least(node_version_updates.observed_at, excluded.observed_at),
+         updated_at = excluded.updated_at`,
+      values
+    );
+  }
+
+  return records.length;
 }
 
 export function parseNodeVoteCosmosTxResponse(txResponse) {
@@ -1069,6 +1169,29 @@ async function fetchNodeUpgradeRowsFromRpc(startTime, endTime, options = {}) {
   return { ...range, total: txResult.total, txs: txResult.txs, rows };
 }
 
+async function fetchNodeVersionRowsFromRpc(startTime, endTime, options = {}) {
+  const range = await (options.resolveRange || resolveNodeVoteHeightRange)(startTime, endTime, options);
+  const { startHeight, endHeight } = range;
+  const txResult = await fetchNodeVoteTxs(
+    { startHeight, endHeight },
+    {
+      transportOptions: { cooldownClient: options.client, rpcUrls: range.rpcUrls },
+      eventQueries: [NODE_VERSION_EVENT_QUERY]
+    }
+  );
+  const heights = [...new Set(
+    txResult.txs
+      .map((tx) => Number(tx?.height || 0))
+      .filter((height) => height > 0)
+  )];
+  const blockTimes = await fetchBlockTimesForHeights(heights, options);
+  const rows = txResult.txs.flatMap((tx) => (
+    parseNodeVersionTxSearchTx(tx, blockTimes.get(Number(tx?.height || 0)) || null)
+  ));
+
+  return { ...range, total: txResult.total, txs: txResult.txs, rows };
+}
+
 async function fetchBlockTimesForHeights(heights, options = {}) {
   const times = new Map();
 
@@ -1128,9 +1251,12 @@ export async function runNodeVoteBackfill(client, options = {}) {
   const fullStartTime = sixMonthsAgo(new Date(latestTime)).toISOString();
   let savedPrimary = await loadVoteScan(client, 'mimir');
   let savedUpgrade = await loadVoteScan(client, 'upgrades');
+  let savedVersion = await loadVoteScan(client, 'versions');
   const window = voteScanWindow({ previous: savedPrimary,
     endTime: latestTime, startTime: options.startTime, fullStartTime });
   const upgradeWindow = voteScanWindow({ previous: savedUpgrade,
+    endTime: latestTime, startTime: options.startTime, fullStartTime });
+  const versionWindow = voteScanWindow({ previous: savedVersion,
     endTime: latestTime, startTime: options.startTime, fullStartTime });
   const ranges = new Map();
   const statuses = new Map();
@@ -1215,6 +1341,36 @@ export async function runNodeVoteBackfill(client, options = {}) {
   const inserted = await (options.upsertVotes || upsertNodeVotes)(client, rows);
   if (primaryRange) savedPrimary = await saveVoteScan(client, 'mimir', { ...primaryRange, source: 'rpc' });
   if (upgradeRange) savedUpgrade = await saveVoteScan(client, 'upgrades', { ...upgradeRange, source: 'rpc' });
+
+  let versionRange = null;
+  let versionTxSearchTotal = 0;
+  let versionTxCount = 0;
+  let versionEventCount = 0;
+  let versionUpserted = 0;
+  let versionError = '';
+  try {
+    const versionResult = await (options.fetchVersionRows || fetchNodeVersionRowsFromRpc)(
+      versionWindow.startTime,
+      latestTime,
+      { client, startHeight: versionWindow.startHeight, resolveRange }
+    );
+    const enrichedVersionRows = options.enrichRows
+      ? await options.enrichRows(versionResult.rows)
+      : await enrichRowsWithNodeMetadata(versionResult.rows, { client });
+    versionUpserted = await (options.upsertVersionUpdates || upsertNodeVersionUpdates)(client, enrichedVersionRows);
+    versionRange = { startTime: versionWindow.startTime, endTime: latestTime, ...versionResult };
+    versionTxSearchTotal = versionResult.total;
+    versionTxCount = versionResult.txs.length;
+    versionEventCount = enrichedVersionRows.length;
+    savedVersion = await saveVoteScan(client, 'versions', { ...versionRange, source: 'rpc' });
+    startHeight = startHeight || versionResult.startHeight;
+    endHeight = Math.max(endHeight, versionResult.endHeight);
+  } catch (error) {
+    // Version update history is additive for operator responsiveness scoring.
+    // Preserve Mimir and upgrade ingestion if the version scan fails.
+    versionError = error?.message || String(error);
+  }
+
   let protocolMimir = null;
   let protocolMimirError = '';
   try {
@@ -1249,6 +1405,13 @@ export async function runNodeVoteBackfill(client, options = {}) {
     upgrade_history_status: upgradeError ? 'degraded' : savedUpgrade?.historyComplete === false ? 'partial' : 'complete',
     upgrade_coverage: savedUpgrade,
     upgrade_event_count: rows.filter((row) => row.mimir_key.startsWith('UPGRADE-')).length,
+    version_tx_search_total: versionTxSearchTotal,
+    version_tx_count: versionTxCount,
+    version_event_count: versionEventCount,
+    version_upserted: versionUpserted,
+    version_error: versionError,
+    version_history_status: versionError ? 'degraded' : savedVersion?.historyComplete === false ? 'partial' : 'complete',
+    version_coverage: savedVersion,
     protocol_mimir: protocolMimir,
     protocol_mimir_error: protocolMimirError,
     protocol_mimir_history_status: protocolMimirError ? 'degraded' : protocolMimir?.history_complete === false ? 'partial' : 'complete',

@@ -358,12 +358,14 @@
 
   function subtypeLabel(subtype) {
     if (subtype === 'upgrade') return 'UPGRADE';
+    if (subtype === 'version') return 'VERSION';
     if (subtype === 'adr') return 'ADR';
     return 'ECO MIMIR';
   }
 
   function subtypeBadgeClass(subtype) {
     if (subtype === 'upgrade') return 'tag info';
+    if (subtype === 'version') return 'tag rb';
     if (subtype === 'adr') return 'tag amber';
     return 'tag ok';
   }
@@ -371,19 +373,22 @@
   function voteBreakdownTooltip(op) {
     if (!op.eligibleProposalCount) {
       return op.trackedProposalCount > 0
-        ? `No eligible 2/3-consensus votes observed in the 6m window`
-        : '2/3-consensus vote history unavailable';
+        ? `No eligible 2/3-consensus votes or version updates observed in the 6m window`
+        : '2/3-consensus vote & version history unavailable';
     }
     const parts = [
       `Avg: ${formatVoteResponseDuration(op.voteAvgResponseMs)} · Median: ${formatVoteResponseDuration(op.voteMedianResponseMs)}`,
-      `Eligible 2/3 proposals while active: ${op.votedProposalCount} voted, ${op.missedProposalCount} missed of ${op.eligibleProposalCount} (${op.voteParticipationPct.toFixed(0)}%)`
+      `Eligible 2/3 votes & version updates while active: ${op.votedProposalCount} done, ${op.missedProposalCount} missed of ${op.eligibleProposalCount} (${op.voteParticipationPct.toFixed(0)}%)`
     ];
     if (op.missedProposalCount > 0 && op.voteVotedOnlyAvgMs !== null) {
-      parts.push(`Voted-only avg: ${formatVoteResponseDuration(op.voteVotedOnlyAvgMs)} (missed votes count until vote passed, or uncapped if never passed)`);
+      parts.push(`Responded-only avg: ${formatVoteResponseDuration(op.voteVotedOnlyAvgMs)} (missed items count until passed / 2/3 adopted, or uncapped if never reached)`);
     }
     const sub = op.voteBySubtype;
     if ((sub.upgrade.eligible ?? sub.upgrade.count) > 0) {
       parts.push(`Upgrades (${sub.upgrade.count}/${sub.upgrade.eligible ?? sub.upgrade.count}): avg ${formatVoteResponseDuration(sub.upgrade.avg_ms)}`);
+    }
+    if ((sub.version?.eligible ?? sub.version?.count ?? 0) > 0) {
+      parts.push(`Versions (${sub.version.count}/${sub.version.eligible ?? sub.version.count}): avg ${formatVoteResponseDuration(sub.version.avg_ms)}`);
     }
     if ((sub.adr.eligible ?? sub.adr.count) > 0) {
       parts.push(`ADRs (${sub.adr.count}/${sub.adr.eligible ?? sub.adr.count}): avg ${formatVoteResponseDuration(sub.adr.avg_ms)}`);
@@ -481,8 +486,8 @@
           2/3 SLOTS <strong class="accent">{model.summary.opsFor667Slots} OPS</strong>
         </span>
         {#if model.summary.trackedProposalCount > 0}
-          <span class="ticker-chip" title="{model.summary.voteBreakdown.upgrade} upgrades · {model.summary.voteBreakdown.adr} ADRs · {model.summary.voteBreakdown.economic} economic Mimirs (≥10 voting nodes, 6m window)">
-            2/3 VOTES <strong>{model.summary.trackedProposalCount}</strong>
+          <span class="ticker-chip" title="{model.summary.voteBreakdown.upgrade} upgrades · {model.summary.voteBreakdown.version} versions · {model.summary.voteBreakdown.adr} ADRs · {model.summary.voteBreakdown.economic} economic Mimirs (6m window)">
+            2/3 VOTES + VER <strong>{model.summary.trackedProposalCount}</strong>
           </span>
         {/if}
       {/if}
@@ -715,7 +720,7 @@
                 <th class="num sortable" on:click={() => handleSort('avgSlashPerNode')} title="Average current slash points per scoped node (hover for fleet total and 10-churn avg)">
                   SLASH PTS{sortArrow('avgSlashPerNode', sortField, sortDirection)}
                 </th>
-                <th class="num sortable" on:click={() => handleSort('voteAvgResponseMs')} title="Average response delay across eligible 2/3-consensus votes (economic Mimirs, ADRs, upgrades). Missed votes while active count against the average.">
+                <th class="num sortable" on:click={() => handleSort('voteAvgResponseMs')} title="Average response delay across eligible 2/3-consensus votes (economic Mimirs, ADRs, scheduled upgrades) and rolling network version updates. Missed items while active count against the average.">
                   2/3 VOTE RESP.{sortArrow('voteAvgResponseMs', sortField, sortDirection)}
                 </th>
               </tr>
@@ -766,7 +771,7 @@
                             <span
                               role="note"
                               class="tag censor-flag"
-                              title={op.censorFlag.tooltip}
+                              aria-label={op.censorFlag.tooltip}
                               on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(op))}
                               on:mouseleave={hideTooltip}
                             >⚑ CENSOR</span>
@@ -878,7 +883,7 @@
                                 <span
                                   role="note"
                                   class="tag censor-flag"
-                                  title={op.censorFlag.tooltip}
+                                  aria-label={op.censorFlag.tooltip}
                                   on:mouseenter={(e) => showTooltip(e, censorOperatorTooltip(op))}
                                   on:mouseleave={hideTooltip}
                                 >⚑ CENSOR</span>
@@ -960,6 +965,9 @@
                             {#if op.eligibleProposalCount > 0}
                               <div class="subtype-pills">
                                 <span class="mini-stat">UPGRADES: <strong>{formatVoteResponseDuration(op.voteBySubtype.upgrade.avg_ms)}</strong> ({op.voteBySubtype.upgrade.count}/{op.voteBySubtype.upgrade.eligible ?? op.voteBySubtype.upgrade.count})</span>
+                                {#if (op.voteBySubtype.version?.eligible ?? op.voteBySubtype.version?.count ?? 0) > 0}
+                                  <span class="mini-stat">VERSIONS: <strong>{formatVoteResponseDuration(op.voteBySubtype.version.avg_ms)}</strong> ({op.voteBySubtype.version.count}/{op.voteBySubtype.version.eligible ?? op.voteBySubtype.version.count})</span>
+                                {/if}
                                 <span class="mini-stat">ADRs: <strong>{formatVoteResponseDuration(op.voteBySubtype.adr.avg_ms)}</strong> ({op.voteBySubtype.adr.count}/{op.voteBySubtype.adr.eligible ?? op.voteBySubtype.adr.count})</span>
                                 <span class="mini-stat">ECO MIMIRS: <strong>{formatVoteResponseDuration(op.voteBySubtype.economic.avg_ms)}</strong> ({op.voteBySubtype.economic.count}/{op.voteBySubtype.economic.eligible ?? op.voteBySubtype.economic.count})</span>
                               </div>
@@ -1058,14 +1066,20 @@
                                     {#each visibleProposals as p (p.id)}
                                       <tr>
                                         <td>
-                                          <a class="addr-link" href="/vote-tracker?key={encodeURIComponent(p.key)}">
-                                            {p.label}
-                                          </a>
+                                          {#if p.subtype === 'version'}
+                                            <a class="addr-link" href="/nodes">
+                                              {p.label}
+                                            </a>
+                                          {:else}
+                                            <a class="addr-link" href="/vote-tracker?key={encodeURIComponent(p.key)}">
+                                              {p.label}
+                                            </a>
+                                          {/if}
                                         </td>
                                         <td><span class={subtypeBadgeClass(p.subtype)}>{subtypeLabel(p.subtype)}</span></td>
                                         <td>
                                           <span class="tag" class:ok={p.passed} class:dim={!p.passed}>
-                                            {p.passed ? 'PASSED' : 'OPEN'}
+                                            {p.subtype === 'version' ? (p.passed ? 'ADOPTED' : 'ROLLING') : (p.passed ? 'PASSED' : 'OPEN')}
                                           </span>
                                         </td>
                                         <td class="num">
@@ -1231,6 +1245,7 @@
               </header>
               <p class="bd-lede">
                 Mean operator response delay across <strong>{model.summary.voteBreakdown.upgrade}</strong> upgrades,
+                <strong>{model.summary.voteBreakdown.version}</strong> rolling version updates,
                 <strong>{model.summary.voteBreakdown.adr}</strong> ADRs, and
                 <strong>{model.summary.voteBreakdown.economic}</strong> economic Mimir campaigns (6-month window).
               </p>
@@ -1267,7 +1282,7 @@
         <p><strong>Own Bond:</strong> Measures RUNE bonded directly by each node's <code>node_operator_address</code> across its own scoped nodes. Operators frequently use a hot operator wallet paired with separate cold bond wallets, which appear as external BPs on-chain.</p>
         <p><strong># of BPs:</strong> Counts unique funded bond provider addresses across an operator's scoped nodes (deduplicated across multi-node fleets). Hover the cell for total funded positions and whitelisted 0-bond slots.</p>
         <p><strong>Slash Points:</strong> Displays average live slash points per scoped node so large fleets compare fairly against solo nodes, with fleet totals and 10-churn <code>nodeop-leaderboard</code> averages available in hover tooltips and the row inspector.</p>
-        <p><strong>2/3 Consensus Vote Response:</strong> Tracks only 2/3-supermajority governance votes over the 6-month window — scheduled <code>UPGRADE-*</code> proposals, <code>ADR*</code> votes, and economic Mimirs with ≥10 distinct voting nodes (3-vote operational Mimirs excluded). Separate economic value campaigns (<code>key=value</code>) anchor to each campaign's first vote. Any proposal that went live while an operator had an active node counts toward its eligible set; not voting on an eligible proposal adds the time until the vote succeeded (passed), or uncapped elapsed time since launch if the vote never succeeded.</p>
+        <p><strong>2/3 Consensus Vote Response:</strong> Tracks 2/3-supermajority governance votes and rolling network version updates over the 6-month window — scheduled <code>UPGRADE-*</code> proposals, rolling <code>set_version</code> releases (excluding hard forks already counted under <code>UPGRADE-*</code>), <code>ADR*</code> votes, and economic Mimirs with ≥10 distinct voting nodes (3-vote operational Mimirs excluded). Separate economic value campaigns (<code>key=value</code>) anchor to each campaign's first vote, and version updates anchor to the first validator <code>set_version</code>. Any item that went live while an operator had an active node counts toward its eligible set; missing an eligible item adds the time until it passed (or reached 2/3 adoption), or uncapped elapsed time since launch if never reached.</p>
       </div>
     </section>
   {/if}

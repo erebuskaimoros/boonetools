@@ -16,6 +16,7 @@ import {
   parseNodeVersionEvents,
   parseNodeVoteEvents,
   parseUpgradeProposalEvents,
+  upsertNodeVersionUpdates,
   upsertNodeVotes,
   writeNodeVoteListenerHeartbeat
 } from './shared/node-votes.js';
@@ -646,6 +647,7 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   const acquireClient = deps.getClient || getClient;
   const enrichFn = deps.enrichRowsWithNodeMetadata || enrichRowsWithNodeMetadata;
   const upsertVotesFn = deps.upsertNodeVotes || upsertNodeVotes;
+  const upsertVersionsFn = deps.upsertNodeVersionUpdates || upsertNodeVersionUpdates;
   const upsertProtocolFn = deps.upsertProtocolMimirChanges || upsertProtocolMimirChanges;
   const notifyWakeFn = deps.notifyWorkWake || notifyWorkWake;
   const wakeClient = deps.notifyClient !== undefined ? deps.notifyClient : pool;
@@ -707,10 +709,12 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
 
   let committedVotes = [];
   let committedProtocol = [];
+  let committedVersions = [];
   let votesError = null;
   let protocolError = null;
+  let versionsError = null;
 
-  if (nodeVotes.length > 0 || protocolChanges.length > 0) {
+  if (nodeVotes.length > 0 || protocolChanges.length > 0 || versionEvents.length > 0) {
     const client = await acquireClient();
     try {
       if (nodeVotes.length > 0) {
@@ -753,6 +757,27 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
           protocolError = error;
           for (const key of protocolClaim.keys) deduper.release(key);
           logger(`Error persisting protocol Mimir events: ${error?.message || error}`);
+        }
+      }
+
+      if (versionEvents.length > 0) {
+        try {
+          const enrichedVersions = await Promise.resolve()
+            .then(() => enrichFn(versionEvents, {
+              client,
+              allowLiveNodesFallback: false,
+              maxUnknownLookups: 4,
+              lookupTimeoutMs: 2_000
+            }))
+            .catch(() => versionEvents);
+          const rowsToPersist = Array.isArray(enrichedVersions) && enrichedVersions.length > 0
+            ? enrichedVersions
+            : versionEvents;
+          await upsertVersionsFn(client, rowsToPersist);
+          committedVersions = rowsToPersist;
+        } catch (error) {
+          versionsError = error;
+          logger(`Error persisting node version update events: ${error?.message || error}`);
         }
       }
     } finally {
@@ -867,6 +892,7 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   return {
     votesCommitted: committedVotes.length,
     protocolCommitted: committedProtocol.length,
+    versionsCommitted: committedVersions.length,
     proposalsObserved: upgradeProposals.length,
     versionsObserved: versionEvents.length,
     statusChangesObserved: statusEvents.length,
@@ -876,7 +902,8 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     woke,
     wakePayload,
     votesError,
-    protocolError
+    protocolError,
+    versionsError
   };
 }
 
