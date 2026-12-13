@@ -234,21 +234,24 @@ export async function buildStatusInFlightSnapshot(options = {}) {
   const loadSwapFees = options.loadSwapFeesByTxId || defaultLoadSwapFeesByTxId;
   const generatedAt = options.generatedAt || new Date().toISOString();
 
-  const [coreResult, headResult, previousResult, completionsResult] = await Promise.allSettled([
-    loadCore(),
-    loadHead(options.client),
-    loadPrevious(),
-    loadCompletions()
-  ]);
+  // Run local DB metadata reads sequentially when sharing a single advisory-locked
+  // pg.Client so pg never queues concurrent queries on one connection.
+  let coreRecord = null;
+  let latestHead = null;
+  let previousRecord = null;
+  let streamCompletions = { lastSeenHeight: 0, completions: [] };
+  try { coreRecord = await loadCore(); } catch { coreRecord = null; }
+  try { latestHead = await loadHead(options.client); } catch { latestHead = null; }
+  try { previousRecord = await loadPrevious(); } catch { previousRecord = null; }
+  try {
+    const loaded = await loadCompletions();
+    if (loaded) streamCompletions = loaded;
+  } catch {
+    streamCompletions = { lastSeenHeight: 0, completions: [] };
+  }
 
-  const coreRecord = coreResult.status === 'fulfilled' ? coreResult.value : null;
   const corePayload = coreRecord?.payload || coreRecord || null;
-  const latestHead = headResult.status === 'fulfilled' ? headResult.value : null;
-  const previousRecord = previousResult.status === 'fulfilled' ? previousResult.value : null;
   const previousPayload = previousRecord?.payload || previousRecord || null;
-  const streamCompletions = completionsResult.status === 'fulfilled' && completionsResult.value
-    ? completionsResult.value
-    : { lastSeenHeight: 0, completions: [] };
 
   const thorOptions = {
     timeoutMs: positiveInt(options.timeoutMs, QUEUE_REQUEST_TIMEOUT_MS),
