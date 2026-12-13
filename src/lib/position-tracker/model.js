@@ -375,7 +375,7 @@ export function summarizeByAddress({ addresses = [], bondRows = [], lpRows = [],
 
 /**
  * Resolves whether a target bond `nodeAddress` belongs to a censor-flagged
- * operator (`.k6jt`, `.75l6`, `.pgtt`, `.n8ln`) using the loaded THORNode list.
+ * operator (`.k6jt`, `.75l6`, `.pgtt`, `.n8ln`, `.3n3a`) using the loaded THORNode list.
  */
 export function findCensorBondTarget(nodeAddress, nodes = []) {
   const target = lower(String(nodeAddress || '').trim());

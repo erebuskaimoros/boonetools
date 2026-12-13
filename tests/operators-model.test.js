@@ -487,6 +487,7 @@ test('censor operator flag tags censor operators on both Operators and Nodes mod
   const k6jt = 'thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt';
   const o75l6 = 'thor169wy974lr2c8gsesgv4jjf7z6czgge5pfa75l6';
   const pgtt = 'thor16sa3k77lffrdqm854djjr9lgzv777sadrhpgtt';
+  const o3n3a = 'thor1k8kmz5h7dfjthp56dducr9yxq4jjg9teju3n3a';
   const n8ln = 'thor1szt0v993la56rv2q05shjpur8pkjhgnnrdn8ln';
   const clean = 'thor145j86em232hwuh7h483eqe5shamnwp2wwqsg5j';
 
@@ -494,10 +495,15 @@ test('censor operator flag tags censor operators on both Operators and Nodes mod
   assert.equal(getOperatorCensorFlag(k6jt.toUpperCase())?.nodesVoted, 6);
   assert.equal(getOperatorCensorFlag(o75l6)?.label, 'CENSOR');
   assert.equal(getOperatorCensorFlag(pgtt)?.label, 'CENSOR');
+  assert.equal(getOperatorCensorFlag(o3n3a)?.label, 'CENSOR');
+  assert.equal(getOperatorCensorFlag(o3n3a)?.shortOp, '3n3a');
   assert.equal(getOperatorCensorFlag(n8ln)?.label, 'CENSOR');
   assert.equal(getOperatorCensorFlag(n8ln)?.shortOp, 'n8ln');
   assert.equal(getOperatorCensorFlag(clean), null);
   assert.match(getOperatorCensorFlag(k6jt).tooltip, /permissionless/i);
+  assert.match(getOperatorCensorFlag(o75l6).detail, /Bybit/i);
+  assert.match(getOperatorCensorFlag(pgtt).detail, /Bybit/i);
+  assert.match(getOperatorCensorFlag(o3n3a).detail, /Bybit/i);
   assert.match(getOperatorCensorFlag(n8ln).detail, /HALTTRADING=1/);
 
   const snapshot = {
