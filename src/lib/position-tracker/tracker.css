@@ -116,6 +116,20 @@
 .ptrack-modal-backdrop .chip-x:hover { color: var(--pt-error); }
 
 .ptrack .addr-wrap { margin-bottom: 10px; }
+.ptrack .addr-cell {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+}
+.ptrack .copy-mini {
+  background: transparent; border: 0; color: var(--pt-dimmest); font-family: var(--pt-mono); font-size: 11px;
+  line-height: 1; cursor: pointer; padding: 2px 4px; flex-shrink: 0; transition: color 0.15s ease;
+}
+.ptrack .copy-mini:hover, .ptrack .copy-mini.copied { color: var(--pt-accent); }
+.ptrack .amt-cell {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 1px; line-height: 1.25;
+}
+.ptrack .amt-main { color: inherit; }
+.ptrack .amt-sub { font-size: 11px; font-weight: 500; color: var(--pt-dim); }
+.ptrack .addr-table td { vertical-align: middle; }
 .ptrack .addr-focus {
   display: inline-flex; align-items: center; gap: 8px; background: none; border: 0; padding: 0; cursor: pointer;
   color: var(--pt-body); font-family: var(--pt-mono); font-size: 12px; text-align: left;
@@ -460,7 +474,9 @@
 }
 .ptrack .addr-list li:last-child { border-bottom: 0; }
 .ptrack .addr-list li.focused { background: var(--pt-focus-bg); box-shadow: inset 2px 0 0 var(--pt-accent); }
+.ptrack .addr-list .addr-cell { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .ptrack .addr-list .addr-focus { min-width: 0; min-height: 30px; }
+.ptrack .addr-list .copy-mini { min-height: 30px; padding: 2px 5px; }
 .ptrack .addr-list .addr-focus b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ptrack .addr-list .label-input { width: 100%; }
 .ptrack .addr-total { font-family: var(--pt-mono); font-size: 12px; font-weight: 700; color: var(--pt-text); white-space: nowrap; }

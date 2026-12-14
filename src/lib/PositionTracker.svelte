@@ -28,7 +28,7 @@
   import { findActiveCensorBondExposure } from './nodes/model.js';
   import { COMPACT_MAX_WIDTH, getTrackerStorage, isCompactLayout, loadLayoutPreference, saveLayoutPreference } from './position-tracker/layout.js';
   import { buildRuneRows, rowsFor, summarize, summarizeByAddress } from './position-tracker/model.js';
-  import { fmtAmount, fmtPct, shortAddr } from './position-tracker/format.js';
+  import { copyToClipboard, fmtAmount, fmtPct, fmtRuneAmount, shortAddr } from './position-tracker/format.js';
   import { walletAccounts, connectedWallets } from './limit-orders/store.js';
   import { currentCurrency, exchangeRates, formatCurrency, formatCurrencyWithDecimals, initCurrency } from './stores/currency.js';
   import { formatCountdown } from './utils/formatting.js';
@@ -91,6 +91,16 @@
   let viewportWidth = 1024;
   let layoutPreference = loadLayoutPreference();
   let layoutToggleButton;
+  let copiedKey = '';
+  let copiedTimer;
+
+  async function copyAddress(address, key) {
+    if (await copyToClipboard(address)) {
+      copiedKey = key;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => { copiedKey = ''; }, 1500);
+    }
+  }
 
   // Whole units hide small payouts and LP drift, so values under 100 keep their decimals.
   $: money = (usd) => (Math.abs(usd) > 0 && Math.abs(usd) < 100 ? formatCurrencyWithDecimals : formatCurrency)($exchangeRates, usd, $currentCurrency);
@@ -106,7 +116,7 @@
   };
   $: totals = summarize(view);
   $: portfolioUsd = summarize({ bondRows, lpRows, tcyRows, runeRows }).totalUsd;
-  $: addressRows = summarizeByAddress({ addresses, bondRows, lpRows, tcyRows, runeRows }).map((row, index) => ({ ...tracked[index], ...row }));
+  $: addressRows = summarizeByAddress({ addresses, bondRows, lpRows, tcyRows, runeRows, runePriceUsd: market.runePriceUsd }).map((row, index) => ({ ...tracked[index], ...row }));
   $: allocation = ALLOCATION.map((part) => ({ ...part, share: totals.totalUsd > 0 ? totals[part.key] / totals.totalUsd : 0 }));
   $: bondedAddresses = [...new Set(view.bondRows.map((row) => row.address))];
   // Clear summary values immediately when the selected address changes, even
@@ -445,6 +455,7 @@
   onDestroy(() => {
     clearTimeout(refreshTimer);
     clearInterval(clockTimer);
+    clearTimeout(copiedTimer);
   });
 </script>
 
@@ -620,18 +631,35 @@
                   <input class="label-input" bind:value={labelDraft} maxlength="32" placeholder="label" aria-label="Label for {row.address}" autofocus on:blur={saveLabel} />
                 </form>
               {:else}
-                <button
-                  class="addr-focus"
-                  aria-pressed={focusAddress === row.address}
-                  title={focusAddress === row.address ? 'Show all addresses' : `Show only ${row.address}`}
-                  on:click={() => toggleFocus(row.address)}
-                >
-                  <span class="chip-chain">{row.chain}</span>
-                  {#if row.label}<b>{row.label}</b><span class="addr-text">…{row.address.slice(-4)}</span>{:else}<span class="addr-text">{shortAddr(row.address, 8, 4)}</span>{/if}
-                </button>
+                <div class="addr-cell">
+                  <button
+                    class="addr-focus"
+                    aria-pressed={focusAddress === row.address}
+                    title={focusAddress === row.address ? 'Show all addresses' : `Show only ${row.address}`}
+                    on:click={() => toggleFocus(row.address)}
+                  >
+                    <span class="chip-chain">{row.chain}</span>
+                    {#if row.label}<b>{row.label}</b><span class="addr-text">…{row.address.slice(-4)}</span>{:else}<span class="addr-text">{shortAddr(row.address, 8, 4)}</span>{/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="copy-mini"
+                    class:copied={copiedKey === `addr:${row.address}`}
+                    aria-label="Copy address {row.address}"
+                    title={copiedKey === `addr:${row.address}` ? 'Copied!' : `Copy ${row.address}`}
+                    on:click|stopPropagation={() => copyAddress(row.address, `addr:${row.address}`)}
+                  >
+                    {copiedKey === `addr:${row.address}` ? '✓' : '⧉'}
+                  </button>
+                </div>
               {/if}
               <span class="addr-total">
-                {loadedOnce ? money(row.totalUsd) : '—'}{#if loadedOnce && (row.runeBalanceMissing || row.tcyBalanceMissing)}<span class="tag">partial</span>{/if}
+                {#if loadedOnce}
+                  <span class="amt-cell">
+                    <span class="amt-main">{money(row.totalUsd)}{#if row.runeBalanceMissing || row.tcyBalanceMissing}<span class="tag">partial</span>{/if}</span>
+                    {#if row.totalRune !== null}<span class="amt-sub">{fmtRuneAmount(row.totalRune)} ᚱ</span>{/if}
+                  </span>
+                {:else}—{/if}
               </span>
               <span class="addr-actions">
                 <button class="row-btn" aria-label="Label {row.address}" on:click={() => startLabel(row)}>label</button>
@@ -666,25 +694,74 @@
                         <input class="label-input" bind:value={labelDraft} maxlength="32" placeholder="label" aria-label="Label for {row.address}" autofocus on:blur={saveLabel} />
                       </form>
                     {:else}
-                      <button
-                        class="addr-focus"
-                        aria-pressed={focusAddress === row.address}
-                        title={focusAddress === row.address ? 'Show all addresses' : `Show only ${row.address}`}
-                        on:click={() => toggleFocus(row.address)}
-                      >
-                        <span class="chip-chain">{row.chain}</span>
-                        {#if row.label}<b>{row.label}</b>{/if}
-                        <span class="addr-text">{shortAddr(row.address, 8, 6)}</span>
-                      </button>
+                      <div class="addr-cell">
+                        <button
+                          class="addr-focus"
+                          aria-pressed={focusAddress === row.address}
+                          title={focusAddress === row.address ? 'Show all addresses' : `Show only ${row.address}`}
+                          on:click={() => toggleFocus(row.address)}
+                        >
+                          <span class="chip-chain">{row.chain}</span>
+                          {#if row.label}<b>{row.label}</b>{/if}
+                          <span class="addr-text">{shortAddr(row.address, 8, 6)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="copy-mini"
+                          class:copied={copiedKey === `addr:${row.address}`}
+                          aria-label="Copy address {row.address}"
+                          title={copiedKey === `addr:${row.address}` ? 'Copied!' : `Copy ${row.address}`}
+                          on:click|stopPropagation={() => copyAddress(row.address, `addr:${row.address}`)}
+                        >
+                          {copiedKey === `addr:${row.address}` ? '✓' : '⧉'}
+                        </button>
+                      </div>
                     {/if}
                   </td>
-                  <td class="right" title={row.runeBalanceMissing ? 'Wallet balance unavailable' : `${fmtAmount(row.runeHeld, 8)} RUNE`}>
-                    {loadedOnce && isThorAddress(row.address) && !row.runeBalanceMissing ? money(row.runeUsd) : '—'}
+                  <td
+                    class="right"
+                    class:nil={loadedOnce && isThorAddress(row.address) && !row.runeBalanceMissing && !(row.runeHeld > 0)}
+                    title={row.runeBalanceMissing ? 'Wallet balance unavailable' : isThorAddress(row.address) ? `${fmtAmount(row.runeHeld, 8)} RUNE` : undefined}
+                  >
+                    {#if loadedOnce && isThorAddress(row.address) && !row.runeBalanceMissing}
+                      <div class="amt-cell">
+                        <span class="amt-main">{money(row.runeUsd)}</span>
+                        <span class="amt-sub">{fmtRuneAmount(row.runeHeld)} ᚱ</span>
+                      </div>
+                    {:else}—{/if}
                   </td>
-                  {#each ['bondUsd', 'lpUsd', 'tcyUsd'] as key}
-                    <td class="right" class:nil={!row[key]} title={key === 'tcyUsd' && row.tcyBalanceMissing ? 'TCY balance unavailable' : undefined}>{loadedOnce && row[key] && !(key === 'tcyUsd' && row.tcyBalanceMissing) ? money(row[key]) : '—'}</td>
-                  {/each}
-                  <td class="right strong">{loadedOnce ? money(row.totalUsd) : '—'}{#if loadedOnce && (row.runeBalanceMissing || row.tcyBalanceMissing)}<span class="tag">partial</span>{/if}</td>
+                  <td class="right" class:nil={!loadedOnce || !(row.bondUsd > 0 || row.bondRune > 0)}>
+                    {#if loadedOnce && (row.bondUsd > 0 || row.bondRune > 0)}
+                      <div class="amt-cell">
+                        <span class="amt-main">{money(row.bondUsd)}</span>
+                        <span class="amt-sub">{fmtRuneAmount(row.bondRune)} ᚱ</span>
+                      </div>
+                    {:else}—{/if}
+                  </td>
+                  <td class="right" class:nil={!loadedOnce || !(row.lpUsd > 0)}>
+                    {#if loadedOnce && row.lpUsd > 0}
+                      <div class="amt-cell">
+                        <span class="amt-main">{money(row.lpUsd)}</span>
+                        {#if row.lpRune !== null}<span class="amt-sub">{fmtRuneAmount(row.lpRune)} ᚱ</span>{/if}
+                      </div>
+                    {:else}—{/if}
+                  </td>
+                  <td class="right" class:nil={!loadedOnce || !(row.tcyUsd > 0) || row.tcyBalanceMissing} title={row.tcyBalanceMissing ? 'TCY balance unavailable' : undefined}>
+                    {#if loadedOnce && row.tcyUsd > 0 && !row.tcyBalanceMissing}
+                      <div class="amt-cell">
+                        <span class="amt-main">{money(row.tcyUsd)}</span>
+                        {#if row.tcyRune !== null}<span class="amt-sub">{fmtRuneAmount(row.tcyRune)} ᚱ</span>{/if}
+                      </div>
+                    {:else}—{/if}
+                  </td>
+                  <td class="right strong">
+                    {#if loadedOnce}
+                      <div class="amt-cell">
+                        <span class="amt-main">{money(row.totalUsd)}{#if row.runeBalanceMissing || row.tcyBalanceMissing}<span class="tag">partial</span>{/if}</span>
+                        {#if row.totalRune !== null}<span class="amt-sub">{fmtRuneAmount(row.totalRune)} ᚱ</span>{/if}
+                      </div>
+                    {:else}—{/if}
+                  </td>
                   <td class="right">{loadedOnce && portfolioUsd > 0 ? fmtPct((row.totalUsd / portfolioUsd) * 100, 1) : '—'}</td>
                   <td class="right nowrap">
                     <button class="row-btn" aria-label="Label {row.address}" on:click={() => startLabel(row)}>label</button>

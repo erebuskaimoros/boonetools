@@ -361,15 +361,45 @@ export function rowsFor(rows, address) {
 }
 
 /** Value split per tracked address, in the order given. */
-export function summarizeByAddress({ addresses = [], bondRows = [], lpRows = [], tcyRows = [], runeRows = [] }) {
+export function summarizeByAddress({ addresses = [], bondRows = [], lpRows = [], tcyRows = [], runeRows = [], runePriceUsd = 0 }) {
+  const price = num(runePriceUsd);
   return addresses.map((address) => {
-    const { bondUsd, lpUsd, tcyUsd, tcyBalanceMissing, runeUsd, runeHeld, runeBalanceMissing, totalUsd } = summarize({
+    const {
+      bondUsd,
+      bondRune,
+      lpUsd,
+      tcyUsd,
+      tcyBalanceMissing,
+      runeUsd,
+      runeHeld,
+      runeBalanceMissing,
+      totalUsd
+    } = summarize({
       bondRows: rowsFor(bondRows, address),
       lpRows: rowsFor(lpRows, address),
       tcyRows: rowsFor(tcyRows, address),
       runeRows: rowsFor(runeRows, address)
     });
-    return { address, bondUsd, lpUsd, tcyUsd, tcyBalanceMissing, runeUsd, runeHeld, runeBalanceMissing, totalUsd };
+    const lpRune = lpUsd > 0 ? (price > 0 ? lpUsd / price : null) : 0;
+    const tcyRune = tcyUsd > 0 ? (price > 0 ? tcyUsd / price : null) : 0;
+    const totalRune = lpRune !== null && tcyRune !== null
+      ? runeHeld + bondRune + lpRune + tcyRune
+      : null;
+    return {
+      address,
+      bondUsd,
+      bondRune,
+      lpUsd,
+      lpRune,
+      tcyUsd,
+      tcyRune,
+      tcyBalanceMissing,
+      runeUsd,
+      runeHeld,
+      runeBalanceMissing,
+      totalUsd,
+      totalRune
+    };
   });
 }
 

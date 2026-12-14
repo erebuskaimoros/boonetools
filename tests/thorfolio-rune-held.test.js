@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { isThorAddress } from '../src/lib/position-tracker/addresses.js';
 import { buildRuneRows, buildTcyRows, buildTcyClaimRows, rowsFor, summarize, summarizeByAddress } from '../src/lib/position-tracker/model.js';
+import { fmtRuneAmount } from '../src/lib/position-tracker/format.js';
 
 const A = 'thor12a6ggkqsmxdlwgqr9tfev2u32jc8x9pn4530hc';
 const B = 'thor1lhufh0mwasa0lk9udppdegmvnkgqt08f0m9p5g';
@@ -36,10 +37,25 @@ test('wallet holdings contribute to portfolio and address totals without countin
     tcyRows: [{ address: A, staked: 10, stakedUsd: 10, liquidUsd: 1, totalPayoutRune: 25, totalPayoutUsdAtPayout: 50 }]
   };
   assert.equal(summarize(positions).totalUsd, 238);
-  const split = summarizeByAddress({ addresses: [A, B, BTC], ...positions });
+  const split = summarizeByAddress({ addresses: [A, B, BTC], ...positions, runePriceUsd: 2 });
   assert.deepEqual(split.map((row) => row.totalUsd), [216, 22, 0]);
+  assert.deepEqual(split.map((row) => row.bondRune), [100, 0, 0]);
+  assert.deepEqual(split.map((row) => row.lpRune), [0, 10, 0]);
+  assert.deepEqual(split.map((row) => row.tcyRune), [5.5, 0, 0]);
+  assert.deepEqual(split.map((row) => row.totalRune), [108, 11, 0]);
   assert.equal(summarize({ runeRows: rowsFor(runeRows, B) }).runeHeld, 1);
   assert.equal(summarizeByAddress({ addresses: [B], ...positions })[0].runeUsd, 2);
+  // Without runePriceUsd, native RUNE + bond stays available while LP/TCY RUNE equivalents stay null.
+  const noPrice = summarizeByAddress({ addresses: [A, B, BTC], ...positions });
+  assert.equal(noPrice[0].bondRune, 100);
+  assert.equal(noPrice[0].tcyRune, null);
+  assert.equal(noPrice[0].totalRune, null);
+  assert.equal(noPrice[1].lpRune, null);
+  assert.equal(noPrice[2].totalRune, 0);
+  assert.equal(fmtRuneAmount(0), '0');
+  assert.equal(fmtRuneAmount(54.892), '54.89');
+  assert.equal(fmtRuneAmount(12345.6), '12,346');
+  assert.equal(fmtRuneAmount(0.4567), '0.4567');
 });
 
 test('empty wallets are known zero while failed or invalid lookups stay unavailable', () => {

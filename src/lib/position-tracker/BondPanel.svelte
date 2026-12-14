@@ -1,6 +1,6 @@
 <script>
-  import { createEventDispatcher } from 'svelte';
-  import { fmtAmount, fmtPct, nodeUrl, shortAddr } from './format.js';
+  import { createEventDispatcher, onDestroy } from 'svelte';
+  import { copyToClipboard, fmtAmount, fmtPct, nodeUrl, shortAddr } from './format.js';
   import { BOND_YIELD_STATUSES } from './bond-yield.js';
 
   export let rows = [];
@@ -33,6 +33,21 @@
   const bondMore = (row) => dispatch('action', { kind: 'bond', nodeAddress: row.nodeAddress, owner: row.address });
   const unbond = (row) => dispatch('action', { kind: 'unbond', nodeAddress: row.nodeAddress, owner: row.address, max: row.bond, nodeStatus: row.status });
   const managePayout = (row) => dispatch('action', { kind: 'bond-yield', nodeAddress: row.nodeAddress, owner: row.address, nodeStatus: row.status, bondYield: row.bondYield });
+
+  let copiedKey = '';
+  let copiedTimer;
+
+  async function copyNodeAddress(address, key) {
+    if (await copyToClipboard(address)) {
+      copiedKey = key;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => { copiedKey = ''; }, 1500);
+    }
+  }
+
+  onDestroy(() => {
+    clearTimeout(copiedTimer);
+  });
 
   $: owners = new Set(rows.map((row) => row.address)).size;
 </script>
@@ -78,6 +93,16 @@
               <li class="node-item">
                 <div class="node-line">
                   <a href={nodeUrl(row.nodeAddress)} target="_blank" rel="noopener noreferrer" title={row.nodeAddress}>node …{row.nodeAddress.slice(-4)}</a>
+                  <button
+                    type="button"
+                    class="copy-mini"
+                    class:copied={copiedKey === `node:${row.key}`}
+                    aria-label="Copy node address {row.nodeAddress}"
+                    title={copiedKey === `node:${row.key}` ? 'Copied!' : `Copy ${row.nodeAddress}`}
+                    on:click|stopPropagation={() => copyNodeAddress(row.nodeAddress, `node:${row.key}`)}
+                  >
+                    {copiedKey === `node:${row.key}` ? '✓' : '⧉'}
+                  </button>
                   <span class="pill" class:ok={row.status === 'Active'} class:warn={row.status !== 'Active'}>{row.status.toLowerCase()}</span>
                   {#if churnFlag(row)}<span class="pill err">{churnFlag(row)}</span>{/if}
                   {#if row.isOperator}<span class="tag">op</span>{/if}
@@ -121,7 +146,21 @@
               {#each rows as row (row.key)}
                 <tr>
                   <td title={row.address}>{labels[row.address] || shortAddr(row.address)}{#if row.isOperator}<span class="tag">op</span>{/if}</td>
-                  <td><a href={nodeUrl(row.nodeAddress)} target="_blank" rel="noopener noreferrer">{shortAddr(row.nodeAddress, 4, 4)}</a></td>
+                  <td>
+                    <span class="addr-cell">
+                      <a href={nodeUrl(row.nodeAddress)} target="_blank" rel="noopener noreferrer">{shortAddr(row.nodeAddress, 4, 4)}</a>
+                      <button
+                        type="button"
+                        class="copy-mini"
+                        class:copied={copiedKey === `node:${row.key}`}
+                        aria-label="Copy node address {row.nodeAddress}"
+                        title={copiedKey === `node:${row.key}` ? 'Copied!' : `Copy ${row.nodeAddress}`}
+                        on:click|stopPropagation={() => copyNodeAddress(row.nodeAddress, `node:${row.key}`)}
+                      >
+                        {copiedKey === `node:${row.key}` ? '✓' : '⧉'}
+                      </button>
+                    </span>
+                  </td>
                   <td>
                     <span class="pill" class:ok={row.status === 'Active'} class:warn={row.status !== 'Active'}>{row.status.toLowerCase()}</span>
                     {#if churnFlag(row)}<span class="pill err">{churnFlag(row)}</span>{/if}

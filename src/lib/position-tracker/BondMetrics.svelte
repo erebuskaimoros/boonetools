@@ -1,7 +1,7 @@
 <script>
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
   import { summarizeBondMetrics } from './bond-history.js';
-  import { fmtAmount, fmtPct, nodeUrl, shortAddr, signed } from './format.js';
+  import { copyToClipboard, fmtAmount, fmtPct, nodeUrl, shortAddr, signed } from './format.js';
 
   export let rows = [];
   export let history = [];
@@ -20,6 +20,20 @@
   export let compact = false;
 
   const dispatch = createEventDispatcher();
+  let copiedNode = false;
+  let copiedTimer;
+
+  async function copySingleNode(address) {
+    if (await copyToClipboard(address)) {
+      copiedNode = true;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => { copiedNode = false; }, 1500);
+    }
+  }
+
+  onDestroy(() => {
+    clearTimeout(copiedTimer);
+  });
   $: summary = summarizeBondMetrics(rows, history);
   $: churnPct = Math.round((churnProgress ?? 0) * 100);
   $: currentAvailable = loadedOnce && (!bondError || rows.length > 0);
@@ -98,6 +112,16 @@
         <strong class="bond-value">{currentAvailable ? fmtPct(summary.nodeFee * 100, 1) : '—'}</strong>
         <span class="bond-sub">
           <a href={nodeUrl(summary.nodeAddress)} target="_blank" rel="noopener noreferrer">{shortAddr(summary.nodeAddress, 4, 4)}</a>
+          <button
+            type="button"
+            class="copy-mini"
+            class:copied={copiedNode}
+            aria-label="Copy node address {summary.nodeAddress}"
+            title={copiedNode ? 'Copied!' : `Copy ${summary.nodeAddress}`}
+            on:click|stopPropagation={() => copySingleNode(summary.nodeAddress)}
+          >
+            {copiedNode ? '✓' : '⧉'}
+          </button>
           <button class="nodes-link" on:click={() => dispatch('showNodes')} aria-expanded={nodesExpanded} aria-controls="node-bonds-content">view node</button>
         </span>
       {:else}
