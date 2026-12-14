@@ -31,6 +31,7 @@
   });
 
   const SWAPS_PAGE_SIZE = 6;
+  const OUTBOUNDS_PAGE_SIZE = 5;
   const OUTBOUND_ITEMS_PREVIEW = 10;
   const BLAME_PAGE_SIZE = 10;
   const TRADE_ASSETS_PAGE_SIZE = 10;
@@ -40,6 +41,7 @@
   let limitFilter = 'all'; // 'all' | 'streaming'
   let selectedLimitPairKey = '';
   let limitPage = 1;
+  let outboundPage = 1;
   let blameScope = 'since_churn'; // 'since_churn' | 'all_time'
   let blamePage = 1;
   let tradeAssetsScope = 'available'; // 'available' | 'all'
@@ -98,6 +100,13 @@
   $: totalOutboundCount = model
     ? model.outboundQueue.count + model.scheduledOutbounds.count
     : 0;
+
+  // Ongoing Outbounds asset groups pagination (5 per page)
+  $: outboundGroups = model ? model.outboundByAsset : [];
+  $: outboundTotalPages = Math.max(1, Math.ceil(outboundGroups.length / OUTBOUNDS_PAGE_SIZE));
+  $: if (outboundPage > outboundTotalPages) outboundPage = outboundTotalPages;
+  $: outboundStartIdx = (outboundPage - 1) * OUTBOUNDS_PAGE_SIZE;
+  $: visibleOutboundGroups = outboundGroups.slice(outboundStartIdx, outboundStartIdx + OUTBOUNDS_PAGE_SIZE);
 
   // TSS Blame pagination (10 per page)
   $: activeBlameRows = model
@@ -752,17 +761,17 @@
             {/if}
           </div>
 
-          {#if model.outboundByAsset.length === 0}
+          {#if outboundGroups.length === 0}
             <div class="if-empty clean"><span>✓</span>No scheduled or ongoing outbounds.</div>
           {:else}
             <div class="if-ob-asset-list">
-              {#each model.outboundByAsset as group (group.key)}
+              {#each visibleOutboundGroups as group (group.key)}
                 {@const showAllItems = Boolean(outboundAssetShowAll[group.key])}
                 {@const visibleItems = showAllItems ? group.items : group.items.slice(0, OUTBOUND_ITEMS_PREVIEW)}
                 <details
                   class="if-ob-asset"
                   class:asset-warn={group.signingHalted && group.immediateCount > 0}
-                  open={isOutboundAssetOpen(group.key, model.outboundByAsset.length)}
+                  open={isOutboundAssetOpen(group.key, outboundGroups.length)}
                   on:toggle={(event) => handleOutboundAssetToggle(group.key, event)}
                 >
                   <summary>
@@ -872,6 +881,27 @@
                   </div>
                 </details>
               {/each}
+            </div>
+
+            <div class="if-table-foot">
+              <span class="if-foot-count">
+                {outboundStartIdx + 1}–{Math.min(outboundStartIdx + OUTBOUNDS_PAGE_SIZE, outboundGroups.length)} of {number.format(outboundGroups.length)} asset{outboundGroups.length === 1 ? '' : 's'}
+              </span>
+              <div class="if-pager" aria-label="Ongoing outbounds pagination">
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={outboundPage <= 1}
+                  on:click={() => (outboundPage = Math.max(1, outboundPage - 1))}
+                >[&lt; prev]</button>
+                <span class="if-page-num">{outboundPage} / {outboundTotalPages}</span>
+                <button
+                  type="button"
+                  class="if-more-btn"
+                  disabled={outboundPage >= outboundTotalPages}
+                  on:click={() => (outboundPage = Math.min(outboundTotalPages, outboundPage + 1))}
+                >[next &gt;]</button>
+              </div>
             </div>
           {/if}
         </div>
