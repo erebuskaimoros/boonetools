@@ -1,5 +1,4 @@
 <script>
-  import { formatLocalTime } from './utils/datetime.js';
   import LegacyChartTools from './charts/LegacyChartTools.svelte';
   import RangeSummary from './charts/RangeSummary.svelte';
   import PoolFeeShareChart from './tc-fee-dash/PoolFeeShareChart.svelte';
@@ -55,7 +54,6 @@
   let distributionError = '';
   let distributionRequestActive = false;
   let distributionRefreshTimer;
-  let distributionCheckedAt = '';
   let distributionCanvas;
   let distributionChartInstance;
   let chartCanvas;
@@ -180,7 +178,6 @@
           : systemIncomeDistribution.overflowBps > 0 ? 'explicit allocations exceed 100%'
           : systemIncomeDistribution.pendulum.error);
       }
-      distributionCheckedAt = new Date().toISOString();
     } catch (loadError) {
       distributionError = loadError.message || String(loadError);
     } finally {
@@ -575,14 +572,6 @@
           </div>
           <div class="meta-strip"><span>[MIMIR + DEFAULTS + PENDULUM]</span></div>
         </div>
-
-        <p class="distribution-note">
-          Active Mimirs override compiled protocol defaults. Burn, Dev, TCY, Marketing, and POL
-          are explicit deductions; the incentive pendulum splits the remainder between
-          Bond Providers and Liquidity Providers.
-          Current-state estimate from cached network liquidity and active-node bonds, not a historical payout.
-          {#if distributionCheckedAt}Checked {formatLocalTime(distributionCheckedAt)} · refreshes every minute.{/if}
-        </p>
 
         {#if distributionLoading && !systemIncomeDistribution.complete}
           <div class="distribution-state">
@@ -1044,7 +1033,7 @@
     align-items: stretch;
     display: grid;
     gap: 12px;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
   }
 
   .distribution-card {
@@ -1056,6 +1045,8 @@
   }
 
   .distribution-card-head {
+    flex-wrap: wrap;
+    gap: 6px 12px;
     min-height: 52px;
     padding: 12px 14px;
   }
@@ -1067,15 +1058,16 @@
   }
 
   .distribution-note {
+    border-top: 1px solid #111111;
     color: var(--term-text-2, #b8b8b8);
-    font-size: 13px;
+    font-size: 12px;
     line-height: 1.5;
-    margin: 0;
-    padding: 13px 16px;
+    margin: auto 0 0;
+    padding: 11px 16px;
   }
 
   .allocation-list {
-    border-top: 1px solid #111111;
+    border-top: 0;
   }
 
   .allocation-row {
@@ -1513,13 +1505,15 @@
     color: var(--term-error);
   }
 
+  @media (max-width: 960px) {
+    .distribution-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   @media (max-width: 860px) {
     .metric-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .distribution-grid {
-      grid-template-columns: 1fr;
     }
 
     .metric-value {

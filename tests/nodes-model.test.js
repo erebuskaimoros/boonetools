@@ -256,14 +256,22 @@ test('normalizeNodesDashboard computes ThorNode v3.18+ churn forecast, dual chai
   assert.equal(model.ispBreakdown[0].count, 11);
   assert.equal(model.ispBreakdown[1].group, 'AWS');
 
-  // Filtering & sorting with pinned stars
+  // Filtering & sorting: starring does not change default sort position
   const starredSet = new Set([nodeC.nodeAddress]);
-  const sortedActive = sortNodes(
+  const sortedActiveDefault = sortNodes(
+    filterNodes(model.nodes, { tab: 'active', starredSet }),
+    { field: 'totalBondRune', direction: 'desc', starredSet }
+  );
+  assert.equal(sortedActiveDefault[0].shortAddr, 'aaaa');
+  assert.notEqual(sortedActiveDefault[0].shortAddr, 'cccc');
+
+  // Explicit pinStarred still pins when requested
+  const sortedActivePinned = sortNodes(
     filterNodes(model.nodes, { tab: 'active', starredSet }),
     { field: 'totalBondRune', direction: 'desc', pinStarred: true, starredSet }
   );
-  assert.equal(sortedActive[0].shortAddr, 'cccc');
-  assert.equal(sortedActive[1].shortAddr, 'aaaa');
+  assert.equal(sortedActivePinned[0].shortAddr, 'cccc');
+  assert.equal(sortedActivePinned[1].shortAddr, 'aaaa');
 
   const searchedProvider = filterNodes(model.nodes, { tab: 'all', search: 'bp02' });
   assert.equal(searchedProvider.length, 16);

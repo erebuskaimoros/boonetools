@@ -62,7 +62,6 @@
   let countryFilter = '';
   let sortField = 'slashPoints';
   let sortDirection = 'asc';
-  let pinStarred = true;
   let currencyMode = 'rune';
   let yieldMode = 'apr';
   let viewMode = 'compact';
@@ -124,7 +123,6 @@
         if (parsed?.yieldMode === 'apy' || parsed?.yieldMode === 'apr') yieldMode = parsed.yieldMode;
         if (parsed?.viewMode === 'matrix' || parsed?.viewMode === 'compact') viewMode = parsed.viewMode;
         if (typeof parsed?.showBreakdown === 'boolean') showBreakdown = parsed.showBreakdown;
-        if (typeof parsed?.pinStarred === 'boolean') pinStarred = parsed.pinStarred;
       } catch {
         // Ignore malformed prefs.
       }
@@ -137,7 +135,7 @@
   function savePrefs() {
     writeStorage(
       PREFS_STORAGE_KEY,
-      JSON.stringify({ currencyMode, yieldMode, viewMode, showBreakdown, pinStarred })
+      JSON.stringify({ currencyMode, yieldMode, viewMode, showBreakdown })
     );
   }
 
@@ -414,7 +412,7 @@
   $: visibleNodes = sortNodes(filteredNodes, {
     field: sortField,
     direction: sortDirection,
-    pinStarred,
+    pinStarred: false,
     starredSet: starredNodes
   });
 
@@ -1277,7 +1275,7 @@
           <thead>
             <tr>
               <th class="col-num">#</th>
-              <th class="col-star" title="Click stars to pin watched nodes at top">★</th>
+              <th class="col-star" title="Star nodes to watch and filter with ★ STARRED">★</th>
               <th class="col-flags sortable" on:click={() => handleSort('flags')}>
                 STATUS{sortIndicator('flags', sortField, sortDirection)}
               </th>

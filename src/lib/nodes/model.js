@@ -1717,7 +1717,7 @@ export function filterNodes(nodes, {
 export function sortNodes(nodes, {
   field = 'totalBondRune',
   direction = 'desc',
-  pinStarred = true,
+  pinStarred = false,
   starredSet = new Set()
 } = {}) {
   const dir = direction === 'asc' ? 1 : -1;

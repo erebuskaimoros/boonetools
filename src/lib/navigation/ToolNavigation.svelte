@@ -114,17 +114,33 @@
 
   @media (max-width: 1024px) {
     .mobile { flex: 1 1 auto; }
-    .mobile .search-box { flex-shrink: 0; min-height: 48px; gap: 8px; }
-    .mobile .search-prompt, .mobile input { font-size: 16px; }
-    .mobile .clear-search { min-width: 44px; min-height: 44px; font-size: 22px; }
-    .mobile .search-note { font-size: 13px; }
-    .mobile .tool-list { flex: auto; overscroll-behavior: contain; }
-    .mobile .tool-item { min-height: 48px; }
-    .mobile .item-name, .mobile .item-prompt { font-size: 16px; }
-    .mobile .item-description { font-size: 13px; }
+    .mobile .search-box { flex-shrink: 0; min-height: 92px; margin: 18px 20px 10px; padding-left: 18px; gap: 14px; border-width: 2px; }
+    .mobile .search-prompt, .mobile input { font-size: 32px; }
+    .mobile input { padding: 18px 0; }
+    .mobile .clear-search { min-width: 84px; min-height: 84px; padding: 8px 16px; font-size: 42px; }
+    .mobile .search-note { padding: 10px 22px 14px; font-size: 24px; }
+    .mobile .tool-list { flex: auto; overscroll-behavior: contain; padding: 6px 0 16px; }
+    .mobile .tool-item { min-height: 92px; gap: 18px; padding: 20px 24px 20px 20px; border-left-width: 4px; }
+    .mobile .item-name, .mobile .item-prompt { font-size: 32px; }
+    .mobile .item-prompt { width: 24px; }
+    .mobile .item-description { margin-top: 10px; font-size: 24px; }
+    .mobile .empty { margin: 16px 22px; font-size: 24px; }
   }
 
-  @media (min-width: 650px) and (max-width: 1024px) {
+  @media (max-width: 600px) {
+    .mobile .search-box { min-height: 82px; margin: 14px 16px 8px; padding-left: 14px; gap: 10px; }
+    .mobile .search-prompt, .mobile input { font-size: clamp(24px, 6.4vw, 30px); }
+    .mobile input { padding: 14px 0; }
+    .mobile .clear-search { min-width: 72px; min-height: 72px; font-size: 36px; }
+    .mobile .search-note { padding: 8px 18px 10px; font-size: clamp(18px, 4.8vw, 22px); }
+    .mobile .tool-item { min-height: 82px; gap: 14px; padding: 16px 18px 16px 16px; }
+    .mobile .item-name, .mobile .item-prompt { font-size: clamp(24px, 6.4vw, 30px); }
+    .mobile .item-prompt { width: 20px; }
+    .mobile .item-description { margin-top: 8px; font-size: clamp(18px, 4.8vw, 22px); }
+    .mobile .empty { margin: 14px 18px; font-size: clamp(18px, 4.8vw, 22px); }
+  }
+
+  @media (min-width: 860px) and (max-width: 1024px) {
     .mobile .tool-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 </style>
