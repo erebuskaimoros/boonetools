@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import { isProviderPayloadSizeError } from './provider-cooldown.js';
+import { getStatusInFlightReadModel } from './status-in-flight.js';
 import {
   getThorNodeCoreSnapshot,
   isThorNodeCoreSnapshotStale
@@ -10,6 +11,10 @@ const STATUS_CONCURRENCY = 6;
 const MARKET_SWAP_GRACE_BLOCKS = 300;
 const SWAP_QUEUE_PAGE_SIZE = 100;
 const MAX_SWAP_QUEUE_PAGES = 200;
+const TRANSIENT_OUTBOUND_MAX_AGE_BLOCKS = 15;
+const SWAP_QUEUE_CACHE_TTL_MS = 300_000;
+const SWAP_QUEUE_CACHE_KEY = '__swap_queue_summary__';
+const SHARED_IN_FLIGHT_MAX_AGE_MS = 30_000;
 
 function numberValue(value) {
   const numeric = Number(value);
@@ -461,6 +466,10 @@ function withoutRescheduleFields(row) {
   return obligation;
 }
 
+function sortCanonicalRows(rows) {
+  return [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+
 function buildStatusFingerprints(hashes, outboundQueue, scheduledQueue, swapQueue) {
   const groupByHash = (rows, keyOf) => {
     const grouped = new Map();
@@ -476,10 +485,167 @@ function buildStatusFingerprints(hashes, outboundQueue, scheduledQueue, swapQueu
   const scheduledByHash = groupByHash(scheduledQueue, (row) => row?.in_hash);
   const swapsByHash = groupByHash(swapQueue, (row) => row?.tx?.id);
   return new Map(hashes.map((hash) => [hash, lookupFingerprint({
-    outbound: (outboundByHash.get(hash) || []).map(withoutRescheduleFields),
-    scheduled: (scheduledByHash.get(hash) || []).map(withoutRescheduleFields),
-    swaps: swapsByHash.get(hash) || []
+    outbound: sortCanonicalRows((outboundByHash.get(hash) || []).map(withoutRescheduleFields)),
+    scheduled: sortCanonicalRows((scheduledByHash.get(hash) || []).map(withoutRescheduleFields)),
+    swaps: sortCanonicalRows(swapsByHash.get(hash) || [])
   })]));
+}
+
+async function loadCachedSwapQueue(client, nowMs, ttlMs) {
+  if (!client?.query || ttlMs <= 0) return null;
+  try {
+    const { rows } = await client.query(
+      `select payload_json, fetched_at
+       from stuck_transaction_lookup_cache
+       where lookup_type = 'swap_queue'
+         and tx_id = $1`,
+      [SWAP_QUEUE_CACHE_KEY]
+    );
+    const row = rows?.[0];
+    if (!row?.payload_json || !row?.fetched_at) return null;
+    const fetchedMs = row.fetched_at instanceof Date
+      ? row.fetched_at.getTime()
+      : Date.parse(String(row.fetched_at));
+    const ageMs = nowMs - fetchedMs;
+    if (!Number.isFinite(fetchedMs) || ageMs < -30_000 || ageMs >= ttlMs) {
+      return null;
+    }
+    const summary = row.payload_json;
+    if (!Array.isArray(summary.limitSwapIds) || !Array.isArray(summary.marketSwaps)) return null;
+    return [
+      ...summary.limitSwapIds.map((id) => ({ tx: { id }, swap_type: 'limit' })),
+      ...summary.marketSwaps
+    ];
+  } catch {
+    return null;
+  }
+}
+
+async function saveCachedSwapQueue(client, swapQueue) {
+  if (!client?.query || !Array.isArray(swapQueue)) return;
+  const limitSwapIds = [];
+  const marketSwaps = [];
+  for (const swap of swapQueue) {
+    const id = String(swap?.tx?.id || '');
+    if (!id) continue;
+    if (swap?.swap_type === 'limit') limitSwapIds.push(id);
+    else marketSwaps.push(swap);
+  }
+  const payload = { limitSwapIds, marketSwaps };
+  try {
+    await saveLookupCache(
+      client,
+      'swap_queue',
+      new Map([[SWAP_QUEUE_CACHE_KEY, lookupFingerprint(payload)]]),
+      new Map([[SWAP_QUEUE_CACHE_KEY, payload]])
+    );
+  } catch {
+    // Cache write failure is non-fatal.
+  }
+}
+
+async function filterTransientOutboundHashes({
+  client,
+  outboundItems,
+  currentHeight,
+  mimirByKey,
+  signingGraceBlocks
+}) {
+  const byHash = new Map();
+  for (const item of outboundItems) {
+    const hash = String(item?.in_hash || '');
+    if (!hasRealOutboundHash(hash) || hasRealOutboundHash(item?.out_hash)) continue;
+    const itemHeight = numberValue(item?.height);
+    const chain = String(item?.chain || '').toUpperCase();
+    const existing = byHash.get(hash);
+    const hasHeight = currentHeight > 0 && itemHeight > 0;
+    const ageBlocks = hasHeight ? (currentHeight - itemHeight) : Infinity;
+    if (!existing) {
+      byHash.set(hash, {
+        hasValidHeight: hasHeight,
+        maxAgeBlocks: ageBlocks,
+        allChainsHalted: isSigningHalted(chain, mimirByKey, currentHeight)
+      });
+    } else {
+      existing.hasValidHeight = existing.hasValidHeight && hasHeight;
+      existing.maxAgeBlocks = Math.max(existing.maxAgeBlocks, ageBlocks);
+      existing.allChainsHalted = existing.allChainsHalted && isSigningHalted(chain, mimirByKey, currentHeight);
+    }
+  }
+
+  const allHashes = [...byHash.keys()];
+  if (!client?.query || allHashes.length === 0) {
+    return allHashes;
+  }
+
+  const seenHeightByHash = new Map();
+  const cachedStatusHashes = new Set();
+  try {
+    const { rows } = await client.query(
+      `select tx_id, lookup_type, payload_json
+       from stuck_transaction_lookup_cache
+       where lookup_type in ('seen', 'status')
+         and tx_id = any($1::text[])`,
+      [allHashes]
+    );
+    for (const row of rows || []) {
+      const hash = String(row?.tx_id || '');
+      if (!hash) continue;
+      if (row.lookup_type === 'status') {
+        cachedStatusHashes.add(hash);
+      } else if (row.lookup_type === 'seen') {
+        const h = numberValue(row?.payload_json?.first_seen_height);
+        if (h > 0) seenHeightByHash.set(hash, h);
+      }
+    }
+  } catch {
+    return allHashes;
+  }
+
+  const immediate = [];
+  const newlySeen = new Map();
+  const newlySeenFingerprints = new Map();
+
+  for (const [hash, meta] of byHash.entries()) {
+    // Already-cached status lookups cost zero upstream API calls and prevent
+    // flicker when THORNode reschedules an overdue outbound to a fresh height.
+    if (cachedStatusHashes.has(hash)) {
+      immediate.push(hash);
+      continue;
+    }
+
+    const firstSeenHeight = seenHeightByHash.get(hash);
+    if (firstSeenHeight) {
+      const observedAgeBlocks = Math.max(0, currentHeight - firstSeenHeight);
+      if (observedAgeBlocks <= 0) continue;
+      // On a signing-halted chain, newly seen outbounds cannot become overdue
+      // (haltedTransactions) until they age past signingGraceBlocks (~31 min).
+      if (meta.allChainsHalted && observedAgeBlocks <= signingGraceBlocks) {
+        continue;
+      }
+      immediate.push(hash);
+      continue;
+    }
+
+    if (meta.hasValidHeight && meta.maxAgeBlocks <= TRANSIENT_OUTBOUND_MAX_AGE_BLOCKS) {
+      const payload = { first_seen_height: currentHeight };
+      newlySeen.set(hash, payload);
+      newlySeenFingerprints.set(hash, lookupFingerprint(payload));
+      continue;
+    }
+
+    immediate.push(hash);
+  }
+
+  if (newlySeen.size > 0) {
+    try {
+      await saveLookupCache(client, 'seen', newlySeenFingerprints, newlySeen);
+    } catch {
+      // Non-fatal; next scan will re-evaluate.
+    }
+  }
+
+  return immediate;
 }
 
 function buildDetailsFingerprints(hashes, swapQueue) {
@@ -554,6 +720,7 @@ export async function fetchSwapQueue(fetcher = fetchThorchain) {
 }
 
 export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, options = {}) {
+  const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
   let coreSnapshot = options.coreSnapshot || null;
   let core = coreSnapshot?.payload || coreSnapshot || null;
   if (!core && options.client) {
@@ -569,17 +736,61 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
   ])) {
     throw new Error('Durable THORNode core snapshot is stale');
   }
+
+  // Reuse fresh status-in-flight:v1 queues when available (zero duplicate upstream calls).
+  let sharedInFlight = null;
+  if (!options.disableInFlightReuse && (options.getStatusInFlight || options.client?.query)) {
+    try {
+      const record = await (options.getStatusInFlight
+        || (() => getStatusInFlightReadModel({ client: options.client, allowStale: true, cache: false })))();
+      const payload = record?.payload || record || null;
+      const asOfMs = Date.parse(String(payload?.as_of || ''));
+      const ageMs = nowMs - asOfMs;
+      const warnings = Array.isArray(payload?.warnings) ? payload.warnings : [];
+      const hasWarning = (key) => warnings.some((entry) => String(entry || '').startsWith(`${key}:`));
+      const validQueue = (key) => (
+        Array.isArray(payload?.raw?.[key])
+        || (payload?.raw?.[key] === null && !hasWarning(key))
+      );
+      if (
+        payload?.raw
+        && Number.isFinite(asOfMs)
+        && ageMs >= -30_000
+        && ageMs <= SHARED_IN_FLIGHT_MAX_AGE_MS
+        && validQueue('outboundQueue')
+        && validQueue('scheduledOutbounds')
+        && validQueue('streamingSwaps')
+      ) {
+        sharedInFlight = payload.raw;
+      }
+    } catch {
+      sharedInFlight = null;
+    }
+  }
+
+  const swapQueueCacheTtlMs = options.disableSwapQueueCache
+    ? 0
+    : (Number.isFinite(Number(options.swapQueueCacheTtlMs))
+      ? Math.max(0, Number(options.swapQueueCacheTtlMs))
+      : SWAP_QUEUE_CACHE_TTL_MS);
+  const cachedSwapQueue = options.client?.query && swapQueueCacheTtlMs > 0
+    ? await loadCachedSwapQueue(options.client, nowMs, swapQueueCacheTtlMs)
+    : null;
+
   const [
     outboundQueueRaw,
     scheduledQueueRaw,
     swapQueue,
     streamingSwapsRaw
   ] = await Promise.all([
-    fetcher('/thorchain/queue/outbound'),
-    fetcher('/thorchain/queue/scheduled'),
-    fetchSwapQueue(fetcher),
-    fetcher('/thorchain/swaps/streaming')
+    sharedInFlight ? Promise.resolve(sharedInFlight.outboundQueue) : fetcher('/thorchain/queue/outbound'),
+    sharedInFlight ? Promise.resolve(sharedInFlight.scheduledOutbounds) : fetcher('/thorchain/queue/scheduled'),
+    cachedSwapQueue ? Promise.resolve(cachedSwapQueue) : fetchSwapQueue(fetcher),
+    sharedInFlight ? Promise.resolve(sharedInFlight.streamingSwaps) : fetcher('/thorchain/swaps/streaming')
   ]);
+  if (!cachedSwapQueue && options.client?.query && swapQueueCacheTtlMs > 0) {
+    await saveCachedSwapQueue(options.client, swapQueue);
+  }
   const [lastBlocks, mimir, constants, inboundAddresses] = core
     ? [core.lastblock, core.mimir, core.constants, core.inbound_addresses]
     : await Promise.all([
@@ -589,6 +800,13 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
         fetcher('/thorchain/inbound_addresses')
       ]);
 
+  const currentHeight = extractThorHeight(lastBlocks);
+  const mimirByKey = mimirMap(mimir);
+  const signingGraceBlocks = (
+    configValue(mimirByKey, constants, 'SIGNINGTRANSACTIONPERIOD', 'SigningTransactionPeriod', 300) +
+    configValue(mimirByKey, constants, 'OBSERVATIONDELAYFLEXIBILITY', 'ObservationDelayFlexibility', 10)
+  );
+
   const outboundQueue = Array.isArray(outboundQueueRaw) ? outboundQueueRaw : [];
   const scheduledQueue = Array.isArray(scheduledQueueRaw) ? scheduledQueueRaw : [];
   const streamingSwaps = Array.isArray(streamingSwapsRaw) ? streamingSwapsRaw : [];
@@ -597,10 +815,29 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
     .filter((swap) => swap?.swap_type !== 'limit' && !streamingIds.has(String(swap?.tx?.id || '')))
     .map((swap) => String(swap?.tx?.id || ''))
     .filter(Boolean);
-  const queueHashes = [...outboundQueue, ...scheduledQueue]
-    .map((item) => String(item?.in_hash || ''))
-    .filter(Boolean);
-  const statusHashes = [...queueHashes, ...marketSwapIds];
+
+  // Only inspect real user outbounds that could plausibly be overdue:
+  // - Exclude zero-hash internal outbounds (MIGRATE/CONSOLIDATE/RAGNAROK) and already-signed items.
+  // - Exclude future/within-window scheduled outbounds waiting on normal security delay.
+  // - Defer brand-new transient outboundQueue items until seen across scans (or >signingGraceBlocks on halted chains).
+  const outboundHashes = await filterTransientOutboundHashes({
+    client: options.client,
+    outboundItems: outboundQueue,
+    currentHeight,
+    mimirByKey,
+    signingGraceBlocks
+  });
+  const scheduledHashes = scheduledQueue
+    .filter((item) => {
+      if (!hasRealOutboundHash(item?.in_hash) || hasRealOutboundHash(item?.out_hash)) return false;
+      const scheduledHeight = numberValue(item?.height);
+      if (scheduledHeight > 0 && currentHeight > 0 && (currentHeight - scheduledHeight) <= signingGraceBlocks) {
+        return false;
+      }
+      return true;
+    })
+    .map((item) => String(item.in_hash));
+  const statusHashes = [...new Set([...outboundHashes, ...scheduledHashes, ...marketSwapIds])];
 
   const statusFingerprints = buildStatusFingerprints(
     statusHashes,
@@ -609,24 +846,22 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
     swapQueue
   );
   const detailsFingerprints = buildDetailsFingerprints(marketSwapIds, swapQueue);
-  const [statusResult, detailsResult] = await Promise.all([
-    loadIncrementalLookups(
-      options.client,
-      'status',
-      statusHashes,
-      statusFingerprints,
-      '/thorchain/tx/status',
-      fetcher
-    ),
-    loadIncrementalLookups(
-      options.client,
-      'details',
-      marketSwapIds,
-      detailsFingerprints,
-      '/thorchain/tx/details',
-      fetcher
-    )
-  ]);
+  const statusResult = await loadIncrementalLookups(
+    options.client,
+    'status',
+    statusHashes,
+    statusFingerprints,
+    '/thorchain/tx/status',
+    fetcher
+  );
+  const detailsResult = await loadIncrementalLookups(
+    options.client,
+    'details',
+    marketSwapIds,
+    detailsFingerprints,
+    '/thorchain/tx/details',
+    fetcher
+  );
   if (options.client?.query) {
     await options.client.query(
       `delete from stuck_transaction_lookup_cache

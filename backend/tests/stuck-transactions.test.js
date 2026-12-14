@@ -463,3 +463,291 @@ test('handleStuckTransactions serves the status-dashboard read model with zero l
   assert.equal(ok.body.scanned_at, '2026-10-20T11:59:30.000Z');
   assert.equal(ok.body.stale, false);
 });
+
+function createLookupCacheClient(nowFn = () => Date.now()) {
+  const rows = new Map();
+  return {
+    rows,
+    async query(sql, params = []) {
+      const text = String(sql);
+      if (text.includes('select tx_id, queue_fingerprint')) {
+        const lookupType = params[0];
+        const hashes = params[1];
+        return {
+          rows: hashes.flatMap((hash) => {
+            const row = rows.get(`${lookupType}:${hash}`);
+            return row ? [row] : [];
+          })
+        };
+      }
+      if (text.includes("where lookup_type = 'swap_queue'")) {
+        const row = rows.get(`swap_queue:${params[0]}`);
+        return { rows: row ? [row] : [] };
+      }
+      if (text.includes("where lookup_type in ('seen', 'status')")) {
+        const hashes = params[0];
+        const out = [];
+        for (const hash of hashes) {
+          for (const type of ['seen', 'status']) {
+            const row = rows.get(`${type}:${hash}`);
+            if (row) out.push(row);
+          }
+        }
+        return { rows: out };
+      }
+      if (text.includes('jsonb_to_recordset')) {
+        const stamp = new Date(nowFn());
+        for (const row of JSON.parse(params[0])) {
+          rows.set(`${row.lookup_type}:${row.tx_id}`, {
+            ...row,
+            fetched_at: stamp,
+            updated_at: stamp
+          });
+        }
+      }
+      return { rows: [] };
+    }
+  };
+}
+
+test('skips zero-hash, already-signed, and within-window scheduled outbounds while inspecting overdue scheduled outbounds', async () => {
+  const ZERO_HASH = '0'.repeat(64);
+  const SIGNED_TX = 'A'.repeat(64);
+  const FUTURE_SCHEDULED_TX = 'B'.repeat(64);
+  const OVERDUE_SCHEDULED_TX = 'C'.repeat(64);
+  const input = baseInput();
+  const statusCalls = [];
+  const fetcher = async (endpoint) => {
+    if (endpoint === '/thorchain/queue/outbound') {
+      return [
+        { height: 9500, in_hash: ZERO_HASH, chain: 'BTC', to_address: 'bc1qmigrate', coin: MAIN_COIN, memo: 'MIGRATE:9500' },
+        { height: 9500, in_hash: SIGNED_TX, out_hash: 'F'.repeat(64), chain: 'TRON', to_address: 'TLe4', coin: MAIN_COIN }
+      ];
+    }
+    if (endpoint === '/thorchain/queue/scheduled') {
+      return [
+        { height: 10050, in_hash: FUTURE_SCHEDULED_TX, chain: 'TRON', to_address: 'TLe4', coin: MAIN_COIN },
+        { height: 9600, in_hash: OVERDUE_SCHEDULED_TX, chain: 'TRON', to_address: 'TLe4fXH3X6yBeM13xKuhkiZ1KhNYEsdDmN', coin: MAIN_COIN }
+      ];
+    }
+    if (endpoint.startsWith('/thorchain/queue/swap/paginated')) return { swap_queue: [] };
+    if (endpoint === '/thorchain/swaps/streaming') return [];
+    if (endpoint.startsWith('/thorchain/tx/status/')) {
+      const hash = endpoint.split('/').pop();
+      statusCalls.push(hash);
+      return input.statuses.get(TX_ID);
+    }
+    throw new Error(`Unexpected endpoint ${endpoint}`);
+  };
+
+  const snapshot = await buildStuckTransactionSnapshot(fetcher, {
+    coreSnapshot: {
+      lastblock: input.lastBlocks,
+      mimir: input.mimir,
+      constants: input.constants,
+      inbound_addresses: input.inboundAddresses,
+      stale: false
+    }
+  });
+
+  assert.deepEqual(statusCalls, [OVERDUE_SCHEDULED_TX]);
+  assert.equal(snapshot.count, 1);
+  assert.equal(snapshot.transactions[0].tx_id, OVERDUE_SCHEDULED_TX);
+});
+
+test('defers fresh transient outbounds across scans, respects signing halts, and keeps cached overdue outbounds on fresh reschedule', async () => {
+  let nowMs = Date.parse('2026-12-13T12:00:00.000Z');
+  const client = createLookupCacheClient(() => nowMs);
+  const input = baseInput();
+  const HALTED_TX = 'D'.repeat(64);
+  const ACTIVE_TX = 'E'.repeat(64);
+  let currentHeight = 10000;
+  let outboundQueue = [
+    { height: 9998, in_hash: ACTIVE_TX, chain: 'BTC', to_address: 'bc1qactive', coin: MAIN_COIN },
+    { height: 9998, in_hash: HALTED_TX, chain: 'TRON', to_address: 'TLe4fXH3X6yBeM13xKuhkiZ1KhNYEsdDmN', coin: MAIN_COIN }
+  ];
+  const statusCalls = [];
+  const fetcher = async (endpoint) => {
+    if (endpoint === '/thorchain/queue/outbound') return outboundQueue;
+    if (endpoint === '/thorchain/queue/scheduled') return [];
+    if (endpoint.startsWith('/thorchain/queue/swap/paginated')) return { swap_queue: [] };
+    if (endpoint === '/thorchain/swaps/streaming') return [];
+    if (endpoint.startsWith('/thorchain/tx/status/')) {
+      const hash = endpoint.split('/').pop();
+      statusCalls.push(hash);
+      return {
+        planned_out_txs: [{
+          chain: hash === ACTIVE_TX ? 'BTC' : 'TRON',
+          to_address: hash === ACTIVE_TX ? 'bc1qactive' : 'TLe4fXH3X6yBeM13xKuhkiZ1KhNYEsdDmN',
+          coin: MAIN_COIN,
+          refund: false
+        }],
+        out_txs: [],
+        stages: {
+          inbound_finalised: { completed: true },
+          outbound_signed: {
+            scheduled_outbound_height: 9998,
+            blocks_since_scheduled: Math.max(0, currentHeight - 9998),
+            completed: false
+          }
+        }
+      };
+    }
+    throw new Error(`Unexpected endpoint ${endpoint}`);
+  };
+  const scan = () => buildStuckTransactionSnapshot(fetcher, {
+    client,
+    now: () => nowMs,
+    coreSnapshot: {
+      lastblock: [{ chain: 'THOR', thorchain: currentHeight }],
+      mimir: { OBSERVATIONDELAYFLEXIBILITY: 20, HALTSIGNINGTRON: 1 },
+      constants: input.constants,
+      inbound_addresses: [{ chain: 'BTC', halted: false }, { chain: 'TRON', halted: false }],
+      stale: false
+    }
+  });
+
+  // Scan 1: both fresh sightings are deferred (0 /tx/status calls).
+  await scan();
+  assert.deepEqual(statusCalls, []);
+
+  // Scan 2 (+10 blocks): active chain tx is inspected once; halted chain tx stays deferred past 15 blocks.
+  currentHeight = 10025;
+  nowMs += 60_000;
+  await scan();
+  assert.deepEqual(statusCalls, [ACTIVE_TX]);
+
+  // Scan 3 (+325 blocks, past signingGraceBlocks = 320): halted tx crosses overdue window and is inspected once.
+  // Also reschedule ACTIVE_TX to a fresh height (10324) to confirm cached status prevents flicker & refetches.
+  currentHeight = 10325;
+  nowMs += 60_000;
+  outboundQueue = [
+    { ...outboundQueue[0], height: 10324 },
+    outboundQueue[1]
+  ];
+  const third = await scan();
+  assert.deepEqual(statusCalls, [ACTIVE_TX, HALTED_TX]);
+  assert.equal(third.count, 1);
+  assert.equal(third.transactions[0].tx_id, ACTIVE_TX);
+  assert.equal(third.halted_count, 1);
+  assert.equal(third.halted_transactions[0].tx_id, HALTED_TX);
+});
+
+test('caches paginated swap queue summary within TTL and refreshes after expiry', async () => {
+  let nowMs = Date.parse('2026-12-13T12:00:00.000Z');
+  const client = createLookupCacheClient(() => nowMs);
+  const input = baseInput({ outboundQueue: [] });
+  let swapQueueCalls = 0;
+  const fetcher = async (endpoint) => {
+    if (endpoint === '/thorchain/queue/outbound' || endpoint === '/thorchain/queue/scheduled') return [];
+    if (endpoint === '/thorchain/swaps/streaming') {
+      return [{
+        tx_id: 'LIMIT-1',
+        source_asset: 'ETH.ETH',
+        target_asset: 'BCH.BCH',
+        interval: 100,
+        quantity: 10,
+        count: 1,
+        last_height: 9000
+      }];
+    }
+    if (endpoint.startsWith('/thorchain/queue/swap/paginated')) {
+      swapQueueCalls += 1;
+      return {
+        swap_queue: [{ tx: { id: 'LIMIT-1' }, swap_type: 'limit' }],
+        pagination: { offset: 0, limit: 100, total: 1, has_next: false }
+      };
+    }
+    throw new Error(`Unexpected endpoint ${endpoint}`);
+  };
+  const scan = () => buildStuckTransactionSnapshot(fetcher, {
+    client,
+    now: () => nowMs,
+    swapQueueCacheTtlMs: 300_000,
+    coreSnapshot: {
+      lastblock: input.lastBlocks,
+      mimir: input.mimir,
+      constants: input.constants,
+      inbound_addresses: input.inboundAddresses,
+      stale: false
+    }
+  });
+
+  const first = await scan();
+  assert.equal(swapQueueCalls, 1);
+  assert.equal(first.count, 0);
+
+  // Within 5-minute TTL: reuses cached limitSwapIds without touching /queue/swap/paginated.
+  nowMs += 120_000;
+  const second = await scan();
+  assert.equal(swapQueueCalls, 1);
+  assert.equal(second.count, 0);
+
+  // Past TTL: refreshes from /queue/swap/paginated.
+  nowMs += 200_000;
+  await scan();
+  assert.equal(swapQueueCalls, 2);
+});
+
+test('reuses fresh status-in-flight queues and falls back when stale or partially degraded', async () => {
+  const nowMs = Date.parse('2026-12-13T12:00:20.000Z');
+  const input = baseInput();
+  const called = [];
+  const fetcher = async (endpoint) => {
+    called.push(endpoint);
+    if (endpoint === '/thorchain/queue/outbound') return input.outboundQueue;
+    if (endpoint === '/thorchain/queue/scheduled') return [];
+    if (endpoint.startsWith('/thorchain/queue/swap/paginated')) return { swap_queue: [] };
+    if (endpoint === '/thorchain/swaps/streaming') return [];
+    if (endpoint.startsWith('/thorchain/tx/status/')) return input.statuses.get(TX_ID);
+    throw new Error(`Unexpected endpoint ${endpoint}`);
+  };
+  const coreSnapshot = {
+    lastblock: input.lastBlocks,
+    mimir: input.mimir,
+    constants: input.constants,
+    inbound_addresses: input.inboundAddresses,
+    stale: false
+  };
+
+  const reused = await buildStuckTransactionSnapshot(fetcher, {
+    now: () => nowMs,
+    coreSnapshot,
+    getStatusInFlight: async () => ({
+      payload: {
+        as_of: '2026-12-13T12:00:10.000Z',
+        warnings: [],
+        raw: {
+          outboundQueue: input.outboundQueue,
+          scheduledOutbounds: [],
+          streamingSwaps: []
+        }
+      }
+    })
+  });
+  assert.equal(reused.count, 1);
+  assert.equal(called.includes('/thorchain/queue/outbound'), false);
+  assert.equal(called.includes('/thorchain/queue/scheduled'), false);
+  assert.equal(called.includes('/thorchain/swaps/streaming'), false);
+
+  // Partial failure in status-in-flight (scheduledOutbounds null + warning) falls back to live fetches.
+  called.length = 0;
+  await buildStuckTransactionSnapshot(fetcher, {
+    now: () => nowMs,
+    coreSnapshot,
+    getStatusInFlight: async () => ({
+      payload: {
+        as_of: '2026-12-13T12:00:10.000Z',
+        warnings: ['scheduledOutbounds: unavailable'],
+        raw: {
+          outboundQueue: input.outboundQueue,
+          scheduledOutbounds: null,
+          streamingSwaps: []
+        }
+      }
+    })
+  });
+  assert.equal(called.includes('/thorchain/queue/outbound'), true);
+  assert.equal(called.includes('/thorchain/queue/scheduled'), true);
+  assert.equal(called.includes('/thorchain/swaps/streaming'), true);
+});
