@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { getClient as getPoolClient } from '../db/pool.js';
 import { config } from '../lib/config.js';
+import { ProviderCooldownError } from '../../../shared/provider-policy.js';
 import {
   advanceRapidSwapSyncWatermark,
   pruneResolvedRapidSwapCandidates,
@@ -13,6 +15,7 @@ import { fetchThorchainRpc } from './rpc.js';
 import {
   fetchRapidSwapPriceIndex,
   fetchThorchainTx,
+  isRapidSwapRateLimitError,
   normalizeRapidSwapHint,
   RAPID_SWAP_CANDIDATE_STATUS,
   resolveRapidSwapHint
@@ -29,6 +32,7 @@ import {
 
 const PRICE_INDEX_TTL_MS = 60_000;
 const DEFAULT_MAX_IN_FLIGHT = 2_000;
+const DEFAULT_MAX_TX_BLOCK_HEIGHTS = 50_000;
 const DEFAULT_IN_FLIGHT_TTL_BLOCKS = 2_500;
 const DEFAULT_REPAIR_MAX_BLOCKS = 150;
 const RECENT_BLOCK_TIMES_LIMIT = 512;
@@ -156,6 +160,51 @@ function parseFailedSwapsList(value) {
   return text.split(',').map((item) => item.trim()).filter(Boolean);
 }
 
+function isTxLookupBackoffError(error) {
+  return Boolean(
+    error
+    && (
+      error instanceof ProviderCooldownError
+      || error?.name === 'ProviderCooldownError'
+      || isRapidSwapRateLimitError(error)
+    )
+  );
+}
+
+/**
+ * Compute uppercase SHA-256 tx hashes for successful Cosmos/THORChain L1
+ * transactions present in a CometBFT `NewBlock` payload (`block.data.txs`).
+ * For THORChain `MsgDeposit` swaps, the block height containing the tx IS
+ * THORNode's authoritative `consensus_height` (handler_deposit.go).
+ */
+export function extractBlockTxHashes(payload = {}) {
+  const rawTxs = payload?.block?.data?.txs
+    || payload?.result?.block?.data?.txs
+    || null;
+  if (!Array.isArray(rawTxs) || rawTxs.length === 0) return [];
+  const txResults = payload?.result_finalize_block?.tx_results
+    || payload?.result?.txs_results
+    || payload?.tx_results
+    || null;
+  const hasMatchingResults = Array.isArray(txResults) && txResults.length === rawTxs.length;
+  const hashes = [];
+  for (let i = 0; i < rawTxs.length; i += 1) {
+    if (hasMatchingResults && safeInt(txResults[i]?.code, 0) !== 0) {
+      continue;
+    }
+    const encoded = rawTxs[i];
+    if (typeof encoded !== 'string' || !encoded) continue;
+    try {
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.length === 0) continue;
+      hashes.push(createHash('sha256').update(bytes).digest('hex').toUpperCase());
+    } catch {
+      // Ignore malformed tx bytes.
+    }
+  }
+  return hashes;
+}
+
 /**
  * Pure parser for THORChain finalized block events (works identically on live
  * WS NewBlock `data` payloads and RPC `/block_results` `result` payloads).
@@ -181,6 +230,7 @@ export function parseRapidSwapBlockEvents(payload = {}, options = {}) {
     ?? payload?.block_time
   );
   const events = extractFinalizeEvents(payload);
+  const blockTxHashes = extractBlockTxHashes(payload);
 
   const swaps = [];
   const streamingSwaps = [];
@@ -370,6 +420,7 @@ export function parseRapidSwapBlockEvents(payload = {}, options = {}) {
     height,
     blockTime,
     eventsCount: events.length,
+    blockTxHashes,
     swaps,
     streamingSwaps,
     rapidCandidates,
@@ -487,12 +538,14 @@ export function createRapidSwapWsProcessor(options = {}) {
   const notifyClientOverride = options.notifyClient || options.pool || null;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const maxInFlight = Math.max(100, safeInt(options.maxInFlight, DEFAULT_MAX_IN_FLIGHT));
+  const maxTxBlockHeights = Math.max(100, safeInt(options.maxTxBlockHeights, DEFAULT_MAX_TX_BLOCK_HEIGHTS));
   const inFlightTtlBlocks = Math.max(50, safeInt(options.inFlightTtlBlocks, DEFAULT_IN_FLIGHT_TTL_BLOCKS));
   const defaultRepairMaxBlocks = Math.max(1, safeInt(options.repairMaxBlocks, DEFAULT_REPAIR_MAX_BLOCKS));
 
   let cachedPriceIndex = null;
   let cachedPriceIndexAt = 0;
   const inFlight = new Map();
+  const txBlockHeights = new Map();
   const recentBlockTimes = new Map();
 
   let lastBlockHeight = 0;
@@ -593,16 +646,26 @@ export function createRapidSwapWsProcessor(options = {}) {
           inFlight.delete(txId);
         }
       }
+      for (const [txId, entry] of txBlockHeights) {
+        if (currentHeight - entry.height > inFlightTtlBlocks) {
+          txBlockHeights.delete(txId);
+        }
+      }
     }
     while (inFlight.size > maxInFlight) {
       inFlight.delete(inFlight.keys().next().value);
     }
+    while (txBlockHeights.size > maxTxBlockHeights) {
+      txBlockHeights.delete(txBlockHeights.keys().next().value);
+    }
   }
 
-  async function processCandidate(candidate, parsed, dbClient, { emitPreview = true } = {}) {
+  async function processCandidate(candidate, parsed, dbClient, { emitPreview = true, blockState = null } = {}) {
     const txId = candidate.tx_id;
     const tracked = inFlight.get(txId) || null;
     inFlight.delete(txId);
+    const blockTxEntry = txBlockHeights.get(txId) || null;
+    txBlockHeights.delete(txId);
 
     const affiliateEvents = parsed.affiliateFees.get(txId) || [];
     const refundEvent = parsed.refunds.get(txId) || null;
@@ -612,21 +675,34 @@ export function createRapidSwapWsProcessor(options = {}) {
 
     // Only call THORNode /thorchain/tx/{txId} (at most ONCE, never twice, no 5s
     // sleep) when block-stream data cannot prove consensus_height or memo:
-    //  - missed earlier sub-swaps (post-reconnect or first_sub_swap_count > 1)
-    //  - failed_swaps non-empty (sub-swap 0 may have failed on an earlier block)
-    //  - limit swap (may have rested in queue before first fill)
-    //  - missing memo or missing firstHeight
-    const needsTxLookup = !tracked
-      || candidate.failedSwaps.length > 0
-      || tracked.firstSubSwapCount !== 1
-      || isLimitOrder
-      || !blockMemo
-      || tracked.firstHeight <= 0;
+    //  - If the tx hash appeared in `block.data.txs` (THORChain L1 MsgDeposit),
+    //    its block height IS `consensus_height` even when sub-swap 0 failed.
+    //  - Otherwise, for non-limit swaps, `failed_swaps` is 0-indexed (`0` = 1st
+    //    sub-swap = `streaming_swap_count === 1`), so a tracked first sub-swap
+    //    without `"0"` in `failed_swaps` already proves `consensus_height`.
+    const knownBlockStartHeight = blockTxEntry?.height > 0 ? blockTxEntry.height : 0;
+    const firstSubSwapFailed = candidate.failedSwaps.includes('0');
+    const hasAuthoritativeStartHeight = knownBlockStartHeight > 0
+      || (
+        !isLimitOrder
+        && Boolean(tracked)
+        && tracked.firstHeight > 0
+        && tracked.firstSubSwapCount === 1
+        && !firstSubSwapFailed
+      );
+    const needsTxLookup = !blockMemo || !hasAuthoritativeStartHeight;
 
     let observedTx = null;
-    if (needsTxLookup) {
+    if (needsTxLookup && !blockState?.txLookupRateLimited) {
       thornodeTxLookups += 1;
-      observedTx = await resolveTx(txId).catch(() => null);
+      try {
+        observedTx = await resolveTx(txId);
+      } catch (error) {
+        if (blockState && isTxLookupBackoffError(error)) {
+          blockState.txLookupRateLimited = true;
+        }
+        observedTx = null;
+      }
     }
 
     const observedConsensusHeight = Math.max(0, safeInt(observedTx?.consensus_height, 0));
@@ -634,7 +710,7 @@ export function createRapidSwapWsProcessor(options = {}) {
     const sourceAddress = blockSourceAddress || safeString(observedTx?.observed_tx?.tx?.from_address);
     const startHeight = observedConsensusHeight > 0
       ? observedConsensusHeight
-      : (tracked?.firstHeight || 0);
+      : (knownBlockStartHeight > 0 ? knownBlockStartHeight : (tracked?.firstHeight || 0));
     const lastHeight = Math.max(startHeight, candidate.last_height || parsed.height);
 
     // If we needed a THORNode tx lookup to prove authoritative consensus_height
@@ -714,7 +790,8 @@ export function createRapidSwapWsProcessor(options = {}) {
     const liquidityFeeBase = tracked ? tracked.liquidityFeeRune.toString() : '0';
     const swapSlipBps = tracked ? averageSubSwapSlip(tracked.subSwapSlips) : 0;
 
-    const actionDate = (startHeight === tracked?.firstHeight && tracked?.firstBlockTime)
+    const actionDate = (startHeight === blockTxEntry?.height && blockTxEntry?.blockTime)
+      || (startHeight === tracked?.firstHeight && tracked?.firstBlockTime)
       || recentBlockTimes.get(startHeight)
       || await lookupStoredBlockTime(dbClient, startHeight)
       || parsed.blockTime
@@ -821,6 +898,17 @@ export function createRapidSwapWsProcessor(options = {}) {
       streamingSwapEventsSeen += parsed.streamingSwaps.length;
     }
 
+    // Index THORChain L1 tx hashes from `block.data.txs` before processing
+    // streaming_swap completions so 1-block and failed-subswap-0 MsgDeposit
+    // swaps resolve exact consensus_height with 0 /thorchain/tx lookups.
+    if (parsed.height > 0 && Array.isArray(parsed.blockTxHashes) && parsed.blockTxHashes.length > 0) {
+      for (const txHash of parsed.blockTxHashes) {
+        if (!txBlockHeights.has(txHash)) {
+          txBlockHeights.set(txHash, { height: parsed.height, blockTime: parsed.blockTime });
+        }
+      }
+    }
+
     // Record ALL swap events in this block first (including same-block affiliate
     // conversion swaps emitted after streaming_swap) so liquidity_fee_in_rune
     // matches Midgard to 0 e8.
@@ -831,6 +919,7 @@ export function createRapidSwapWsProcessor(options = {}) {
     // Evict 100%-refunded streaming swaps from inFlight without persisting.
     for (const refunded of parsed.refundedStreamingSwaps) {
       inFlight.delete(refunded.tx_id);
+      txBlockHeights.delete(refunded.tx_id);
       rapidSwapsSkippedRefunded += 1;
     }
 
@@ -842,12 +931,13 @@ export function createRapidSwapWsProcessor(options = {}) {
     if (parsed.rapidCandidates.length > 0) {
       const emitPreview = callOptions.emitPreview !== false;
       const seen = new Set();
+      const blockState = { txLookupRateLimited: false };
       await withDbClient(callOptions.client, async (dbClient) => {
         for (const candidate of parsed.rapidCandidates) {
           if (seen.has(candidate.tx_id)) continue;
           seen.add(candidate.tx_id);
           try {
-            const outcome = await processCandidate(candidate, parsed, dbClient, { emitPreview });
+            const outcome = await processCandidate(candidate, parsed, dbClient, { emitPreview, blockState });
             if (outcome.status === 'ingested' && outcome.row) {
               ingested += 1;
               rows.push(outcome.row);

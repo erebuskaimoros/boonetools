@@ -28,6 +28,29 @@ const LISTENER_HEARTBEAT_GRACE_MS = 3 * 60 * 1000;
 const LISTENER_STABLE_UPTIME_MS = 10 * 60 * 1000;
 const WS_RPC_GAP_REPAIR_MAX_BLOCKS = 150;
 const CANDIDATE_PRUNE_DAYS = 7;
+const DEFAULT_MAX_LIVE_CANDIDATE_LOOKUPS = 25;
+const DEFAULT_CANDIDATE_LOOKUP_DELAY_MS = 150;
+const RATE_LIMITED_CANDIDATE_RETRY_SECONDS = 60;
+
+function sleepMs(ms) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isCandidateBackoffError(result) {
+  const error = result?.error;
+  return Boolean(
+    result?.rateLimited
+    || error?.name === 'ProviderCooldownError'
+    || isRapidSwapRateLimitError(error)
+  );
+}
+
+function hasCachedObservedTx(candidate) {
+  const observed = candidate?.raw_hint?.observed_tx;
+  if (!observed || typeof observed !== 'object') return false;
+  return Number(observed.consensus_height || 0) > 0 || Boolean(observed?.observed_tx?.tx?.id);
+}
 
 function safeStats(syncState) {
   return syncState?.stats_json && typeof syncState.stats_json === 'object'
@@ -324,18 +347,40 @@ async function countReadyPendingCandidates(client) {
   return Number(rows[0]?.count) || 0;
 }
 
-async function resolvePendingCandidates(client, priceIndex) {
+export async function resolvePendingCandidates(client, priceIndex, options = {}) {
   const { now, candidates } = await loadPendingCandidates(client);
+  const resolveHint = options.resolveRapidSwapHint || resolveRapidSwapHint;
+  const maxLiveLookups = Math.max(
+    1,
+    Math.trunc(Number(options.maxLiveCandidateLookups ?? DEFAULT_MAX_LIVE_CANDIDATE_LOOKUPS))
+  );
+  const lookupDelayMs = Math.max(
+    0,
+    Math.trunc(Number(options.candidateLookupDelayMs ?? DEFAULT_CANDIDATE_LOOKUP_DELAY_MS))
+  );
 
   const updates = [];
   const upsertRowsForRapidSwaps = [];
   let resolved = 0;
   let errored = 0;
   let deferred = 0;
+  let liveLookups = 0;
+  let rateLimited = false;
 
   for (const candidate of candidates || []) {
+    const needsLiveLookup = !hasCachedObservedTx(candidate);
+    if (needsLiveLookup && liveLookups >= maxLiveLookups) {
+      break;
+    }
+    if (needsLiveLookup && liveLookups > 0 && lookupDelayMs > 0) {
+      await sleepMs(lookupDelayMs);
+    }
+    if (needsLiveLookup) {
+      liveLookups += 1;
+    }
+
     const attempts = Number(candidate.attempts || 0) + 1;
-    const result = await resolveRapidSwapHint(candidate, {
+    const result = await resolveHint(candidate, {
       priceIndex,
       observedAt: candidate.first_seen_at || now
     }).catch((resolveError) => ({
@@ -366,6 +411,31 @@ async function resolvePendingCandidates(client, priceIndex) {
       });
       resolved += 1;
       continue;
+    }
+
+    if (isCandidateBackoffError(result)) {
+      // Provider rate-limit or circuit-breaker cooldown: preserve the candidate's
+      // attempt count and stop immediately so remaining rows do not pile onto
+      // the tripped breaker.
+      updates.push({
+        hint_key: candidate.hint_key,
+        status: 'pending',
+        attempts: Number(candidate.attempts || 0),
+        tx_id: hint.tx_id || candidate.tx_id || '',
+        memo: hint.memo || candidate.memo || '',
+        source_address: hint.source_address || candidate.source_address || '',
+        observed_height: Number(hint.observed_height || candidate.observed_height || 0),
+        last_height: Number(hint.last_height || candidate.last_height || 0),
+        last_seen_at: now,
+        next_retry_at: new Date(Date.now() + RATE_LIMITED_CANDIDATE_RETRY_SECONDS * 1000).toISOString(),
+        resolved_tx_id: String(candidate.resolved_tx_id || ''),
+        resolved_at: candidate.resolved_at || null,
+        last_error: result.error?.message || 'THORNode provider cooling down; will retry candidate',
+        raw_hint: hint.raw_hint || candidate.raw_hint || {}
+      });
+      deferred += 1;
+      rateLimited = true;
+      break;
     }
 
     if (result.terminal) {
@@ -425,6 +495,8 @@ async function resolvePendingCandidates(client, priceIndex) {
 
   return {
     pendingLoaded: (candidates || []).length,
+    liveLookups,
+    rateLimited,
     resolved,
     errored,
     deferred,
@@ -531,7 +603,11 @@ export async function runRapidSwapsScheduler(options = {}) {
             coreSnapshot: coreModel,
             allowStaleCore: true
           });
-          pendingResolution = await resolvePendingCandidates(client, priceIndex);
+          pendingResolution = await resolvePendingCandidates(client, priceIndex, {
+            resolveRapidSwapHint: options.resolveRapidSwapHint,
+            maxLiveCandidateLookups: options.maxLiveCandidateLookups,
+            candidateLookupDelayMs: options.candidateLookupDelayMs
+          });
           await upsertRapidSwaps(client, pendingResolution.upsertRows);
         }
 
@@ -739,7 +815,11 @@ export async function runRapidSwapsScheduler(options = {}) {
 
       const knownTxIds = await loadRecentRapidSwapTxIds(client);
 
-      const pendingResolution = await resolvePendingCandidates(client, priceIndex);
+      const pendingResolution = await resolvePendingCandidates(client, priceIndex, {
+        resolveRapidSwapHint: options.resolveRapidSwapHint,
+        maxLiveCandidateLookups: options.maxLiveCandidateLookups,
+        candidateLookupDelayMs: options.candidateLookupDelayMs
+      });
       await upsertRapidSwaps(client, pendingResolution.upsertRows);
       const candidatesPruned = await pruneCandidates(client, {
         olderThanDays: CANDIDATE_PRUNE_DAYS

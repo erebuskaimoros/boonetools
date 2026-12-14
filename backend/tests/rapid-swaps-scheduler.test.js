@@ -6,6 +6,7 @@ process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 const { mergePendingCandidateBatches } = await import('../src/shared/rapid-swap-candidates.js');
 const {
   buildSchedulerScanPlan,
+  resolvePendingCandidates,
   runRapidSwapsScheduler
 } = await import('../src/jobs/rapid-swaps-scheduler.js');
 const { config } = await import('../src/lib/config.js');
@@ -390,4 +391,67 @@ test('runRapidSwapsScheduler handles pre-span gap > maxBlocks without RPC loop a
   assert.equal(failedRepairResult.ok, true);
   assert.equal(failedRepairResult.stats.rpc_gap_repair.error, 'rpc 503');
   assert.equal(failedWatermarkCalls, 0);
+});
+
+test('resolvePendingCandidates stops immediately on rate limit without incrementing attempts and caps live lookups per run', async () => {
+  const candidates = Array.from({ length: 5 }, (_, idx) => ({
+    hint_key: `hint-${idx + 1}`,
+    tx_id: `TX_${idx + 1}`,
+    status: 'pending',
+    attempts: 2,
+    first_seen_at: '2026-12-14T00:00:00.000Z',
+    raw_hint: { interval: 0, quantity: 3, count: 3 }
+  }));
+
+  let upsertPayload = [];
+  const makeClient = (rows) => ({
+    async query(sql, params = []) {
+      if (sql.includes('from rapid_swap_candidates')) {
+        return { rows };
+      }
+      if (sql.toLowerCase().includes('insert into') && sql.includes('rapid_swap_candidates')) {
+        upsertPayload.push(params);
+      }
+      return { rows: [] };
+    }
+  });
+
+  // 1. Breaks immediately on rateLimited / ProviderCooldownError and preserves attempts = 2
+  const seenOnCooldown = [];
+  const cooldownRes = await resolvePendingCandidates(makeClient(candidates), {}, {
+    candidateLookupDelayMs: 0,
+    resolveRapidSwapHint: async (candidate) => {
+      seenOnCooldown.push(candidate.tx_id);
+      return {
+        row: null,
+        hint: candidate,
+        resolvedBy: '',
+        rateLimited: true,
+        error: Object.assign(new Error('Provider cooling down'), { name: 'ProviderCooldownError' })
+      };
+    }
+  });
+  assert.deepEqual(seenOnCooldown, ['TX_1']);
+  assert.equal(cooldownRes.rateLimited, true);
+  assert.equal(cooldownRes.liveLookups, 1);
+  assert.equal(cooldownRes.deferred, 1);
+  assert.equal(cooldownRes.errored, 0);
+  // Ensure the written attempt count remained 2 (not incremented to 3)
+  assert.equal(upsertPayload.length, 1);
+  assert.ok(upsertPayload[0].includes(2));
+  assert.equal(upsertPayload[0].includes(3), false);
+
+  // 2. Respects maxLiveCandidateLookups cap per run
+  const seenCapped = [];
+  const cappedRes = await resolvePendingCandidates(makeClient(candidates), {}, {
+    candidateLookupDelayMs: 0,
+    maxLiveCandidateLookups: 2,
+    resolveRapidSwapHint: async (candidate) => {
+      seenCapped.push(candidate.tx_id);
+      return { row: null, hint: candidate, resolvedBy: '' };
+    }
+  });
+  assert.deepEqual(seenCapped, ['TX_1', 'TX_2']);
+  assert.equal(cappedRes.liveLookups, 2);
+  assert.equal(cappedRes.rateLimited, false);
 });

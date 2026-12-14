@@ -700,3 +700,41 @@ test('fetchRapidSwapSourceStatus skips Midgard /actions?limit=1 probe when WS li
     global.fetch = originalFetch;
   }
 });
+
+test('resolveRapidSwapHint surfaces rateLimited flag on 429 and ProviderCooldownError instead of swallowing it', async () => {
+  const cooldownError = Object.assign(new Error('Provider global:gateway.liquify.com is cooling down'), {
+    name: 'ProviderCooldownError',
+    skipProvider: true
+  });
+  const resCooldown = await resolveRapidSwapHint({
+    tx_id: 'COOLDOWN_TX',
+    last_height: 102,
+    deposit: '100000000 BTC.BTC',
+    in: '100000000 BTC.BTC',
+    out: '200000000 ETH.ETH',
+    raw_hint: { interval: 0, quantity: 3, count: 3 }
+  }, {
+    fetchTx: async () => { throw cooldownError; },
+    observedAt: '2026-12-04T19:00:00.000Z',
+    priceIndex: { prices: new Map([['BTC.BTC', 80_000], ['ETH.ETH', 2_000]]), runePriceUsd: 0.5 }
+  });
+  assert.equal(resCooldown.row, null);
+  assert.equal(resCooldown.rateLimited, true);
+  assert.equal(resCooldown.error, cooldownError);
+
+  const err429 = Object.assign(new Error('HTTP 429 Too Many Requests'), { status: 429 });
+  const res429 = await resolveRapidSwapHint({
+    tx_id: 'RATELIMIT_TX',
+    last_height: 102,
+    deposit: '100000000 BTC.BTC',
+    in: '100000000 BTC.BTC',
+    out: '200000000 ETH.ETH',
+    raw_hint: { interval: 0, quantity: 3, count: 3 }
+  }, {
+    fetchTx: async () => { throw err429; },
+    observedAt: '2026-12-04T19:00:00.000Z',
+    priceIndex: { prices: new Map([['BTC.BTC', 80_000], ['ETH.ETH', 2_000]]), runePriceUsd: 0.5 }
+  });
+  assert.equal(res429.row, null);
+  assert.equal(res429.rateLimited, true);
+});

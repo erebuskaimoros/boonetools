@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 process.env.DATABASE_URL ||= 'postgres://test:test@127.0.0.1:1/test';
 
@@ -728,4 +729,185 @@ test('live processBlock emits post-commit compact rapid_swap_preview (<800B, no 
   });
   await disabledProcessor.processBlock(singleBlockRapid(803, 'TX_LIVE_DISABLED'));
   assert.equal(disabledNotifies.length, 0);
+});
+
+test('createRapidSwapWsProcessor resolves failed-subswap-0 THOR L1 swaps from block.data.txs and skips lookups when sub-swap 0 succeeded', async () => {
+  const upserted = [];
+  const candidates = [];
+  const lookedUp = [];
+  const rawTxBytes = Buffer.from('mock-thor-msg-deposit-bytes-for-failed-subswap-0', 'utf8');
+  const rawTxB64 = rawTxBytes.toString('base64');
+  const txHashFromBlock = createHash('sha256').update(rawTxBytes).digest('hex').toUpperCase();
+
+  const processor = createRapidSwapWsProcessor({
+    client: { query: async () => ({ rows: [] }) },
+    getPriceIndex: async () => SAMPLE_PRICE_INDEX,
+    resolveTx: async (txId) => {
+      lookedUp.push(txId);
+      throw new Error(`Unexpected /thorchain/tx lookup for ${txId}`);
+    },
+    upsertSwap: async (_client, row) => { upserted.push(row); },
+    upsertCandidate: async (_client, hint) => { candidates.push(hint); }
+  });
+
+  // Block 900:
+  // 1) MsgDeposit txHashFromBlock arrives in block.data.txs (sub-swaps 0 & 1 fail in block 900 -> no swap event yet)
+  // 2) TX_NONZERO_FAIL executes sub-swap 0 (streaming_swap_count = 1) cleanly in block 900
+  await processor.processBlock({
+    block: {
+      header: { height: '900', time: '2026-12-14T03:00:00.000Z' },
+      data: { txs: [rawTxB64] }
+    },
+    result_finalize_block: {
+      tx_results: [{ code: 0 }],
+      events: [
+        {
+          type: 'swap',
+          attributes: [
+            { key: 'id', value: 'TX_NONZERO_FAIL' },
+            { key: 'pool', value: 'ZEC.ZEC' },
+            { key: 'from', value: 'thor1arb' },
+            { key: 'coin', value: '5000000 ZEC~ZEC' },
+            { key: 'emit_asset', value: '1000000000 THOR.RUNE' },
+            { key: 'liquidity_fee_in_rune', value: '5000' },
+            { key: 'swap_slip', value: '10' },
+            { key: 'streaming_swap_quantity', value: '3' },
+            { key: 'streaming_swap_count', value: '1' },
+            { key: 'memo', value: '=:AVAX~AVAX:thor1arb:100/0/3' },
+            { key: 'stable_reserve', value: 'false' }
+          ]
+        }
+      ]
+    }
+  });
+
+  // Block 901:
+  // 1) txHashFromBlock executes sub-swap 2 (count=3) and completes with failed_swaps="0, 1" -> 3/3 in 2 blks (RAPID, 0 lookups!)
+  // 2) TX_NONZERO_FAIL finishes with failed_swaps="1" (sub-swap 0 succeeded at 900) -> 3/3 in 2 blks (RAPID, 0 lookups!)
+  const outcome = await processor.processBlock({
+    block: { header: { height: '901', time: '2026-12-14T03:00:06.000Z' } },
+    result_finalize_block: {
+      events: [
+        {
+          type: 'swap',
+          attributes: [
+            { key: 'id', value: txHashFromBlock },
+            { key: 'pool', value: 'ZEC.ZEC' },
+            { key: 'from', value: 'thor1arb' },
+            { key: 'coin', value: '5000000 ZEC~ZEC' },
+            { key: 'emit_asset', value: '1000000000 THOR.RUNE' },
+            { key: 'liquidity_fee_in_rune', value: '5000' },
+            { key: 'swap_slip', value: '10' },
+            { key: 'streaming_swap_quantity', value: '3' },
+            { key: 'streaming_swap_count', value: '3' },
+            { key: 'memo', value: '=:AVAX~AVAX:thor1arb:100/0/3' },
+            { key: 'stable_reserve', value: 'false' }
+          ]
+        },
+        {
+          type: 'streaming_swap',
+          attributes: [
+            { key: 'tx_id', value: txHashFromBlock },
+            { key: 'interval', value: '0' },
+            { key: 'quantity', value: '3' },
+            { key: 'count', value: '3' },
+            { key: 'last_height', value: '901' },
+            { key: 'deposit', value: '15000000 ZEC~ZEC' },
+            { key: 'in', value: '5000000 ZEC~ZEC' },
+            { key: 'out', value: '50000000 AVAX~AVAX' },
+            { key: 'failed_swaps', value: '0, 1' }
+          ]
+        },
+        {
+          type: 'streaming_swap',
+          attributes: [
+            { key: 'tx_id', value: 'TX_NONZERO_FAIL' },
+            { key: 'interval', value: '0' },
+            { key: 'quantity', value: '3' },
+            { key: 'count', value: '3' },
+            { key: 'last_height', value: '901' },
+            { key: 'deposit', value: '15000000 ZEC~ZEC' },
+            { key: 'in', value: '10000000 ZEC~ZEC' },
+            { key: 'out', value: '99000000 AVAX~AVAX' },
+            { key: 'failed_swaps', value: '1' }
+          ]
+        }
+      ]
+    }
+  });
+
+  assert.equal(lookedUp.length, 0);
+  assert.equal(candidates.length, 0);
+  assert.equal(outcome.ingested, 2);
+  assert.equal(upserted.length, 2);
+  assert.equal(upserted[0].tx_id, txHashFromBlock);
+  assert.equal(upserted[0].action_height, 900);
+  assert.equal(upserted[0].action_date, '2026-12-14T03:00:00.000Z');
+  assert.equal(upserted[0].blocks_used, 2);
+  assert.equal(upserted[1].tx_id, 'TX_NONZERO_FAIL');
+  assert.equal(upserted[1].action_height, 900);
+  assert.equal(upserted[1].blocks_used, 2);
+});
+
+test('createRapidSwapWsProcessor stops issuing /thorchain/tx lookups for the rest of a block after a cooldown or 429 error', async () => {
+  const lookedUp = [];
+  const candidates = [];
+  const processor = createRapidSwapWsProcessor({
+    client: { query: async () => ({ rows: [] }) },
+    getPriceIndex: async () => SAMPLE_PRICE_INDEX,
+    resolveTx: async (txId) => {
+      lookedUp.push(txId);
+      throw Object.assign(new Error('Provider global:gateway.liquify.com is cooling down'), {
+        name: 'ProviderCooldownError',
+        skipProvider: true
+      });
+    },
+    upsertSwap: async () => {},
+    upsertCandidate: async (_client, hint) => { candidates.push(hint); }
+  });
+
+  const makeUntrackedSwap = (id) => ([
+    {
+      type: 'swap',
+      attributes: [
+        { key: 'id', value: id },
+        { key: 'pool', value: 'ZEC.ZEC' },
+        { key: 'from', value: 'thor1arb' },
+        { key: 'coin', value: '5000000 ZEC~ZEC' },
+        { key: 'emit_asset', value: '1000000000 THOR.RUNE' },
+        { key: 'liquidity_fee_in_rune', value: '5000' },
+        { key: 'swap_slip', value: '10' },
+        { key: 'streaming_swap_quantity', value: '3' },
+        { key: 'streaming_swap_count', value: '3' },
+        { key: 'memo', value: '=:AVAX~AVAX:thor1arb:100/0/3' },
+        { key: 'stable_reserve', value: 'false' }
+      ]
+    },
+    {
+      type: 'streaming_swap',
+      attributes: [
+        { key: 'tx_id', value: id },
+        { key: 'interval', value: '0' },
+        { key: 'quantity', value: '3' },
+        { key: 'count', value: '3' },
+        { key: 'last_height', value: '950' },
+        { key: 'deposit', value: '15000000 ZEC~ZEC' },
+        { key: 'in', value: '5000000 ZEC~ZEC' },
+        { key: 'out', value: '50000000 AVAX~AVAX' },
+        { key: 'failed_swaps', value: '0, 1' }
+      ]
+    }
+  ]);
+
+  const outcome = await processor.processBlock({
+    block: { header: { height: '950', time: '2026-12-14T03:05:00.000Z' } },
+    result_finalize_block: {
+      events: [...makeUntrackedSwap('TX_BURST_1'), ...makeUntrackedSwap('TX_BURST_2'), ...makeUntrackedSwap('TX_BURST_3')]
+    }
+  });
+
+  assert.deepEqual(lookedUp, ['TX_BURST_1']);
+  assert.equal(outcome.deferred, 3);
+  assert.equal(candidates.length, 3);
+  assert.equal(processor.getStats().thornode_tx_lookups, 1);
 });

@@ -12,7 +12,7 @@ import {
 } from './reconciliation.js';
 import { ProviderRequestError, requestFromProviders } from '../provider-client.js';
 import { isMidgardPayloadInvalid as validateMidgardPayload, MIDGARD_ACTION_PAGE_LIMIT, RAPID_MIDGARD_VALIDATION_OPTIONS } from '../midgard-policy.js';
-import { isProviderRateLimitError } from '../provider-policy.js';
+import { ProviderCooldownError, isProviderRateLimitError } from '../provider-policy.js';
 import { MIDGARD_PUBLIC_URLS, THORNODE_PUBLIC_URLS } from '../thorchain-providers.js';
 
 let providerLifecycle = {};
@@ -77,6 +77,17 @@ function isMidgardPayloadInvalid(path, payload) {
 }
 
 export const isRapidSwapRateLimitError = isProviderRateLimitError;
+
+export function isRapidSwapTxBackoffError(error) {
+  return Boolean(
+    error
+    && (
+      error instanceof ProviderCooldownError
+      || error?.name === 'ProviderCooldownError'
+      || isProviderRateLimitError(error)
+    )
+  );
+}
 
 export function getRapidSwapRateLimitCooldownMs(error, fallbackMs = 60 * 60 * 1000) {
   if (!isRapidSwapRateLimitError(error)) {
@@ -408,7 +419,10 @@ export async function enrichRapidSwapHint(hintInput = {}, options = {}) {
   const fetchTx = typeof options.fetchTx === 'function' ? options.fetchTx : fetchThorchainTx;
   const observedTx = hasCachedObservedTx(hint)
     ? hint.raw_hint.observed_tx
-    : await fetchTx(hint.tx_id).catch(() => null);
+    : await fetchTx(hint.tx_id).catch((error) => {
+        options.onFetchError?.(error);
+        return null;
+      });
   if (!observedTx) {
     return hint;
   }
@@ -447,9 +461,15 @@ export async function resolveRapidSwapHint(hintInput = {}, options = {}) {
   );
   const recentScanMaxPages = Math.max(1, Math.trunc(options.recentScanMaxPages || 6));
 
+  let txFetchError = null;
   const hint = options.skipTxFetch
     ? normalizeRapidSwapHint(hintInput)
-    : await enrichRapidSwapHint(hintInput, { fetchTx: options.fetchTx });
+    : await enrichRapidSwapHint(hintInput, {
+        fetchTx: options.fetchTx,
+        onFetchError: (error) => {
+          txFetchError = error;
+        }
+      });
   const observedTx = hint?.raw_hint?.observed_tx || null;
   const buildOptions = {
     observedAt,
@@ -479,7 +499,12 @@ export async function resolveRapidSwapHint(hintInput = {}, options = {}) {
   }
 
   if (!allowMidgardLookup) {
-    return { row: null, hint, resolvedBy: '' };
+    return {
+      row: null,
+      hint,
+      resolvedBy: '',
+      ...(txFetchError ? { error: txFetchError, rateLimited: isRapidSwapTxBackoffError(txFetchError) } : {})
+    };
   }
 
   if (hint.tx_id) {
