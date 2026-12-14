@@ -6,10 +6,12 @@ import { serializePgClient } from '../src/db/lock.js';
 import {
   ProviderCooldownError,
   assertProviderAvailable,
+  computeProviderCooldownMs,
   providerCooldownKeys,
   isProviderGatewayRateLimitError,
   isProviderPayloadSizeError,
   isProviderPrunedStateError,
+  isProviderQuotaExhaustedError,
   isProviderRateLimitError,
   recordProviderFailure,
   recordProviderSuccess
@@ -291,4 +293,53 @@ test('serializePgClient and provider cooldown serialize concurrent queries on a 
   assert.equal(order[1], 'end:q1');
   assert.equal(order[2], 'start:q2');
   assert.equal(order[3], 'end:q2');
+});
+
+test('burst 429 rate limits use short graduated cooldowns while quota exhaustion keeps the long lockout', async () => {
+  const queries = [];
+  const client = { query: async (sql, params) => (queries.push({ sql, params }), { rows: [] }) };
+
+  // 1) Cloudflare 429 with Retry-After: 10s -> 30s floor (NOT 1 hour)
+  const cfBurst = Object.assign(new Error('Request failed (429) for /thorchain/queue/scheduled'), {
+    status: 429,
+    retryAfterSeconds: 10,
+    body: '{"title":"Error 1015: You are being rate limited"}'
+  });
+  assert.equal(isProviderQuotaExhaustedError(cfBurst), false);
+  let before = Date.now();
+  await recordProviderFailure('https://public-thornode.nativeswap.io', cfBurst, { client, enabled: true });
+  let delay = Date.parse(queries.at(-1).params[3]) - before;
+  assert.ok(delay >= 29_000 && delay <= 35_000, `expected ~30s burst cooldown, got ${delay}ms`);
+  assert.equal(queries.at(-1).params[4], Math.ceil(config.providerRateLimitCooldownMs / 1000));
+
+  // 2) Liquify sliding-window burst 429 without Retry-After -> 60s base cooldown (NOT 1 hour)
+  const liquifyBurst = Object.assign(new Error('Request failed (429) for /thorchain/queue/outbound'), {
+    status: 429,
+    body: 'Slow down you have hit your request rate limit'
+  });
+  assert.equal(isProviderQuotaExhaustedError(liquifyBurst), false);
+  before = Date.now();
+  await recordProviderFailure('https://gateway.liquify.com/chain/thorchain_api', liquifyBurst, { client, enabled: true });
+  delay = Date.parse(queries.at(-1).params[3]) - before;
+  assert.ok(
+    delay >= config.providerBurstRateLimitCooldownMs - 1000 && delay <= config.providerBurstRateLimitCooldownMs + 2000,
+    `expected ~60s burst cooldown, got ${delay}ms`
+  );
+
+  // 3) True quota exhaustion keeps the full 1-hour rate-limit lockout
+  const quotaErr = Object.assign(new Error('Request failed (429)'), {
+    status: 429,
+    body: 'Daily request limit exceeded'
+  });
+  assert.equal(isProviderQuotaExhaustedError(quotaErr), true);
+  before = Date.now();
+  await recordProviderFailure('https://gateway.liquify.com/chain/thorchain_api', quotaErr, { client, enabled: true });
+  delay = Date.parse(queries.at(-1).params[3]) - before;
+  assert.ok(delay >= config.providerRateLimitCooldownMs - 1000, `expected 1h quota cooldown, got ${delay}ms`);
+
+  // 4) Graduated escalation across repeated waves caps at rateLimitCooldownMs
+  assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 0 }), 60_000);
+  assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 1 }), 120_000);
+  assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 2 }), 240_000);
+  assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 6 }), 3_600_000);
 });

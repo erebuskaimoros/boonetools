@@ -15,6 +15,7 @@ import { loadLatestChainHead } from './chain-headers.js';
 import { notifyModelReady } from './live-events.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
 import { fetchThorchainRpc } from './rpc.js';
+import { getStatusInFlightReadModel } from './status-in-flight.js';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 
@@ -24,9 +25,13 @@ export const STATUS_CHURN_TTL_MS = 60_000;
 export const STATUS_CHURN_LOCK_KEY = 'boonetools:status-churn';
 export const STATUS_CHURN_WAKE_KIND = 'status_churn_watch';
 export const STATUS_CHURN_VIEWER_WINDOW_MS = 90_000;
-export const STATUS_CHURN_MIN_SPACING_MS = 2_000;
+export const STATUS_CHURN_MIN_SPACING_MS = 4_500;
+export const STATUS_CHURN_MIGRATING_MIN_SPACING_MS = 15_000;
 export const STATUS_CHURN_COLD_REFRESH_MAX_AGE_MS = 6_000;
 export const STATUS_CHURN_OVERDUE_PROBE_INTERVAL_MS = 60_000;
+export const STATUS_CHURN_ERROR_BACKOFF_BASE_MS = 15_000;
+export const STATUS_CHURN_ERROR_BACKOFF_MAX_MS = 120_000;
+export const STATUS_CHURN_SHARED_OUTBOUND_MAX_AGE_MS = 15_000;
 
 const CHURN_REQUEST_TIMEOUT_MS = 6_000;
 const CHURN_RPC_TIMEOUT_MS = 8_000;
@@ -144,7 +149,12 @@ export async function buildStatusChurnSnapshot(options = {}) {
     || (typeof options.client?.query === 'function'
       ? () => getStatusChurnReadModel({ client: options.client, allowStale: true, cache: false })
       : async () => null);
+  const loadInFlight = options.getStatusInFlight
+    || (typeof options.client?.query === 'function'
+      ? () => getStatusInFlightReadModel({ client: options.client, allowStale: true, cache: false })
+      : async () => null);
   const generatedAt = options.generatedAt || new Date().toISOString();
+  const nowMs = Date.parse(generatedAt) || Date.now();
   const churnEvent = Boolean(options.churnEvent);
   const eventKinds = Array.isArray(options.eventKinds) ? options.eventKinds : [];
 
@@ -152,12 +162,15 @@ export async function buildStatusChurnSnapshot(options = {}) {
   let coreRecord = null;
   let latestHead = null;
   let previousRecord = null;
+  let inFlightRecord = null;
   try { coreRecord = await loadCore(); } catch { coreRecord = null; }
   try { latestHead = await loadHead(options.client); } catch { latestHead = null; }
   try { previousRecord = await loadPrevious(); } catch { previousRecord = null; }
+  try { inFlightRecord = await loadInFlight(); } catch { inFlightRecord = null; }
 
   const corePayload = coreRecord?.payload || coreRecord || null;
   const previousPayload = previousRecord?.payload || previousRecord || null;
+  const inFlightPayload = inFlightRecord?.payload || inFlightRecord || null;
   const hadPrevious = Boolean(previousPayload && typeof previousPayload === 'object');
   const prevActive = Boolean(previousPayload?.active);
 
@@ -244,22 +257,29 @@ export async function buildStatusChurnSnapshot(options = {}) {
 
   let upstreamCalls = 0;
   const warnings = [];
+  const reuseNodesDuringMigration = Boolean(
+    !churnEvent
+    && previousPayload?.stage === 'MIGRATING'
+    && coreNodes
+  );
   const raw = {
     mimir: coreMimir,
     constants: coreConstants,
     pools: corePools,
     network: null,
     vaults: null,
-    nodes: null,
+    nodes: reuseNodesDuringMigration ? coreNodes : null,
     lastblock: coreFieldPresent(corePayload?.lastblock, true) ? corePayload.lastblock : null
   };
 
   /** @type {Array<{ key: string, required?: boolean, run: () => Promise<any> }>} */
   const stage1Requests = [
     { key: 'network', required: true, run: () => fetchThor('/thorchain/network', thorOptions) },
-    { key: 'vaults', required: true, run: () => fetchThor('/thorchain/vaults/asgard', thorOptions) },
-    { key: 'nodes', required: true, run: () => fetchThor('/thorchain/nodes', thorOptions) }
+    { key: 'vaults', required: true, run: () => fetchThor('/thorchain/vaults/asgard', thorOptions) }
   ];
+  if (!reuseNodesDuringMigration) {
+    stage1Requests.push({ key: 'nodes', required: true, run: () => fetchThor('/thorchain/nodes', thorOptions) });
+  }
   if (!raw.mimir) {
     stage1Requests.push({ key: 'mimir', run: () => fetchThor('/thorchain/mimir', thorOptions) });
   }
@@ -530,17 +550,32 @@ export async function buildStatusChurnSnapshot(options = {}) {
     }
   }
 
-  // Stage-gated MIGRATING fetches: /thorchain/queue/outbound + one-time origin vault archive cache
-  // + cached abci_query txout//{height} for aged unobserved migrate batches.
+  // Stage-gated MIGRATING fetches: reuse fresh status-in-flight /queue/outbound
+  // whenever available to avoid duplicate upstream fetches + one-time origin vault
+  // archive cache + cached abci_query txout//{height} for aged unobserved batches.
   /** @type {Record<number, ReturnType<typeof decodeTxOutAbciResponse>>} */
   const pendingTxOuts = {};
   if (isMigrating) {
-    upstreamCalls += 1;
-    try {
-      const queuePayload = await fetchThor('/thorchain/queue/outbound', thorOptions);
-      outboundQueue = Array.isArray(queuePayload) ? queuePayload : [];
-    } catch (error) {
-      warnings.push(`outboundQueue: ${error?.message || 'unavailable'}`);
+    const inFlightAsOfMs = Date.parse(String(inFlightPayload?.as_of || ''));
+    const inFlightHeight = Math.max(0, intValue(inFlightPayload?.height, 0));
+    const canReuseInFlightOutbound = Boolean(
+      !churnEvent
+      && Array.isArray(inFlightPayload?.raw?.outboundQueue)
+      && Number.isFinite(inFlightAsOfMs)
+      && (nowMs - inFlightAsOfMs) >= 0
+      && (nowMs - inFlightAsOfMs) <= STATUS_CHURN_SHARED_OUTBOUND_MAX_AGE_MS
+      && (currentHeight <= 0 || inFlightHeight <= 0 || inFlightHeight >= currentHeight - 2)
+    );
+    if (canReuseInFlightOutbound) {
+      outboundQueue = inFlightPayload.raw.outboundQueue;
+    } else {
+      upstreamCalls += 1;
+      try {
+        const queuePayload = await fetchThor('/thorchain/queue/outbound', thorOptions);
+        outboundQueue = Array.isArray(queuePayload) ? queuePayload : [];
+      } catch (error) {
+        warnings.push(`outboundQueue: ${error?.message || 'unavailable'}`);
+      }
     }
 
     const prevOriginVaults = previousPayload?.origin_vaults && typeof previousPayload.origin_vaults === 'object'
@@ -806,19 +841,28 @@ export function createStatusChurnWakeHandler(options = {}) {
   const enabled = options.enabled !== false;
   const viewerWindowMs = positiveInt(options.viewerWindowMs, STATUS_CHURN_VIEWER_WINDOW_MS);
   const minSpacingMs = positiveInt(options.minSpacingMs, STATUS_CHURN_MIN_SPACING_MS);
+  const migratingMinSpacingMs = positiveInt(
+    options.migratingMinSpacingMs,
+    STATUS_CHURN_MIGRATING_MIN_SPACING_MS
+  );
   const coldRefreshMaxAgeMs = positiveInt(options.coldRefreshMaxAgeMs, STATUS_CHURN_COLD_REFRESH_MAX_AGE_MS);
   const overdueProbeIntervalMs = positiveInt(
     options.overdueProbeIntervalMs,
     STATUS_CHURN_OVERDUE_PROBE_INTERVAL_MS
   );
+  const errorBackoffBaseMs = positiveInt(options.errorBackoffBaseMs, STATUS_CHURN_ERROR_BACKOFF_BASE_MS);
+  const errorBackoffMaxMs = positiveInt(options.errorBackoffMaxMs, STATUS_CHURN_ERROR_BACKOFF_MAX_MS);
 
   let activeUntilMs = 0;
   let churnActive = Boolean(options.initialChurnActive);
+  let churnStage = String(options.initialChurnStage || (churnActive ? 'KEYGEN' : 'IDLE'));
   let nextChurnHeight = Math.max(0, intValue(options.initialNextChurnHeight, 0));
   let haltChurning = Boolean(options.initialHaltChurning);
   let lastRefreshAtMs = 0;
   let lastRefreshedHeight = 0;
   let lastOverdueProbeAtMs = 0;
+  let consecutiveErrors = 0;
+  let errorBackoffUntilMs = 0;
   let pendingHeight = 0;
   let pendingForce = false;
   let pendingChurnEvent = false;
@@ -850,13 +894,25 @@ export function createStatusChurnWakeHandler(options = {}) {
     return pendingForce || pendingChurnEvent || pendingHeight > lastRefreshedHeight;
   }
 
+  function effectiveMinSpacingMs() {
+    return churnActive && churnStage === 'MIGRATING'
+      ? Math.max(minSpacingMs, migratingMinSpacingMs)
+      : minSpacingMs;
+  }
+
   function scheduleFlush() {
     if (stopped || !enabled || inFlightPromise || timer != null || !hasPendingWork()) {
       return;
     }
-    const elapsed = lastRefreshAtMs > 0 ? Math.max(0, now() - lastRefreshAtMs) : minSpacingMs;
+    const currentMs = now();
+    const spacingTarget = effectiveMinSpacingMs();
+    const elapsed = lastRefreshAtMs > 0 ? Math.max(0, currentMs - lastRefreshAtMs) : spacingTarget;
     const immediate = (pendingChurnEvent || (pendingForce && lastRefreshAtMs === 0));
-    const delay = immediate ? 0 : Math.max(0, minSpacingMs - elapsed);
+    const spacingDelay = immediate ? 0 : Math.max(0, spacingTarget - elapsed);
+    const backoffDelay = !pendingChurnEvent && errorBackoffUntilMs > currentMs
+      ? (errorBackoffUntilMs - currentMs)
+      : 0;
+    const delay = Math.max(spacingDelay, backoffDelay);
     timer = setTimeoutFn(() => {
       timer = null;
       flushNow().catch(() => {});
@@ -887,6 +943,8 @@ export function createStatusChurnWakeHandler(options = {}) {
           eventKinds
         });
         lastRefreshAtMs = now();
+        consecutiveErrors = 0;
+        errorBackoffUntilMs = 0;
         const committedHeight = Math.max(targetHeight, Number(result?.height) || 0);
         if (result?.committed) {
           stats.refreshesCommitted += 1;
@@ -895,6 +953,9 @@ export function createStatusChurnWakeHandler(options = {}) {
           }
           if (typeof result.active === 'boolean') {
             churnActive = result.active;
+          }
+          if (typeof result.stage === 'string' && result.stage) {
+            churnStage = result.stage;
           }
           if (typeof result.haltChurning === 'boolean') {
             haltChurning = result.haltChurning;
@@ -907,7 +968,14 @@ export function createStatusChurnWakeHandler(options = {}) {
       } catch (error) {
         stats.errors += 1;
         stats.lastError = error?.message || String(error);
-        lastRefreshAtMs = now();
+        const failedAt = now();
+        lastRefreshAtMs = failedAt;
+        consecutiveErrors += 1;
+        const backoffMs = Math.min(
+          errorBackoffMaxMs,
+          errorBackoffBaseMs * (2 ** Math.min(6, consecutiveErrors - 1))
+        );
+        errorBackoffUntilMs = failedAt + backoffMs;
         log(`Churn tracker refresh failed: ${stats.lastError}`);
         return null;
       }

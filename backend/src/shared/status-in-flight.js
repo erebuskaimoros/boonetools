@@ -15,11 +15,34 @@ export const STATUS_IN_FLIGHT_TTL_MS = 20_000;
 export const STATUS_IN_FLIGHT_LOCK_KEY = 'boonetools:status-in-flight';
 export const STATUS_IN_FLIGHT_WAKE_KIND = 'status_in_flight_watch';
 export const STATUS_IN_FLIGHT_VIEWER_WINDOW_MS = 90_000;
-export const STATUS_IN_FLIGHT_MIN_SPACING_MS = 2_000;
+export const STATUS_IN_FLIGHT_MIN_SPACING_MS = 4_500;
 export const STATUS_IN_FLIGHT_COLD_REFRESH_MAX_AGE_MS = 6_000;
 export const STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE = 200;
+export const STATUS_IN_FLIGHT_MEDIUM_CADENCE_MS = 30_000;
+export const STATUS_IN_FLIGHT_SLOW_CADENCE_MS = 60_000;
+export const STATUS_IN_FLIGHT_ERROR_BACKOFF_BASE_MS = 15_000;
+export const STATUS_IN_FLIGHT_ERROR_BACKOFF_MAX_MS = 120_000;
 
 const QUEUE_REQUEST_TIMEOUT_MS = 6_000;
+const CACHED_FIELD_CADENCES_MS = Object.freeze({
+  queueSummary: STATUS_IN_FLIGHT_MEDIUM_CADENCE_MS,
+  limitSwaps: STATUS_IN_FLIGHT_MEDIUM_CADENCE_MS,
+  tradeUnits: STATUS_IN_FLIGHT_MEDIUM_CADENCE_MS,
+  blameNodes: STATUS_IN_FLIGHT_SLOW_CADENCE_MS
+});
+
+function hasCachedInFlightField(key, value) {
+  if (key === 'queueSummary') {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+  if (key === 'limitSwaps') {
+    return Boolean(value) && typeof value === 'object' && Array.isArray(value.limit_swaps);
+  }
+  if (key === 'tradeUnits' || key === 'blameNodes') {
+    return Array.isArray(value);
+  }
+  return false;
+}
 
 function positiveInt(value, fallback) {
   const parsed = Number(value);
@@ -263,26 +286,17 @@ export async function buildStatusInFlightSnapshot(options = {}) {
 
   const corePayload = coreRecord?.payload || coreRecord || null;
   const previousPayload = previousRecord?.payload || previousRecord || null;
+  const nowMs = Date.parse(generatedAt) || Date.now();
+  const forceFull = Boolean(options.forceFull);
 
   const thorOptions = {
     timeoutMs: positiveInt(options.timeoutMs, QUEUE_REQUEST_TIMEOUT_MS),
     cooldownClient: options.client
   };
 
-  /** @type {Array<{ key: string, run: () => Promise<any>, liveQueue?: boolean }>} */
-  const requests = [
-    { key: 'queueSummary', liveQueue: true, run: () => fetchThor('/thorchain/queue', thorOptions) },
-    { key: 'streamingSwaps', liveQueue: true, run: () => fetchThor('/thorchain/swaps/streaming', thorOptions) },
-    {
-      key: 'limitSwaps',
-      liveQueue: true,
-      run: () => fetchThor(`/thorchain/queue/limit_swaps?limit=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=0`, thorOptions)
-    },
-    { key: 'outboundQueue', liveQueue: true, run: () => fetchThor('/thorchain/queue/outbound', thorOptions) },
-    { key: 'scheduledOutbounds', liveQueue: true, run: () => fetchThor('/thorchain/queue/scheduled', thorOptions) },
-    { key: 'blameNodes', liveQueue: true, run: () => fetchThor('/thorchain/blame/nodes', thorOptions) },
-    { key: 'tradeUnits', liveQueue: true, run: () => fetchThor('/thorchain/trade/units', thorOptions) }
-  ];
+  /** @type {Record<string, string>} */
+  const fieldFetchedAt = {};
+  const reusedSlowFields = new Set();
 
   // Reuse shared core snapshot fields whenever present; fall back only if cold/absent.
   const raw = {
@@ -291,6 +305,46 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     pools: coreFieldPresent(corePayload?.pools, true) ? corePayload.pools : null,
     network: coreFieldPresent(corePayload?.network) ? corePayload.network : null
   };
+
+  // Reuse slow-changing queue/state endpoints within their cadence windows so
+  // per-block refreshes only hit truly block-volatile endpoints (3 calls/block
+  // instead of 7-8) and avoid bursting upstream THORNode rate limits.
+  const canReuseSlowField = (key) => {
+    if (forceFull || !previousPayload?.raw) return false;
+    const prevValue = previousPayload.raw[key];
+    if (!hasCachedInFlightField(key, prevValue)) return false;
+    const prevStamp = previousPayload.field_fetched_at?.[key] || previousPayload.as_of || '';
+    const prevMs = Date.parse(String(prevStamp));
+    if (!Number.isFinite(prevMs)) return false;
+    const cadenceMs = CACHED_FIELD_CADENCES_MS[key] || 0;
+    return cadenceMs > 0 && (nowMs - prevMs) >= 0 && (nowMs - prevMs) < cadenceMs;
+  };
+
+  /** @type {Array<{ key: string, run: () => Promise<any>, liveQueue?: boolean, slowCached?: boolean }>} */
+  const requests = [
+    { key: 'streamingSwaps', liveQueue: true, run: () => fetchThor('/thorchain/swaps/streaming', thorOptions) },
+    { key: 'outboundQueue', liveQueue: true, run: () => fetchThor('/thorchain/queue/outbound', thorOptions) },
+    { key: 'scheduledOutbounds', liveQueue: true, run: () => fetchThor('/thorchain/queue/scheduled', thorOptions) }
+  ];
+
+  const slowFieldSpecs = [
+    { key: 'queueSummary', run: () => fetchThor('/thorchain/queue', thorOptions) },
+    {
+      key: 'limitSwaps',
+      run: () => fetchThor(`/thorchain/queue/limit_swaps?limit=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=0`, thorOptions)
+    },
+    { key: 'blameNodes', run: () => fetchThor('/thorchain/blame/nodes', thorOptions) },
+    { key: 'tradeUnits', run: () => fetchThor('/thorchain/trade/units', thorOptions) }
+  ];
+  for (const spec of slowFieldSpecs) {
+    if (canReuseSlowField(spec.key)) {
+      raw[spec.key] = previousPayload.raw[spec.key];
+      fieldFetchedAt[spec.key] = previousPayload.field_fetched_at?.[spec.key] || previousPayload.as_of;
+      reusedSlowFields.add(spec.key);
+    } else {
+      requests.push({ ...spec, liveQueue: true, slowCached: true });
+    }
+  }
 
   if (!raw.mimir) {
     requests.push({ key: 'mimir', run: () => fetchThor('/thorchain/mimir', thorOptions) });
@@ -313,9 +367,16 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     const req = requests[index];
     if (result.status === 'fulfilled') {
       raw[req.key] = result.value;
+      if (req.slowCached) fieldFetchedAt[req.key] = generatedAt;
       if (req.liveQueue) liveQueueSucceeded += 1;
     } else {
-      raw[req.key] = null;
+      if (req.slowCached && hasCachedInFlightField(req.key, previousPayload?.raw?.[req.key])) {
+        raw[req.key] = previousPayload.raw[req.key];
+        const prevStamp = previousPayload.field_fetched_at?.[req.key] || previousPayload.as_of;
+        if (prevStamp) fieldFetchedAt[req.key] = prevStamp;
+      } else {
+        raw[req.key] = null;
+      }
       warnings.push(`${req.key}: ${result.reason?.message || 'unavailable'}`);
     }
   });
@@ -324,8 +385,12 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     throw new Error('Unable to load live in-flight queue data from THORNode');
   }
 
-  // Fetch page 2 of standing limit swaps if more than 200 are open.
-  if (raw.limitSwaps?.pagination?.has_next && Array.isArray(raw.limitSwaps.limit_swaps)) {
+  // Fetch page 2 of standing limit swaps only when page 1 was freshly fetched.
+  if (
+    !reusedSlowFields.has('limitSwaps')
+    && raw.limitSwaps?.pagination?.has_next
+    && Array.isArray(raw.limitSwaps.limit_swaps)
+  ) {
     try {
       const page2 = await fetchThor(
         `/thorchain/queue/limit_swaps?limit=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}`,
@@ -395,6 +460,7 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     source: 'boonetools-status-in-flight',
     partial: warnings.length > 0,
     warnings,
+    field_fetched_at: fieldFetchedAt,
     raw
   };
 
@@ -504,10 +570,14 @@ export function createStatusInFlightWakeHandler(options = {}) {
   const viewerWindowMs = positiveInt(options.viewerWindowMs, STATUS_IN_FLIGHT_VIEWER_WINDOW_MS);
   const minSpacingMs = positiveInt(options.minSpacingMs, STATUS_IN_FLIGHT_MIN_SPACING_MS);
   const coldRefreshMaxAgeMs = positiveInt(options.coldRefreshMaxAgeMs, STATUS_IN_FLIGHT_COLD_REFRESH_MAX_AGE_MS);
+  const errorBackoffBaseMs = positiveInt(options.errorBackoffBaseMs, STATUS_IN_FLIGHT_ERROR_BACKOFF_BASE_MS);
+  const errorBackoffMaxMs = positiveInt(options.errorBackoffMaxMs, STATUS_IN_FLIGHT_ERROR_BACKOFF_MAX_MS);
 
   let activeUntilMs = 0;
   let lastRefreshAtMs = 0;
   let lastRefreshedHeight = 0;
+  let consecutiveErrors = 0;
+  let errorBackoffUntilMs = 0;
   let pendingHeight = 0;
   let pendingForce = false;
   let timer = null;
@@ -539,10 +609,15 @@ export function createStatusInFlightWakeHandler(options = {}) {
     if (stopped || !enabled || inFlightPromise || timer != null || !hasPendingWork()) {
       return;
     }
-    const elapsed = lastRefreshAtMs > 0 ? Math.max(0, now() - lastRefreshAtMs) : minSpacingMs;
-    const delay = pendingForce && lastRefreshAtMs === 0
+    const currentMs = now();
+    const elapsed = lastRefreshAtMs > 0 ? Math.max(0, currentMs - lastRefreshAtMs) : minSpacingMs;
+    const spacingDelay = pendingForce && lastRefreshAtMs === 0
       ? 0
       : Math.max(0, minSpacingMs - elapsed);
+    const backoffDelay = errorBackoffUntilMs > currentMs
+      ? (errorBackoffUntilMs - currentMs)
+      : 0;
+    const delay = Math.max(spacingDelay, backoffDelay);
     timer = setTimeoutFn(() => {
       timer = null;
       flushNow().catch(() => {});
@@ -565,6 +640,8 @@ export function createStatusInFlightWakeHandler(options = {}) {
       try {
         const result = await refreshFn({ height: targetHeight || undefined });
         lastRefreshAtMs = now();
+        consecutiveErrors = 0;
+        errorBackoffUntilMs = 0;
         const committedHeight = Math.max(targetHeight, Number(result?.height) || 0);
         if (result?.committed) {
           stats.refreshesCommitted += 1;
@@ -576,7 +653,14 @@ export function createStatusInFlightWakeHandler(options = {}) {
       } catch (error) {
         stats.errors += 1;
         stats.lastError = error?.message || String(error);
-        lastRefreshAtMs = now();
+        const failedAt = now();
+        lastRefreshAtMs = failedAt;
+        consecutiveErrors += 1;
+        const backoffMs = Math.min(
+          errorBackoffMaxMs,
+          errorBackoffBaseMs * (2 ** Math.min(6, consecutiveErrors - 1))
+        );
+        errorBackoffUntilMs = failedAt + backoffMs;
         log(`Per-block refresh failed: ${stats.lastError}`);
         return null;
       }

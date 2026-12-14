@@ -97,6 +97,7 @@ export const config = Object.freeze({
   providerClientId: optional(process.env.BOONETOOLS_PROVIDER_CLIENT_ID) || 'BooneTools',
   providerCooldownEnabled,
   providerFailureCooldownMs: readInt('PROVIDER_FAILURE_COOLDOWN_SECONDS', 60) * 1000,
+  providerBurstRateLimitCooldownMs: readInt('PROVIDER_BURST_RATE_LIMIT_COOLDOWN_SECONDS', 60) * 1000,
   providerRateLimitCooldownMs: readInt('PROVIDER_RATE_LIMIT_COOLDOWN_SECONDS', 60 * 60) * 1000,
   thorchainProviderConcurrency: readInt('THORCHAIN_PROVIDER_CONCURRENCY', 6),
   nativeSwapProviderConcurrency: readPositiveInt('NATIVESWAP_PROVIDER_CONCURRENCY', 2),

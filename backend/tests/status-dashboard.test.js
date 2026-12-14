@@ -1047,6 +1047,145 @@ test('buildStatusInFlightSnapshot advances height from live streaming swaps and 
   assert.equal(snapshot.payload.raw.streamingSwaps[0].tx_id, 'NEWER_ACTIVE_531');
 });
 
+test('buildStatusInFlightSnapshot reuses warm slow endpoints within cadence and fetches only 3 volatile queues per block', async () => {
+  const fetchedPaths = [];
+  const core = {
+    payload: {
+      mimir: { ENABLEADVSWAPQUEUE: 1 },
+      inbound_addresses: [{ chain: 'BTC' }],
+      pools: [{ asset: 'BTC.BTC', status: 'Available' }],
+      network: { rune_price_in_tor: '50000000' },
+      lastblock: [{ chain: 'BTC', thorchain: 29_085_001 }]
+    }
+  };
+  const previousPayload = {
+    as_of: '2026-12-14T02:00:00.000Z',
+    height: 29_085_000,
+    field_fetched_at: {
+      queueSummary: '2026-12-14T02:00:00.000Z',
+      limitSwaps: '2026-12-14T02:00:00.000Z',
+      tradeUnits: '2026-12-14T02:00:00.000Z',
+      blameNodes: '2026-12-14T02:00:00.000Z'
+    },
+    raw: {
+      queueSummary: { outbound: 2, scheduled_outbound_value: '0' },
+      limitSwaps: { limit_swaps: [{ tx_id: 'LIMIT_CACHED' }], pagination: { has_next: false } },
+      tradeUnits: [{ asset: 'BTC~BTC', depth: '50000000' }],
+      blameNodes: [{ node_address: 'thor1b1' }],
+      streamingSwaps: [],
+      outboundQueue: [],
+      scheduledOutbounds: []
+    }
+  };
+
+  // 6 seconds later: all 4 slow fields stay cached; only 3 volatile queues hit THORNode.
+  const warmTick = await buildStatusInFlightSnapshot({
+    generatedAt: '2026-12-14T02:00:06.000Z',
+    height: 29_085_001,
+    getThorNodeCoreSnapshot: async () => core,
+    loadLatestChainHead: async () => ({ height: 29_085_001, time: '2026-12-14T02:00:06.000Z' }),
+    getPreviousStatusInFlight: async () => ({ payload: previousPayload }),
+    loadSwapFeesByTxId: async () => ({}),
+    fetchThorchain: async (path) => {
+      fetchedPaths.push(path);
+      return [];
+    }
+  });
+
+  assert.deepEqual(fetchedPaths.sort(), [
+    '/thorchain/queue/outbound',
+    '/thorchain/queue/scheduled',
+    '/thorchain/swaps/streaming'
+  ]);
+  assert.equal(warmTick.payload.raw.limitSwaps.limit_swaps[0].tx_id, 'LIMIT_CACHED');
+  assert.equal(warmTick.payload.raw.tradeUnits.length, 1);
+  assert.equal(warmTick.payload.raw.blameNodes.length, 1);
+
+  // 35 seconds later: 30s fields refresh while 60s blameNodes stays cached.
+  fetchedPaths.length = 0;
+  await buildStatusInFlightSnapshot({
+    generatedAt: '2026-12-14T02:00:35.000Z',
+    height: 29_085_006,
+    getThorNodeCoreSnapshot: async () => core,
+    loadLatestChainHead: async () => ({ height: 29_085_006, time: '2026-12-14T02:00:35.000Z' }),
+    getPreviousStatusInFlight: async () => ({ payload: warmTick.payload }),
+    loadSwapFeesByTxId: async () => ({}),
+    fetchThorchain: async (path) => {
+      fetchedPaths.push(path);
+      if (path.includes('limit_swaps')) return { limit_swaps: [], pagination: { has_next: false } };
+      if (path === '/thorchain/queue') return { outbound: 0 };
+      return [];
+    }
+  });
+
+  assert.deepEqual(fetchedPaths.sort(), [
+    '/thorchain/queue',
+    '/thorchain/queue/limit_swaps?limit=200&offset=0',
+    '/thorchain/queue/outbound',
+    '/thorchain/queue/scheduled',
+    '/thorchain/swaps/streaming',
+    '/thorchain/trade/units'
+  ]);
+  assert.equal(fetchedPaths.includes('/thorchain/blame/nodes'), false);
+});
+
+test('buildStatusChurnSnapshot reuses core nodes and fresh status-in-flight outbound queue during MIGRATING', async () => {
+  const fetchedPaths = [];
+  const snap = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-14T02:05:10.000Z',
+    height: 29_085_100,
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { CHURNMIGRATEROUNDS: 2, FUNDMIGRATIONINTERVAL: 720, HALTCHURNING: 0 },
+        constants: { int_64_values: { SigningTransactionPeriod: 300 } },
+        pools: [{ asset: 'BTC.BTC', balance_rune: '1000000000', balance_asset: '1000000', asset_tor_price: '10000000000000' }],
+        nodes: [{ node_address: 'thor1a1', status: 'Active', status_since: 29_081_600 }],
+        lastblock: [{ chain: 'BTC', thorchain: 29_085_100 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_085_100 }),
+    getPreviousStatusChurn: async () => ({
+      payload: {
+        active: true,
+        stage: 'MIGRATING',
+        origin_vaults: {
+          'thorpub1ret1:29081600': {
+            pub_key: 'thorpub1ret1',
+            status_since: 29_081_600,
+            coins: [{ asset: 'BTC.BTC', amount: '1000000000' }]
+          }
+        }
+      }
+    }),
+    getStatusInFlight: async () => ({
+      payload: {
+        as_of: '2026-12-14T02:05:06.000Z',
+        height: 29_085_100,
+        raw: {
+          outboundQueue: [{ chain: 'BTC', memo: 'MIGRATE:29081600', vault_pub_key: 'thorpub1ret1', height: 29_085_100 }]
+        }
+      }
+    }),
+    fetchThorchain: async (path) => {
+      fetchedPaths.push(path);
+      if (path === '/thorchain/network') return { vaults_migrating: true, block_time_ms: 6000, rune_price_in_tor: '100000000' };
+      if (path === '/thorchain/vaults/asgard') {
+        return [
+          { status: 'ActiveVault', pub_key: 'thorpub1new1', status_since: 29_081_600, chains: ['BTC'], coins: [{ asset: 'BTC.BTC', amount: '500000000' }] },
+          { status: 'RetiringVault', pub_key: 'thorpub1ret1', status_since: 29_081_600, chains: ['BTC'], coins: [{ asset: 'BTC.BTC', amount: '500000000' }] }
+        ];
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+    fetchThorchainRpc: async () => { throw new Error('must not call RPC'); }
+  });
+
+  assert.deepEqual(fetchedPaths.sort(), ['/thorchain/network', '/thorchain/vaults/asgard']);
+  assert.equal(snap.payload.stage, 'MIGRATING');
+  assert.equal(snap.payload.migration.pending_migrate_count, 1);
+  assert.equal(snap.metadata.upstream_calls, 2);
+});
+
 test('buildStatusChurnSnapshot uses zero-upstream-call IDLE fast-path between churns and skips IDLE->IDLE broadcasts', async () => {
   let upstreamCalls = 0;
   const snapshot = await buildStatusChurnSnapshot({

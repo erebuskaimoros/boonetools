@@ -1006,6 +1006,83 @@ test('vote-live-worker wires status_churn_watch + chain_head with zero idle load
   await worker.stop();
 });
 
+test('status-in-flight and status-churn handlers apply error backoff and pace MIGRATING refreshes', async () => {
+  const clock = createFakeClock();
+  const client = createMockPgClient();
+  let inFlightCalls = 0;
+  let inFlightShouldFail = true;
+  let churnCalls = 0;
+
+  const worker = createVoteLiveWorker({
+    createClient: async () => client,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    voteHandler: { handleWake: () => true, stop: async () => {} },
+    appLayerHandler: { handleWake: () => true, stop: async () => {} },
+    poolAnalysisRefreshEnabled: false,
+    affiliatesRefreshEnabled: false,
+    poolDislocationLiveSpotEnabled: false,
+    statusInFlightHandlerOptions: {
+      now: clock.now,
+      minSpacingMs: 4_500,
+      errorBackoffBaseMs: 15_000,
+      errorBackoffMaxMs: 60_000,
+      refreshStatusInFlight: async ({ height }) => {
+        inFlightCalls += 1;
+        if (inFlightShouldFail) throw new Error('providers cooling down');
+        return { ok: true, committed: true, height: height || 29_085_000 };
+      }
+    },
+    statusChurnHandlerOptions: {
+      now: clock.now,
+      initialChurnActive: true,
+      initialChurnStage: 'MIGRATING',
+      minSpacingMs: 4_500,
+      migratingMinSpacingMs: 15_000,
+      refreshStatusChurn: async ({ height }) => {
+        churnCalls += 1;
+        return { ok: true, committed: true, height: height || 29_085_000, active: true, stage: 'MIGRATING' };
+      }
+    },
+    log: () => {}
+  });
+
+  await worker.start();
+
+  // Warm both handlers via viewer wakes.
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: STATUS_IN_FLIGHT_WAKE_KIND, forceWarm: true })
+  });
+  client.emit('notification', {
+    channel: WORK_WAKE_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ kind: STATUS_CHURN_WAKE_KIND, forceWarm: true })
+  });
+  await clock.advanceBy(100);
+  assert.equal(inFlightCalls, 1);
+  assert.equal(churnCalls, 1);
+
+  // Next block 6s later: in-flight is backed off for 15s after error; churn is paced to 15s in MIGRATING.
+  await clock.advanceBy(6_000);
+  client.emit('notification', {
+    channel: CHAIN_HEAD_NOTIFY_CHANNEL,
+    payload: JSON.stringify({ height: 29_085_001 })
+  });
+  await clock.advanceBy(5_000); // total 11s since first call (< 15s)
+  assert.equal(inFlightCalls, 1, 'error backoff prevents hammering every block');
+  assert.equal(churnCalls, 1, 'MIGRATING paces refreshes to migratingMinSpacingMs');
+
+  // At 15s+ mark, both flush cleanly and in-flight recovers.
+  inFlightShouldFail = false;
+  await clock.advanceBy(5_000); // total 16s
+  assert.equal(inFlightCalls, 2);
+  assert.equal(churnCalls, 2);
+
+  await worker.stop();
+});
+
 test('vote-live-worker stop executes unlisten queries sequentially without overlapping an active probe', async () => {
   const clock = createFakeClock();
   let active = 0;

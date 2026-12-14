@@ -1,6 +1,7 @@
 import { LIQUIFY_THORNODE, LIQUIFY_RPC, NATIVESWAP_THORNODE, NATIVESWAP_RPC } from './thorchain-providers.js';
-import { ProviderCooldownError, providerCooldownKeys, isProviderRateLimitError,
-  isProviderGatewayRateLimitError, isProviderPrunedStateError, shouldRecordServiceFailure } from './provider-policy.js';
+import { ProviderCooldownError, providerCooldownKeys,
+  computeProviderCooldownMs, isProviderGatewayRateLimitError, isProviderPrunedStateError,
+  shouldRecordServiceFailure } from './provider-policy.js';
 
 const RPC_READS = new Set(['status', 'block', 'block_results', 'blockchain', 'abci_query', 'tx', 'tx_search', 'block_search']);
 const normalize = (base) => String(base || '').replace(/\/+$/, '');
@@ -106,9 +107,9 @@ function validatedRange(payload, now) {
 // never duplicated/hedged. Each HTTP JSON-RPC batch is one queue item.
 export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcurrent = 0,
   nativeMinIntervalMs = 0, maxQueued = 256,
-  failureCooldownMs = 60_000, rateLimitCooldownMs = 3_600_000,
+  failureCooldownMs = 60_000, burstRateLimitCooldownMs = 60_000, rateLimitCooldownMs = 3_600_000,
   statusTtlMs = 60_000, startIndex = 0, now = Date.now } = {}) {
-  const lanes = new Map(), breakers = new Map(), cursors = new Map(), nativeReservedUntil = new Map();
+  const lanes = new Map(), breakers = new Map(), breakerWaves = new Map(), cursors = new Map(), nativeReservedUntil = new Map();
   let rangeCache = null, rangePending = null, rangeRetryAt = 0;
   maxConcurrent = Math.max(1, Math.min(16, Math.trunc(maxConcurrent) || 4));
   const nativeLimit = nativeMaxConcurrent > 0
@@ -138,9 +139,24 @@ export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcur
     if (!enabled || !managed(base) || !shouldRecordServiceFailure(error)) return;
     const keys = providerCooldownKeys(base, { scope });
     const key = isProviderGatewayRateLimitError(error) ? keys.global : keys.service;
-    const duration = Math.max(isProviderRateLimitError(error) ? rateLimitCooldownMs : failureCooldownMs,
-      (Number(error?.retryAfterSeconds) || 0) * 1000);
-    breakers.set(key, Math.max(breakers.get(key) || 0, now() + duration));
+    const currentMs = now();
+    const existingUntil = breakers.get(key) || 0;
+    const prevWave = breakerWaves.get(key) || { streak: 0, lastAt: 0 };
+    let streak = 0;
+    if (existingUntil > currentMs) {
+      streak = prevWave.streak;
+    } else if (prevWave.lastAt > 0 && (currentMs - Math.max(existingUntil, prevWave.lastAt)) <= 600_000) {
+      streak = Math.min(6, prevWave.streak + 1);
+    }
+    const duration = computeProviderCooldownMs(error, {
+      failureCooldownMs,
+      burstRateLimitCooldownMs,
+      rateLimitCooldownMs,
+      consecutiveRateLimits: streak
+    });
+    const nextUntil = Math.max(existingUntil, currentMs + duration);
+    breakers.set(key, nextUntil);
+    breakerWaves.set(key, { streak, lastAt: nextUntil });
   }
 
   /** @param {string} base

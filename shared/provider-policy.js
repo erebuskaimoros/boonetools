@@ -2,6 +2,7 @@
 // and the browser/process-local provider queues. Never infer a 429 from a
 // height/hash, or confuse Liquify's oversized-response 429 with a quota.
 export const RATE_LIMIT_PATTERN = /\bHTTP(?:\/\d(?:\.\d)?)?\s+429\b|\bRequest failed\s*\(429\)|too many requests|daily request limit|rate.?limit|rune pouch is empty|too many breaches|temporarily blocked/i;
+export const QUOTA_EXHAUSTED_PATTERN = /daily request limit|monthly.*limit|\bquota\b|rune pouch is empty|too many breaches|temporarily blocked|account.*suspended/i;
 export const PAYLOAD_SIZE_PATTERN = /\bgrpc:\s*(?:received|sent) message larger than max\b|\b(?:request|response|payload|entity) (?:body )?too large\b/i;
 export const PRUNED_STATE_PATTERN = /no archive|version does not exist|no commit info found|failed to load state at height|(?:height|block).*?(?:unavailable|not available|not found|pruned)|lowest height|height must be (?:less|greater)/i;
 
@@ -58,6 +59,35 @@ function isPrunedStateFailure(error) {
 export function isProviderRateLimitError(error) {
   return !isRequestSizeFailure(error)
     && (Number(error?.status) === 429 || RATE_LIMIT_PATTERN.test(providerErrorMessage(error)));
+}
+
+export function isProviderQuotaExhaustedError(error) {
+  return !isRequestSizeFailure(error)
+    && QUOTA_EXHAUSTED_PATTERN.test(providerErrorMessage(error));
+}
+
+export function computeProviderCooldownMs(error, {
+  failureCooldownMs = 60_000,
+  burstRateLimitCooldownMs = 60_000,
+  rateLimitCooldownMs = 3_600_000,
+  retryAfterFloorMs = 30_000,
+  consecutiveRateLimits = 0
+} = {}) {
+  const retryAfterMs = Math.max(0, Number(error?.retryAfterSeconds) || 0) * 1000;
+  if (!isProviderRateLimitError(error)) {
+    return Math.max(failureCooldownMs, retryAfterMs);
+  }
+  const maxRateLimitMs = Math.max(burstRateLimitCooldownMs, rateLimitCooldownMs, retryAfterMs);
+  if (isProviderQuotaExhaustedError(error)) {
+    return maxRateLimitMs;
+  }
+  const wave = Math.max(0, Math.min(6, Math.trunc(Number(consecutiveRateLimits) || 0)));
+  if (retryAfterMs > 0) {
+    const baseMs = Math.max(retryAfterFloorMs, retryAfterMs);
+    const escalatedMs = wave > 0 ? Math.max(baseMs, burstRateLimitCooldownMs * (2 ** wave)) : baseMs;
+    return Math.min(maxRateLimitMs, escalatedMs);
+  }
+  return Math.min(maxRateLimitMs, burstRateLimitCooldownMs * (2 ** wave));
 }
 
 export function isProviderGatewayRateLimitError(error) {

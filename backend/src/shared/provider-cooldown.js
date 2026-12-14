@@ -2,8 +2,10 @@ import { config } from '../lib/config.js';
 import { serializePgClient } from '../db/lock.js';
 import { ProviderCooldownError, providerCooldownKeys, PAYLOAD_SIZE_PATTERN,
   providerErrorMessage as errorMessage, isProviderRateLimitError,
+  isProviderQuotaExhaustedError, computeProviderCooldownMs,
   isProviderGatewayRateLimitError, shouldRecordServiceFailure } from '../../../shared/provider-policy.js';
 export { ProviderCooldownError, providerCooldownKeys, isProviderRateLimitError,
+  isProviderQuotaExhaustedError, computeProviderCooldownMs,
   isProviderGatewayRateLimitError, isProviderPayloadSizeError, isProviderPrunedStateError } from '../../../shared/provider-policy.js';
 
 function enabled(options) {
@@ -71,10 +73,15 @@ export async function recordProviderFailure(base, error, options = {}) {
   if (!key) return;
   const rateLimited = isProviderRateLimitError(error);
   const retryAfterMs = Math.max(0, Number(error?.retryAfterSeconds) || 0) * 1000;
-  const cooldownMs = Math.max(
-    rateLimited ? config.providerRateLimitCooldownMs : config.providerFailureCooldownMs,
-    retryAfterMs
-  );
+  const cooldownMs = computeProviderCooldownMs(error, {
+    failureCooldownMs: config.providerFailureCooldownMs,
+    burstRateLimitCooldownMs: config.providerBurstRateLimitCooldownMs,
+    rateLimitCooldownMs: config.providerRateLimitCooldownMs
+  });
+  const maxCooldownMs = rateLimited
+    ? Math.max(config.providerRateLimitCooldownMs, cooldownMs)
+    : Math.max(config.providerFailureCooldownMs, cooldownMs);
+  const maxCooldownSeconds = Math.max(1, Math.ceil(maxCooldownMs / 1000));
   const blockedUntil = new Date(Date.now() + cooldownMs).toISOString();
   const reason = `${errorMessage(error)}${retryAfterMs > 0 ? ` [Retry-After: ${retryAfterMs / 1000}s]` : ''}`;
   try {
@@ -85,13 +92,38 @@ export async function recordProviderFailure(base, error, options = {}) {
        ) values ($1, 1, $2, $3, now(), $4, now())
        on conflict (provider_key)
        do update set
-         failure_count = provider_circuit_breakers.failure_count + 1,
+         failure_count = case
+           when coalesce(provider_circuit_breakers.blocked_until, provider_circuit_breakers.last_failed_at) is null
+             or coalesce(provider_circuit_breakers.blocked_until, provider_circuit_breakers.last_failed_at) < now() - interval '10 minutes'
+             then 1
+           when provider_circuit_breakers.blocked_until is not null
+             and provider_circuit_breakers.blocked_until > now()
+             then provider_circuit_breakers.failure_count
+           else provider_circuit_breakers.failure_count + 1
+         end,
          last_status = excluded.last_status,
          last_error = excluded.last_error,
          last_failed_at = now(),
-         blocked_until = greatest(provider_circuit_breakers.blocked_until, excluded.blocked_until),
+         blocked_until = case
+           when coalesce(provider_circuit_breakers.blocked_until, provider_circuit_breakers.last_failed_at) is null
+             or coalesce(provider_circuit_breakers.blocked_until, provider_circuit_breakers.last_failed_at) < now() - interval '10 minutes'
+             then excluded.blocked_until
+           when provider_circuit_breakers.blocked_until is not null
+             and provider_circuit_breakers.blocked_until > now()
+             then greatest(provider_circuit_breakers.blocked_until, excluded.blocked_until)
+           else greatest(
+             excluded.blocked_until,
+             now() + make_interval(
+               secs => least(
+                 $5::double precision,
+                 greatest(1, extract(epoch from (excluded.blocked_until - now())))
+                   * power(2, least(6, greatest(1, provider_circuit_breakers.failure_count)))
+               )
+             )
+           )
+         end,
          updated_at = now()`,
-      [key, Number(error?.status) || 0, reason, blockedUntil]
+      [key, Number(error?.status) || 0, reason, blockedUntil, maxCooldownSeconds]
     );
   } catch {
     // Best-effort shared protection; never replace the original provider error.

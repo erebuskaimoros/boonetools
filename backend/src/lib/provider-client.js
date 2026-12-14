@@ -9,6 +9,7 @@ export const thorchainProviderPool = createThorchainProviderPool({
   nativeMaxConcurrent: config.nativeSwapProviderConcurrency,
   nativeMinIntervalMs: config.nativeSwapProviderMinIntervalMs,
   failureCooldownMs: config.providerFailureCooldownMs,
+  burstRateLimitCooldownMs: config.providerBurstRateLimitCooldownMs,
   rateLimitCooldownMs: config.providerRateLimitCooldownMs
 });
 
