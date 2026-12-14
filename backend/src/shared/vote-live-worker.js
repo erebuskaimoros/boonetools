@@ -127,6 +127,7 @@ export function resolveForceFieldsForVoteWake(wake = {}) {
     ) {
       fields.add('lastblock');
       fields.add('nodes');
+      fields.add('brune_nodes');
       fields.add('version');
       fields.add('network');
     } else if (normalized === 'bond') {
@@ -159,6 +160,7 @@ export function resolveForceFieldsForVoteWake(wake = {}) {
     if (wake.churnChanged) {
       fields.add('lastblock');
       fields.add('nodes');
+      fields.add('brune_nodes');
       fields.add('version');
       fields.add('network');
     }

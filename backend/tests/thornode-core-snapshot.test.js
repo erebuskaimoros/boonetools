@@ -579,7 +579,7 @@ test('H7: core snapshot configures Liquify-first providerMode fallback while pre
   assert.equal(byKey.get('pools'), 120_000);
   assert.equal(byKey.get('network'), 120_000);
   assert.equal(byKey.get('nodes'), 300_000);
-  assert.equal(byKey.get('brune_nodes'), 900_000);
+  assert.equal(byKey.get('brune_nodes'), 21_600_000);
   assert.equal(byKey.get('upgrade_proposals'), 1_800_000);
   assert.equal(byKey.get('constants'), 1_800_000);
   assert.equal(byKey.get('version'), 1_800_000);
@@ -815,6 +815,34 @@ test('failed optional fields like brune_nodes back off for their cadence instead
   });
   assert.equal(tick15mCalls.includes(BRUNE_STATE_QUERY_PATH), true);
   assert.equal(tick15m.field_meta.brune_nodes.status, 'fresh');
+
+  // By contrast, node_mimirs (required by node-votes-summary) does NOT sit in
+  // 10m error backoff after a transient 429 and retries on the next cycle.
+  const mimirFailed = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: tick15m,
+    now: () => new Date(START.getTime() + 900_001 + 600_001),
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/mimir/nodes_all') {
+        throw Object.assign(new Error('Request failed (429) for /thorchain/mimir/nodes_all'), { status: 429 });
+      }
+      return payloadFor(path);
+    }
+  });
+  assert.equal(mimirFailed.field_meta.node_mimirs.status, 'reused');
+
+  const recoveryCalls = [];
+  const recovered = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: mimirFailed,
+    now: () => new Date(START.getTime() + 900_001 + 600_001 + 60_001),
+    fetchThorchain: async (path) => {
+      recoveryCalls.push(path);
+      return payloadFor(path);
+    }
+  });
+  assert.equal(recoveryCalls.includes('/thorchain/mimir/nodes_all'), true);
+  assert.equal(recovered.field_meta.node_mimirs.status, 'fresh');
 });
 
 test('isThorNodeCoreFieldUsable reuses valid recent fields even when outer snapshot is stale', () => {

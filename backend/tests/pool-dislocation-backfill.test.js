@@ -506,6 +506,29 @@ test('repair runner shares the operator backfill lock and applies bounded defaul
   assert.equal(lockKey, 'boonetools:pool-dislocation-backfill');
   assert.equal(repairOptions.loadPlan, loadPoolDislocationRecentGapRepairPlan);
   assert.equal(repairOptions.maxBuckets, 3);
+  assert.equal(repairOptions.retryOnCooldown, false);
   assert.equal(result.ok, true);
   assert.equal(result.bucketsWritten, 2);
+});
+
+test('repair runner defers cleanly when primary archive THORNode is in cooldown', async () => {
+  let repairCalled = false;
+  const result = await runPoolDislocationRepair({
+    lockRunner: async (_key, callback) => callback({ name: 'client' }),
+    archiveBase: 'https://gateway.liquify.com/chain/thorchain_api',
+    assertProviderAvailable: async () => {
+      const err = new Error('Provider global:gateway.liquify.com is cooling down');
+      err.name = 'ProviderCooldownError';
+      err.providerKey = 'global:gateway.liquify.com';
+      err.blockedUntil = '2026-12-14T06:24:37.000Z';
+      throw err;
+    },
+    repair: async () => {
+      repairCalled = true;
+      return { bucketsWritten: 1, observationsWritten: 40 };
+    }
+  });
+  assert.equal(repairCalled, false);
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, 'primary_archive_cooling_down');
 });

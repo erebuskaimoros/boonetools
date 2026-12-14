@@ -751,3 +751,54 @@ test('reuses fresh status-in-flight queues and falls back when stale or partiall
   assert.equal(called.includes('/thorchain/queue/scheduled'), true);
   assert.equal(called.includes('/thorchain/swaps/streaming'), true);
 });
+
+test('bounds per-run tx/status lookups and short-circuits immediately on 429 rate limits', async () => {
+  const input = baseInput();
+  const manyOutbounds = Array.from({ length: 12 }, (_, idx) => ({
+    chain: 'ETH',
+    in_hash: `TX_${String(idx + 1).padStart(2, '0')}`,
+    to_address: '0xabc',
+    coin: { asset: 'ETH.ETH', amount: '100000000' },
+    memo: `OUT:TX_${String(idx + 1).padStart(2, '0')}`,
+    height: input.height - 200
+  }));
+  const coreSnapshot = {
+    payload: {
+      stale: false,
+      mimir: input.mimir,
+      constants: input.constants,
+      lastblock: input.lastBlocks,
+      inbound_addresses: input.inboundAddresses
+    }
+  };
+  const statusCalls = [];
+  const capRes = await buildStuckTransactionSnapshot(async (path) => {
+    if (path === '/thorchain/queue/outbound') return manyOutbounds;
+    if (path === '/thorchain/queue/scheduled') return [];
+    if (path === '/thorchain/swaps/streaming') return [];
+    if (path.startsWith('/thorchain/queue/swap/paginated')) return { swap_queue: [] };
+    if (path.startsWith('/thorchain/tx/status/')) {
+      statusCalls.push(path);
+      return { stages: { outbound_signed: { completed: false } } };
+    }
+    throw new Error(`unexpected ${path}`);
+  }, { coreSnapshot, maxLookupsPerRun: 4 });
+  assert.equal(statusCalls.length, 4, 'must cap per-run status lookups to avoid Cloudflare bursts');
+  assert.equal(capRes.partial, true, 'deferred hashes keep snapshot explicitly partial until cached');
+  assert.equal(capRes.failed_lookups, 8, 'remaining 8 hashes are deferred to the next scan cycle');
+
+  const rateLimitedCalls = [];
+  const rateLimitedRes = await buildStuckTransactionSnapshot(async (path) => {
+    if (path === '/thorchain/queue/outbound') return manyOutbounds;
+    if (path === '/thorchain/queue/scheduled') return [];
+    if (path === '/thorchain/swaps/streaming') return [];
+    if (path.startsWith('/thorchain/queue/swap/paginated')) return { swap_queue: [] };
+    if (path.startsWith('/thorchain/tx/status/')) {
+      rateLimitedCalls.push(path);
+      throw Object.assign(new Error('Request failed (429) for /thorchain/tx/status'), { status: 429 });
+    }
+    throw new Error(`unexpected ${path}`);
+  }, { coreSnapshot, maxLookupsPerRun: 8 });
+  assert.ok(rateLimitedCalls.length <= 2, `must short-circuit on 429, made ${rateLimitedCalls.length} calls`);
+  assert.equal(rateLimitedRes.partial, true, 'rate-limited scan marks snapshot partial');
+});

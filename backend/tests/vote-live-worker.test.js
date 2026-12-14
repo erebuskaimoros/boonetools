@@ -163,7 +163,7 @@ test('resolveForceFieldsForVoteWake maps all 6 governance/membership paths accur
       eventKinds: ['UpdateNodeAccountStatus'],
       churnChanged: true
     }).sort(),
-    ['lastblock', 'network', 'nodes', 'version']
+    ['brune_nodes', 'lastblock', 'network', 'nodes', 'version']
   );
 
   assert.deepEqual(
@@ -171,7 +171,7 @@ test('resolveForceFieldsForVoteWake maps all 6 governance/membership paths accur
       eventKinds: ['validator_updates'],
       churnChanged: true
     }).sort(),
-    ['lastblock', 'network', 'nodes', 'version']
+    ['brune_nodes', 'lastblock', 'network', 'nodes', 'version']
   );
 
   assert.deepEqual(
@@ -198,6 +198,10 @@ test('resolveForceFieldsForVoteWake maps all 6 governance/membership paths accur
   assert.deepEqual(
     resolveForceFieldsForVoteWake({ bruneChanged: true }).sort(),
     ['brune_nodes', 'lastblock']
+  );
+  assert.deepEqual(
+    resolveForceFieldsForVoteWake({ churnChanged: true }).sort(),
+    ['brune_nodes', 'lastblock', 'network', 'nodes', 'version']
   );
 });
 

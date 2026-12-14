@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
-import { isProviderPayloadSizeError } from './provider-cooldown.js';
+import {
+  ProviderCooldownError,
+  isProviderPayloadSizeError,
+  isProviderRateLimitError
+} from './provider-cooldown.js';
 import { getStatusInFlightReadModel } from './status-in-flight.js';
 import {
   getThorNodeCoreSnapshot,
   isThorNodeCoreSnapshotStale
 } from './thornode-core-snapshot.js';
 
-const STATUS_CONCURRENCY = 6;
+const STATUS_CONCURRENCY = 2;
+const DEFAULT_MAX_LOOKUPS_PER_RUN = 8;
 const MARKET_SWAP_GRACE_BLOCKS = 300;
 const SWAP_QUEUE_PAGE_SIZE = 100;
 const MAX_SWAP_QUEUE_PAGES = 200;
@@ -369,22 +374,36 @@ async function fetchByHash(hashes, endpoint, fetcher) {
   const values = new Map();
   const failures = [];
   let cursor = 0;
+  let rateLimitAbortError = null;
 
   async function worker() {
     while (cursor < uniqueHashes.length) {
+      if (rateLimitAbortError) return;
       const hash = uniqueHashes[cursor];
       cursor += 1;
       try {
         values.set(hash, await fetcher(`${endpoint}/${encodeURIComponent(hash)}`));
       } catch (error) {
         failures.push({ tx_id: hash, error: error.message || String(error) });
+        if (error instanceof ProviderCooldownError || error?.name === 'ProviderCooldownError' || isProviderRateLimitError(error)) {
+          rateLimitAbortError = error;
+          return;
+        }
       }
     }
   }
 
   const workerCount = Math.min(STATUS_CONCURRENCY, uniqueHashes.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return { values, failures };
+  if (rateLimitAbortError) {
+    const seenFailed = new Set(failures.map((item) => item.tx_id));
+    for (const hash of uniqueHashes) {
+      if (!values.has(hash) && !seenFailed.has(hash)) {
+        failures.push({ tx_id: hash, error: rateLimitAbortError.message || String(rateLimitAbortError) });
+      }
+    }
+  }
+  return { values, failures, rateLimited: Boolean(rateLimitAbortError) };
 }
 
 function lookupFingerprint(value) {
@@ -446,15 +465,29 @@ async function saveLookupCache(client, lookupType, fingerprints, values) {
   );
 }
 
-async function loadIncrementalLookups(client, lookupType, hashes, fingerprints, endpoint, fetcher) {
+async function loadIncrementalLookups(client, lookupType, hashes, fingerprints, endpoint, fetcher, options = {}) {
   const cached = await loadLookupCache(client, lookupType, fingerprints);
-  const fetched = await fetchByHash(cached.missing, endpoint, fetcher);
+  const maxPerRun = Number(options.maxLookupsPerRun) > 0
+    ? Math.trunc(Number(options.maxLookupsPerRun))
+    : DEFAULT_MAX_LOOKUPS_PER_RUN;
+  const toFetch = cached.missing.slice(0, maxPerRun);
+  const deferred = cached.missing.slice(maxPerRun);
+  const fetched = await fetchByHash(toFetch, endpoint, fetcher);
   await saveLookupCache(client, lookupType, fingerprints, fetched.values);
+  const failures = [
+    ...fetched.failures,
+    ...deferred.map((txId) => ({
+      tx_id: txId,
+      error: `Deferred ${lookupType} lookup to next scan cycle (per-run budget ${maxPerRun})`
+    }))
+  ];
   return {
     values: new Map([...cached.values, ...fetched.values]),
-    failures: fetched.failures,
+    failures,
     fetched: fetched.values.size,
-    reused: cached.values.size
+    reused: cached.values.size,
+    deferred: deferred.length,
+    rateLimited: Boolean(fetched.rateLimited)
   };
 }
 
@@ -846,22 +879,37 @@ export async function buildStuckTransactionSnapshot(fetcher = fetchThorchain, op
     swapQueue
   );
   const detailsFingerprints = buildDetailsFingerprints(marketSwapIds, swapQueue);
+  const lookupOptions = { maxLookupsPerRun: options.maxLookupsPerRun };
   const statusResult = await loadIncrementalLookups(
     options.client,
     'status',
     statusHashes,
     statusFingerprints,
     '/thorchain/tx/status',
-    fetcher
+    fetcher,
+    lookupOptions
   );
-  const detailsResult = await loadIncrementalLookups(
-    options.client,
-    'details',
-    marketSwapIds,
-    detailsFingerprints,
-    '/thorchain/tx/details',
-    fetcher
-  );
+  const detailsResult = statusResult.rateLimited
+    ? {
+      values: new Map(),
+      failures: marketSwapIds.map((txId) => ({
+        tx_id: txId,
+        error: 'Skipped details lookup after provider rate limit'
+      })),
+      fetched: 0,
+      reused: 0,
+      deferred: 0,
+      rateLimited: true
+    }
+    : await loadIncrementalLookups(
+      options.client,
+      'details',
+      marketSwapIds,
+      detailsFingerprints,
+      '/thorchain/tx/details',
+      fetcher,
+      lookupOptions
+    );
   if (options.client?.query) {
     await options.client.query(
       `delete from stuck_transaction_lookup_cache

@@ -74,6 +74,12 @@ export async function retryPoolDislocationBackfillOperation(operation, options =
       return await operation(attempt);
     } catch (error) {
       if (attempt >= attempts || !isTransientPoolDislocationBackfillError(error)) throw error;
+      if (
+        options.retryOnCooldown === false
+        && (error?.name === 'ProviderCooldownError' || Number(error?.status) === 429)
+      ) {
+        throw error;
+      }
       const blockedUntilMs = Date.parse(String(error?.blockedUntil || ''));
       const cooldownDelayMs = Number.isFinite(blockedUntilMs)
         ? Math.max(0, blockedUntilMs - now() + 250)
@@ -437,10 +443,8 @@ export async function fetchHistoricalPoolDislocationState(height, options = {}) 
     sharedCooldown: true,
     timeoutMs: options.thornodeTimeoutMs || 12_000
   }));
-  const [pools, oracle] = await Promise.all([
-    fetchHistorical(`/thorchain/pools?height=${height}`),
-    fetchHistorical(`/thorchain/oracle/prices?height=${height}`)
-  ]);
+  const pools = await fetchHistorical(`/thorchain/pools?height=${height}`);
+  const oracle = await fetchHistorical(`/thorchain/oracle/prices?height=${height}`);
   if (!Array.isArray(pools)) throw new Error(`Historical THORChain pools are invalid at height ${height}`);
   if (!Array.isArray(oracle?.prices)) throw new Error(`Historical THORChain oracle is invalid at height ${height}`);
   return { pools, oracle };
@@ -644,6 +648,7 @@ export async function runPoolDislocationHistoricalBackfill(client, options = {})
         attempts: options.retryAttempts,
         baseDelayMs: options.retryBaseDelayMs,
         maxDelayMs: options.retryMaxDelayMs,
+        retryOnCooldown: options.retryOnCooldown,
         sleep: options.retrySleep,
         now: options.now,
         onRetry: ({ attempt, nextAttempt, attempts, delayMs, error }) => report({
@@ -688,6 +693,7 @@ export async function runPoolDislocationHistoricalBackfill(client, options = {})
             attempts: options.retryAttempts,
             baseDelayMs: options.retryBaseDelayMs,
             maxDelayMs: options.retryMaxDelayMs,
+            retryOnCooldown: options.retryOnCooldown,
             sleep: options.retrySleep,
             now: options.now,
             onRetry: ({ attempt, nextAttempt, attempts, delayMs, error }) => report({

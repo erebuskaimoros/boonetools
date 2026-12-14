@@ -36,7 +36,20 @@ const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
 const CHURN_FAST_CADENCE_MS = 120_000;
 const OPTIONAL_ERROR_BACKOFF_CAP_MS = 900_000;
-const REQUIRED_THORNODE_CORE_FIELDS = new Set(['lastblock', 'inbound_addresses', 'mimir', 'nodes']);
+// Only truly auxiliary optional fields take the long cadence error backoff.
+// Status/vote/pool core fields (lastblock, inbound_addresses, mimir, nodes,
+// node_mimirs, pools, oracle_prices, network) retry as soon as provider
+// cooldown clears so transient 429s never leave downstream read models stale.
+const OPTIONAL_ERROR_BACKOFF_FIELDS = new Set([
+  'brune_nodes',
+  'bifrost_scanners',
+  'rune_supply',
+  'upgrade_proposals',
+  'constants',
+  'version',
+  'midgard_network',
+  'churns'
+]);
 export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
 export const BRUNE_STATE_QUERY_PATH = `/cosmwasm/wasm/v1/contract/${BRUNE_CONTRACT_ADDRESS}/smart/eyJzdGF0ZSI6e319`;
 
@@ -51,7 +64,7 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'pools', path: '/thorchain/pools', cadenceMs: 120_000, valid: Array.isArray, provider: 'thornode' },
   { key: 'oracle_prices', path: '/thorchain/oracle/prices', cadenceMs: 120_000, valid: oraclePricesValue, provider: 'thornode' },
   { key: 'nodes', path: '/thorchain/nodes', cadenceMs: 300_000, valid: Array.isArray, provider: 'thornode' },
-  { key: 'brune_nodes', path: BRUNE_STATE_QUERY_PATH, cadenceMs: 900_000, normalize: bruneNodesValue, valid: isBruneNodesValue, provider: 'thornode' },
+  { key: 'brune_nodes', path: BRUNE_STATE_QUERY_PATH, cadenceMs: 21_600_000, normalize: bruneNodesValue, valid: isBruneNodesValue, provider: 'thornode' },
   { key: 'upgrade_proposals', path: '/thorchain/upgrade_proposals', cadenceMs: 1_800_000, normalize: upgradeProposalsValue, valid: Array.isArray, provider: 'thornode' },
   { key: 'bifrost_scanners', path: '/api/nodesInfo', cadenceMs: 300_000, valid: isBifrostScannerInfo, provider: BIFROST_SCANNER_PROVIDER },
   { key: 'constants', path: '/thorchain/constants', cadenceMs: 1_800_000, valid: objectValue, provider: 'thornode' },
@@ -269,7 +282,7 @@ function needsFastChurnRefresh(field, previous, signals) {
 }
 
 function isInOptionalErrorBackoff(field, previous, nowMs) {
-  if (REQUIRED_THORNODE_CORE_FIELDS.has(field.key)) return false;
+  if (!OPTIONAL_ERROR_BACKOFF_FIELDS.has(field.key)) return false;
   const meta = previous?.field_meta?.[field.key];
   if (!meta || (meta.status !== 'error' && meta.status !== 'reused')) return false;
   const lastErrorAt = timestampMs(meta.last_error_at);
