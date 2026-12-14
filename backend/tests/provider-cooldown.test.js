@@ -11,6 +11,7 @@ import {
   isProviderGatewayRateLimitError,
   isProviderPayloadSizeError,
   isProviderPrunedStateError,
+  isProviderQueryGasLimitError,
   isProviderQuotaExhaustedError,
   isProviderRateLimitError,
   recordProviderFailure,
@@ -342,4 +343,19 @@ test('burst 429 rate limits use short graduated cooldowns while quota exhaustion
   assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 1 }), 120_000);
   assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 2 }), 240_000);
   assert.equal(computeProviderCooldownMs(liquifyBurst, { consecutiveRateLimits: 6 }), 3_600_000);
+});
+
+test('CosmWasm query gas-limit 500 errors do not trip provider-wide service breakers', async () => {
+  const queries = [];
+  const client = { query: async (sql, params) => (queries.push({ sql, params }), { rows: [] }) };
+  const wasmGasErr = Object.assign(
+    new Error('Request failed (500) for /cosmwasm/wasm/v1/contract/thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx/smart/eyJzdGF0ZSI6e319'),
+    {
+      status: 500,
+      body: '{"code":2,"message":"out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3024610: out of gas","details":[]}'
+    }
+  );
+  assert.equal(isProviderQueryGasLimitError(wasmGasErr), true);
+  await recordProviderFailure('https://public-thornode.nativeswap.io', wasmGasErr, { client, enabled: true });
+  assert.equal(queries.length, 0, 'deterministic wasm query gas limit must not open provider-wide circuit breaker');
 });

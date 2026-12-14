@@ -6,7 +6,8 @@ import { ProviderCooldownError, providerCooldownKeys, PAYLOAD_SIZE_PATTERN,
   isProviderGatewayRateLimitError, shouldRecordServiceFailure } from '../../../shared/provider-policy.js';
 export { ProviderCooldownError, providerCooldownKeys, isProviderRateLimitError,
   isProviderQuotaExhaustedError, computeProviderCooldownMs,
-  isProviderGatewayRateLimitError, isProviderPayloadSizeError, isProviderPrunedStateError } from '../../../shared/provider-policy.js';
+  isProviderGatewayRateLimitError, isProviderPayloadSizeError,
+  isProviderPrunedStateError, isProviderQueryGasLimitError } from '../../../shared/provider-policy.js';
 
 function enabled(options) {
   return options.enabled === undefined
