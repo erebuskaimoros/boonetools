@@ -1265,6 +1265,7 @@ export function normalizeNodesDashboard({
     const runebond = rbRaw
       ? {
         available: true,
+        name: String(rbRaw.name || '').trim(),
         minRune: toFiniteNumber(rbRaw.min_rune ?? rbRaw.minRune, 0) / 1e8,
         capacityRune: toFiniteNumber(rbRaw.max_rune ?? rbRaw.maxRune, 0) / 1e8,
         description: String(rbRaw.description || '').trim(),

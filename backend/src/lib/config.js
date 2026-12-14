@@ -67,6 +67,8 @@ const rpcFallbackRestUrl = optional(process.env.RPC_FALLBACK_REST_URL) || NATIVE
 const rpcArchiveRestUrl = optional(process.env.RPC_ARCHIVE_REST_URL) || 'https://rpc.thorchain.liquify.com';
 const bifrostScannerInfoUrl = optional(process.env.BIFROST_SCANNER_INFO_URL)
   || 'https://vanaheimex.com/api/nodesInfo';
+const runebondApiUrl = optional(process.env.RUNEBOND_API_URL)
+  || 'https://api.runebond.com/api/nodes?page=1&limit=100';
 const binanceApiBaseUrl = optional(process.env.BINANCE_API_BASE_URL) || 'https://data-api.binance.vision';
 const cmcApiKey = optional(process.env.CMC_API_KEY || process.env.CMC_PRO_API_KEY);
 const isProduction = optional(process.env.NODE_ENV).toLowerCase() === 'production';
@@ -151,6 +153,8 @@ export const config = Object.freeze({
   rpcWsUrls: readList('RPC_WS_URLS', [rpcWsUrl]),
   bifrostScannerInfoUrl,
   bifrostScannerInfoTimeoutMs: readInt('BIFROST_SCANNER_INFO_TIMEOUT_MS', 8_000),
+  runebondApiUrl,
+  runebondApiTimeoutMs: readInt('RUNEBOND_API_TIMEOUT_MS', 8_000),
   midgardDelayMs: readInt('MIDGARD_DELAY_MS', 5000),
   rapidSwapsMaxPages: readInt('RAPID_SWAPS_MAX_PAGES', 200),
   rapidSwapsCatchupMaxPages: readInt('RAPID_SWAPS_CATCHUP_MAX_PAGES', 200),

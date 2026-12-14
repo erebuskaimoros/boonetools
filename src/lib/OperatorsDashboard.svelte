@@ -764,6 +764,12 @@
                         >
                           {copiedKey === `op:${op.operatorAddress}` ? '✓' : '⧉'}
                         </button>
+                        {#if op.runebondName}
+                          <span
+                            class="op-rb-name"
+                            title="RUNEBond operator name: {op.runebondName}"
+                          >{op.runebondName}</span>
+                        {/if}
                       </div>
                       {#if op.censorFlag || op.jailedCount > 0 || op.leavingCount > 0 || op.isHighFeeFleet || op.hasBrune || op.hasRunebond}
                         <div class="op-tags">
@@ -1000,6 +1006,9 @@
                                         <a class="addr-link" href="https://thorchain.net/node/{n.nodeAddress}" target="_blank" rel="noopener noreferrer">
                                           .{n.shortNode}
                                         </a>
+                                        {#if n.runebond?.name}
+                                          <span class="node-rb-name" title="RUNEBond node name: {n.runebond.name}">{n.runebond.name}</span>
+                                        {/if}
                                         {#if n.isJailed}<span class="tag err">JAILED</span>{/if}
                                         {#if n.isLeaving}<span class="tag amber">LEAVE</span>{/if}
                                         {#if n.runebond?.available}
@@ -1701,6 +1710,24 @@
     margin-left: 3px;
   }
   .copy-mini:hover { color: var(--term-accent); }
+  .op-rb-name {
+    margin-left: 6px;
+    color: #2dd4bf;
+    font-family: var(--term-font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    max-width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .node-rb-name {
+    margin-left: 6px;
+    color: #2dd4bf;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
 
   .tag {
     display: inline-block;

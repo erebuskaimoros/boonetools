@@ -211,6 +211,7 @@ function normalizeOperatorNodes(rawNodes = [], {
     const runebond = rbRaw
       ? {
         available: true,
+        name: String(rbRaw.name || '').trim(),
         minRune: e8ToRune(rbRaw.min_rune ?? rbRaw.minRune),
         capacityRune: e8ToRune(rbRaw.max_rune ?? rbRaw.maxRune),
         description: String(rbRaw.description || '').trim(),
@@ -292,6 +293,38 @@ function resolveConsensusVoteResponse({ consensusResponse, legacyVotes, rawNodes
     return consensusResponse;
   }
   return null;
+}
+
+const GENERIC_RUNEBOND_LABEL = /^(?:node|\?)$/i;
+
+/**
+ * Derive a concise operator display name from an operator's RUNEBond-listed
+ * nodes. Collapses numbered node suffixes that share one prefix (e.g.
+ * "Coin Phoenix Node 1..4" -> "Coin Phoenix Node") and joins distinct names
+ * (e.g. "Berkana / Uruz").
+ */
+export function deriveRunebondOperatorName(nodes = []) {
+  const uniqueNames = [];
+  const seen = new Set();
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    const raw = String(node?.runebond?.name || '').trim().replace(/\s+/g, ' ');
+    if (!raw || GENERIC_RUNEBOND_LABEL.test(raw)) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueNames.push(raw);
+  }
+  if (uniqueNames.length === 0) return '';
+  if (uniqueNames.length === 1) return uniqueNames[0];
+
+  const stripped = uniqueNames.map((name) => name.replace(/\s*(?:#|\bno\.?\s*)?\d+\s*$/i, '').trim());
+  const baseKeys = new Set(stripped.map((s) => s.toLowerCase()).filter(Boolean));
+  if (baseKeys.size === 1 && stripped[0].length >= 2) {
+    return stripped[0];
+  }
+
+  if (uniqueNames.length <= 2) return uniqueNames.join(' / ');
+  return `${uniqueNames.slice(0, 2).join(' / ')} +${uniqueNames.length - 2}`;
 }
 
 /**
@@ -402,6 +435,9 @@ export function buildOperatorsModel(snapshot = {}, {
     const runebondScopedNodes = scopedNodes.filter((n) => n.runebond?.available);
     const runebondAllNodes = opAllNodes.filter((n) => n.runebond?.available);
     const runebondCapacityRune = runebondScopedNodes.reduce((s, n) => s + (n.runebond?.capacityRune || 0), 0);
+    const runebondName = runebondScopedNodes.length > 0
+      ? (deriveRunebondOperatorName(runebondScopedNodes) || deriveRunebondOperatorName(runebondAllNodes))
+      : '';
 
     const uniqueBpSet = new Set();
     const uniqueExtBpSet = new Set();
@@ -527,6 +563,7 @@ export function buildOperatorsModel(snapshot = {}, {
       hasBrune: bruneBondRune > 0,
       bruneBondRune,
       hasRunebond: runebondScopedNodes.length > 0,
+      runebondName,
       runebondNodeCount: runebondScopedNodes.length,
       totalRunebondNodeCount: runebondAllNodes.length,
       runebondCapacityRune,
@@ -755,11 +792,12 @@ export function filterOperators(operators = [], {
       const hay = [
         op.operatorAddress,
         op.shortOperator,
+        op.runebondName || '',
         op.censorFlag ? 'censor' : '',
         op.hasRunebond ? 'runebond' : '',
         op.hasBrune ? 'brune' : '',
         ...op.versions,
-        ...op.nodes.map((n) => `${n.nodeAddress} ${n.shortNode} ${n.status} ${n.version}`),
+        ...op.nodes.map((n) => `${n.nodeAddress} ${n.shortNode} ${n.status} ${n.version} ${n.runebond?.name || ''}`),
         ...op.nodes.flatMap((n) => n.fundedProviders.map((p) => p.bondAddress))
       ].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;

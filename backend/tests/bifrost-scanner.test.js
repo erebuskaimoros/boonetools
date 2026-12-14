@@ -3,8 +3,11 @@ import test from 'node:test';
 
 import {
   fetchBifrostScannerInfo,
+  fetchRunebondProfileNames,
+  mergeRunebondProfileNames,
   normalizeBifrostScannerInfo,
-  normalizeRunebondListings
+  normalizeRunebondListings,
+  normalizeRunebondProfileNames
 } from '../src/shared/bifrost-scanner.js';
 
 function jsonResponse(payload) {
@@ -106,4 +109,38 @@ test('normalizeRunebondListings extracts available RUNEBond nodes including stan
     { node_address: 'thor1standby', min_rune: 100_000_000_000, max_rune: 50_000_000_000_000, description: 'Open node' },
     { node_address: 'thor1active', min_rune: 300_000_000_000, max_rune: -5_000_000_000_000, description: '' }
   ]);
+});
+
+test('normalizeRunebondProfileNames and mergeRunebondProfileNames extract active profile names and preserve prior names on error', async () => {
+  const payload = {
+    success: true,
+    data: [
+      { nodeAddress: 'thor1night', name: 'NightWatch', isDelisted: false },
+      { nodeAddress: 'thor1delisted', name: 'OldName', isDelisted: true },
+      { nodeAddress: 'thor1generic', name: 'Node', isDelisted: false },
+      { nodeAddress: 'thor1qmark', name: '?', isDelisted: false },
+      { nodeAddress: 'thor1empty', name: '', isDelisted: false }
+    ]
+  };
+  const names = normalizeRunebondProfileNames(payload);
+  assert.deepEqual([...names.entries()], [['thor1night', 'NightWatch']]);
+
+  const fetched = await fetchRunebondProfileNames({
+    url: 'https://runebond.example/api/nodes?page=1&limit=100',
+    fetchImpl: async () => jsonResponse(payload)
+  });
+  assert.deepEqual([...fetched.entries()], [['thor1night', 'NightWatch']]);
+
+  const baseListings = [
+    { node_address: 'thor1night', min_rune: 100, max_rune: 500, description: '' },
+    { node_address: 'thor1generic', min_rune: 100, max_rune: 500, description: '' }
+  ];
+  const merged = mergeRunebondProfileNames(baseListings, fetched);
+  assert.equal(merged[0].name, 'NightWatch');
+  assert.equal(merged[1].name, undefined);
+
+  // When fresh profile fetch fails (null), preserve previously known names from prior snapshot.
+  const preserved = mergeRunebondProfileNames(baseListings, null, merged);
+  assert.equal(preserved[0].name, 'NightWatch');
+  assert.equal(preserved[1].name, undefined);
 });

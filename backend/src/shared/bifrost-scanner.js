@@ -116,6 +116,70 @@ export function isRunebondListings(value) {
   ));
 }
 
+const GENERIC_RUNEBOND_NAME = /^(?:node|\?)$/i;
+
+export function normalizeRunebondProfileNames(payload) {
+  const rows = Array.isArray(payload)
+    ? payload
+    : (Array.isArray(payload?.data) ? payload.data : []);
+  const byNodeAddress = new Map();
+  for (const row of rows) {
+    if (row?.isDelisted === true) continue;
+    const nodeAddress = String(row?.nodeAddress || row?.node_address || '').trim();
+    const rawName = String(row?.name || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    if (!nodeAddress || !rawName || GENERIC_RUNEBOND_NAME.test(rawName)) continue;
+    byNodeAddress.set(nodeAddress, rawName);
+  }
+  return byNodeAddress;
+}
+
+export function mergeRunebondProfileNames(listings = [], namesByNode = null, previousListings = []) {
+  if (!Array.isArray(listings)) return [];
+  const prevNames = new Map();
+  for (const prev of Array.isArray(previousListings) ? previousListings : []) {
+    const addr = String(prev?.node_address || '').trim();
+    const name = String(prev?.name || '').trim();
+    if (addr && name && !GENERIC_RUNEBOND_NAME.test(name)) {
+      prevNames.set(addr, name);
+    }
+  }
+  const hasFreshMap = namesByNode instanceof Map;
+  return listings.map((row) => {
+    const addr = String(row?.node_address || '').trim();
+    const name = hasFreshMap
+      ? (namesByNode.get(addr) || '')
+      : (prevNames.get(addr) || String(row?.name || '').trim());
+    return name ? { ...row, name } : { ...row };
+  });
+}
+
+export async function fetchRunebondProfileNames(options = {}) {
+  const { base, path } = endpointParts(options.url || config.runebondApiUrl);
+  const raw = await requestFromProviders({
+    bases: [base],
+    path,
+    timeoutMs: Number(options.timeoutMs) > 0
+      ? Number(options.timeoutMs)
+      : config.runebondApiTimeoutMs,
+    fetchImpl: options.fetchImpl,
+    headers: {
+      Accept: 'application/json',
+      'x-client-id': config.providerClientId
+    },
+    ...providerLifecycleHooks({
+      client: options.cooldownClient,
+      enabled: options.sharedCooldown,
+      scope: 'runebond-profiles'
+    }),
+    validateResponse: (payload) => {
+      if (Array.isArray(payload) || Array.isArray(payload?.data)) return null;
+      return 'Invalid RUNEBond nodes response';
+    },
+    errorMessage: ({ status }) => `RUNEBond profile request failed (${status}) for ${path}`
+  });
+  return normalizeRunebondProfileNames(raw);
+}
+
 export async function fetchVanaheimexNodesBundle(options = {}) {
   const { base, path } = endpointParts(options.url || config.bifrostScannerInfoUrl);
   const raw = await requestFromProviders({

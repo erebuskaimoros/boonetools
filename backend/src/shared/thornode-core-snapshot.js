@@ -3,9 +3,11 @@ import { withAdvisoryLock } from '../db/lock.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
 import {
   BIFROST_SCANNER_PROVIDER,
+  fetchRunebondProfileNames,
   fetchVanaheimexNodesBundle,
   isBifrostScannerInfo,
-  isRunebondListings
+  isRunebondListings,
+  mergeRunebondProfileNames
 } from './bifrost-scanner.js';
 import { notifyModelReady } from './live-events.js';
 import { fetchMidgardChurns, fetchMidgardNetwork } from './midgard.js';
@@ -330,6 +332,7 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
   const fetchChurns = options.fetchMidgardChurns || fetchMidgardChurns;
   const fetchNetwork = options.fetchMidgardNetwork || fetchMidgardNetwork;
   const fetchScanners = options.fetchBifrostScannerInfo || null;
+  const fetchRunebondProfiles = options.fetchRunebondProfileNames || fetchRunebondProfileNames;
   let freshRunebondListings = null;
   const providerMode = resolveThorNodeProviderMode(options);
   let thorSource = null;
@@ -368,8 +371,13 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
           : field.provider === BIFROST_SCANNER_PROVIDER
             ? (fetchScanners
               ? await fetchScanners({ cooldownClient: options.client })
-              : await fetchVanaheimexNodesBundle({ cooldownClient: options.client }).then((bundle) => {
-                freshRunebondListings = bundle.runebond;
+              : await fetchVanaheimexNodesBundle({ cooldownClient: options.client }).then(async (bundle) => {
+                let listings = bundle.runebond;
+                if (Array.isArray(listings) && listings.length > 0) {
+                  const namesByNode = await fetchRunebondProfiles({ cooldownClient: options.client }).catch(() => null);
+                  listings = mergeRunebondProfileNames(listings, namesByNode, previous?.runebond_nodes);
+                }
+                freshRunebondListings = listings;
                 return bundle.scanners;
               }))
             : field.key === 'lastblock'

@@ -7,6 +7,7 @@ import {
 import {
   OPERATOR_BP_DUST_THRESHOLD_RUNE,
   buildOperatorsModel,
+  deriveRunebondOperatorName,
   filterOperators,
   sortOperators
 } from '../src/lib/operators/model.js';
@@ -766,4 +767,60 @@ test('buildConsensusVoteResponse counts rolling network version updates while ex
   assert.equal(res.by_operator.thor1op5.missed_proposals, 1);
   assert.equal(res.by_operator.thor1op5.avg_response_ms, 10 * hour);
   assert.equal(res.by_operator.thor1op5.proposals['VERSION-3.22.2'].status, 'not-active');
+});
+
+test('deriveRunebondOperatorName collapses numbered node names, joins distinct names, and buildOperatorsModel exposes searchable runebondName', () => {
+  assert.equal(deriveRunebondOperatorName([
+    { runebond: { name: 'Coin Phoenix Node 1' } },
+    { runebond: { name: 'Coin Phoenix Node 2' } },
+    { runebond: { name: 'Coin Phoenix Node 3' } }
+  ]), 'Coin Phoenix Node');
+  assert.equal(deriveRunebondOperatorName([
+    { runebond: { name: 'Berkana' } },
+    { runebond: { name: 'Uruz' } }
+  ]), 'Berkana / Uruz');
+  assert.equal(deriveRunebondOperatorName([
+    { runebond: { name: 'Node' } },
+    { runebond: { name: '?' } }
+  ]), '');
+
+  const makeNode = (addr, op, bond = 100_000) => ({
+    node_address: addr,
+    node_operator_address: op,
+    status: 'Active',
+    version: '3.22.2',
+    total_bond: String(bond * 1e8),
+    bond_providers: {
+      node_operator_fee: '2000',
+      providers: [{ bond_address: op, bond: String(bond * 1e8) }]
+    }
+  });
+  const model = buildOperatorsModel({
+    network: { rune_price_in_tor: '100000000' },
+    lastblock: [{ thorchain: 29_000_000 }],
+    nodes: [
+      makeNode('thor1jnlg', 'thor1sg5j'),
+      makeNode('thor1c3aj', 'thor1sg5j'),
+      makeNode('thor1mxp4', 'thor1fuwz'),
+      makeNode('thor1anon', 'thor1no00')
+    ],
+    runebond_nodes: [
+      { node_address: 'thor1jnlg', min_rune: 1e11, max_rune: 5e13, name: 'Coin Phoenix Node 1' },
+      { node_address: 'thor1c3aj', min_rune: 1e11, max_rune: 5e13, name: 'Coin Phoenix Node 2' },
+      { node_address: 'thor1mxp4', min_rune: 1e11, max_rune: 5e13, name: 'NightWatch' }
+    ]
+  });
+
+  const phoenix = model.operators.find((o) => o.operatorAddress === 'thor1sg5j');
+  const nightwatch = model.operators.find((o) => o.operatorAddress === 'thor1fuwz');
+  const anon = model.operators.find((o) => o.operatorAddress === 'thor1no00');
+
+  assert.equal(phoenix?.runebondName, 'Coin Phoenix Node');
+  assert.equal(nightwatch?.runebondName, 'NightWatch');
+  assert.equal(anon?.runebondName, '');
+
+  const matchedByName = filterOperators(model.operators, { search: 'nightwatch' });
+  assert.deepEqual(matchedByName.map((o) => o.operatorAddress), ['thor1fuwz']);
+  const matchedByNodeName = filterOperators(model.operators, { search: 'coin phoenix' });
+  assert.deepEqual(matchedByNodeName.map((o) => o.operatorAddress), ['thor1sg5j']);
 });
