@@ -1560,3 +1560,72 @@ test('buildStatusNetworkReadModel excludes non-status thornode-core warnings lik
   assert.equal(withMimirWarning.warnings.some((w) => /brune_nodes|cosmwasm/i.test(w)), false);
   assert.equal(withMimirWarning.warnings.some((w) => /mimir/i.test(w)), true);
 });
+
+test('buildStatusInFlightSnapshot attaches swapAffiliateByTx from WS tables and carries over aged-out open swaps', async () => {
+  const queries = [];
+  const fakeClient = {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (sql.includes('from financials_swap_candidates')) {
+        return { rows: [{ tx_id: 'LIVE_AFF_1', fee_rune_e8: '50000000' }] };
+      }
+      if (sql.includes('from affiliates_ws_block_swaps')) {
+        return { rows: [{ tx_id: 'LIVE_AFF_1', route_key: '-_/t1' }] };
+      }
+      if (sql.includes('from affiliates_ws_block_fees')) {
+        return { rows: [{ tx_id: 'NEW_ZERO_SUBSWAP', route_key: 'g1' }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const snapshot = await buildStatusInFlightSnapshot({
+    client: fakeClient,
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { ENABLEADVSWAPQUEUE: 1 },
+        inbound_addresses: [{ chain: 'BTC' }, { chain: 'SOL' }],
+        pools: [{ asset: 'BTC.BTC', status: 'Available' }, { asset: 'SOL.SOL', status: 'Available' }],
+        network: { rune_price_in_tor: '50000000' },
+        lastblock: [{ chain: 'BTC', thorchain: 29_098_500 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_098_500, time: '2026-12-14T22:50:00.000Z' }),
+    loadRecentStreamingCompletions: async () => ({ lastSeenHeight: 29_098_500, completions: [] }),
+    getPreviousStatusInFlight: async () => ({
+      payload: {
+        height: 29_098_499,
+        raw: {
+          streamingSwaps: [],
+          swapAffiliateByTx: {
+            AGED_HALTED_SWAP: 'sto',
+            CLOSED_OLD_SWAP: 't1'
+          }
+        }
+      }
+    }),
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/queue') return { outbound: 0, scheduled_outbound_value: '0' };
+      if (path === '/thorchain/swaps/streaming') {
+        return [
+          { tx_id: 'LIVE_AFF_1', quantity: 10, count: 4, initial_height: 29_098_490, last_height: 29_098_500, source_asset: 'SOL.SOL', target_asset: 'BTC.BTC', deposit: '1000000000' },
+          { tx_id: 'NEW_ZERO_SUBSWAP', quantity: 5, count: 0, initial_height: 29_098_500, last_height: 29_098_500, source_asset: 'BTC.BTC', target_asset: 'SOL.SOL', deposit: '1000000' },
+          { tx_id: 'AGED_HALTED_SWAP', quantity: 20, count: 2, initial_height: 29_050_000, last_height: 29_050_010, source_asset: 'BTC.BTC', target_asset: 'SOL.SOL', deposit: '2000000' }
+        ];
+      }
+      if (path.includes('limit_swaps')) return { limit_swaps: [], pagination: { has_next: false } };
+      return [];
+    }
+  });
+
+  assert.deepEqual(snapshot.payload.raw.swapAffiliateByTx, {
+    LIVE_AFF_1: '-_/t1',
+    NEW_ZERO_SUBSWAP: 'g1',
+    AGED_HALTED_SWAP: 'sto'
+  });
+  // Verify fallback fee query only checked unresolved tx_ids (excluding LIVE_AFF_1).
+  const feeQuery = queries.find((q) => q.sql.includes('from affiliates_ws_block_fees'));
+  assert.ok(feeQuery);
+  assert.equal(feeQuery.params[0].includes('LIVE_AFF_1'), false);
+  assert.equal(feeQuery.params[0].includes('NEW_ZERO_SUBSWAP'), true);
+});

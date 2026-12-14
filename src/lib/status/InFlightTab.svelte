@@ -51,6 +51,20 @@
   let outboundAssetOpen = {};
   /** @type {Record<string, boolean>} */
   let outboundAssetShowAll = {};
+  /** @type {Record<string, boolean>} */
+  let failedAffiliateLogos = {};
+
+  function markAffiliateLogoFailed(src) {
+    if (!src || failedAffiliateLogos[src]) return;
+    failedAffiliateLogos = { ...failedAffiliateLogos, [src]: true };
+  }
+
+  function affiliateTooltip(affiliates) {
+    if (!Array.isArray(affiliates) || affiliates.length === 0) return '';
+    return `Affiliate: ${affiliates
+      .map((a) => (a.known ? `${a.name} (${a.code})` : a.name))
+      .join(' + ')}`;
+  }
 
   /** @type {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }} */
   let completedFallbackState = { height: 0, raw: null, completedStreamingSwaps: [] };
@@ -405,6 +419,22 @@
                         {#if assetKindTag(row.target.kind)}
                           <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
                         {/if}
+                        {#if row.affiliates?.length > 0}
+                          <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
+                            {#each row.affiliates as aff (aff.brandId)}
+                              {#if aff.logo && !failedAffiliateLogos[aff.logo]}
+                                <img
+                                  class="if-aff-logo"
+                                  src={aff.logo}
+                                  alt={aff.name}
+                                  on:error={() => markAffiliateLogoFailed(aff.logo)}
+                                />
+                              {:else}
+                                <span class="if-aff-name">{aff.name}</span>
+                              {/if}
+                            {/each}
+                          </span>
+                        {/if}
                       </div>
                       <div class="if-swap-right">
                         <strong class="if-usd">{formatUsd(row.depositUsd)}</strong>
@@ -621,6 +651,22 @@
                         </span>
                         {#if assetKindTag(row.target.kind)}
                           <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
+                        {/if}
+                        {#if row.affiliates?.length > 0}
+                          <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
+                            {#each row.affiliates as aff (aff.brandId)}
+                              {#if aff.logo && !failedAffiliateLogos[aff.logo]}
+                                <img
+                                  class="if-aff-logo"
+                                  src={aff.logo}
+                                  alt={aff.name}
+                                  on:error={() => markAffiliateLogoFailed(aff.logo)}
+                                />
+                              {:else}
+                                <span class="if-aff-name">{aff.name}</span>
+                              {/if}
+                            {/each}
+                          </span>
                         {/if}
                       </div>
                       <div class="if-swap-right">
@@ -1381,6 +1427,34 @@
   .if-amt { color: var(--term-text, #fff); font-weight: 700; }
   .if-swap-route strong { color: var(--term-text-2); font-weight: 700; }
   .if-arrow { color: var(--term-text-5); }
+
+  .if-aff-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 4px;
+    padding: 1px 5px;
+    border: 1px solid #242424;
+    background: #0d0d0d;
+    vertical-align: middle;
+    cursor: help;
+  }
+  .if-aff-logo {
+    width: 14px;
+    height: 14px;
+    object-fit: contain;
+    border-radius: 2px;
+    flex-shrink: 0;
+    display: block;
+  }
+  .if-aff-name {
+    color: var(--term-text-3);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
 
   .if-swap-right {
     display: inline-flex;

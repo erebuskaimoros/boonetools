@@ -7,8 +7,14 @@
  * 3. Active Halts, Pauses & Node-Pause Countdowns
  */
 
+import {
+  resolveAffiliateCodeMeta,
+  splitAffiliateRoute
+} from '../../../shared/affiliates/catalog.js';
+
 const E8 = 1e8;
 const DEFAULT_SECONDS_PER_BLOCK = 6;
+const SWAP_MEMO_PREFIXES = new Set(['=', 's', 'swap', '=<', 'limswap']);
 
 const NON_HALT_CONFIG_KEYS = new Set([
   'PAUSEONSLASHTHRESHOLD',
@@ -184,6 +190,45 @@ export function classifyOutboundMemo(memo) {
     return /** @type {'OUT' | 'REFUND' | 'MIGRATE' | 'CONSOLIDATE' | 'RAGNAROK'} */ (prefix);
   }
   return 'OTHER';
+}
+
+/**
+ * Extracts normalized slash-separated affiliate route from a THORChain swap or
+ * limit-swap memo (5th colon field, e.g. `=:BTC.BTC:bc1...:0:-_/t1:10/50` -> `'-_/t1'`).
+ *
+ * @param {unknown} memo
+ * @returns {string}
+ */
+export function extractSwapMemoAffiliateRoute(memo) {
+  const trimmed = String(memo ?? '').trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split(':');
+  const prefix = String(parts[0] || '').trim().toLowerCase();
+  if (!SWAP_MEMO_PREFIXES.has(prefix)) return '';
+  const field = String(parts[4] || '').trim();
+  if (!field) return '';
+  return splitAffiliateRoute(field).join('/');
+}
+
+/**
+ * Resolves a canonical affiliate route string (`-_/t1`, `mcp`, etc.) into
+ * display-ready affiliate brand entries deduplicated by brandId.
+ *
+ * @param {string} routeKey
+ */
+export function resolveInFlightAffiliates(routeKey) {
+  const codes = splitAffiliateRoute(routeKey);
+  if (codes.length === 0) return [];
+  /** @type {Array<{ code: string, brandId: string, name: string, logo: string, color: string, known: boolean }>} */
+  const entries = [];
+  const seenBrands = new Set();
+  for (const code of codes) {
+    const meta = resolveAffiliateCodeMeta(code);
+    if (!meta || seenBrands.has(meta.brandId)) continue;
+    seenBrands.add(meta.brandId);
+    entries.push(meta);
+  }
+  return entries;
 }
 
 /**
@@ -619,6 +664,7 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
  *   blameNodes?: Array<any> | null,
  *   tradeUnits?: Array<any> | null,
  *   swapFeeRuneE8ByTx?: Record<string, string> | null,
+ *   swapAffiliateByTx?: Record<string, string> | null,
  *   mimir?: Record<string, any> | null,
  *   inboundAddresses?: Array<any> | null,
  *   pools?: Array<any> | null,
@@ -682,6 +728,26 @@ export function buildInFlightModel(input = {}) {
         swapFeeRuneE8Map.set(normalizedId, normalizedFee);
       }
     }
+  }
+
+  const swapAffiliateMap = new Map();
+  if (input.swapAffiliateByTx && typeof input.swapAffiliateByTx === 'object') {
+    for (const [id, route] of Object.entries(input.swapAffiliateByTx)) {
+      const normalizedId = String(id || '').trim().toUpperCase();
+      const normalizedRoute = splitAffiliateRoute(route).join('/');
+      if (normalizedId && normalizedRoute) {
+        swapAffiliateMap.set(normalizedId, normalizedRoute);
+      }
+    }
+  }
+
+  function resolveSwapAffiliateData(txId, memo = '') {
+    const route = swapAffiliateMap.get(String(txId || '').trim().toUpperCase())
+      || extractSwapMemoAffiliateRoute(memo);
+    return {
+      affiliateRoute: route,
+      affiliates: resolveInFlightAffiliates(route)
+    };
   }
 
   function resolveSwapTcFee(txId, successfulSubSwaps, inE8) {
@@ -766,6 +832,7 @@ export function buildInFlightModel(input = {}) {
       ? Math.min(100, (failedCount / attemptCount) * 100)
       : 0;
     const { tcFeeRune, tcFeeUsd } = resolveSwapTcFee(txId, successfulSubSwaps, inE8);
+    const { affiliateRoute, affiliates } = resolveSwapAffiliateData(txId);
 
     const tradingHalted =
       (source.chain !== 'THOR' && isChainInSet(source.chain, halts.tradingHaltedChains)) ||
@@ -814,6 +881,8 @@ export function buildInFlightModel(input = {}) {
       failedSwapReasons,
       tcFeeRune,
       tcFeeUsd,
+      affiliateRoute,
+      affiliates,
       tradingHalted,
       stalledBlocks,
       isPaused,
@@ -879,6 +948,7 @@ export function buildInFlightModel(input = {}) {
       : 0;
     const isRefunded = failedCount > 0 && failedCount >= Math.max(count, 1) && outE8 <= 0;
     const { tcFeeRune, tcFeeUsd } = resolveSwapTcFee(txId, successfulSubSwaps, inE8);
+    const { affiliateRoute, affiliates } = resolveSwapAffiliateData(txId);
 
     marketStreamingRows.push({
       txId,
@@ -906,6 +976,8 @@ export function buildInFlightModel(input = {}) {
       failedSwapReasons,
       tcFeeRune,
       tcFeeUsd,
+      affiliateRoute,
+      affiliates,
       tradingHalted: false,
       stalledBlocks: 0,
       isPaused: false,
@@ -1025,6 +1097,10 @@ export function buildInFlightModel(input = {}) {
       limitSuccessfulSubSwaps,
       inE8
     );
+    const { affiliateRoute: limitAffiliateRoute, affiliates: limitAffiliates } = resolveSwapAffiliateData(
+      txId,
+      swap?.tx?.memo || ''
+    );
 
     limitRows.push({
       txId,
@@ -1051,6 +1127,8 @@ export function buildInFlightModel(input = {}) {
       failedSwapReasons,
       tcFeeRune: limitTcFeeRune,
       tcFeeUsd: limitTcFeeUsd,
+      affiliateRoute: limitAffiliateRoute,
+      affiliates: limitAffiliates,
       tradingHalted
     });
   }

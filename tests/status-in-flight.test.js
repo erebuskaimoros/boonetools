@@ -1025,3 +1025,125 @@ test('buildInFlightModel evaluates swap stall and outbound delay against snapsho
   assert.equal(normalOutbound.status, 'signing');
   assert.equal(normalOutbound.blocksDelta, 0);
 });
+
+test('buildInFlightModel resolves affiliate logos/names for streaming, completed, and limit swaps', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_098_500,
+    network: { rune_price_in_tor: '50000000' },
+    pools: [
+      { asset: 'SOL.SOL', status: 'Available', asset_tor_price: '6000000000' },
+      { asset: 'ETH.ETH', status: 'Available', asset_tor_price: '200000000000' },
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' }
+    ],
+    swapAffiliateByTx: {
+      'F2EHKSCOMPOSITE1': '-_/t1',
+      '450D3537UNKNOWN': 'mcp',
+      'DONE_WITH_AFF': 'sto'
+    },
+    streamingSwaps: [
+      {
+        tx_id: 'F2EhKsComposite1', // mixed-case Solana hash
+        interval: 1,
+        quantity: 10,
+        count: 4,
+        initial_height: 29_098_495,
+        last_height: 29_098_500,
+        source_asset: 'SOL.SOL',
+        target_asset: 'ETH.ETH',
+        deposit: '10000000000',
+        in: '4000000000',
+        out: '100000000'
+      },
+      {
+        tx_id: '450d3537unknown',
+        interval: 1,
+        quantity: 10,
+        count: 3,
+        initial_height: 29_098_495,
+        last_height: 29_098_500,
+        source_asset: 'BTC.BTC',
+        target_asset: 'ETH.ETH',
+        deposit: '10000000',
+        in: '3000000',
+        out: '75000000'
+      },
+      {
+        tx_id: 'DIRECT_NO_AFF',
+        interval: 1,
+        quantity: 5,
+        count: 1,
+        initial_height: 29_098_499,
+        last_height: 29_098_500,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '500000000',
+        in: '100000000',
+        out: '120000'
+      }
+    ],
+    completedStreamingSwaps: [
+      {
+        tx_id: 'DONE_WITH_AFF',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: 29_098_500,
+        completed_height: 29_098_500,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '1000000000',
+        in: '1000000000',
+        out: '1200000'
+      }
+    ],
+    limitSwaps: {
+      limit_swaps: [
+        {
+          blocks_since_created: 10,
+          time_to_expiry_blocks: 1000,
+          ratio: '1.0',
+          swap: {
+            tx: {
+              id: 'LIMIT_MEMO_AFF',
+              coins: [{ asset: 'ETH.ETH', amount: '100000000' }],
+              memo: '=<:BTC.BTC:bc1qdest:4000000:v0:15'
+            },
+            target_asset: 'BTC.BTC',
+            trade_target: '4000000',
+            state: { deposit: '100000000', in: '0', out: '0' }
+          }
+        }
+      ]
+    }
+  });
+
+  const composite = model.marketStreaming.rows.find((r) => r.txId === 'F2EhKsComposite1');
+  assert.equal(composite.affiliateRoute, '-_/t1');
+  assert.deepEqual(
+    composite.affiliates.map((a) => ({ brandId: a.brandId, name: a.name, hasLogo: Boolean(a.logo) })),
+    [
+      { brandId: 'swapkit', name: 'SwapKit', hasLogo: true },
+      { brandId: 'trust-wallet', name: 'Trust Wallet', hasLogo: true }
+    ]
+  );
+
+  const unknown = model.marketStreaming.rows.find((r) => r.txId === '450d3537unknown');
+  assert.equal(unknown.affiliateRoute, 'mcp');
+  assert.equal(unknown.affiliates.length, 1);
+  assert.equal(unknown.affiliates[0].known, false);
+  assert.equal(unknown.affiliates[0].name, 'mcp');
+  assert.equal(unknown.affiliates[0].logo, '');
+
+  const direct = model.marketStreaming.rows.find((r) => r.txId === 'DIRECT_NO_AFF');
+  assert.equal(direct.affiliateRoute, '');
+  assert.deepEqual(direct.affiliates, []);
+
+  const done = model.marketStreaming.rows.find((r) => r.txId === 'DONE_WITH_AFF');
+  assert.equal(done.affiliates[0].brandId, 'thorchain-org');
+  assert.equal(done.affiliates[0].name, 'swap.THORChain.org');
+
+  const limit = model.limitSwaps.rows.find((r) => r.txId === 'LIMIT_MEMO_AFF');
+  assert.equal(limit.affiliateRoute, 'v0');
+  assert.equal(limit.affiliates[0].brandId, 'vultisig');
+  assert.equal(limit.affiliates[0].name, 'Vultisig');
+});

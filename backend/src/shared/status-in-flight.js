@@ -104,6 +104,50 @@ async function defaultLoadSwapFeesByTxId(client, txIds) {
   return map;
 }
 
+async function defaultLoadSwapAffiliatesByTxId(client, txIds) {
+  if (!client || typeof client.query !== 'function' || !Array.isArray(txIds) || txIds.length === 0) {
+    return {};
+  }
+  /** @type {Record<string, string>} */
+  const map = {};
+  const { rows: swapRows } = await client.query(
+    `select distinct on (tx_id) tx_id, route_key
+     from affiliates_ws_block_swaps
+     where tx_id = any($1::text[])
+       and route_key <> ''
+     order by tx_id, height desc`,
+    [txIds]
+  );
+  for (const row of Array.isArray(swapRows) ? swapRows : []) {
+    const id = String(row?.tx_id || '').trim().toUpperCase();
+    const route = String(row?.route_key || '').trim().toLowerCase();
+    if (id && route) {
+      map[id] = route;
+    }
+  }
+  const unresolved = txIds.filter((id) => !map[id]);
+  if (unresolved.length > 0) {
+    const { rows: feeRows } = await client.query(
+      `select tx_id,
+              string_agg(distinct lower(thorname), '/' order by lower(thorname)) as route_key
+       from affiliates_ws_block_fees
+       where tx_id = any($1::text[])
+         and tx_id <> ''
+         and thorname <> ''
+       group by tx_id`,
+      [unresolved]
+    );
+    for (const row of Array.isArray(feeRows) ? feeRows : []) {
+      const id = String(row?.tx_id || '').trim().toUpperCase();
+      const route = String(row?.route_key || '').trim().toLowerCase();
+      if (id && route) {
+        map[id] = route;
+      }
+    }
+  }
+  return map;
+}
+
 function extractLimitSwapTxIds(limitSwapsPayload) {
   const ids = new Set();
   const list = Array.isArray(limitSwapsPayload?.limit_swaps)
@@ -266,6 +310,7 @@ export async function buildStatusInFlightSnapshot(options = {}) {
       ? () => loadRecentStreamingCompletions(options.client)
       : async () => ({ lastSeenHeight: 0, completions: [] }));
   const loadSwapFees = options.loadSwapFeesByTxId || defaultLoadSwapFeesByTxId;
+  const loadSwapAffiliates = options.loadSwapAffiliatesByTxId || defaultLoadSwapAffiliatesByTxId;
   const generatedAt = options.generatedAt || new Date().toISOString();
 
   // Run local DB metadata reads sequentially when sharing a single advisory-locked
@@ -452,6 +497,36 @@ export async function buildStatusInFlightSnapshot(options = {}) {
   } catch {
     raw.swapFeeRuneE8ByTx = {};
   }
+
+  // Attach affiliate route keys from local WS tables (`affiliates_ws_block_swaps`
+  // + `affiliates_ws_block_fees`) and carry over prior snapshot entries for
+  // multi-day halted swaps that have aged out of the 48h rolling WS tables.
+  const prevAffiliateByTx = previousPayload?.raw?.swapAffiliateByTx && typeof previousPayload.raw.swapAffiliateByTx === 'object'
+    ? previousPayload.raw.swapAffiliateByTx
+    : {};
+  /** @type {Record<string, string>} */
+  const resolvedAffiliateByTx = {};
+  for (const id of feeLookupTxIds) {
+    const prevRoute = String(prevAffiliateByTx[id] || '').trim().toLowerCase();
+    if (prevRoute) resolvedAffiliateByTx[id] = prevRoute;
+  }
+  if (feeLookupTxIds.size > 0) {
+    try {
+      const freshAffiliates = await loadSwapAffiliates(options.client, [...feeLookupTxIds]);
+      if (freshAffiliates && typeof freshAffiliates === 'object') {
+        for (const [rawId, rawRoute] of Object.entries(freshAffiliates)) {
+          const id = String(rawId || '').trim().toUpperCase();
+          const route = String(rawRoute || '').trim().toLowerCase();
+          if (id && route && feeLookupTxIds.has(id)) {
+            resolvedAffiliateByTx[id] = route;
+          }
+        }
+      }
+    } catch {
+      // Keep any carried-over affiliate attribution from the prior snapshot.
+    }
+  }
+  raw.swapAffiliateByTx = resolvedAffiliateByTx;
 
   const payload = {
     as_of: generatedAt,
