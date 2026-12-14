@@ -2,12 +2,28 @@ import { config } from '../lib/config.js';
 import { serializePgClient } from '../db/lock.js';
 import { ProviderCooldownError, providerCooldownKeys, PAYLOAD_SIZE_PATTERN,
   providerErrorMessage as errorMessage, isProviderRateLimitError,
-  isProviderQuotaExhaustedError, computeProviderCooldownMs,
+  isProviderQuotaExhaustedError, isShortBurstRetryAfterError, computeProviderCooldownMs,
   isProviderGatewayRateLimitError, shouldRecordServiceFailure } from '../../../shared/provider-policy.js';
 export { ProviderCooldownError, providerCooldownKeys, isProviderRateLimitError,
-  isProviderQuotaExhaustedError, computeProviderCooldownMs,
+  isProviderQuotaExhaustedError, isShortBurstRetryAfterError, computeProviderCooldownMs,
   isProviderGatewayRateLimitError, isProviderPayloadSizeError,
   isProviderPrunedStateError, isProviderQueryGasLimitError } from '../../../shared/provider-policy.js';
+
+const pendingGlobalResets = new Set();
+
+function trackPendingGlobalReset(key) {
+  if (!key) return;
+  if (pendingGlobalResets.size >= 128 && !pendingGlobalResets.has(key)) {
+    const oldest = pendingGlobalResets.values().next().value;
+    if (oldest) pendingGlobalResets.delete(oldest);
+  }
+  pendingGlobalResets.add(key);
+}
+
+function sleepMs(ms) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function enabled(options) {
   return options.enabled === undefined
@@ -58,6 +74,22 @@ export async function assertProviderAvailable(base, options = {}) {
     if (serviceRow && Number(serviceRow.failure_count || 0) > 0) {
       await recordProviderSuccess(base, options);
     }
+    const globalRow = rows.find((candidate) => candidate.provider_key === keys.global);
+    if (globalRow && Number(globalRow.failure_count || 0) > 0) {
+      trackPendingGlobalReset(keys.global);
+      const jitterWindowMs = options.recoveryJitterMs === undefined
+        ? config.providerRecoveryJitterMs
+        : Math.max(0, Number(options.recoveryJitterMs) || 0);
+      const expiredAtMs = Date.parse(String(globalRow.blocked_until || ''));
+      if (jitterWindowMs > 0 && Number.isFinite(expiredAtMs)) {
+        const remainingWindowMs = expiredAtMs + jitterWindowMs - Date.now();
+        if (remainingWindowMs > 0) {
+          const rand = typeof options.random === 'function' ? options.random() : Math.random();
+          const delayMs = Math.min(remainingWindowMs, Math.floor(Math.max(0, Math.min(1, rand)) * remainingWindowMs));
+          await sleepMs(delayMs);
+        }
+      }
+    }
   } catch (error) {
     if (error instanceof ProviderCooldownError) throw error;
     // Provider traffic should not fail solely because cooldown bookkeeping is
@@ -73,15 +105,19 @@ export async function recordProviderFailure(base, error, options = {}) {
   const key = globalRateLimited ? keys.global : keys.service;
   if (!key) return;
   const rateLimited = isProviderRateLimitError(error);
+  const shortBurstRetryAfter = isShortBurstRetryAfterError(error);
   const retryAfterMs = Math.max(0, Number(error?.retryAfterSeconds) || 0) * 1000;
   const cooldownMs = computeProviderCooldownMs(error, {
     failureCooldownMs: config.providerFailureCooldownMs,
     burstRateLimitCooldownMs: config.providerBurstRateLimitCooldownMs,
+    shortBurstRateLimitMaxCooldownMs: config.providerShortBurstRateLimitMaxCooldownMs,
     rateLimitCooldownMs: config.providerRateLimitCooldownMs
   });
-  const maxCooldownMs = rateLimited
-    ? Math.max(config.providerRateLimitCooldownMs, cooldownMs)
-    : Math.max(config.providerFailureCooldownMs, cooldownMs);
+  const maxCooldownMs = shortBurstRetryAfter
+    ? Math.max(cooldownMs, Math.min(config.providerRateLimitCooldownMs, config.providerShortBurstRateLimitMaxCooldownMs))
+    : rateLimited
+      ? Math.max(config.providerRateLimitCooldownMs, cooldownMs)
+      : Math.max(config.providerFailureCooldownMs, cooldownMs);
   const maxCooldownSeconds = Math.max(1, Math.ceil(maxCooldownMs / 1000));
   const blockedUntil = new Date(Date.now() + cooldownMs).toISOString();
   const reason = `${errorMessage(error)}${retryAfterMs > 0 ? ` [Retry-After: ${retryAfterMs / 1000}s]` : ''}`;
@@ -133,8 +169,11 @@ export async function recordProviderFailure(base, error, options = {}) {
 
 export async function recordProviderSuccess(base, options = {}) {
   if (!enabled(options)) return;
-  const key = providerCooldownKeys(base, options).service;
-  if (!key) return;
+  const keys = providerCooldownKeys(base, options);
+  const serviceKey = keys.service;
+  const globalKey = keys.global;
+  if (!serviceKey && !globalKey) return;
+  if (globalKey) pendingGlobalResets.delete(globalKey);
   try {
     await database(options).query(
       `update provider_circuit_breakers
@@ -144,11 +183,35 @@ export async function recordProviderSuccess(base, options = {}) {
            last_success_at = now(),
            blocked_until = null,
            updated_at = now()
-       where provider_key = $1`,
-      [key]
+       where provider_key = $1
+          or ($2::text <> '' and provider_key = $2 and (blocked_until is null or blocked_until <= now()))`,
+      [serviceKey || globalKey, globalKey || '']
     );
   } catch {
     // See recordProviderFailure: bookkeeping is deliberately non-fatal.
+  }
+}
+
+async function recordPendingGlobalRecovery(base, options = {}) {
+  if (!enabled(options)) return;
+  const globalKey = providerCooldownKeys(base, options).global;
+  if (!globalKey || !pendingGlobalResets.has(globalKey)) return;
+  pendingGlobalResets.delete(globalKey);
+  try {
+    await database(options).query(
+      `update provider_circuit_breakers
+       set failure_count = 0,
+           last_status = 0,
+           last_error = '',
+           last_success_at = now(),
+           blocked_until = null,
+           updated_at = now()
+       where provider_key = $1
+         and (blocked_until is null or blocked_until <= now())`,
+      [globalKey]
+    );
+  } catch {
+    // Non-fatal recovery bookkeeping.
   }
 }
 
@@ -157,6 +220,7 @@ export function providerLifecycleHooks(options = {}) {
     providerCooldownEnabled: enabled(options),
     providerScope: options.scope || '',
     beforeRequest: ({ base }) => assertProviderAvailable(base, options),
+    onProviderSuccess: ({ base }) => recordPendingGlobalRecovery(base, options),
     onProviderError: (error, { base }) => recordProviderFailure(base, error, options)
   };
 }

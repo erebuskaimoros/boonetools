@@ -65,6 +65,7 @@
         ...rawData,
         completedStreamingSwaps: completedFallbackState.completedStreamingSwaps,
         currentHeight,
+        snapshotHeight: effectiveSnapshotHeight,
         secondsPerBlock
       })
     : null;

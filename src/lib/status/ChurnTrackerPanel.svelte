@@ -18,6 +18,32 @@
     maximumFractionDigits: 2
   });
 
+  const COLLAPSED_STORAGE_KEY = 'boonetools:status:churn-tracker-collapsed';
+
+  function readCollapsedPreference() {
+    if (typeof window === 'undefined') return false;
+    try {
+      const saved = window.localStorage.getItem(COLLAPSED_STORAGE_KEY);
+      if (saved === 'true' || saved === '1') return true;
+      if (saved === 'false' || saved === '0') return false;
+    } catch {
+      // Ignore restricted storage environments.
+    }
+    return false;
+  }
+
+  /**
+   * @param {boolean} value
+   */
+  function writeCollapsedPreference(value) {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(COLLAPSED_STORAGE_KEY, value ? 'true' : 'false');
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }
+
   let trackedHeight = 0;
   let trackedAsOf = '';
   let trackedPreview = '';
@@ -25,12 +51,13 @@
   let localAnchorMs = Date.now();
   /** @type {boolean | null} */
   let userMissingExpanded = null;
-  let collapsed = false;
+  let collapsed = readCollapsedPreference();
   /** @type {Set<string>} */
   let expandedVaultKeys = new Set();
 
   function toggleCollapsed() {
     collapsed = !collapsed;
+    writeCollapsedPreference(collapsed);
   }
 
   /**

@@ -963,3 +963,65 @@ test('advanceCompletedStreamingFallbackState carries over disappeared swaps for 
   state = advanceCompletedStreamingFallbackState(state, backendPayload, 103);
   assert.deepEqual(state.completedStreamingSwaps, backendPayload.completedStreamingSwaps);
 });
+
+test('buildInFlightModel evaluates swap stall and outbound delay against snapshotHeight rather than a newer live WebSocket height', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_087_196, // live WebSocket head (+387 blocks ahead of stale REST snapshot)
+    snapshotHeight: 29_086_809, // block at which the in-flight snapshot was captured
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+    network: { rune_price_in_tor: '50000000' },
+    pools: [
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' },
+      { asset: 'SOL.SOL', status: 'Available', asset_tor_price: '6000000000' }
+    ],
+    streamingSwaps: [
+      {
+        tx_id: 'NORMAL_SWAP_IN_STALE_SNAPSHOT',
+        interval: 1,
+        quantity: 20,
+        count: 5,
+        initial_height: 29_086_804,
+        last_height: 29_086_809,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '1000000000',
+        in: '250000000',
+        out: '300000'
+      },
+      {
+        tx_id: 'TRULY_STALLED_IN_SNAPSHOT',
+        interval: 1,
+        quantity: 20,
+        count: 5,
+        initial_height: 29_086_750,
+        last_height: 29_086_770,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '1000000000',
+        in: '250000000',
+        out: '300000'
+      }
+    ],
+    outboundQueue: [
+      {
+        in_hash: 'NORMAL_OUTBOUND',
+        chain: 'BTC',
+        coin: { asset: 'BTC.BTC', amount: '1000000' },
+        height: 29_086_805,
+        memo: 'OUT:NORMAL_OUTBOUND'
+      }
+    ]
+  });
+
+  const normalSwap = model.marketStreaming.rows.find((r) => r.txId === 'NORMAL_SWAP_IN_STALE_SNAPSHOT');
+  assert.equal(normalSwap.stalledBlocks, 0);
+  assert.equal(normalSwap.isPaused, false);
+
+  const stalledSwap = model.marketStreaming.rows.find((r) => r.txId === 'TRULY_STALLED_IN_SNAPSHOT');
+  assert.equal(stalledSwap.stalledBlocks, 38);
+  assert.equal(stalledSwap.isPaused, true);
+
+  const normalOutbound = model.outboundQueue.rows.find((r) => r.inHash === 'NORMAL_OUTBOUND');
+  assert.equal(normalOutbound.status, 'signing');
+  assert.equal(normalOutbound.blocksDelta, 0);
+});

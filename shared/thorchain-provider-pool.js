@@ -107,7 +107,8 @@ function validatedRange(payload, now) {
 // never duplicated/hedged. Each HTTP JSON-RPC batch is one queue item.
 export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcurrent = 0,
   nativeMinIntervalMs = 0, maxQueued = 256,
-  failureCooldownMs = 60_000, burstRateLimitCooldownMs = 60_000, rateLimitCooldownMs = 3_600_000,
+  failureCooldownMs = 60_000, burstRateLimitCooldownMs = 60_000,
+  shortBurstRateLimitMaxCooldownMs = 120_000, rateLimitCooldownMs = 3_600_000,
   statusTtlMs = 60_000, startIndex = 0, now = Date.now } = {}) {
   const lanes = new Map(), breakers = new Map(), breakerWaves = new Map(), cursors = new Map(), nativeReservedUntil = new Map();
   let rangeCache = null, rangePending = null, rangeRetryAt = 0;
@@ -151,12 +152,25 @@ export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcur
     const duration = computeProviderCooldownMs(error, {
       failureCooldownMs,
       burstRateLimitCooldownMs,
+      shortBurstRateLimitMaxCooldownMs,
       rateLimitCooldownMs,
       consecutiveRateLimits: streak
     });
     const nextUntil = Math.max(existingUntil, currentMs + duration);
     breakers.set(key, nextUntil);
     breakerWaves.set(key, { streak, lastAt: nextUntil });
+  }
+
+  function success(base, scope = '') {
+    if (!managed(base)) return;
+    const currentMs = now();
+    for (const key of Object.values(providerCooldownKeys(base, { scope }))) {
+      if (!key) continue;
+      if ((breakers.get(key) || 0) <= currentMs) {
+        breakers.delete(key);
+        breakerWaves.delete(key);
+      }
+    }
   }
 
   /** @param {string} base
@@ -310,7 +324,7 @@ export function createThorchainProviderPool({ maxConcurrent = 4, nativeMaxConcur
     return error;
   }
 
-  return { now, order, acquire, failure, validate };
+  return { now, order, acquire, failure, success, validate };
 }
 
 export const thorchainProviderPool = createThorchainProviderPool();

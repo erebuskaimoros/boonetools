@@ -188,6 +188,7 @@ export async function requestFromProviders(options = {}) {
         if (invalid) throw invalid;
       }
 
+      providerPool?.success?.(base, options.providerScope);
       if (typeof onProviderSuccess === 'function') {
         await onProviderSuccess({ base, path, url, response, payload });
       }

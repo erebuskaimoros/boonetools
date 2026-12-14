@@ -8,12 +8,14 @@ import {
   assertProviderAvailable,
   computeProviderCooldownMs,
   providerCooldownKeys,
+  providerLifecycleHooks,
   isProviderGatewayRateLimitError,
   isProviderPayloadSizeError,
   isProviderPrunedStateError,
   isProviderQueryGasLimitError,
   isProviderQuotaExhaustedError,
   isProviderRateLimitError,
+  isShortBurstRetryAfterError,
   recordProviderFailure,
   recordProviderSuccess
 } from '../src/shared/provider-cooldown.js';
@@ -300,18 +302,26 @@ test('burst 429 rate limits use short graduated cooldowns while quota exhaustion
   const queries = [];
   const client = { query: async (sql, params) => (queries.push({ sql, params }), { rows: [] }) };
 
-  // 1) Cloudflare 429 with Retry-After: 10s -> 30s floor (NOT 1 hour)
+  // 1) Cloudflare 429 with Retry-After: 10s -> 30s floor and 120s short-burst cap (NOT 1 hour)
   const cfBurst = Object.assign(new Error('Request failed (429) for /thorchain/queue/scheduled'), {
     status: 429,
     retryAfterSeconds: 10,
     body: '{"title":"Error 1015: You are being rate limited"}'
   });
   assert.equal(isProviderQuotaExhaustedError(cfBurst), false);
+  assert.equal(isShortBurstRetryAfterError(cfBurst), true);
   let before = Date.now();
   await recordProviderFailure('https://public-thornode.nativeswap.io', cfBurst, { client, enabled: true });
   let delay = Date.parse(queries.at(-1).params[3]) - before;
   assert.ok(delay >= 29_000 && delay <= 35_000, `expected ~30s burst cooldown, got ${delay}ms`);
-  assert.equal(queries.at(-1).params[4], Math.ceil(config.providerRateLimitCooldownMs / 1000));
+  assert.equal(
+    queries.at(-1).params[4],
+    Math.ceil(config.providerShortBurstRateLimitMaxCooldownMs / 1000)
+  );
+  assert.equal(computeProviderCooldownMs(cfBurst, { consecutiveRateLimits: 0 }), 30_000);
+  assert.equal(computeProviderCooldownMs(cfBurst, { consecutiveRateLimits: 1 }), 60_000);
+  assert.equal(computeProviderCooldownMs(cfBurst, { consecutiveRateLimits: 2 }), 120_000);
+  assert.equal(computeProviderCooldownMs(cfBurst, { consecutiveRateLimits: 6 }), 120_000);
 
   // 2) Liquify sliding-window burst 429 without Retry-After -> 60s base cooldown (NOT 1 hour)
   const liquifyBurst = Object.assign(new Error('Request failed (429) for /thorchain/queue/outbound'), {
@@ -358,4 +368,52 @@ test('CosmWasm query gas-limit 500 errors do not trip provider-wide service brea
   assert.equal(isProviderQueryGasLimitError(wasmGasErr), true);
   await recordProviderFailure('https://public-thornode.nativeswap.io', wasmGasErr, { client, enabled: true });
   assert.equal(queries.length, 0, 'deterministic wasm query gas limit must not open provider-wide circuit breaker');
+});
+
+test('expired global rate-limit breakers apply brief recovery jitter and clear failure_count on first success', async () => {
+  const queries = [];
+  let failureCount = 4;
+  const expiredAt = new Date(Date.now() - 10).toISOString();
+  const client = {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (sql.includes('from provider_circuit_breakers')) {
+        return {
+          rows: failureCount > 0 ? [{
+            provider_key: 'global:public-thornode.nativeswap.io',
+            blocked_until: expiredAt,
+            last_error: 'Request failed (429) [Retry-After: 10s]',
+            failure_count: failureCount
+          }] : []
+        };
+      }
+      if (sql.includes('set failure_count = 0')) {
+        failureCount = 0;
+      }
+      return { rows: [] };
+    }
+  };
+  const hooks = providerLifecycleHooks({
+    client,
+    enabled: true,
+    recoveryJitterMs: 50,
+    random: () => 0.5
+  });
+  const t0 = Date.now();
+  await hooks.beforeRequest({ base: 'https://public-thornode.nativeswap.io' });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed >= 10, `expected brief recovery jitter after recent expiry, got ${elapsed}ms`);
+
+  // First success resets global failure_count in Postgres.
+  await hooks.onProviderSuccess({ base: 'https://public-thornode.nativeswap.io' });
+  const resetQuery = queries.find((q) => q.sql.includes('set failure_count = 0'));
+  assert.ok(resetQuery, 'expected recovery success to reset expired global breaker');
+  assert.equal(resetQuery.params[0], 'global:public-thornode.nativeswap.io');
+  assert.equal(failureCount, 0);
+
+  // Subsequent healthy requests incur zero extra recovery UPDATE queries.
+  const countBefore = queries.length;
+  await hooks.beforeRequest({ base: 'https://public-thornode.nativeswap.io' });
+  await hooks.onProviderSuccess({ base: 'https://public-thornode.nativeswap.io' });
+  assert.equal(queries.length - countBefore, 1, 'only the SELECT check should run once healthy');
 });

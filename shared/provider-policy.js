@@ -77,9 +77,16 @@ export function isProviderQuotaExhaustedError(error) {
     && QUOTA_EXHAUSTED_PATTERN.test(providerErrorMessage(error));
 }
 
+export function isShortBurstRetryAfterError(error, maxShortRetryAfterSeconds = 60) {
+  if (!isProviderRateLimitError(error) || isProviderQuotaExhaustedError(error)) return false;
+  const retryAfterSeconds = Number(error?.retryAfterSeconds) || 0;
+  return retryAfterSeconds > 0 && retryAfterSeconds <= maxShortRetryAfterSeconds;
+}
+
 export function computeProviderCooldownMs(error, {
   failureCooldownMs = 60_000,
   burstRateLimitCooldownMs = 60_000,
+  shortBurstRateLimitMaxCooldownMs = 120_000,
   rateLimitCooldownMs = 3_600_000,
   retryAfterFloorMs = 30_000,
   consecutiveRateLimits = 0
@@ -93,6 +100,12 @@ export function computeProviderCooldownMs(error, {
     return maxRateLimitMs;
   }
   const wave = Math.max(0, Math.min(6, Math.trunc(Number(consecutiveRateLimits) || 0)));
+  if (isShortBurstRetryAfterError(error)) {
+    const baseMs = Math.max(retryAfterFloorMs, retryAfterMs);
+    const shortCapMs = Math.min(maxRateLimitMs, Math.max(baseMs, shortBurstRateLimitMaxCooldownMs));
+    const escalatedMs = wave > 0 ? baseMs * (2 ** wave) : baseMs;
+    return Math.min(shortCapMs, escalatedMs);
+  }
   if (retryAfterMs > 0) {
     const baseMs = Math.max(retryAfterFloorMs, retryAfterMs);
     const escalatedMs = wave > 0 ? Math.max(baseMs, burstRateLimitCooldownMs * (2 ** wave)) : baseMs;

@@ -624,6 +624,7 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
  *   pools?: Array<any> | null,
  *   network?: any,
  *   currentHeight?: number,
+ *   snapshotHeight?: number,
  *   secondsPerBlock?: number
  * }} input
  */
@@ -631,6 +632,12 @@ export function buildInFlightModel(input = {}) {
   const rawStreaming = Array.isArray(input.streamingSwaps) ? input.streamingSwaps : [];
   const maxOpenStreamingHeight = extractMaxStreamingSwapHeight(rawStreaming);
   const currentHeight = Math.max(num(input.currentHeight), maxOpenStreamingHeight);
+  // Queue stall/delay checks compare swap & outbound heights against the block
+  // at which the snapshot was actually captured, not a newer WebSocket head
+  // while REST queue snapshots are stale/delayed.
+  const observedSnapshotHeight = num(input.snapshotHeight) > 0
+    ? Math.max(num(input.snapshotHeight), maxOpenStreamingHeight)
+    : currentHeight;
   const secondsPerBlock = num(input.secondsPerBlock) > 0
     ? num(input.secondsPerBlock)
     : DEFAULT_SECONDS_PER_BLOCK;
@@ -765,8 +772,8 @@ export function buildInFlightModel(input = {}) {
       (target.chain !== 'THOR' && isChainInSet(target.chain, halts.tradingHaltedChains)) ||
       halts.tradingHaltedChains.has('*');
 
-    const stalledBlocks = currentHeight > 0 && lastHeight > 0 && remainingSubSwaps > 0
-      ? Math.max(0, currentHeight - (lastHeight + effectiveInterval))
+    const stalledBlocks = observedSnapshotHeight > 0 && lastHeight > 0 && remainingSubSwaps > 0
+      ? Math.max(0, observedSnapshotHeight - (lastHeight + effectiveInterval))
       : 0;
 
     const isPaused = tradingHalted || stalledBlocks > Math.max(10, effectiveInterval * 2);
@@ -844,7 +851,7 @@ export function buildInFlightModel(input = {}) {
     const rapidMaxPerBlock = isRapid ? rapidSwapMax : 1;
     const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
     const lastHeight = Math.max(0, Math.floor(num(swap.last_height)));
-    const completedHeight = Math.max(0, Math.floor(num(swap.completed_height || lastHeight || currentHeight)));
+    const completedHeight = Math.max(0, Math.floor(num(swap.completed_height || lastHeight || observedSnapshotHeight)));
     // Drop completed rows from an older block if open swaps in this same snapshot
     // are already past that height (e.g. WS listener temporarily lagged REST).
     if (maxOpenStreamingHeight > 0 && completedHeight > 0 && completedHeight < maxOpenStreamingHeight) {
@@ -1156,13 +1163,13 @@ export function buildInFlightModel(input = {}) {
     let blocksDelta = 0;
     if (signingHalted) {
       status = 'signing_paused';
-      blocksDelta = currentHeight > 0 && targetHeight > 0 ? targetHeight - currentHeight : 0;
-    } else if (currentHeight > 0 && targetHeight > currentHeight) {
+      blocksDelta = observedSnapshotHeight > 0 && targetHeight > 0 ? targetHeight - observedSnapshotHeight : 0;
+    } else if (observedSnapshotHeight > 0 && targetHeight > observedSnapshotHeight) {
       status = 'scheduled_retry';
-      blocksDelta = targetHeight - currentHeight;
-    } else if (currentHeight > 0 && targetHeight > 0 && currentHeight - targetHeight > 20) {
+      blocksDelta = targetHeight - observedSnapshotHeight;
+    } else if (observedSnapshotHeight > 0 && targetHeight > 0 && observedSnapshotHeight - targetHeight > 20) {
       status = 'delayed';
-      blocksDelta = currentHeight - targetHeight;
+      blocksDelta = observedSnapshotHeight - targetHeight;
     }
 
     return {
@@ -1443,6 +1450,7 @@ export function buildInFlightModel(input = {}) {
 
   return {
     currentHeight,
+    snapshotHeight: observedSnapshotHeight,
     secondsPerBlock,
     marketStreaming,
     limitSwaps,
