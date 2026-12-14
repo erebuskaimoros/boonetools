@@ -310,29 +310,27 @@
           <div role="tabpanel" id="if-swap-panel-streaming" aria-labelledby="if-swap-tab-streaming" class="if-panel-body">
             <div class="if-totals-bar">
               {#if model.marketStreaming.pausedCount > 0}
-                <div class="if-total-item" title={`Total streaming volume: ${formatUsd(model.marketStreaming.totalDepositUsd)} across ${number.format(model.marketStreaming.count)} swaps`}>
+                <div class="if-total-item" title={`Total open streaming volume: ${formatUsd(model.marketStreaming.totalDepositUsd)} across ${number.format(model.marketStreaming.count)} swaps`}>
                   <span>Active</span>
                   <strong class="tone-ok">{formatUsd(model.marketStreaming.activeDepositUsd)}</strong>
                   <em class="if-bar-cnt">({number.format(model.marketStreaming.activeCount)})</em>
                 </div>
-                <span class="if-bar-sep">|</span>
-                <div class="if-total-item">
-                  <span>Halted</span>
-                  <strong class="tone-warn">{formatUsd(model.marketStreaming.pausedDepositUsd)}</strong>
-                  <em class="if-bar-cnt">({number.format(model.marketStreaming.pausedCount)})</em>
-                </div>
-                <div class="if-bar-meta-right">
-                  {#if model.marketStreaming.completedCount > 0}
-                    <em class="if-done-count" title="Market streaming swaps completed in the latest block · shown for 1 block">
-                      +{number.format(model.marketStreaming.completedCount)} done
-                    </em>
-                  {/if}
-                  {#if model.marketStreaming.rapidCount > 0}
-                    <em class="if-rapid-count" title={`interval=0 rapid swaps (up to ${model.marketStreaming.rapidSwapMax} sub-swaps/blk)`}>
-                      {model.marketStreaming.rapidCount} rapid
-                    </em>
-                  {/if}
-                </div>
+                {#if model.marketStreaming.haltedCount > 0}
+                  <span class="if-bar-sep">|</span>
+                  <div class="if-total-item" title="Open streaming swaps blocked by an active chain trading halt">
+                    <span>Halted</span>
+                    <strong class="tone-warn">{formatUsd(model.marketStreaming.haltedDepositUsd)}</strong>
+                    <em class="if-bar-cnt">({number.format(model.marketStreaming.haltedCount)})</em>
+                  </div>
+                {/if}
+                {#if model.marketStreaming.stalledCount > 0}
+                  <span class="if-bar-sep">|</span>
+                  <div class="if-total-item" title="Open streaming swaps on unhalted chains with no recent sub-swap execution">
+                    <span>Paused</span>
+                    <strong class="tone-warn">{formatUsd(model.marketStreaming.stalledDepositUsd)}</strong>
+                    <em class="if-bar-cnt">({number.format(model.marketStreaming.stalledCount)})</em>
+                  </div>
+                {/if}
               {:else}
                 <div class="if-total-item">
                   <span>Active</span>
@@ -342,17 +340,26 @@
                 <div class="if-total-item">
                   <span>Count</span>
                   <strong>{number.format(model.marketStreaming.count)}</strong>
+                </div>
+              {/if}
+              {#if model.marketStreaming.succeededCompletedCount > 0 || model.marketStreaming.refundedCount > 0 || model.marketStreaming.rapidCount > 0}
+                <div class="if-bar-meta-right">
+                  {#if model.marketStreaming.succeededCompletedCount > 0}
+                    <em class="if-done-count" title="Market streaming swaps completed in the latest block · shown for 1 block">
+                      +{number.format(model.marketStreaming.succeededCompletedCount)} done
+                    </em>
+                  {/if}
+                  {#if model.marketStreaming.refundedCount > 0}
+                    <em class="if-refunded-count" title="Market streaming swaps fully refunded (all sub-swaps failed) in the latest block · shown for 1 block">
+                      +{number.format(model.marketStreaming.refundedCount)} refunded
+                    </em>
+                  {/if}
                   {#if model.marketStreaming.rapidCount > 0}
                     <em class="if-rapid-count" title={`interval=0 rapid swaps (up to ${model.marketStreaming.rapidSwapMax} sub-swaps/blk)`}>
-                      ({model.marketStreaming.rapidCount} rapid)
+                      {model.marketStreaming.rapidCount} rapid
                     </em>
                   {/if}
                 </div>
-                {#if model.marketStreaming.completedCount > 0}
-                  <em class="if-done-count bar-right" title="Market streaming swaps completed in the latest block · shown for 1 block">
-                    +{number.format(model.marketStreaming.completedCount)} done
-                  </em>
-                {/if}
               {/if}
             </div>
 
@@ -385,7 +392,7 @@
                           <img class="if-coin-icon" src={resolveCoinLogo(row.target)} alt="" aria-hidden="true" />
                           <strong>{row.target.label}</strong>
                         </span>
-                        {#if assetKindTag(row.target.kind) && assetKindTag(row.target.kind) !== assetKindTag(row.source.kind)}
+                        {#if assetKindTag(row.target.kind)}
                           <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
                         {/if}
                       </div>
@@ -490,7 +497,7 @@
 
               <div class="if-table-foot">
                 <span class="if-foot-count">
-                  {streamingStartIdx + 1}–{Math.min(streamingStartIdx + SWAPS_PAGE_SIZE, streamingRows.length)} of {number.format(streamingRows.length)}
+                  {streamingStartIdx + 1}–{Math.min(streamingStartIdx + SWAPS_PAGE_SIZE, streamingRows.length)} of {number.format(streamingRows.length)}{#if model.marketStreaming.completedCount > 0} ({number.format(model.marketStreaming.count)} open{#if model.marketStreaming.succeededCompletedCount > 0} · {number.format(model.marketStreaming.succeededCompletedCount)} done{/if}{#if model.marketStreaming.refundedCount > 0} · {number.format(model.marketStreaming.refundedCount)} refunded{/if}){/if}
                 </span>
                 <div class="if-pager" aria-label="Streaming swaps pagination">
                   <button
@@ -602,6 +609,9 @@
                           <img class="if-coin-icon" src={resolveCoinLogo(row.target)} alt="" aria-hidden="true" />
                           <strong>{row.target.label}</strong>
                         </span>
+                        {#if assetKindTag(row.target.kind)}
+                          <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
+                        {/if}
                       </div>
                       <div class="if-swap-right">
                         <strong class="if-usd">{formatUsd(row.depositUsd)}</strong>
@@ -1263,13 +1273,18 @@
     font-size: 10.5px;
     font-weight: 700;
   }
+  .if-refunded-count {
+    font-style: normal;
+    color: var(--term-amber, #f2be36);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
   .if-bar-meta-right {
     display: inline-flex;
     align-items: baseline;
     gap: 10px;
     margin-left: auto;
   }
-  .bar-right { margin-left: auto; }
   .if-bar-sep { color: #2a2a2a; }
   .bar-seg { margin-left: auto; }
 

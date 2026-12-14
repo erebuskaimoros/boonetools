@@ -95,6 +95,17 @@ function extractLimitSwapTxIds(limitSwapsPayload) {
   return ids;
 }
 
+function extractMaxStreamingSwapHeight(streamingSwaps) {
+  let maxHeight = 0;
+  for (const swap of Array.isArray(streamingSwaps) ? streamingSwaps : []) {
+    const initialHeight = positiveInt(swap?.initial_height, 0);
+    const lastHeight = positiveInt(swap?.last_height, 0);
+    if (initialHeight > maxHeight) maxHeight = initialHeight;
+    if (lastHeight > maxHeight) maxHeight = lastHeight;
+  }
+  return maxHeight;
+}
+
 /**
  * Resolve market streaming swaps that completed on the current block `height`
  * so viewers see the finished state (e.g. `3/3`) for exactly 1 block before
@@ -335,7 +346,9 @@ export async function buildStatusInFlightSnapshot(options = {}) {
   const height = Math.max(
     Number(options.height) || 0,
     Number(latestHead?.height) || 0,
-    extractThorHeight(corePayload?.lastblock) || 0
+    extractThorHeight(corePayload?.lastblock) || 0,
+    positiveInt(streamCompletions?.lastSeenHeight, 0),
+    extractMaxStreamingSwapHeight(raw.streamingSwaps)
   ) || null;
 
   const resolvedStreaming = resolveCompletedStreamingSwaps({

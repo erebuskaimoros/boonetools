@@ -969,6 +969,84 @@ test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC
   assert.equal(snapshot.stats.completed_streaming_swaps, 1);
 });
 
+test('buildStatusInFlightSnapshot advances height from live streaming swaps and drops lagging WS completions', async () => {
+  const snapshot = await buildStatusInFlightSnapshot({
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        mimir: { ENABLEADVSWAPQUEUE: 1 },
+        inbound_addresses: [{ chain: 'BTC' }, { chain: 'ETH' }],
+        pools: [{ asset: 'BTC.BTC', status: 'Available' }],
+        network: { rune_price_in_tor: '50000000' },
+        lastblock: [{ chain: 'BTC', thorchain: 29_084_529 }]
+      }
+    }),
+    loadLatestChainHead: async () => ({ height: 29_084_529, time: '2026-12-13T23:59:59.000Z' }),
+    getPreviousStatusInFlight: async () => ({
+      payload: {
+        height: 29_084_529,
+        raw: {
+          streamingSwaps: [],
+          completedStreamingSwaps: [
+            {
+              tx_id: 'OLD_REFUNDED_529',
+              quantity: 3,
+              count: 3,
+              completed_height: 29_084_529,
+              source_asset: 'BTC~BTC',
+              target_asset: 'ETH~ETH'
+            }
+          ]
+        }
+      }
+    }),
+    loadRecentStreamingCompletions: async () => ({
+      lastSeenHeight: 29_084_529,
+      completions: [
+        {
+          tx_id: 'OLD_REFUNDED_529',
+          interval: 0,
+          quantity: 3,
+          count: 3,
+          last_height: 29_084_529,
+          source_asset: 'BTC~BTC',
+          target_asset: 'ETH~ETH',
+          deposit: '24649000',
+          in: '0',
+          out: '0',
+          failed_swaps: [1, 2, 3],
+          completed_height: 29_084_529
+        }
+      ]
+    }),
+    loadSwapFeesByTxId: async () => ({}),
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/queue') return { outbound: 0, scheduled_outbound_value: '0' };
+      if (path === '/thorchain/swaps/streaming') {
+        return [
+          {
+            tx_id: 'NEWER_ACTIVE_531',
+            interval: 0,
+            quantity: 3,
+            count: 1,
+            initial_height: 29_084_531,
+            last_height: 29_084_531,
+            source_asset: 'ETH~USDT',
+            target_asset: 'ETH~ETH',
+            deposit: '391371000000'
+          }
+        ];
+      }
+      if (path.includes('limit_swaps')) return { limit_swaps: [], pagination: { has_next: false } };
+      return [];
+    }
+  });
+
+  assert.equal(snapshot.payload.height, 29_084_531);
+  assert.deepEqual(snapshot.payload.raw.completedStreamingSwaps, []);
+  assert.equal(snapshot.payload.raw.streamingSwaps.length, 1);
+  assert.equal(snapshot.payload.raw.streamingSwaps[0].tx_id, 'NEWER_ACTIVE_531');
+});
+
 test('buildStatusChurnSnapshot uses zero-upstream-call IDLE fast-path between churns and skips IDLE->IDLE broadcasts', async () => {
   let upstreamCalls = 0;
   const snapshot = await buildStatusChurnSnapshot({

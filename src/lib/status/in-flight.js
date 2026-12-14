@@ -498,6 +498,17 @@ function isChainInSet(chain, haltedSet) {
   return Boolean(chain) && haltedSet.has(chain.toUpperCase());
 }
 
+function extractMaxStreamingSwapHeight(streamingSwaps) {
+  let maxHeight = 0;
+  for (const swap of Array.isArray(streamingSwaps) ? streamingSwaps : []) {
+    const initialHeight = Math.max(0, Math.floor(num(swap?.initial_height)));
+    const lastHeight = Math.max(0, Math.floor(num(swap?.last_height)));
+    if (initialHeight > maxHeight) maxHeight = initialHeight;
+    if (lastHeight > maxHeight) maxHeight = lastHeight;
+  }
+  return maxHeight;
+}
+
 /**
  * Fallback 1-block carry-over for environments where the upstream payload does
  * not yet supply `raw.completedStreamingSwaps` (e.g. direct THORNode fallback).
@@ -508,10 +519,14 @@ function isChainInSet(chain, haltedSet) {
  * @returns {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }}
  */
 export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextHeight) {
-  const height = Math.max(0, Math.floor(num(nextHeight)));
   if (!nextRaw || typeof nextRaw !== 'object') {
     return { height: 0, raw: null, completedStreamingSwaps: [] };
   }
+  const height = Math.max(
+    0,
+    Math.floor(num(nextHeight)),
+    extractMaxStreamingSwapHeight(nextRaw.streamingSwaps)
+  );
   if (nextRaw === prevState?.raw) {
     return prevState;
   }
@@ -613,7 +628,9 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
  * }} input
  */
 export function buildInFlightModel(input = {}) {
-  const currentHeight = num(input.currentHeight);
+  const rawStreaming = Array.isArray(input.streamingSwaps) ? input.streamingSwaps : [];
+  const maxOpenStreamingHeight = extractMaxStreamingSwapHeight(rawStreaming);
+  const currentHeight = Math.max(num(input.currentHeight), maxOpenStreamingHeight);
   const secondsPerBlock = num(input.secondsPerBlock) > 0
     ? num(input.secondsPerBlock)
     : DEFAULT_SECONDS_PER_BLOCK;
@@ -636,7 +653,6 @@ export function buildInFlightModel(input = {}) {
     ? Math.max(1, Math.floor(mimirUpper.get('ADVSWAPQUEUERAPIDSWAPMAX') || 1))
     : 1;
 
-  const rawStreaming = Array.isArray(input.streamingSwaps) ? input.streamingSwaps : [];
   const rawCompletedStreaming = Array.isArray(input.completedStreamingSwaps)
     ? input.completedStreamingSwaps
     : [];
@@ -829,6 +845,11 @@ export function buildInFlightModel(input = {}) {
     const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
     const lastHeight = Math.max(0, Math.floor(num(swap.last_height)));
     const completedHeight = Math.max(0, Math.floor(num(swap.completed_height || lastHeight || currentHeight)));
+    // Drop completed rows from an older block if open swaps in this same snapshot
+    // are already past that height (e.g. WS listener temporarily lagged REST).
+    if (maxOpenStreamingHeight > 0 && completedHeight > 0 && completedHeight < maxOpenStreamingHeight) {
+      continue;
+    }
 
     const depositE8 = num(swap.deposit);
     const inE8 = num(swap.in);
@@ -893,9 +914,14 @@ export function buildInFlightModel(input = {}) {
     });
   }
 
-  const streamingSortRank = (row) => (
-    row.isCompleted ? 0 : row.tradingHalted ? 2 : row.isPaused ? 1 : 0
-  );
+  const streamingSortRank = (row) => {
+    if (!row.isCompleted) {
+      if (row.tradingHalted) return 4;
+      if (row.isPaused) return 3;
+      return 0;
+    }
+    return row.isRefunded ? 2 : 1;
+  };
   marketStreamingRows.sort((a, b) => {
     const rankDiff = streamingSortRank(a) - streamingSortRank(b);
     if (rankDiff !== 0) return rankDiff;
@@ -906,17 +932,29 @@ export function buildInFlightModel(input = {}) {
 
   const openStreamingRows = marketStreamingRows.filter((row) => !row.isCompleted);
   const completedStreamingRows = marketStreamingRows.filter((row) => row.isCompleted);
+  const succeededCompletedRows = completedStreamingRows.filter((row) => !row.isRefunded);
+  const refundedCompletedRows = completedStreamingRows.filter((row) => row.isRefunded);
   const activeStreamingRows = openStreamingRows.filter((row) => !row.isPaused);
   const pausedStreamingRows = openStreamingRows.filter((row) => row.isPaused);
+  const haltedStreamingRows = openStreamingRows.filter((row) => row.tradingHalted);
+  const stalledStreamingRows = openStreamingRows.filter((row) => !row.tradingHalted && row.isPaused);
 
   const marketStreaming = {
     count: openStreamingRows.length,
     activeCount: activeStreamingRows.length,
     activeDepositUsd: activeStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    haltedCount: haltedStreamingRows.length,
+    haltedDepositUsd: haltedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    stalledCount: stalledStreamingRows.length,
+    stalledDepositUsd: stalledStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
     pausedCount: pausedStreamingRows.length,
     pausedDepositUsd: pausedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
     completedCount: completedStreamingRows.length,
     completedDepositUsd: completedStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    succeededCompletedCount: succeededCompletedRows.length,
+    succeededCompletedDepositUsd: succeededCompletedRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
+    refundedCount: refundedCompletedRows.length,
+    refundedDepositUsd: refundedCompletedRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),
     rapidCount: openStreamingRows.filter((row) => row.isRapid).length,
     rapidSwapMax,
     totalDepositUsd: openStreamingRows.reduce((sum, row) => sum + (row.depositUsd || 0), 0),

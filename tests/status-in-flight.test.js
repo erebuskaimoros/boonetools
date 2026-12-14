@@ -772,14 +772,18 @@ test('buildInFlightModel renders 1-block completed streaming swaps ahead of halt
     ]
   });
 
-  // Live in-flight totals exclude completed cards; completedCount tracks them separately.
+  // Live in-flight totals exclude completed cards; succeeded vs refunded are tracked separately.
   assert.equal(model.marketStreaming.count, 2);
   assert.equal(model.marketStreaming.activeCount, 1);
+  assert.equal(model.marketStreaming.haltedCount, 1);
+  assert.equal(model.marketStreaming.stalledCount, 0);
   assert.equal(model.marketStreaming.pausedCount, 1);
   assert.equal(model.marketStreaming.completedCount, 2);
+  assert.equal(model.marketStreaming.succeededCompletedCount, 1);
+  assert.equal(model.marketStreaming.refundedCount, 1);
   assert.equal(model.marketStreaming.rows.length, 4);
 
-  // Ordering: active + completed (by USD desc) ahead of halted swaps.
+  // Ordering: active -> completed -> refunded -> stalled -> halted.
   assert.deepEqual(
     model.marketStreaming.rows.map((r) => r.txId),
     ['ACTIVE_SOL_SWAP', 'DONE_3_OF_3', 'REFUNDED_3_OF_3', 'HALTED_ETH_SWAP']
@@ -803,6 +807,124 @@ test('buildInFlightModel renders 1-block completed streaming swaps ahead of halt
   assert.equal(refunded.progressPct, 100);
   assert.equal(refunded.failedPct, 100);
   assert.equal(refunded.tcFeeUsd, 0);
+});
+
+test('buildInFlightModel ranks active > done > refunded > stalled > halted, separates halted vs paused counts, and drops stale completions', () => {
+  const model = buildInFlightModel({
+    currentHeight: 29_084_529, // simulates lagging status-live height while open swap is already at 29_084_531
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3, HALTETHTRADING: 1 },
+    network: { rune_price_in_tor: '50000000' },
+    pools: [
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' }, // $50,000
+      { asset: 'SOL.SOL', status: 'Available', asset_tor_price: '10000000000' }, // $100
+      { asset: 'ETH.ETH', status: 'Available', asset_tor_price: '200000000000' } // $2,000
+    ],
+    streamingSwaps: [
+      {
+        tx_id: 'ACTIVE_SMALL',
+        interval: 0,
+        quantity: 3,
+        count: 1,
+        initial_height: 29_084_531,
+        last_height: 29_084_531,
+        source_asset: 'SOL~SOL',
+        target_asset: 'BTC~BTC',
+        deposit: '1000000000', // $1,000 (smallest active)
+        in: '0',
+        out: '0'
+      },
+      {
+        tx_id: 'STALLED_UNHALTED',
+        interval: 1,
+        quantity: 10,
+        count: 2,
+        initial_height: 29_084_400,
+        last_height: 29_084_450, // stalled >10 blocks on unhalted pair
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '5000000000', // $5,000
+        in: '1000000000',
+        out: '2000000'
+      },
+      {
+        tx_id: 'HALTED_WHALE',
+        interval: 10,
+        quantity: 100,
+        count: 20,
+        initial_height: 29_080_000,
+        last_height: 29_080_200,
+        source_asset: 'ETH.ETH',
+        target_asset: 'BTC.BTC',
+        deposit: '10000000000', // $200,000
+        in: '2000000000',
+        out: '80000000'
+      }
+    ],
+    completedStreamingSwaps: [
+      {
+        tx_id: 'BIG_REFUNDED_CURRENT',
+        interval: 0,
+        quantity: 4,
+        count: 4,
+        last_height: 29_084_531,
+        completed_height: 29_084_531,
+        source_asset: 'BTC~BTC',
+        target_asset: 'SOL~SOL',
+        deposit: '50000000', // $25,000 (larger than active & done)
+        in: '0',
+        out: '0',
+        failed_swaps: [1, 2, 3, 4]
+      },
+      {
+        tx_id: 'MEDIUM_DONE_CURRENT',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: 29_084_531,
+        completed_height: 29_084_531,
+        source_asset: 'BTC~BTC',
+        target_asset: 'SOL~SOL',
+        deposit: '20000000', // $10,000 (larger than active)
+        in: '20000000',
+        out: '10000000000',
+        failed_swaps: []
+      },
+      {
+        tx_id: 'STALE_REFUNDED_529',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: 29_084_529,
+        completed_height: 29_084_529, // older than ACTIVE_SMALL's initial_height 29_084_531 -> must drop
+        source_asset: 'BTC~BTC',
+        target_asset: 'SOL~SOL',
+        deposit: '100000000',
+        in: '0',
+        out: '0',
+        failed_swaps: [1, 2, 3]
+      }
+    ]
+  });
+
+  // Strict rank order despite larger USD on refunded/completed/halted rows, and stale #29,084,529 dropped.
+  assert.deepEqual(
+    model.marketStreaming.rows.map((r) => r.txId),
+    ['ACTIVE_SMALL', 'MEDIUM_DONE_CURRENT', 'BIG_REFUNDED_CURRENT', 'STALLED_UNHALTED', 'HALTED_WHALE']
+  );
+
+  // Separate halted vs stalled/paused counts and USD, plus separate succeeded vs refunded completion counts.
+  assert.equal(model.marketStreaming.count, 3);
+  assert.equal(model.marketStreaming.activeCount, 1);
+  assert.equal(model.marketStreaming.activeDepositUsd, 1_000);
+  assert.equal(model.marketStreaming.stalledCount, 1);
+  assert.equal(model.marketStreaming.stalledDepositUsd, 5_000);
+  assert.equal(model.marketStreaming.haltedCount, 1);
+  assert.equal(model.marketStreaming.haltedDepositUsd, 200_000);
+  assert.equal(model.marketStreaming.pausedCount, 2);
+  assert.equal(model.marketStreaming.pausedDepositUsd, 205_000);
+  assert.equal(model.marketStreaming.completedCount, 2);
+  assert.equal(model.marketStreaming.succeededCompletedCount, 1);
+  assert.equal(model.marketStreaming.refundedCount, 1);
 });
 
 test('advanceCompletedStreamingFallbackState carries over disappeared swaps for 1 block and defers to backend array when present', () => {
