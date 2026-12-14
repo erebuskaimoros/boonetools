@@ -349,7 +349,7 @@ The public `/functions/v1/app-layer-base-layer-earnings` endpoint powers lane
 01 of the App Layer dashboard. Migration `023_rujira_base_layer_earnings.sql`
 stores one midnight balance baseline and one replaceable accrual row per UTC
 day. `boonetools-app-layer-live-state.timer` refreshes the current row every
-two minutes from the existing live-state snapshot; no second timer or new env
+five minutes from the existing live-state snapshot; no second timer or new env
 variable is required. `backend/data/rujira-base-layer-inflows.json` supplies
 the immutable historical bootstrap, and DB rows override matching seed days.
 The public request is served from `app-layer-base-layer-earnings:v1`; the

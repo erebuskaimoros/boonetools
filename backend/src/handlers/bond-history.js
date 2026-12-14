@@ -15,7 +15,12 @@ import {
 } from '../shared/bond-history-refresh-queue.js';
 import { fetchStockPrices } from '../shared/stock-prices.js';
 import { fetchCachedCurrencyRates } from '../shared/currency-rates.js';
-import { coreSnapshotValue, getThorNodeCoreSnapshot, isThorNodeCoreSnapshotStale } from '../shared/thornode-core-snapshot.js';
+import {
+  coreSnapshotValue,
+  getThorNodeCoreSnapshot,
+  isThorNodeCoreFieldUsable,
+  isThorNodeCoreSnapshotStale
+} from '../shared/thornode-core-snapshot.js';
 import { fetchChurns, fetchNodes } from '../shared/thornode.js';
 import { processChurn, scanBondActionWindow } from '../shared/bond-history-acquisition.js';
 
@@ -42,8 +47,9 @@ function findCurrentNodeAddresses(nodes, bondAddress) {
 }
 
 async function getFreshCoreNodes(getCoreSnapshot = getThorNodeCoreSnapshot) {
-  const core = await getCoreSnapshot().catch(() => null);
-  const nodes = isThorNodeCoreSnapshotStale(core, ['nodes']) ? null : coreSnapshotValue(core, 'nodes');
+  const core = await getCoreSnapshot({ allowStale: true }).catch(() => null);
+  const usable = !isThorNodeCoreSnapshotStale(core, ['nodes']) || isThorNodeCoreFieldUsable(core, 'nodes');
+  const nodes = usable ? coreSnapshotValue(core, 'nodes') : null;
   return Array.isArray(nodes) && nodes.length > 0 ? nodes : null;
 }
 
@@ -54,8 +60,9 @@ async function currentNodes() {
 
 export async function currentChurns(options = {}) {
   const getCore = options.getCoreSnapshot || getThorNodeCoreSnapshot;
-  const core = await getCore().catch(() => null);
-  const churns = isThorNodeCoreSnapshotStale(core, ['churns']) ? null : coreSnapshotValue(core, 'churns');
+  const core = await getCore({ allowStale: true }).catch(() => null);
+  const usable = !isThorNodeCoreSnapshotStale(core, ['churns']) || isThorNodeCoreFieldUsable(core, 'churns');
+  const churns = usable ? coreSnapshotValue(core, 'churns') : null;
   if (Array.isArray(churns) && churns.length > 0) {
     return churns;
   }

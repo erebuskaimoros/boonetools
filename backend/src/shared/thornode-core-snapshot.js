@@ -35,6 +35,8 @@ const TARGETED_THORNODE_CORE_FIELD_SET = new Set(TARGETED_THORNODE_CORE_FIELDS);
 const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
 const CHURN_FAST_CADENCE_MS = 120_000;
+const OPTIONAL_ERROR_BACKOFF_CAP_MS = 900_000;
+const REQUIRED_THORNODE_CORE_FIELDS = new Set(['lastblock', 'inbound_addresses', 'mimir', 'nodes']);
 export const BRUNE_CONTRACT_ADDRESS = 'thor1enhmz57mpn4umspa8hqgqwwqpe02q4hpqmqr0k2zftxr8fu3nxmqjy3tqx';
 export const BRUNE_STATE_QUERY_PATH = `/cosmwasm/wasm/v1/contract/${BRUNE_CONTRACT_ADDRESS}/smart/eyJzdGF0ZSI6e319`;
 
@@ -56,6 +58,8 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'version', path: '/thorchain/version', cadenceMs: 1_800_000, valid: objectValue, provider: 'thornode' },
   { key: 'churns', path: '/churns', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: Array.isArray, provider: 'midgard' }
 ]);
+
+const THORNODE_CORE_FIELD_BY_KEY = new Map(THORNODE_CORE_FIELDS.map((field) => [field.key, field]));
 
 function objectValue(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -264,7 +268,20 @@ function needsFastChurnRefresh(field, previous, signals) {
   return migrationActiveOrFlipped || intervalChanged || targetReached || newerActiveChurn;
 }
 
+function isInOptionalErrorBackoff(field, previous, nowMs) {
+  if (REQUIRED_THORNODE_CORE_FIELDS.has(field.key)) return false;
+  const meta = previous?.field_meta?.[field.key];
+  if (!meta || (meta.status !== 'error' && meta.status !== 'reused')) return false;
+  const lastErrorAt = timestampMs(meta.last_error_at);
+  if (lastErrorAt <= 0 || lastErrorAt > nowMs) return false;
+  const fetchedAt = timestampMs(meta.fetched_at);
+  if (fetchedAt > lastErrorAt) return false;
+  const backoffMs = Math.min(field.cadenceMs, OPTIONAL_ERROR_BACKOFF_CAP_MS);
+  return (nowMs - lastErrorAt) < backoffMs;
+}
+
 function isDue(field, previous, nowMs, signals = null) {
+  if (isInOptionalErrorBackoff(field, previous, nowMs)) return false;
   if (!previous || !Object.prototype.hasOwnProperty.call(previous, field.key)) return true;
   if (!field.valid(previous[field.key])) return true;
   const fetchedAt = timestampMs(previous?.field_meta?.[field.key]?.fetched_at);
@@ -307,6 +324,33 @@ export function isThorNodeCoreSnapshotStale(snapshot, requiredFields = []) {
       || status === 'reused'
       || status === 'error';
   });
+}
+
+/**
+ * Checks whether an individual cached field in `thornode-core:v1` is valid and
+ * recent enough to reuse, even if the outer 45s snapshot TTL or an unrelated
+ * field (such as `lastblock` or `brune_nodes`) caused the envelope to be stale.
+ */
+export function isThorNodeCoreFieldUsable(snapshot, fieldKey, options = {}) {
+  const payload = previousPayload(snapshot);
+  const field = THORNODE_CORE_FIELD_BY_KEY.get(fieldKey);
+  if (!payload || !field) return false;
+  if (!Object.prototype.hasOwnProperty.call(payload, fieldKey) || !field.valid(payload[fieldKey])) {
+    return false;
+  }
+  const meta = payload.field_meta?.[fieldKey];
+  if (!meta) return !snapshot?.stale && !payload.stale;
+  if (meta.status === 'error') return false;
+  const fetchedAt = timestampMs(meta.fetched_at);
+  if (fetchedAt <= 0) {
+    return !snapshot?.stale && !payload.stale && meta.status !== 'reused';
+  }
+  const nowMs = typeof options.now === 'function'
+    ? options.now().getTime()
+    : (Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now());
+  const defaultMaxAgeMs = Math.max(field.cadenceMs * 2, 10 * 60 * 1000);
+  const maxAgeMs = Number(options.maxAgeMs) > 0 ? Number(options.maxAgeMs) : defaultMaxAgeMs;
+  return (nowMs - fetchedAt) <= maxAgeMs;
 }
 
 export async function buildThorNodeCoreSnapshot(options = {}) {
@@ -414,9 +458,10 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
       && field.valid(previous[field.key])) {
       payload[field.key] = previous[field.key];
       if (!dueFields.includes(field) && payload.field_meta[field.key]) {
+        const priorStatus = payload.field_meta[field.key].status;
         payload.field_meta[field.key] = {
           ...payload.field_meta[field.key],
-          status: 'cached'
+          status: priorStatus === 'reused' ? 'reused' : 'cached'
         };
       }
     }

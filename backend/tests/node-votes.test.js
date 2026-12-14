@@ -601,6 +601,24 @@ test('node-vote chain state reads fresh snapshot upgrade proposals before callin
   const fetchUpgradeProposals = async () => { fetches += 1; return []; };
   await loadCurrentNodeVoteChainState({ coreSnapshot: payload({ status: 'cached' }), fetchUpgradeProposals });
   assert.equal(fetches, 0);
+  await loadCurrentNodeVoteChainState({
+    coreSnapshot: {
+      stale: true,
+      payload: {
+        stale: true,
+        mimir: {},
+        constants: {},
+        nodes: [],
+        node_mimirs: { mimirs: [] },
+        upgrade_proposals: [],
+        field_meta: {
+          upgrade_proposals: { status: 'cached', fetched_at: new Date(Date.now() - 5 * 60_000).toISOString() }
+        }
+      }
+    },
+    fetchUpgradeProposals
+  });
+  assert.equal(fetches, 0, 'recent cached upgrade_proposals stays reusable even when outer 45s core TTL is stale');
   await loadCurrentNodeVoteChainState({ coreSnapshot: payload({ status: 'error' }), fetchUpgradeProposals });
   assert.equal(fetches, 1, 'a failed snapshot field falls back to THORNode');
 });

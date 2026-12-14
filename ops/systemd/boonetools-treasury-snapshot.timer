@@ -1,9 +1,9 @@
 [Unit]
-Description=Refresh BooneTools Treasury read model every five minutes
+Description=Refresh BooneTools Treasury read model every fifteen minutes
 
 [Timer]
 OnActiveSec=10s
-OnUnitActiveSec=5min
+OnUnitActiveSec=15min
 AccuracySec=10s
 Persistent=true
 Unit=boonetools-treasury-snapshot.service

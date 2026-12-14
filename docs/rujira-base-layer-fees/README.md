@@ -56,7 +56,7 @@ Observed POL transfers remain a separate settlement ledger, and pre-cutover
 inventory paid after the target change is not presented as newly earned POL.
 
 `boonetools-app-layer-live-state.timer` refreshes current balances, route
-configs, conversion actions, and prices every two minutes. The same run
+configs, conversion actions, and prices every five minutes. The same run
 recomputes the current UTC day from a persisted midnight balance baseline and
 canonical Reserve/POL settlement add-backs, then replaces that day's Postgres row.
 The frontend refetches on the same cadence.

@@ -176,7 +176,7 @@ export const config = Object.freeze({
   financialsWsIntradayEnabled: readBool('FINANCIALS_WS_INTRADAY_ENABLED', isProduction),
   financialsWsSwapPricingEnabled: readBool('FINANCIALS_WS_SWAP_PRICING_ENABLED', isProduction),
   rapidSwapsHistoryStartTime: optional(process.env.RAPID_SWAPS_HISTORY_START_TIME) || '2026-04-01T00:00:00Z',
-  appLayerLiveStateTtlMs: readInt('APP_LAYER_LIVE_STATE_TTL_SECONDS', 2 * 60) * 1000,
+  appLayerLiveStateTtlMs: readInt('APP_LAYER_LIVE_STATE_TTL_SECONDS', 5 * 60) * 1000,
   appLayerStaticStateTtlMs: readInt('APP_LAYER_STATIC_STATE_TTL_SECONDS', 15 * 60) * 1000,
   appLayerRouteConcurrency: readInt('APP_LAYER_ROUTE_CONCURRENCY', 4),
   rujiraBaseFeesMidgardUrls: readList('RUJIRA_BASE_FEES_MIDGARD_URLS', midgardUrls),

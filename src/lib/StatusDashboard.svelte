@@ -242,6 +242,7 @@
   }
 
   function scheduleInFlightHintRefresh(delayMs = randomJitterMs(60, 220)) {
+    if (activeTab !== 'in-flight') return;
     clearTimeout(inFlightHintTimer);
     clearTimeout(inFlightWarmingTimer);
     inFlightHintTimer = setTimeout(() => {
@@ -529,18 +530,25 @@
     clearTimeout(inFlightHintTimer);
     clearTimeout(inFlightWarmingTimer);
     inFlightRefreshTimer = null;
-    if (nextTab === 'in-flight') {
-      loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
-      // Safety-net resync + viewer watch keepalive if SSE drops or blocks pause.
-      inFlightRefreshTimer = setInterval(() => {
-        if (document.visibilityState === 'visible' && activeTab === 'in-flight') {
-          loadInFlight({ silent: true, revalidate: true });
-        }
-      }, IN_FLIGHT_FALLBACK_INTERVAL_MS);
+    inFlightRefreshQueued = false;
+    if (nextTab !== 'in-flight') {
+      inFlightRequestGeneration += 1;
+      return;
     }
+    loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+    // Safety-net resync + viewer watch keepalive if SSE drops or blocks pause.
+    inFlightRefreshTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && activeTab === 'in-flight') {
+        loadInFlight({ silent: true, revalidate: true });
+      }
+    }, IN_FLIGHT_FALLBACK_INTERVAL_MS);
   }
 
   async function loadInFlight(options = {}) {
+    if (activeTab !== 'in-flight') return;
+    if (!options.forceRefresh && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
     if (inFlightRequestInFlight) {
       inFlightRefreshQueued = true;
       return;
@@ -587,9 +595,11 @@
       inFlightRequestInFlight = false;
       inFlightLoading = Boolean(!inFlightData && inFlightWarmingTimer);
       inFlightRefreshing = false;
-      if (inFlightRefreshQueued && activeTab === 'in-flight') {
+      if (inFlightRefreshQueued && activeTab === 'in-flight' && document.visibilityState !== 'hidden') {
         inFlightRefreshQueued = false;
         loadInFlight({ silent: Boolean(inFlightData), revalidate: true });
+      } else {
+        inFlightRefreshQueued = false;
       }
     }
   }

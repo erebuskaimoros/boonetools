@@ -11,6 +11,7 @@ import { ANALYTICS_READ_MODEL_KEYS } from '../shared/analytics-read-model-keys.j
 import { getReadModel } from '../shared/read-models.js';
 import {
   getThorNodeCoreSnapshot,
+  isThorNodeCoreFieldUsable,
   isThorNodeCoreSnapshotStale
 } from '../shared/thornode-core-snapshot.js';
 import {
@@ -1145,9 +1146,13 @@ export async function loadCurrentNodeVoteChainState(options = {}) {
   const activeNodes = buildActiveNodeOperators(nodes);
   const activeNodeCount = activeNodes.length;
   const nodeMetadataByAddress = buildNodeMetadataByAddress(nodes);
+  const coreUpgradeProposalsUsable = Array.isArray(core?.upgrade_proposals) && (
+    !isThorNodeCoreSnapshotStale(model, ['upgrade_proposals'])
+    || isThorNodeCoreFieldUsable(model, 'upgrade_proposals')
+  );
   const upgradeProposals = options.upgradeProposals !== undefined
     ? options.upgradeProposals
-    : Array.isArray(core?.upgrade_proposals) && !isThorNodeCoreSnapshotStale(model, ['upgrade_proposals'])
+    : coreUpgradeProposalsUsable
       ? core.upgrade_proposals
       : await (options.fetchUpgradeProposals || fetchCurrentUpgradeProposals)();
   const upgradeState = normalizeUpgradeProposalState(upgradeProposals, nodeMetadataByAddress);

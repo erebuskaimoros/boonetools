@@ -29,9 +29,9 @@ import {
 } from './providers.js';
 
 export const TREASURY_SNAPSHOT_SCHEMA_VERSION = 2;
-// The publisher runs every five minutes. Keep one missed-cycle of headroom so
+// The publisher runs every fifteen minutes. Keep one missed-cycle of headroom so
 // normal timer jitter/build duration does not mark a healthy snapshot stale.
-export const TREASURY_SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+export const TREASURY_SNAPSHOT_TTL_MS = 30 * 60 * 1000;
 export const TREASURY_LP_DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
 export const TREASURY_LP_DISCOVERY_RETRY_MS = 60 * 60 * 1000;
 

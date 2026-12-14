@@ -6,6 +6,7 @@ import {
   THORNODE_CORE_FIELDS,
   buildTargetedThorNodeCoreSnapshot,
   buildThorNodeCoreSnapshot,
+  isThorNodeCoreFieldUsable,
   isThorNodeCoreSnapshotStale,
   refreshThorNodeCoreFields
 } from '../src/shared/thornode-core-snapshot.js';
@@ -750,4 +751,102 @@ test('B4: refreshThorNodeCoreFields rejects lagging provider below minimumHeight
   });
   assert.equal(ignored.payload, null);
   assert.deepEqual(ignored.refreshedFields, []);
+});
+
+test('failed optional fields like brune_nodes back off for their cadence instead of retrying every 15s tick', async () => {
+  const providers = {
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({ nextChurnHeight: '123456' }),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  };
+  const firstCalls = [];
+  const first = await buildThorNodeCoreSnapshot({
+    ...providers,
+    now: () => START,
+    fetchThorchain: async (path) => {
+      firstCalls.push(path);
+      if (path === BRUNE_STATE_QUERY_PATH) {
+        throw new Error('Request failed (500): out of gas in location: wasm contract');
+      }
+      return payloadFor(path);
+    }
+  });
+  assert.equal(first.field_meta.brune_nodes.status, 'error');
+  assert.equal(first.stale, false);
+
+  // 15 seconds later: nothing is due, and brune_nodes must stay in 15m error
+  // backoff so neither brune_nodes nor /thorchain/lastblock is called.
+  const tick15sCalls = [];
+  const tick15s = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: first,
+    now: () => new Date(START.getTime() + 15_000),
+    fetchThorchain: async (path) => {
+      tick15sCalls.push(path);
+      return payloadFor(path);
+    }
+  });
+  assert.deepEqual(tick15sCalls, []);
+  assert.equal(tick15s.field_meta.brune_nodes.status, 'error');
+
+  // 61 seconds later: only lastblock and inbound_addresses refresh; brune_nodes stays backed off.
+  const tick61sCalls = [];
+  const tick61s = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: tick15s,
+    now: () => new Date(START.getTime() + 61_000),
+    fetchThorchain: async (path) => {
+      tick61sCalls.push(path);
+      return payloadFor(path);
+    }
+  });
+  assert.deepEqual(tick61sCalls, ['/thorchain/lastblock', '/thorchain/inbound_addresses']);
+
+  // After 15 minutes (900_001ms): brune_nodes backoff expires and it retries cleanly.
+  const tick15mCalls = [];
+  const tick15m = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: tick61s,
+    now: () => new Date(START.getTime() + 900_001),
+    fetchThorchain: async (path) => {
+      tick15mCalls.push(path);
+      return payloadFor(path);
+    }
+  });
+  assert.equal(tick15mCalls.includes(BRUNE_STATE_QUERY_PATH), true);
+  assert.equal(tick15m.field_meta.brune_nodes.status, 'fresh');
+});
+
+test('isThorNodeCoreFieldUsable reuses valid recent fields even when outer snapshot is stale', () => {
+  const nowMs = Date.parse('2026-07-27T12:05:00.000Z');
+  const staleEnvelope = {
+    stale: true,
+    payload: {
+      stale: true,
+      upgrade_proposals: [{ name: '3.23.0' }],
+      nodes: [{ node_address: 'thor1a', status: 'Active' }],
+      field_meta: {
+        upgrade_proposals: { status: 'cached', fetched_at: '2026-07-27T11:50:00.000Z' },
+        nodes: { status: 'reused', fetched_at: '2026-07-27T12:01:00.000Z' }
+      }
+    }
+  };
+  assert.equal(isThorNodeCoreFieldUsable(staleEnvelope, 'upgrade_proposals', { nowMs }), true);
+  assert.equal(isThorNodeCoreFieldUsable(staleEnvelope, 'nodes', { nowMs }), true);
+
+  // Exceeding 2x cadence / 10m floor marks the field unusable so callers fall back.
+  assert.equal(
+    isThorNodeCoreFieldUsable(staleEnvelope, 'nodes', { nowMs: Date.parse('2026-07-27T12:20:00.000Z') }),
+    false
+  );
+  // Explicit error status is never reusable.
+  const errored = {
+    stale: false,
+    payload: {
+      stale: false,
+      upgrade_proposals: [],
+      field_meta: { upgrade_proposals: { status: 'error', fetched_at: '2026-07-27T12:04:00.000Z' } }
+    }
+  };
+  assert.equal(isThorNodeCoreFieldUsable(errored, 'upgrade_proposals', { nowMs }), false);
 });

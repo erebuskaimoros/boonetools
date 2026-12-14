@@ -564,7 +564,7 @@ export async function refreshAppLayerLiveState(options = {}) {
     const snapshot = await writeCachedSnapshot(client, payloadWithRevision);
     const published = await publishReadModel(ANALYTICS_READ_MODEL_KEYS.appLayerLiveState, snapshot, {
       client,
-      ttlMs: Math.max(config.appLayerLiveStateTtlMs, 5 * 60 * 1000),
+      ttlMs: Math.max(config.appLayerLiveStateTtlMs, 10 * 60 * 1000),
       schemaVersion: 1,
       generatedAt: payloadWithRevision.as_of,
       sourceUpdatedAt: payloadWithRevision.as_of,
