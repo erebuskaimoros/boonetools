@@ -165,6 +165,23 @@
     (row) => !row.signing_halted && !row.gas_hold && !row.stalled && (row.remaining_assets === 0 || Number(row.progress_pct) >= 99.95)
   ).length;
   $: migrationPct = migration ? Math.max(0, Math.min(100, Number(migration.progress_pct) || 0)) : 0;
+  $: activeMigrates = Array.isArray(migration?.active_migrates) ? migration.active_migrates : [];
+  $: activeMigrateChains = Array.isArray(migration?.active_migrate_chains) ? migration.active_migrate_chains : [];
+  $: activeMigratesTotalUsd = activeMigrateChains.reduce((sum, entry) => sum + (Number(entry?.value_usd) || 0), 0);
+  $: anyActiveMigrateOverdue = activeMigrates.some((item) => item?.overdue);
+  $: pendingBatches = Array.isArray(migration?.pending_batches) ? migration.pending_batches : [];
+  $: stalePendingBatches = pendingBatches.filter((batch) => batch?.past_signing_window);
+  $: totalVaultPendingTxCount = retiringVaults.reduce((sum, vault) => sum + (Number(vault?.pending_tx_count) || 0), 0);
+  $: stalePendingCount = Number(migration?.stale_pending_count)
+    || stalePendingBatches.reduce((sum, batch) => sum + (Number(batch?.pending_count) || 0), 0)
+    || (pendingBatches.length === 0 && Number(migration?.pending_migrate_count || 0) === 0 ? totalVaultPendingTxCount : 0);
+  $: nextPruneBatch = stalePendingBatches.length > 0 ? stalePendingBatches[0] : null;
+  $: gasHoldChainNames = migrationChains.filter((row) => row.gas_hold).map((row) => row.chain);
+  $: remainingChainsCount = migrationChains.filter(
+    (row) => Number(row.remaining_assets || 0) > 0 || Number(row.pending_migrates || 0) > 0
+  ).length;
+  $: totalRemainingCoins = retiringVaults.reduce((sum, vault) => sum + (Number(vault?.remaining_coins_count) || 0), 0);
+  $: subDustVaultsCount = retiringVaults.filter((vault) => vault?.sub_dust_only).length;
   $: migrationRoundBadge = resolveMigrationRoundBadge(substage);
   $: alerts = buildAlerts(model, keygen, migration, latestFailure, signingHaltedMigrationChains);
 
@@ -549,8 +566,9 @@
     }
     if (row.stalled) {
       const hasOverdueQueue = Number(row.pending_migrates || 0) > 0 && row.oldest_migrate_age_blocks != null;
+      const hasHeldBatch = Number(row.held_migrate_count || 0) > 0;
       return {
-        label: hasOverdueQueue ? 'OVERDUE' : 'STALLED',
+        label: hasOverdueQueue ? 'OVERDUE' : (hasHeldBatch ? 'RETRY HOLD' : 'STALLED'),
         tone: 'warn',
         title: row.stall_reason || 'Migration appears delayed past expected protocol window'
       };
@@ -1553,47 +1571,231 @@
 
           <div class="ct-subpanel">
             <div class="ct-subhead">
-              <h3>ROTATION CHECKPOINT</h3>
-              <span>[BLOCK #{number.format(migration.rotation_height)}]</span>
+              <h3>ACTIVE MIGRATION STEPS</h3>
+              <span>
+                {#if Number(migration.pending_migrate_count || 0) > 0}
+                  [{number.format(migration.pending_migrate_count)} SIGNING NOW]
+                {:else if stalePendingCount > 0 && nextPruneBatch}
+                  [{number.format(stalePendingCount)} HELD · PRUNE IN {formatTickingCountdown(nextPruneBatch.blocks_until_prune, nextPruneBatch.prune_eta_ms, countdownNowMs)}]
+                {:else if stalePendingCount > 0}
+                  [{number.format(stalePendingCount)} HELD PAST WINDOW]
+                {:else if substage === 'MIGRATING_PAUSED'}
+                  [ROUNDS PAUSED]
+                {:else}
+                  [ROUND {number.format(migration.current_round)} ACTIVE]
+                {/if}
+              </span>
             </div>
-            <div class="ct-rotation-summary">
-              <div class="ct-rot-stat">
-                <span>ACTIVE VALIDATORS</span>
-                <strong>{number.format(validators.active_count)}</strong>
-              </div>
-              <div class="ct-rot-stat">
-                <span>ROTATION DELTA</span>
-                <strong>
-                  {#if validators.entering.length > 0 || validators.leaving.length > 0}
-                    <span class="tone-ok">+{number.format(validators.entering.length)}</span>
-                    <span class="ct-sep"> / </span>
-                    <span class="tone-warn">-{number.format(validators.leaving.length)}</span>
-                  {:else}
-                    <span class="ct-muted">rotated</span>
+
+            <ol class="ct-motion-list" aria-label="Active migration steps in motion">
+              <!-- STEP 01: LIVE MOTION RIGHT NOW -->
+              <li class="ct-motion-item">
+                <div class="ct-motion-top">
+                  <div class="ct-motion-head">
+                    <span class="ct-motion-idx">01</span>
+                    {#if Number(migration.pending_migrate_count || 0) > 0}
+                      <span class="ct-badge {anyActiveMigrateOverdue ? 'warn' : 'ok'}">
+                        {anyActiveMigrateOverdue ? 'OVERDUE' : 'SIGNING'}
+                      </span>
+                      <strong class="ct-motion-title">
+                        {number.format(migration.pending_migrate_count)} MIGRATE outbound{migration.pending_migrate_count === 1 ? '' : 's'} signing now
+                      </strong>
+                    {:else if stalePendingCount > 0}
+                      <span class="ct-badge warn">RETRY HOLD</span>
+                      <strong class="ct-motion-title">
+                        {number.format(stalePendingCount)} unobserved migrate{stalePendingCount === 1 ? '' : 's'} awaiting {number.format(migration.stale_prune_blocks || 3000)}-blk auto-prune
+                      </strong>
+                    {:else if substage === 'MIGRATING_PAUSED'}
+                      <span class="ct-badge err">PAUSED</span>
+                      <strong class="ct-motion-title">Migration rounds paused (FUNDMIGRATIONINTERVAL=0)</strong>
+                    {:else if signingHaltedMigrationChains.length > 0}
+                      <span class="ct-badge err">BLOCKED</span>
+                      <strong class="ct-motion-title">
+                        Outbound signing halted on {signingHaltedMigrationChains.join(', ')}
+                      </strong>
+                    {:else}
+                      <span class="ct-badge ok">ACTIVE</span>
+                      <strong class="ct-motion-title">
+                        {#if Number(migration.current_round) < Number(migration.configured_rounds || 2)}
+                          Round {number.format(migration.current_round)} split transfers confirmed
+                        {:else if gasHoldChainNames.length > 0}
+                          Holding gas on {gasHoldChainNames.join(', ')} while tokens confirm
+                        {:else}
+                          Round {number.format(migration.current_round)} transfers confirmed
+                        {/if}
+                      </strong>
+                    {/if}
+                  </div>
+                  {#if Number(migration.pending_migrate_count || 0) > 0 && activeMigratesTotalUsd > 0}
+                    <span class="ct-motion-meta">{formatUsd(activeMigratesTotalUsd)}</span>
                   {/if}
-                </strong>
-              </div>
-              <div class="ct-rot-stat">
-                <span>PROGRESS BASIS</span>
-                <strong>{migration.progress_basis === 'origin_vaults' ? 'ORIGIN SNAPSHOT' : 'ACTIVE SHARE'}</strong>
-              </div>
-            </div>
-            {#if validators.entering.length > 0 || validators.leaving.length > 0}
-              <div class="ct-rot-chips">
-                {#each validators.entering.slice(0, 8) as node (node.address)}
-                  <span class="ct-node-chip" title={`Entered at rotation: ${node.address}`}>
-                    <em class="ready">+IN</em>
-                    <span>{node.short || shortAddr(node.address)}</span>
+                </div>
+
+                {#if Number(migration.pending_migrate_count || 0) > 0}
+                  {#if activeMigrateChains.length > 0}
+                    <div class="ct-motion-pills">
+                      {#each activeMigrateChains as entry (entry.chain)}
+                        <span
+                          class="ct-motion-pill"
+                          class:warn={entry.overdue}
+                          title={`${entry.count} MIGRATE outbound${entry.count === 1 ? '' : 's'} on ${entry.chain} (${formatUsd(entry.value_usd)}) · oldest ${entry.max_age_blocks} blks`}
+                        >
+                          <b>{entry.chain}</b> {number.format(entry.count)}
+                          {#if entry.value_usd > 0}
+                            <em class="ct-muted">· {formatUsd(entry.value_usd)}</em>
+                          {/if}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if activeMigrates.length > 0}
+                    <div class="ct-active-tx-list">
+                      {#each activeMigrates.slice(0, 5) as item, i (`${item.chain}-${item.from_vault}-${item.asset}-${i}`)}
+                        <div class="ct-active-tx-row" class:warn={item.overdue}>
+                          <span class="ct-active-tx-route">
+                            <b>{item.from_vault || 'vault'}</b>
+                            {#if item.to_vault}
+                              <span class="ct-muted">→</span> <b>{item.to_vault}</b>
+                            {/if}
+                          </span>
+                          <span class="ct-active-tx-coin">
+                            {number.format(item.amount)} {item.symbol}
+                          </span>
+                          <span class="ct-active-tx-usd">{formatUsd(item.value_usd)}</span>
+                          <span class="ct-active-tx-age" class:tone-warn={item.overdue}>
+                            +{number.format(item.age_blocks)}b
+                          </span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if stalePendingCount > 0}
+                  <p class="ct-motion-desc">
+                    Aged past the {number.format(migration.signing_period_blocks || 300)}-blk signing window — THORNode holds re-scheduling on affected chains until expired txouts auto-prune.
+                  </p>
+                  {#if stalePendingBatches.length > 0}
+                    <div class="ct-batch-list">
+                      {#each stalePendingBatches as batch (batch.height)}
+                        {@const prunePct = Math.min(100, Math.max(0, Math.round((Number(batch.age_blocks || 0) / Math.max(1, Number(batch.prune_window_blocks || 3000))) * 100)))}
+                        <div class="ct-batch-card">
+                          <div class="ct-batch-top">
+                            <span class="ct-batch-id">
+                              {#if batch.round}<b>R{number.format(batch.round)}</b> · {/if}#{number.format(batch.height)}
+                              {#if batch.total_migrates != null}
+                                <span class="ct-muted">
+                                  · {number.format(batch.observed_migrates)}/{number.format(batch.total_migrates)} done
+                                </span>
+                              {/if}
+                              · <b class="tone-warn">{number.format(batch.pending_count)} pending</b>
+                            </span>
+                            <span
+                              class="ct-batch-eta"
+                              aria-live="off"
+                              title={`Auto-prunes at block #${number.format(batch.prune_height)} (${number.format(batch.age_blocks)}/${number.format(batch.prune_window_blocks)} blks elapsed)`}
+                            >
+                              prunes in <b>{formatTickingCountdown(batch.blocks_until_prune, batch.prune_eta_ms, countdownNowMs)}</b>
+                              <span class="ct-muted">(#{number.format(batch.prune_height)})</span>
+                            </span>
+                          </div>
+                          <div
+                            class="ct-bar ct-bar-xs"
+                            aria-hidden="true"
+                            title={`${number.format(batch.age_blocks)} / ${number.format(batch.prune_window_blocks)} blocks elapsed (${prunePct}%)`}
+                          >
+                            <i class="warn" style={`width: ${prunePct}%`}></i>
+                          </div>
+                          {#if Array.isArray(batch.by_chain) && batch.by_chain.length > 0}
+                            <div class="ct-motion-pills">
+                              {#each batch.by_chain as ch (ch.chain)}
+                                <span class="ct-motion-pill warn">
+                                  <b>{ch.chain}</b> {number.format(ch.count)}
+                                </span>
+                              {/each}
+                            </div>
+                          {:else if Array.isArray(batch.vaults) && batch.vaults.length > 0}
+                            <div class="ct-motion-pills">
+                              {#each batch.vaults as vShort (vShort)}
+                                <span class="ct-motion-pill">{vShort}</span>
+                              {/each}
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if signingHaltedMigrationChains.length > 0}
+                  <p class="ct-motion-desc">
+                    Retiring vaults cannot sign migrations on halted chains until signing resumes.
+                  </p>
+                {:else}
+                  <p class="ct-motion-desc">
+                    No active migrate outbounds queued; waiting for the next scheduled sweep tick.
+                  </p>
+                {/if}
+              </li>
+
+              <!-- STEP 02: NEXT SCHEDULED ROUND TICK -->
+              <li class="ct-motion-item">
+                <div class="ct-motion-top">
+                  <div class="ct-motion-head">
+                    <span class="ct-motion-idx">02</span>
+                    <span class="ct-badge {Number(migration.interval_blocks) > 0 ? 'info' : 'err'}">
+                      {Number(migration.interval_blocks) > 0 ? 'NEXT' : 'PAUSED'}
+                    </span>
+                    <strong class="ct-motion-title">
+                      {#if Number(migration.interval_blocks) > 0 && migration.next_round_height != null}
+                        Round {number.format((Number(migration.current_round) || 0) + 1)} sweep tick · #{number.format(migration.next_round_height)}
+                      {:else}
+                        Next round tick paused
+                      {/if}
+                    </strong>
+                  </div>
+                  {#if Number(migration.interval_blocks) > 0 && migration.blocks_until_next_round != null}
+                    <span class="ct-motion-meta" aria-live="off">
+                      {formatTickingCountdown(migration.blocks_until_next_round, migration.next_round_eta_ms, countdownNowMs)} · {number.format(migration.blocks_until_next_round)} blks
+                    </span>
+                  {/if}
+                </div>
+                <p class="ct-motion-desc">
+                  {#if Number(migration.interval_blocks) <= 0}
+                    Resume FUNDMIGRATIONINTERVAL to schedule further vault drains.
+                  {:else if Number(migration.current_round) < Number(migration.configured_rounds || 2)}
+                    Schedules final non-gas token sweeps and holds chain gas assets until token transfers confirm.
+                  {:else if gasHoldChainNames.length > 0}
+                    Sweeps held-back gas assets on {gasHoldChainNames.join(', ')} once pending token migrates observe.
+                  {:else if stalePendingCount > 0}
+                    Re-schedules unblocked chains every {number.format(migration.interval_blocks)} blks; held chains retry on the first tick after auto-prune.
+                  {:else}
+                    Schedules remaining transfers across {number.format(remainingChainsCount)} active chain{remainingChainsCount === 1 ? '' : 's'}.
+                  {/if}
+                </p>
+              </li>
+
+              <!-- STEP 03: VAULT RETIREMENT GATE -->
+              <li class="ct-motion-item">
+                <div class="ct-motion-top">
+                  <div class="ct-motion-head">
+                    <span class="ct-motion-idx">03</span>
+                    <span class="ct-badge {subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'warn' : 'muted'}">
+                      {subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'FINALIZING' : 'PENDING'}
+                    </span>
+                    <strong class="ct-motion-title">
+                      Retire {number.format(retiringVaults.length)} draining vault{retiringVaults.length === 1 ? '' : 's'} to finish churn
+                    </strong>
+                  </div>
+                  <span class="ct-motion-meta">
+                    {number.format(drainedChainsCount)}/{number.format(migrationChains.length)} chains
                   </span>
-                {/each}
-                {#each validators.leaving.slice(0, 8) as node (node.address)}
-                  <span class="ct-node-chip" title={`Left at rotation: ${node.address}`}>
-                    <em class="leaving">-OUT</em>
-                    <span>{node.short || shortAddr(node.address)}</span>
-                  </span>
-                {/each}
-              </div>
-            {/if}
+                </div>
+                <p class="ct-motion-desc">
+                  {#if subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length}
+                    Only sub-dust gas remainders left — burned automatically on retirement to unlock the next churn.
+                  {:else}
+                    {formatUsd(migration.retiring_value_usd)} across {number.format(totalRemainingCoins)} coins remaining{#if subDustVaultsCount > 0} ({number.format(subDustVaultsCount)} vault{subDustVaultsCount === 1 ? '' : 's'} sub-dust only){/if}; churn completes once all retiring vaults empty.
+                  {/if}
+                </p>
+              </li>
+            </ol>
           </div>
         </div>
       </div>
@@ -2559,7 +2761,6 @@
   }
   .ct-node-chip em.ready { color: var(--term-accent, #18e078); }
   .ct-node-chip em.active { color: var(--term-text-4, #d4d4d4); }
-  .ct-node-chip em.leaving { color: var(--term-amber, #f2be36); }
 
   /* VALIDATOR TRANSITION */
   .ct-transition-body {
@@ -2674,38 +2875,168 @@
     font-weight: 700;
   }
 
-  /* ROTATION SUMMARY (MIGRATING) */
-  .ct-rotation-summary {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* ACTIVE MIGRATION STEPS (MIGRATING) */
+  .ct-motion-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .ct-motion-item {
+    padding: 10px 14px;
     border-bottom: 1px solid var(--term-border-faint, #111111);
   }
-  .ct-rot-stat {
+  .ct-motion-item:last-child {
+    border-bottom: 0;
+  }
+  .ct-motion-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+  }
+  .ct-motion-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
     min-width: 0;
-    padding: 10px 14px;
-    border-right: 1px solid var(--term-border-faint, #111111);
   }
-  .ct-rot-stat:last-child { border-right: 0; }
-  .ct-rot-stat > span {
-    display: block;
-    color: var(--term-text-4, #d4d4d4);
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    white-space: nowrap;
+  .ct-motion-idx {
+    color: var(--term-text-5, #b4b4b4);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
   }
-  .ct-rot-stat strong {
-    display: block;
-    margin-top: 4px;
+  .ct-motion-title {
     color: var(--term-text, #ffffff);
     font-size: 12px;
     font-weight: 700;
+  }
+  .ct-motion-meta {
+    color: var(--term-text-3, #e0e0e0);
+    font-size: 11px;
+    font-weight: 600;
     white-space: nowrap;
   }
-  .ct-rot-chips {
+  .ct-motion-desc {
+    margin: 6px 0 0;
+    color: var(--term-text-3, #d4d4d4);
+    font-family: var(--term-font-body, 'DM Sans', -apple-system, sans-serif);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .ct-motion-pills {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    padding: 10px 14px 12px;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .ct-motion-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid var(--term-border-strong, #2a2a2a);
+    background: var(--term-surface-inset, #060606);
+    color: var(--term-text-2, #ececec);
+    font-size: 10.5px;
+  }
+  .ct-motion-pill b {
+    color: var(--term-text, #ffffff);
+    font-weight: 700;
+  }
+  .ct-motion-pill em {
+    font-style: normal;
+  }
+  .ct-motion-pill.warn {
+    border-color: rgba(242, 190, 54, 0.38);
+    background: rgba(242, 190, 54, 0.06);
+  }
+  .ct-motion-pill.warn b {
+    color: var(--term-amber, #f2be36);
+  }
+  .ct-batch-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .ct-batch-card {
+    padding: 8px 10px;
+    border: 1px solid var(--term-border, #1a1a1a);
+    border-left: 2px solid var(--term-amber, #f2be36);
+    background: var(--term-surface-inset, #060606);
+  }
+  .ct-batch-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 10px;
+    font-size: 11px;
+  }
+  .ct-batch-id {
+    color: var(--term-text-2, #ececec);
+  }
+  .ct-batch-id b {
+    color: var(--term-text, #ffffff);
+  }
+  .ct-batch-id b.tone-warn {
+    color: var(--term-amber, #f2be36);
+  }
+  .ct-batch-eta {
+    color: var(--term-text-3, #d4d4d4);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .ct-batch-eta b {
+    color: var(--term-amber, #f2be36);
+  }
+  .ct-bar.ct-bar-xs {
+    height: 3px;
+    margin-top: 6px;
+  }
+  .ct-active-tx-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+  }
+  .ct-active-tx-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.1fr) auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border: 1px solid var(--term-border-faint, #111111);
+    background: var(--term-surface-inset, #060606);
+    font-size: 11px;
+  }
+  .ct-active-tx-row.warn {
+    border-color: rgba(242, 190, 54, 0.35);
+  }
+  .ct-active-tx-route {
+    color: var(--term-text-2, #ececec);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ct-active-tx-coin {
+    color: var(--term-text, #ffffff);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ct-active-tx-usd {
+    color: var(--term-accent, #18e078);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .ct-active-tx-age {
+    color: var(--term-text-4, #d4d4d4);
+    white-space: nowrap;
   }
 
   /* FOOTER */
@@ -2794,15 +3125,11 @@
       border-right: 0;
       border-bottom: 1px solid var(--term-border-faint, #111111);
     }
-    .ct-rotation-summary {
-      grid-template-columns: 1fr;
+    .ct-active-tx-row {
+      grid-template-columns: minmax(0, 1fr) auto auto;
     }
-    .ct-rot-stat {
-      border-right: 0;
-      border-bottom: 1px solid var(--term-border-faint, #111111);
-    }
-    .ct-rot-stat:last-child {
-      border-bottom: 0;
+    .ct-active-tx-route {
+      grid-column: 1 / -1;
     }
   }
 

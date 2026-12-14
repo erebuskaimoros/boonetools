@@ -500,6 +500,8 @@ export function parseTssKeygenTxSearchResults(txs, minHeight = 0) {
 }
 
 const KEYGEN_CEREMONY_WINDOW_BLOCKS = 12;
+const STALE_MIGRATE_SIGNING_MULTIPLIER = 10;
+const MAX_ACTIVE_MIGRATE_ITEMS = 12;
 
 /**
  * Exact ThorNode `types.HasSuperMajority` minimum signer count (`ceil(2n / 3)`).
@@ -525,6 +527,24 @@ export function encodeKeygenStoreKeyHex(height) {
   const h = Math.max(0, intValue(height, 0));
   if (h <= 0) return '';
   const text = `keygen//${h}`;
+  let hex = '';
+  for (let i = 0; i < text.length; i += 1) {
+    hex += text.charCodeAt(i).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Encode the ThorNode KVStore key `txout//{height}` as hex for CometBFT
+ * `/abci_query?path="store/thorchain/key"&data=0x...`.
+ *
+ * @param {number} height
+ * @returns {string}
+ */
+export function encodeTxOutStoreKeyHex(height) {
+  const h = Math.max(0, intValue(height, 0));
+  if (h <= 0) return '';
+  const text = `txout//${h}`;
   let hex = '';
   for (let i = 0; i < text.length; i += 1) {
     hex += text.charCodeAt(i).toString(16).padStart(2, '0');
@@ -610,6 +630,103 @@ function iterProtoFields(bytes, onField) {
       break;
     }
   }
+}
+
+/**
+ * Decode a `types.TxOut` protobuf from CometBFT `/abci_query` (`txout//{height}`),
+ * raw base64, Uint8Array, or pass through an already-decoded summary object.
+ * Extracts MIGRATE txout counts (observed vs unobserved) and per-chain breakdown.
+ *
+ * @param {any} input
+ * @returns {{ height: number, total_migrates: number, observed_migrates: number, unobserved_migrates: number, by_chain: Array<{ chain: string, count: number }> } | null}
+ */
+export function decodeTxOutAbciResponse(input) {
+  if (!input) return null;
+
+  if (
+    typeof input === 'object'
+    && !(input instanceof Uint8Array)
+    && input.total_migrates != null
+    && Array.isArray(input.by_chain)
+  ) {
+    const height = Math.max(0, intValue(input.height, 0));
+    const total = Math.max(0, intValue(input.total_migrates, 0));
+    const observed = Math.max(0, intValue(input.observed_migrates, 0));
+    const unobserved = Math.max(0, intValue(input.unobserved_migrates, 0));
+    const byChain = input.by_chain
+      .map((entry) => ({
+        chain: String(entry?.chain || '').trim().toUpperCase(),
+        count: Math.max(0, intValue(entry?.count, 0))
+      }))
+      .filter((entry) => entry.chain && entry.count > 0)
+      .sort((a, b) => (b.count - a.count) || a.chain.localeCompare(b.chain));
+    return height > 0 ? {
+      height,
+      total_migrates: total,
+      observed_migrates: observed,
+      unobserved_migrates: unobserved,
+      by_chain: byChain
+    } : null;
+  }
+
+  let rawBytes = null;
+  if (input instanceof Uint8Array) {
+    rawBytes = input;
+  } else if (typeof input === 'string') {
+    rawBytes = base64ToUint8Array(input);
+  } else if (typeof input === 'object') {
+    const valB64 = input?.result?.response?.value ?? input?.response?.value ?? input?.value;
+    if (typeof valB64 === 'string' && valB64.trim()) {
+      rawBytes = base64ToUint8Array(valB64);
+    }
+  }
+  if (!rawBytes || rawBytes.length === 0) return null;
+
+  let height = 0;
+  let totalMigrates = 0;
+  let observedMigrates = 0;
+  let unobservedMigrates = 0;
+  /** @type {Map<string, number>} */
+  const unobservedByChain = new Map();
+
+  iterProtoFields(rawBytes, (fieldNumber, wireType, val) => {
+    if (fieldNumber === 1 && wireType === 0) {
+      height = Math.max(0, intValue(val, 0));
+    } else if (fieldNumber === 2 && wireType === 2 && val instanceof Uint8Array) {
+      let chain = '';
+      let memo = '';
+      let outHash = '';
+      iterProtoFields(val, (itemField, itemWire, itemVal) => {
+        if (itemWire !== 2 || !(itemVal instanceof Uint8Array)) return;
+        if (itemField === 1) chain = bytesToUtf8(itemVal).trim().toUpperCase();
+        else if (itemField === 5) memo = bytesToUtf8(itemVal).trim();
+        else if (itemField === 9) outHash = bytesToUtf8(itemVal).trim();
+      });
+      if (!memo.toUpperCase().startsWith('MIGRATE:')) return;
+      totalMigrates += 1;
+      if (outHash) {
+        observedMigrates += 1;
+      } else {
+        unobservedMigrates += 1;
+        if (chain) {
+          unobservedByChain.set(chain, (unobservedByChain.get(chain) || 0) + 1);
+        }
+      }
+    }
+  });
+
+  if (height <= 0 && totalMigrates <= 0) return null;
+  const byChain = [...unobservedByChain.entries()]
+    .map(([chain, count]) => ({ chain, count }))
+    .sort((a, b) => (b.count - a.count) || a.chain.localeCompare(b.chain));
+
+  return {
+    height,
+    total_migrates: totalMigrates,
+    observed_migrates: observedMigrates,
+    unobserved_migrates: unobservedMigrates,
+    by_chain: byChain
+  };
 }
 
 /**
@@ -2611,29 +2728,200 @@ export function buildChurnTrackerModel(input = {}) {
   const migrateOutbounds = outboundQueue.filter((item) => (
     String(item?.memo || '').trim().toUpperCase().startsWith('MIGRATE:')
   ));
+  /** @type {Map<string, string>} */
+  const activeVaultAddrToShort = new Map();
+  for (const vault of activeVaults) {
+    const shortKey = shortSuffix(vault?.pub_key);
+    if (!shortKey) continue;
+    for (const addrEntry of Array.isArray(vault?.addresses) ? vault.addresses : []) {
+      const ch = String(addrEntry?.chain || '').trim().toUpperCase();
+      const addr = String(addrEntry?.address || '').trim().toLowerCase();
+      if (ch && addr) activeVaultAddrToShort.set(`${ch}:${addr}`, shortKey);
+    }
+  }
+
   const pendingMigratesByChain = new Map();
   const oldestMigrateHeightByChain = new Map();
   const pendingMigratesByVault = new Map();
+  /** @type {Map<string, { chain: string, count: number, value_usd: number, max_age_blocks: number, overdue: boolean }>} */
+  const activeMigrateChainMap = new Map();
+  /** @type {Array<{ chain: string, asset: string, symbol: string, amount: number, value_usd: number, from_vault: string, to_vault: string | null, scheduled_height: number, age_blocks: number, overdue: boolean }>} */
+  const activeMigratesRaw = [];
 
   for (const item of migrateOutbounds) {
-    const chain = String(item?.chain || assetChain(item?.coin?.asset) || '').trim().toUpperCase();
+    const rawAsset = String(item?.coin?.asset || '').trim().toUpperCase();
+    const chain = String(item?.chain || assetChain(rawAsset) || '').trim().toUpperCase();
     const memoMatch = String(item?.memo || '').trim().match(/^MIGRATE:(\d+)/i);
     const scheduledHeight = Math.max(
       0,
       intValue(item?.height, 0) || (memoMatch ? intValue(memoMatch[1], 0) : 0)
     );
+    const amountRaw = positiveAmount(item?.coin?.amount);
+    const amount = amountRaw / E8;
+    const price = pricing.byAsset.get(rawAsset) || { usdPerUnit: 0, weightPerUnit: 0 };
+    const valueUsd = amount * price.usdPerUnit;
+    const ageBlocks = scheduledHeight > 0 && currentHeight > 0
+      ? Math.max(0, currentHeight - scheduledHeight)
+      : 0;
+    const overdue = scheduledHeight > 0 && ageBlocks >= config.signingTransactionPeriod;
+    const vaultPubKey = String(item?.vault_pub_key || '').trim();
+    const toAddr = String(item?.to_address || '').trim().toLowerCase();
+    const toVault = chain && toAddr ? (activeVaultAddrToShort.get(`${chain}:${toAddr}`) || null) : null;
+    const symbolPart = rawAsset.includes('.') ? rawAsset.split('.').slice(1).join('.') : rawAsset;
+    const symbol = symbolPart.includes('-') ? symbolPart.split('-')[0] : symbolPart;
+
     if (chain) {
       pendingMigratesByChain.set(chain, (pendingMigratesByChain.get(chain) || 0) + 1);
       if (scheduledHeight > 0) {
         const prevOldest = oldestMigrateHeightByChain.get(chain) || Infinity;
         if (scheduledHeight < prevOldest) oldestMigrateHeightByChain.set(chain, scheduledHeight);
       }
+      const existing = activeMigrateChainMap.get(chain) || {
+        chain,
+        count: 0,
+        value_usd: 0,
+        max_age_blocks: 0,
+        overdue: false
+      };
+      existing.count += 1;
+      existing.value_usd += valueUsd;
+      existing.max_age_blocks = Math.max(existing.max_age_blocks, ageBlocks);
+      if (overdue) existing.overdue = true;
+      activeMigrateChainMap.set(chain, existing);
     }
-    const vaultPubKey = String(item?.vault_pub_key || '').trim();
     if (vaultPubKey) {
       pendingMigratesByVault.set(vaultPubKey, (pendingMigratesByVault.get(vaultPubKey) || 0) + 1);
     }
+    if (chain || rawAsset) {
+      activeMigratesRaw.push({
+        chain,
+        asset: rawAsset,
+        symbol: symbol || chain,
+        amount: round2(amount),
+        value_usd: round2(valueUsd),
+        from_vault: shortSuffix(vaultPubKey),
+        to_vault: toVault,
+        scheduled_height: scheduledHeight,
+        age_blocks: ageBlocks,
+        overdue
+      });
+    }
   }
+
+  const activeMigratesOut = activeMigratesRaw
+    .sort((a, b) => (b.value_usd - a.value_usd) || (b.age_blocks - a.age_blocks) || a.chain.localeCompare(b.chain))
+    .slice(0, MAX_ACTIVE_MIGRATE_ITEMS);
+  const activeMigrateChainsOut = [...activeMigrateChainMap.values()]
+    .map((entry) => ({ ...entry, value_usd: round2(entry.value_usd) }))
+    .sort((a, b) => (b.value_usd - a.value_usd) || (b.count - a.count) || a.chain.localeCompare(b.chain));
+
+  // Group retiring vaults' pending_tx_block_heights into scheduled migrate batches.
+  // When a batch ages past SigningTransactionPeriod (300 blks), it drops out of
+  // /queue/outbound while ThorNode holds re-scheduling on affected chains until
+  // height - txHeight > SigningTransactionPeriod * StaleMigratePendingSigningPeriodMultiplier (3,000 blks).
+  const stalePruneBlocks = Math.max(
+    config.signingTransactionPeriod,
+    config.signingTransactionPeriod * STALE_MIGRATE_SIGNING_MULTIPLIER
+  );
+  /** @type {Map<number, { height: number, pendingCount: number, vaults: Set<string> }>} */
+  const pendingBatchMap = new Map();
+  for (const vault of retiringVaults) {
+    const shortKey = shortSuffix(vault?.pub_key);
+    for (const rawH of Array.isArray(vault?.pending_tx_block_heights) ? vault.pending_tx_block_heights : []) {
+      const h = Math.max(0, intValue(rawH, 0));
+      if (h <= 0) continue;
+      const entry = pendingBatchMap.get(h) || { height: h, pendingCount: 0, vaults: new Set() };
+      entry.pendingCount += 1;
+      if (shortKey) entry.vaults.add(shortKey);
+      pendingBatchMap.set(h, entry);
+    }
+  }
+
+  const rawPendingTxOuts = input.pendingTxOuts && typeof input.pendingTxOuts === 'object'
+    ? input.pendingTxOuts
+    : {};
+  const prevPendingBatches = Array.isArray(input.previousPayload?.migration?.pending_batches)
+    ? input.previousPayload.migration.pending_batches
+    : [];
+
+  /** @type {Map<string, { count: number, pruneHeight: number, batchHeight: number, batchRound: number | null }>} */
+  const heldByChain = new Map();
+  const pendingBatchesOut = [...pendingBatchMap.values()]
+    .sort((a, b) => a.height - b.height)
+    .map((entry) => {
+      const ageBlocks = currentHeight > 0 ? Math.max(0, currentHeight - entry.height) : 0;
+      const pastSigningWindow = ageBlocks >= config.signingTransactionPeriod;
+      const pruneHeight = entry.height + stalePruneBlocks;
+      const blocksUntilPrune = currentHeight > 0 ? Math.max(0, pruneHeight - currentHeight) : stalePruneBlocks;
+      const pruneCountdown = currentHeight > 0
+        ? estimateTargetHeightCountdown({
+          targetHeight: pruneHeight,
+          currentHeight,
+          anchorTimeMs,
+          secondsPerBlock
+        })
+        : null;
+      const batchRound = rotationHeight > 0 && intervalBlocks > 0 && entry.height >= rotationHeight
+        ? Math.floor((entry.height - rotationHeight) / intervalBlocks) + 1
+        : null;
+
+      let decodedTxOut = decodeTxOutAbciResponse(rawPendingTxOuts[entry.height] ?? rawPendingTxOuts[String(entry.height)]);
+      if (!decodedTxOut) {
+        const prevMatch = prevPendingBatches.find((b) => (
+          intValue(b?.height, 0) === entry.height
+          && intValue(b?.pending_count, -1) === entry.pendingCount
+          && b?.total_migrates != null
+          && Array.isArray(b?.by_chain)
+        ));
+        if (prevMatch) {
+          decodedTxOut = decodeTxOutAbciResponse(prevMatch);
+        }
+      }
+
+      const byChain = decodedTxOut?.by_chain || [];
+      if (pastSigningWindow && byChain.length > 0) {
+        for (const item of byChain) {
+          const prev = heldByChain.get(item.chain);
+          if (!prev) {
+            heldByChain.set(item.chain, {
+              count: item.count,
+              pruneHeight,
+              batchHeight: entry.height,
+              batchRound
+            });
+          } else {
+            prev.count += item.count;
+            if (pruneHeight < prev.pruneHeight) {
+              prev.pruneHeight = pruneHeight;
+              prev.batchHeight = entry.height;
+              prev.batchRound = batchRound;
+            }
+          }
+        }
+      }
+
+      return {
+        height: entry.height,
+        round: batchRound,
+        pending_count: entry.pendingCount,
+        vault_count: entry.vaults.size,
+        vaults: [...entry.vaults].sort((a, b) => a.localeCompare(b)),
+        age_blocks: ageBlocks,
+        past_signing_window: pastSigningWindow,
+        prune_window_blocks: stalePruneBlocks,
+        prune_height: pruneHeight,
+        blocks_until_prune: blocksUntilPrune,
+        prune_eta_ms: pruneCountdown?.etaMs || 0,
+        total_migrates: decodedTxOut ? decodedTxOut.total_migrates : null,
+        observed_migrates: decodedTxOut ? decodedTxOut.observed_migrates : null,
+        unobserved_migrates: decodedTxOut ? decodedTxOut.unobserved_migrates : null,
+        by_chain: byChain
+      };
+    });
+
+  const stalePendingCount = pendingBatchesOut
+    .filter((batch) => batch.past_signing_window)
+    .reduce((sum, batch) => sum + batch.pending_count, 0);
 
   const originMap = normalizeOriginVaultMap(input.originVaults, input.previousPayload);
   /** @type {Record<string, { pub_key: string, status_since: number, coins: Array<{ asset: string, amount: string }> }>} */
@@ -2884,6 +3172,7 @@ export function buildChurnTrackerModel(input = {}) {
         : null;
       const migrateOverdue = oldestMigrateAgeBlocks != null
         && oldestMigrateAgeBlocks >= config.signingTransactionPeriod;
+      const heldInfo = heldByChain.get(entry.chain) || null;
       const pastGasSweepWithFunds = intervalBlocks > 0
         && currentRound > configuredRounds + 1
         && entry.remainingAssets > 0
@@ -2895,6 +3184,7 @@ export function buildChurnTrackerModel(input = {}) {
         signingHalted
         || intervalBlocks <= 0
         || migrateOverdue
+        || heldInfo
         || pastGasSweepWithFunds
       );
       let stallReason = '';
@@ -2905,6 +3195,9 @@ export function buildChurnTrackerModel(input = {}) {
           stallReason = 'FUNDMIGRATIONINTERVAL=0 (migration rounds paused)';
         } else if (migrateOverdue) {
           stallReason = `${pendingMigrates} MIGRATE outbound${pendingMigrates === 1 ? '' : 's'} queued ${oldestMigrateAgeBlocks} blks since #${oldestMigrateHeight} (>${config.signingTransactionPeriod} blk signing window)`;
+        } else if (heldInfo) {
+          const rdTag = heldInfo.batchRound ? `R${heldInfo.batchRound} ` : '';
+          stallReason = `${heldInfo.count} unobserved ${rdTag}migrate${heldInfo.count === 1 ? '' : 's'} (#${heldInfo.batchHeight}) holding re-schedule until ${stalePruneBlocks.toLocaleString('en-US')}-blk auto-prune at #${heldInfo.pruneHeight}`;
         } else if (pastGasSweepWithFunds) {
           stallReason = `Non-dust funds still remain in Round ${currentRound} (past Round ${configuredRounds + 1} gas sweep)`;
         }
@@ -2919,6 +3212,8 @@ export function buildChurnTrackerModel(input = {}) {
         pending_migrates: pendingMigrates,
         oldest_migrate_height: oldestMigrateHeight,
         oldest_migrate_age_blocks: oldestMigrateAgeBlocks,
+        held_migrate_count: heldInfo ? heldInfo.count : 0,
+        held_prune_height: heldInfo ? heldInfo.pruneHeight : null,
         all_remaining_sub_dust: Boolean(entry.remainingAssets > 0 && entry.allRemainingSubDust),
         signing_halted: signingHalted,
         gas_hold: entry.gasHold,
@@ -3063,6 +3358,8 @@ export function buildChurnTrackerModel(input = {}) {
       current_round: currentRound,
       configured_rounds: configuredRounds,
       interval_blocks: intervalBlocks,
+      signing_period_blocks: config.signingTransactionPeriod,
+      stale_prune_blocks: stalePruneBlocks,
       next_round_height: nextRoundHeight,
       blocks_until_next_round: blocksUntilNextRound,
       next_round_eta_ms: nextRoundCountdown?.etaMs || 0,
@@ -3071,6 +3368,10 @@ export function buildChurnTrackerModel(input = {}) {
       active_value_usd: round2(totalActiveUsd),
       retiring_value_usd: round2(totalRetiringUsd),
       pending_migrate_count: migrateOutbounds.length,
+      stale_pending_count: stalePendingCount,
+      active_migrates: activeMigratesOut,
+      active_migrate_chains: activeMigrateChainsOut,
+      pending_batches: pendingBatchesOut,
       retiring_vaults: retiringVaultsOut,
       chains: chainsOut
     },
@@ -3249,6 +3550,48 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
     const activeVaultCount = model.steps?.find((s) => s.id === 'keygen')?.summary?.match(/\d+/)?.[0]
       ? intValue(model.steps.find((s) => s.id === 'keygen').summary.match(/\d+/)[0], 0)
       : 0;
+    const signingPeriodBlocks = Math.max(1, intValue(mig.signing_period_blocks, DEFAULT_CHURN_CONFIG.signingTransactionPeriod));
+    const stalePruneBlocks = Math.max(
+      signingPeriodBlocks,
+      intValue(mig.stale_prune_blocks, signingPeriodBlocks * STALE_MIGRATE_SIGNING_MULTIPLIER)
+    );
+    const overlaidActiveMigrates = Array.isArray(mig.active_migrates)
+      ? mig.active_migrates.map((item) => {
+        const sched = intValue(item?.scheduled_height, 0);
+        const age = sched > 0 ? Math.max(0, headHeight - sched) : intValue(item?.age_blocks, 0);
+        return {
+          ...item,
+          age_blocks: age,
+          overdue: sched > 0 && age >= signingPeriodBlocks
+        };
+      })
+      : [];
+    const overlaidPendingBatches = Array.isArray(mig.pending_batches)
+      ? mig.pending_batches.map((batch) => {
+        const bh = intValue(batch?.height, 0);
+        const age = bh > 0 ? Math.max(0, headHeight - bh) : intValue(batch?.age_blocks, 0);
+        const pruneHeight = intValue(batch?.prune_height, bh > 0 ? bh + stalePruneBlocks : 0);
+        const blocksUntilPrune = pruneHeight > 0 ? Math.max(0, pruneHeight - headHeight) : 0;
+        const pruneCountdown = pruneHeight > 0
+          ? estimateTargetHeightCountdown({
+            targetHeight: pruneHeight,
+            currentHeight: headHeight,
+            anchorTimeMs,
+            secondsPerBlock
+          })
+          : null;
+        return {
+          ...batch,
+          age_blocks: age,
+          past_signing_window: age >= signingPeriodBlocks,
+          blocks_until_prune: blocksUntilPrune,
+          prune_eta_ms: pruneCountdown?.etaMs || 0
+        };
+      })
+      : [];
+    const overlaidStalePendingCount = overlaidPendingBatches
+      .filter((batch) => batch.past_signing_window)
+      .reduce((sum, batch) => sum + intValue(batch.pending_count, 0), 0);
 
     return {
       ...model,
@@ -3272,7 +3615,10 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
         current_round: currentRound,
         next_round_height: nextRoundHeight,
         blocks_until_next_round: blocksUntilNextRound,
-        next_round_eta_ms: nextRoundCountdown?.etaMs || 0
+        next_round_eta_ms: nextRoundCountdown?.etaMs || 0,
+        stale_pending_count: overlaidStalePendingCount,
+        active_migrates: overlaidActiveMigrates,
+        pending_batches: overlaidPendingBatches
       }
     };
   }

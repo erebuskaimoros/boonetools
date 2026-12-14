@@ -1,7 +1,9 @@
 import {
   buildChurnTrackerModel,
   decodeKeygenBlockAbciResponse,
+  decodeTxOutAbciResponse,
   encodeKeygenStoreKeyHex,
+  encodeTxOutStoreKeyHex,
   parseMsgTssPoolTxSearchResults,
   parseTssKeygenTxSearchResults,
   resolveChurnConfig
@@ -34,9 +36,13 @@ const TX_SEARCH_PAGE_SIZE = 50;
 const TSS_POOL_PAGE_SIZE = 100;
 const MAX_TSS_POOL_PAGES = 3;
 const MAX_KEYGEN_BLOCK_CACHE = 8;
+const MAX_PENDING_TXOUT_LOOKUPS = 4;
+const MAX_PENDING_TXOUT_CACHE = 16;
 
 /** @type {Map<number, ReturnType<typeof decodeKeygenBlockAbciResponse>>} */
 const keygenBlockCache = new Map();
+/** @type {Map<string, ReturnType<typeof decodeTxOutAbciResponse>>} */
+const pendingTxOutCache = new Map();
 
 function rememberKeygenBlock(height, decoded) {
   if (!height || !decoded) return;
@@ -44,6 +50,15 @@ function rememberKeygenBlock(height, decoded) {
   if (keygenBlockCache.size > MAX_KEYGEN_BLOCK_CACHE) {
     const oldestKey = keygenBlockCache.keys().next().value;
     if (oldestKey !== undefined) keygenBlockCache.delete(oldestKey);
+  }
+}
+
+function rememberPendingTxOut(cacheKey, decoded) {
+  if (!cacheKey || !decoded) return;
+  pendingTxOutCache.set(cacheKey, decoded);
+  if (pendingTxOutCache.size > MAX_PENDING_TXOUT_CACHE) {
+    const oldestKey = pendingTxOutCache.keys().next().value;
+    if (oldestKey !== undefined) pendingTxOutCache.delete(oldestKey);
   }
 }
 
@@ -515,7 +530,10 @@ export async function buildStatusChurnSnapshot(options = {}) {
     }
   }
 
-  // Stage-gated MIGRATING fetches: /thorchain/queue/outbound + one-time origin vault archive cache.
+  // Stage-gated MIGRATING fetches: /thorchain/queue/outbound + one-time origin vault archive cache
+  // + cached abci_query txout//{height} for aged unobserved migrate batches.
+  /** @type {Record<number, ReturnType<typeof decodeTxOutAbciResponse>>} */
+  const pendingTxOuts = {};
   if (isMigrating) {
     upstreamCalls += 1;
     try {
@@ -563,6 +581,69 @@ export async function buildStatusChurnSnapshot(options = {}) {
         }
       });
     }
+
+    // Collect distinct aged pending_tx_block_heights from retiring vaults and fetch
+    // txout//{height} ONCE per (height, pendingCount) state to reveal exact per-chain holds.
+    /** @type {Map<number, number>} */
+    const agedPendingCounts = new Map();
+    for (const vault of retiringVaults) {
+      for (const rawH of Array.isArray(vault?.pending_tx_block_heights) ? vault.pending_tx_block_heights : []) {
+        const h = Math.max(0, intValue(rawH, 0));
+        if (h <= 0) continue;
+        if (currentHeight > 0 && (currentHeight - h) < churnConfig.signingTransactionPeriod) continue;
+        agedPendingCounts.set(h, (agedPendingCounts.get(h) || 0) + 1);
+      }
+    }
+    const prevBatches = Array.isArray(previousPayload?.migration?.pending_batches)
+      ? previousPayload.migration.pending_batches
+      : [];
+    const missingTxOutHeights = [];
+    for (const [h, pendingCount] of [...agedPendingCounts.entries()].sort((a, b) => a[0] - b[0]).slice(0, MAX_PENDING_TXOUT_LOOKUPS)) {
+      const cacheKey = `${h}:${pendingCount}`;
+      const memCached = !options.disablePendingTxOutCache ? pendingTxOutCache.get(cacheKey) : null;
+      if (memCached) {
+        pendingTxOuts[h] = memCached;
+        continue;
+      }
+      const prevMatch = prevBatches.find((b) => (
+        intValue(b?.height, 0) === h
+        && intValue(b?.pending_count, -1) === pendingCount
+        && b?.total_migrates != null
+        && Array.isArray(b?.by_chain)
+      ));
+      if (prevMatch) {
+        const reused = decodeTxOutAbciResponse(prevMatch);
+        if (reused) {
+          pendingTxOuts[h] = reused;
+          if (!options.disablePendingTxOutCache) rememberPendingTxOut(cacheKey, reused);
+          continue;
+        }
+      }
+      const keyHex = encodeTxOutStoreKeyHex(h);
+      if (keyHex) missingTxOutHeights.push({ height: h, pendingCount, cacheKey, keyHex });
+    }
+
+    if (missingTxOutHeights.length > 0) {
+      upstreamCalls += missingTxOutHeights.length;
+      const txOutSettled = await Promise.allSettled(
+        missingTxOutHeights.map(({ keyHex }) => fetchRpc('/abci_query', {
+          path: '"store/thorchain/key"',
+          data: `0x${keyHex}`
+        }, rpcOptions))
+      );
+      txOutSettled.forEach((result, index) => {
+        const { height: h, cacheKey } = missingTxOutHeights[index];
+        if (result.status === 'fulfilled') {
+          const decoded = decodeTxOutAbciResponse(result.value);
+          if (decoded) {
+            pendingTxOuts[h] = decoded;
+            if (!options.disablePendingTxOutCache) rememberPendingTxOut(cacheKey, decoded);
+          }
+        } else {
+          warnings.push(`abci_query(txout/${h}): ${result.reason?.message || 'unavailable'}`);
+        }
+      });
+    }
   }
 
   const payload = buildChurnTrackerModel({
@@ -580,6 +661,7 @@ export async function buildStatusChurnSnapshot(options = {}) {
     keygenBlock,
     tssPoolVotes,
     originVaults: fetchedOriginVaults,
+    pendingTxOuts,
     previousPayload,
     chainMismatchEvents: eventKinds.includes('security'),
     warnings

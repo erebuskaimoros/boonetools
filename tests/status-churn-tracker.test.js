@@ -6,7 +6,9 @@ import {
   buildChurnTrackerModel,
   computeChurnAttemptCandidates,
   decodeKeygenBlockAbciResponse,
+  decodeTxOutAbciResponse,
   encodeKeygenStoreKeyHex,
+  encodeTxOutStoreKeyHex,
   hasSuperMajorityCount,
   parseMsgTssPoolTxSearchResults,
   parseTssKeygenTxSearchResults,
@@ -1028,4 +1030,122 @@ test('KeygenBlock abci_query & MsgTssPool protobuf decoders drive per-vault rost
   assert.equal(atFinalRetry.keygen.is_final_retry_round, true);
   assert.equal(atFinalRetry.keygen.next_keygen_retry_height, null);
   assert.equal(atFinalRetry.keygen.blocks_until_keygen_retry, null);
+});
+
+test('MIGRATING decodes txout//{height} pending batches, maps active vault-to-vault migrates, and ticks prune countdowns', () => {
+  assert.equal(encodeTxOutStoreKeyHex(29_082_384), Buffer.from('txout//29082384', 'utf8').toString('hex'));
+
+  // Encode types.TxOut with:
+  // - 1 observed MIGRATE on BTC
+  // - 2 unobserved MIGRATEs on ETH
+  // - 1 unobserved MIGRATE on DOGE
+  // - 1 non-MIGRATE OUT tx (ignored)
+  const makeTxOutItem = ({ chain, memo, outHash = '' }) => Buffer.concat([
+    pbBytes(1, chain),
+    pbBytes(5, memo),
+    ...(outHash ? [pbBytes(9, outHash)] : [])
+  ]);
+  const txOutBytes = Buffer.concat([
+    pbVarint(1, 29_082_384),
+    pbBytes(2, makeTxOutItem({ chain: 'BTC', memo: 'MIGRATE:29082384', outHash: 'ABCD1234' })),
+    pbBytes(2, makeTxOutItem({ chain: 'ETH', memo: 'MIGRATE:29082384' })),
+    pbBytes(2, makeTxOutItem({ chain: 'ETH', memo: 'MIGRATE:29082384' })),
+    pbBytes(2, makeTxOutItem({ chain: 'DOGE', memo: 'MIGRATE:29082384' })),
+    pbBytes(2, makeTxOutItem({ chain: 'ETH', memo: 'OUT:USERHASH' }))
+  ]);
+
+  const decoded = decodeTxOutAbciResponse({
+    result: { response: { code: 0, value: txOutBytes.toString('base64') } }
+  });
+  assert.equal(decoded?.height, 29_082_384);
+  assert.equal(decoded?.total_migrates, 4);
+  assert.equal(decoded?.observed_migrates, 1);
+  assert.equal(decoded?.unobserved_migrates, 3);
+  assert.deepEqual(decoded?.by_chain, [
+    { chain: 'ETH', count: 2 },
+    { chain: 'DOGE', count: 1 }
+  ]);
+
+  const model = buildChurnTrackerModel({
+    height: 29_084_348,
+    asOf: '2026-12-13T18:50:00Z',
+    network: { ...SAMPLE_NETWORK, vaults_migrating: true },
+    mimir: MAINNET_MIMIR,
+    constants: MAINNET_CONSTANTS,
+    vaults: [
+      {
+        status: 'ActiveVault',
+        pub_key: 'thorpub1new000000000000000000000000000000000000000000000000xs82',
+        status_since: 29_081_664,
+        chains: ['BTC', 'ETH', 'DOGE'],
+        addresses: [{ chain: 'BTC', address: 'bc1qactivevault' }],
+        coins: [{ asset: 'BTC.BTC', amount: '500000000' }]
+      },
+      {
+        status: 'RetiringVault',
+        pub_key: 'thorpub1ret000000000000000000000000000000000000000000000000fugl',
+        status_since: 29_081_664,
+        chains: ['BTC', 'ETH', 'DOGE'],
+        pending_tx_block_heights: [29_082_384, 29_082_384, 29_082_384],
+        coins: [
+          { asset: 'ETH.ETH', amount: '1000000000' },
+          { asset: 'DOGE.DOGE', amount: '1000000000000' },
+          { asset: 'BTC.BTC', amount: '100000000' }
+        ]
+      }
+    ],
+    nodes: [makeNode(1)],
+    pools: SAMPLE_POOLS,
+    outboundQueue: [
+      {
+        chain: 'BTC',
+        to_address: 'bc1qactivevault',
+        vault_pub_key: 'thorpub1ret000000000000000000000000000000000000000000000000fugl',
+        coin: { asset: 'BTC.BTC', amount: '100000000' },
+        memo: 'MIGRATE:29084300',
+        height: 29_084_300
+      }
+    ],
+    pendingTxOuts: {
+      29_082_384: decoded
+    }
+  });
+
+  assert.equal(model.stage, 'MIGRATING');
+  assert.equal(model.migration.stale_prune_blocks, 3000);
+  assert.equal(model.migration.stale_pending_count, 3);
+  assert.equal(model.migration.active_migrates.length, 1);
+  assert.equal(model.migration.active_migrates[0].from_vault, '.fugl');
+  assert.equal(model.migration.active_migrates[0].to_vault, '.xs82');
+  assert.equal(model.migration.active_migrates[0].age_blocks, 48);
+  assert.equal(model.migration.active_migrates[0].overdue, false);
+
+  assert.equal(model.migration.pending_batches.length, 1);
+  const batch = model.migration.pending_batches[0];
+  assert.equal(batch.height, 29_082_384);
+  assert.equal(batch.round, 2);
+  assert.equal(batch.pending_count, 3);
+  assert.equal(batch.past_signing_window, true);
+  assert.equal(batch.prune_height, 29_085_384);
+  assert.equal(batch.blocks_until_prune, 1036);
+  assert.equal(batch.observed_migrates, 1);
+  assert.equal(batch.total_migrates, 4);
+  assert.deepEqual(batch.by_chain, [
+    { chain: 'ETH', count: 2 },
+    { chain: 'DOGE', count: 1 }
+  ]);
+
+  const ethChain = model.migration.chains.find((c) => c.chain === 'ETH');
+  assert.equal(ethChain?.held_migrate_count, 2);
+  assert.equal(ethChain?.held_prune_height, 29_085_384);
+  assert.match(ethChain?.stall_reason || '', /2 unobserved R2 migrates.*29085384/);
+
+  // Head overlay ticks prune countdown and active migrate age smoothly.
+  const overlaid = applyChurnTrackerHeadOverlay(
+    model,
+    { height: 29_084_648, time_ms: Date.parse('2026-12-13T19:20:00Z') }
+  );
+  assert.equal(overlaid.migration.pending_batches[0].blocks_until_prune, 736);
+  assert.equal(overlaid.migration.active_migrates[0].age_blocks, 348);
+  assert.equal(overlaid.migration.active_migrates[0].overdue, true);
 });

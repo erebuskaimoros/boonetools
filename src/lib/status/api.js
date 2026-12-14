@@ -1,7 +1,9 @@
 import {
   buildChurnTrackerModel,
   decodeKeygenBlockAbciResponse,
+  decodeTxOutAbciResponse,
   encodeKeygenStoreKeyHex,
+  encodeTxOutStoreKeyHex,
   parseMsgTssPoolTxSearchResults,
   parseTssKeygenTxSearchResults,
   resolveChurnConfig
@@ -185,6 +187,8 @@ const MAX_DIRECT_TSS_POOL_PAGES = 3;
 const directOriginVaultCache = new Map();
 /** @type {Map<number, ReturnType<typeof decodeKeygenBlockAbciResponse>>} */
 const directKeygenBlockCache = new Map();
+/** @type {Map<string, ReturnType<typeof decodeTxOutAbciResponse>>} */
+const directTxOutCache = new Map();
 
 function directRpcBases() {
   return import.meta.env?.DEV ? ['/__rpc_primary'] : RPC_PUBLIC_URLS;
@@ -229,6 +233,34 @@ async function fetchDirectRpcKeygenBlock(attemptHeight) {
     if (directKeygenBlockCache.size > 6) {
       const oldest = directKeygenBlockCache.keys().next().value;
       if (oldest !== undefined) directKeygenBlockCache.delete(oldest);
+    }
+  }
+  return decoded;
+}
+
+async function fetchDirectRpcTxOut(height, pendingCount) {
+  const cacheKey = `${height}:${pendingCount}`;
+  const cached = directTxOutCache.get(cacheKey);
+  if (cached) return cached;
+  const keyHex = encodeTxOutStoreKeyHex(height);
+  if (!keyHex) return null;
+  const params = new URLSearchParams({
+    path: '"store/thorchain/key"',
+    data: `0x${keyHex}`
+  });
+  const payload = await requestFromProviders({
+    bases: directRpcBases(),
+    path: `/abci_query?${params.toString()}`,
+    responseType: 'json',
+    timeoutMs: 10_000,
+    headers: ({ base }) => browserProviderHeaders(base)
+  });
+  const decoded = decodeTxOutAbciResponse(payload);
+  if (decoded) {
+    directTxOutCache.set(cacheKey, decoded);
+    if (directTxOutCache.size > 12) {
+      const oldest = directTxOutCache.keys().next().value;
+      if (oldest !== undefined) directTxOutCache.delete(oldest);
     }
   }
   return decoded;
@@ -437,7 +469,10 @@ async function fetchStatusChurnDirect(options = {}) {
     }
   }
 
-  // Stage-gated MIGRATING enrichment: /queue/outbound (MIGRATE: memos) + cached origin vault snapshot.
+  // Stage-gated MIGRATING enrichment: /queue/outbound (MIGRATE: memos) + cached origin vault snapshot
+  // + cached abci_query txout//{height} for aged unobserved migrate batches.
+  /** @type {Record<number, ReturnType<typeof decodeTxOutAbciResponse>>} */
+  const pendingTxOuts = {};
   if (isMigrating) {
     try {
       const outboundPayload = await thornode.fetch('/thorchain/queue/outbound', {
@@ -493,6 +528,29 @@ async function fetchStatusChurnDirect(options = {}) {
         }
       });
     }
+
+    /** @type {Map<number, number>} */
+    const agedPending = new Map();
+    for (const vault of retiringVaults) {
+      for (const rawH of Array.isArray(vault?.pending_tx_block_heights) ? vault.pending_tx_block_heights : []) {
+        const h = Math.max(0, Math.trunc(Number(rawH) || 0));
+        if (h <= 0) continue;
+        if (currentHeight > 0 && (currentHeight - h) < config.signingTransactionPeriod) continue;
+        agedPending.set(h, (agedPending.get(h) || 0) + 1);
+      }
+    }
+    const txOutTargets = [...agedPending.entries()].sort((a, b) => a[0] - b[0]).slice(0, 4);
+    if (txOutTargets.length > 0) {
+      const settledTxOuts = await Promise.allSettled(
+        txOutTargets.map(([h, count]) => fetchDirectRpcTxOut(h, count))
+      );
+      settledTxOuts.forEach((res, idx) => {
+        const [h] = txOutTargets[idx];
+        if (res.status === 'fulfilled' && res.value) {
+          pendingTxOuts[h] = res.value;
+        }
+      });
+    }
   }
 
   const nowMs = Date.now();
@@ -513,6 +571,7 @@ async function fetchStatusChurnDirect(options = {}) {
     tssPoolVotes,
     outboundQueue,
     originVaults,
+    pendingTxOuts,
     previousPayload: options.previousModel || null,
     warnings
   });
