@@ -14,6 +14,59 @@ export const STATUS_CONSENSUS_STALL_THRESHOLD_MS = 90_000;
 const STATUS_HEAD_FUTURE_SKEW_MS = 5_000;
 const CONSENSUS_OBSERVATION_TTL_MS = 45_000;
 const MAX_HEAD_SKEW_BLOCKS = 15;
+const IGNORED_STATUS_CORE_FIELDS = new Set([
+  'brune_nodes',
+  'runebond_nodes',
+  'rune_supply',
+  'node_mimirs',
+  'pools',
+  'oracle_prices',
+  'version'
+]);
+
+function extractPrefixedCoreField(message) {
+  const match = /^([a-z0-9_]+):/i.exec(String(message || '').trim());
+  return match ? match[1].toLowerCase() : '';
+}
+
+function isIgnoredStatusCoreWarning(message) {
+  const field = extractPrefixedCoreField(message);
+  return Boolean(field && IGNORED_STATUS_CORE_FIELDS.has(field));
+}
+
+function filterStatusNetworkWarnings(networkSnapshot) {
+  const rawWarnings = Array.isArray(networkSnapshot?.warnings)
+    ? networkSnapshot.warnings.map((value) => String(value || '').trim()).filter(Boolean)
+    : [];
+  const rawErrors = networkSnapshot?.errors && typeof networkSnapshot.errors === 'object'
+    ? Object.entries(networkSnapshot.errors)
+      .map(([key, value]) => [String(key || '').trim().toLowerCase(), String(value || '').trim()])
+      .filter(([, value]) => Boolean(value))
+    : [];
+  const rawWarningString = String(networkSnapshot?.warning || '').trim();
+
+  const relevantWarnings = rawWarnings.filter((message) => !isIgnoredStatusCoreWarning(message));
+  const relevantErrorValues = rawErrors
+    .filter(([key]) => !IGNORED_STATUS_CORE_FIELDS.has(key))
+    .map(([, value]) => value);
+  const relevantWarningString = rawWarnings.length > 0 || !rawWarningString
+    ? ''
+    : rawWarningString
+      .split(/\s*;\s*/)
+      .filter((part) => part && !isIgnoredStatusCoreWarning(part))
+      .join('; ');
+
+  const hadAnyCoreIssue = rawWarnings.length > 0 || rawErrors.length > 0 || Boolean(rawWarningString);
+  const allIssuesIgnored = hadAnyCoreIssue
+    && relevantWarnings.length === 0
+    && relevantErrorValues.length === 0
+    && !relevantWarningString;
+
+  return {
+    messages: [...relevantWarnings, ...relevantErrorValues, relevantWarningString].filter(Boolean),
+    allIssuesIgnored
+  };
+}
 
 function numberValue(value) {
   const numeric = Number(value);
@@ -590,10 +643,9 @@ export function buildStatusNetworkReadModel(input = {}) {
     summary.tone = 'warn';
     summary.label = 'Delayed';
   }
+  const filteredCore = filterStatusNetworkWarnings(networkSnapshot);
   const warnings = warningValues(
-    networkSnapshot.warnings,
-    Object.values(networkSnapshot.errors || {}),
-    networkSnapshot.warning,
+    filteredCore.messages,
     scannersExpired ? 'Bifrost scanner data is delayed; current chain lag is unavailable.' : '',
     input.latestBlock && consensus.state === 'unknown'
       ? 'Chain head sources are delayed or inconsistent; consensus status is unavailable.' : ''
@@ -641,7 +693,7 @@ export function buildStatusNetworkReadModel(input = {}) {
       provider: networkSnapshot.source || {},
       as_of: timestamp(networkSnapshot.as_of)
     },
-    partial: Boolean(networkSnapshot.partial || warnings.length > 0),
+    partial: Boolean((!filteredCore.allIssuesIgnored && networkSnapshot.partial) || warnings.length > 0),
     stale: Boolean(networkSnapshot.stale),
     warnings
   };

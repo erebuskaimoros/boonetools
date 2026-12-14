@@ -1503,3 +1503,60 @@ test('handleStatusChurn returns 503 while cold, serves cached 200/304 when warm,
   assert.equal(notModified.status, 304);
   assert.equal(wakes.length, 2);
 });
+
+test('buildStatusNetworkReadModel excludes non-status thornode-core warnings like brune_nodes while keeping genuine status warnings', () => {
+  const baseNetworkSnapshot = {
+    as_of: '2026-12-14T03:41:00.000Z',
+    inbound_addresses: [{ chain: 'BTC', halted: false }],
+    nodes: [{ status: 'Active', version: '3.22.2' }],
+    lastblock: [{ chain: 'BTC', thorchain: 29_086_500 }],
+    mimir: { HALTCHURNING: 0 },
+    churns: [],
+    bifrost_scanners: [],
+    field_meta: {
+      lastblock: { status: 'fresh', fetched_at: '2026-12-14T03:41:00.000Z' }
+    }
+  };
+
+  // Only non-status core fields failed (brune_nodes on NativeSwap gas cap): status stays clean.
+  const bruneOnly = buildStatusNetworkReadModel({
+    networkSnapshot: {
+      ...baseNetworkSnapshot,
+      partial: true,
+      warnings: [
+        'brune_nodes: Request failed (500) for /cosmwasm/wasm/v1/contract/thor1.../smart/...; reused last successful value',
+        'oracle_prices: reused last successful value'
+      ],
+      errors: {
+        brune_nodes: 'Request failed (500) for /cosmwasm/wasm/v1/contract/thor1.../smart/...',
+        oracle_prices: 'temporary oracle timeout'
+      },
+      warning: 'brune_nodes: Request failed (500); oracle_prices: temporary oracle timeout'
+    },
+    generatedAt: '2026-12-14T03:41:02.000Z',
+    latestBlock: { height: 29_086_500, time: '2026-12-14T03:41:00.000Z' }
+  });
+  assert.equal(bruneOnly.partial, false);
+  assert.deepEqual(bruneOnly.warnings, []);
+
+  // Genuine status-owned field failure (mimir) is preserved while brune_nodes stays excluded.
+  const withMimirWarning = buildStatusNetworkReadModel({
+    networkSnapshot: {
+      ...baseNetworkSnapshot,
+      partial: true,
+      warnings: [
+        'brune_nodes: Request failed (500); reused last successful value',
+        'mimir: Request failed (503); reused last successful value'
+      ],
+      errors: {
+        brune_nodes: 'Request failed (500)',
+        mimir: 'Request failed (503)'
+      }
+    },
+    generatedAt: '2026-12-14T03:41:02.000Z',
+    latestBlock: { height: 29_086_500, time: '2026-12-14T03:41:00.000Z' }
+  });
+  assert.equal(withMimirWarning.partial, true);
+  assert.equal(withMimirWarning.warnings.some((w) => /brune_nodes|cosmwasm/i.test(w)), false);
+  assert.equal(withMimirWarning.warnings.some((w) => /mimir/i.test(w)), true);
+});

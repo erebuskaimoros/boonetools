@@ -21,6 +21,7 @@ import {
   collectPoolDislocationLiveSpot,
   collectPoolDislocationSnapshot,
   loadPoolTradingStatus,
+  resolvePoolDislocationCoreOracleFallback,
   resolvePoolDislocationCorePoolFallback,
   retryPoolDislocationSnapshotOperation,
   runPoolDislocationLiveSpot,
@@ -1016,4 +1017,76 @@ test('5m pool-dislocation grid scheduler retries transient lock contention from 
   assert.equal(persistCalls, 1);
   assert.equal(notifyCalls, 1);
   assert.equal(result.ok, true);
+});
+
+test('retryPoolDislocationSnapshotOperation never retries or bypasses shared cooldown on 429 or ProviderCooldownError', async () => {
+  for (const err of [
+    Object.assign(new Error('Provider global:gateway.liquify.com is cooling down'), { name: 'ProviderCooldownError' }),
+    Object.assign(new Error('Request failed (429) for /thorchain/pools'), { status: 429 })
+  ]) {
+    const contexts = [];
+    await assert.rejects(
+      retryPoolDislocationSnapshotOperation(async (context) => {
+        contexts.push(context);
+        throw err;
+      }, { attempts: 3, baseDelayMs: 0, sleep: async () => {} }),
+      err
+    );
+    assert.deepEqual(contexts, [{ attempt: 1, bypassSharedCooldown: false }]);
+  }
+});
+
+test('pool-dislocation reuses fresh thornode-core pools and oracle_prices within skew window and falls back to core oracle on error', async () => {
+  const coreSnapshot = {
+    payload: {
+      pools: AVAILABLE_POOLS,
+      oracle_prices: {
+        prices: [
+          { symbol: 'BTC', price: '100' },
+          { symbol: 'USDT', price: '1' }
+        ]
+      },
+      inbound_addresses: [
+        { chain: 'BTC', halted: false, global_trading_paused: false, chain_trading_paused: false }
+      ],
+      field_meta: {
+        pools: { status: 'fresh', fetched_at: '2026-07-29T12:04:50.000Z' },
+        oracle_prices: { status: 'fresh', fetched_at: '2026-07-29T12:04:50.000Z' },
+        inbound_addresses: { status: 'fresh', fetched_at: '2026-07-29T12:04:50.000Z' }
+      }
+    }
+  };
+
+  // 1. 5m grid snapshot reuses fresh (12s old) thornode-core pools + oracle_prices with 0 live THORNode calls
+  //    and still publishes an aligned liveSpot against live Binance bookTickers.
+  const snapshot = await collectPoolDislocationSnapshot({
+    now: () => new Date('2026-07-29T12:05:02.000Z'),
+    getThorNodeCoreSnapshot: async () => coreSnapshot,
+    fetchBinance: async () => [{ symbol: 'BTCUSDT', bidPrice: '99', askPrice: '101' }]
+  });
+  assert.equal(snapshot.sources.pool.status, 'fresh');
+  assert.equal(snapshot.sources.pool.observed_at, '2026-07-29T12:04:50.000Z');
+  assert.equal(snapshot.sources.oracle.status, 'fresh');
+  assert.equal(snapshot.sources.oracle.observed_at, '2026-07-29T12:04:50.000Z');
+  assert.ok(snapshot.liveSpot);
+  assert.equal(snapshot.rows[0].oraclePriceUsd, 100);
+  assert.equal(snapshot.rows[0].binancePriceUsd, 100);
+
+  // 2. 60s live_spot reuses fresh (12s old) thornode-core pools + oracle_prices with 0 live THORNode calls.
+  const liveSpotResult = await collectPoolDislocationLiveSpot({
+    now: () => new Date('2026-07-29T12:05:02.000Z'),
+    getThorNodeCoreSnapshot: async () => coreSnapshot,
+    fetchBinance: async () => [{ symbol: 'BTCUSDT', bidPrice: '99', askPrice: '101' }]
+  });
+  assert.ok(liveSpotResult.liveSpot);
+  assert.equal(liveSpotResult.sourceObservations.pools_observed_at, '2026-07-29T12:04:50.000Z');
+  assert.equal(liveSpotResult.sourceObservations.oracle_observed_at, '2026-07-29T12:04:50.000Z');
+
+  // 3. Oracle core fallback works when live fetchOracle rejects during cooldown (within 180s fallback max age).
+  const oracleFallback = resolvePoolDislocationCoreOracleFallback(coreSnapshot, {
+    observedAt: '2026-07-29T12:06:00.000Z',
+    maxAgeMs: 180_000
+  });
+  assert.equal(oracleFallback?.observedAt, '2026-07-29T12:04:50.000Z');
+  assert.equal(oracleFallback?.oracle?.prices?.length, 2);
 });

@@ -2,7 +2,10 @@ import { withAdvisoryLock, withAdvisoryLockRetry } from '../db/lock.js';
 import { config } from '../lib/config.js';
 import { requestFromProviders } from '../lib/provider-client.js';
 import { notifyModelReady } from '../shared/live-events.js';
-import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
+import {
+  isProviderRateLimitError,
+  providerLifecycleHooks
+} from '../shared/provider-cooldown.js';
 import { buildAndPublishReadModel, getReadModel } from '../shared/read-models.js';
 import { fetchThorchain } from '../shared/thornode.js';
 import {
@@ -36,6 +39,20 @@ import {
 const LOCK_KEY = 'boonetools:pool-dislocation';
 const BINANCE_TIMEOUT_MS = 6_000;
 const CLOCK_SKEW_TOLERANCE_MS = 30_000;
+// Reuse thornode-core pools/oracle directly when individually fetched within
+// 25s so alignment against live Binance bookTickers stays inside the 30s skew cap.
+const CORE_FRESH_REUSE_MAX_AGE_MS = 25_000;
+
+function isRateLimitOrCooldownError(error) {
+  return Boolean(
+    error
+    && (
+      error?.name === 'ProviderCooldownError'
+      || Number(error?.status) === 429
+      || isProviderRateLimitError(error)
+    )
+  );
+}
 
 function errorMessage(error) {
   return error?.message || String(error || 'unknown provider error');
@@ -85,7 +102,11 @@ export async function retryPoolDislocationSnapshotOperation(operation, options =
         bypassSharedCooldown: attempt > 1
       });
     } catch (error) {
-      if (attempt >= attempts || !isTransientPoolDislocationBackfillError(error)) throw error;
+      // Never bypass the shared circuit breaker or retry in-process on 429 / cooldowns:
+      // punching through an open 429 breaker re-triggers rate limits and extends lockouts.
+      if (attempt >= attempts || isRateLimitOrCooldownError(error) || !isTransientPoolDislocationBackfillError(error)) {
+        throw error;
+      }
       const delayMs = baseDelayMs * (2 ** (attempt - 1));
       await options.onRetry?.({
         attempt,
@@ -123,7 +144,80 @@ export function resolvePoolDislocationCorePoolFallback(snapshot, options = {}) {
   return { pools, observedAt: new Date(observedMs).toISOString(), ageMs: Math.max(0, ageMs) };
 }
 
-async function collectRequiredPoolResult(options, startedAt) {
+export function resolvePoolDislocationCoreOracleFallback(snapshot, options = {}) {
+  const payload = snapshot?.payload && typeof snapshot.payload === 'object'
+    ? snapshot.payload
+    : snapshot;
+  const oracle = coreSnapshotValue(payload, 'oracle_prices');
+  const observedAt = payload?.field_meta?.oracle_prices?.fetched_at;
+  const observedMs = Date.parse(String(observedAt || ''));
+  const requestedMs = Date.parse(String(options.observedAt || ''));
+  const maxAgeMs = Math.max(0, Number(
+    options.maxAgeMs ?? config.poolDislocationCoreFallbackMaxAgeMs
+  ) || 0);
+  const ageMs = requestedMs - observedMs;
+  if (!Array.isArray(oracle?.prices)
+    || oracle.prices.length === 0
+    || !Number.isFinite(observedMs)
+    || !Number.isFinite(requestedMs)
+    || ageMs < -CLOCK_SKEW_TOLERANCE_MS
+    || ageMs > maxAgeMs) {
+    return null;
+  }
+  return { oracle, observedAt: new Date(observedMs).toISOString(), ageMs: Math.max(0, ageMs) };
+}
+
+function resolveFreshCoreField(snapshot, key, { observedAt, maxAgeMs = CORE_FRESH_REUSE_MAX_AGE_MS } = {}) {
+  const payload = snapshot?.payload && typeof snapshot.payload === 'object'
+    ? snapshot.payload
+    : snapshot;
+  const meta = payload?.field_meta?.[key];
+  if (meta?.status && meta.status !== 'fresh') return null;
+  const fetchedMs = Date.parse(String(meta?.fetched_at || ''));
+  const requestedMs = Date.parse(String(observedAt || ''));
+  const ageMs = requestedMs - fetchedMs;
+  if (!Number.isFinite(fetchedMs) || !Number.isFinite(requestedMs)
+    || ageMs < -CLOCK_SKEW_TOLERANCE_MS || ageMs > maxAgeMs) {
+    return null;
+  }
+  const value = coreSnapshotValue(payload, key);
+  if (key === 'pools' && (!Array.isArray(value) || value.length === 0)) return null;
+  if (key === 'oracle_prices' && (!Array.isArray(value?.prices) || value.prices.length === 0)) return null;
+  return { value, observedAt: new Date(fetchedMs).toISOString(), ageMs: Math.max(0, ageMs) };
+}
+
+async function loadCoreSnapshotSafe(options) {
+  if (options.coreSnapshot) return options.coreSnapshot;
+  if (!options.getThorNodeCoreSnapshot && !options.client?.query) return null;
+  try {
+    return await (options.getThorNodeCoreSnapshot || getThorNodeCoreSnapshot)({
+      client: options.client,
+      allowStale: true,
+      cache: false
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function collectRequiredPoolResult(options, startedAt, prefetchedCore = null) {
+  const maxFreshAgeMs = Math.max(0, Number(options.coreFreshReuseMaxAgeMs ?? CORE_FRESH_REUSE_MAX_AGE_MS));
+  if (!options.fetchPools && prefetchedCore) {
+    const freshCorePools = resolveFreshCoreField(prefetchedCore, 'pools', {
+      observedAt: startedAt,
+      maxAgeMs: maxFreshAgeMs
+    });
+    if (freshCorePools) {
+      return {
+        status: 'fulfilled',
+        value: freshCorePools.value,
+        observedAt: freshCorePools.observedAt,
+        poolPriceMethod: 'thornode-asset-tor',
+        fallback: false,
+        reusedCore: true
+      };
+    }
+  }
   const fetchPools = options.fetchPools || ((context = {}) => fetchThorchain('/thorchain/pools', {
     bases: config.poolDislocationThornodeUrls,
     sharedCooldown: !context.bypassSharedCooldown,
@@ -145,7 +239,7 @@ async function collectRequiredPoolResult(options, startedAt) {
     };
   } catch (reason) {
     try {
-      const snapshot = await (options.getThorNodeCoreSnapshot || getThorNodeCoreSnapshot)({
+      const snapshot = prefetchedCore || await (options.getThorNodeCoreSnapshot || getThorNodeCoreSnapshot)({
         client: options.client,
         allowStale: true,
         cache: false
@@ -170,6 +264,55 @@ async function collectRequiredPoolResult(options, startedAt) {
     }
     return { status: 'rejected', reason, observedAt: startedAt };
   }
+}
+
+async function collectOracleResult(options, startedAt, prefetchedCore = null) {
+  const maxFreshAgeMs = Math.max(0, Number(options.coreFreshReuseMaxAgeMs ?? CORE_FRESH_REUSE_MAX_AGE_MS));
+  if (!options.fetchOracle && prefetchedCore) {
+    const freshCoreOracle = resolveFreshCoreField(prefetchedCore, 'oracle_prices', {
+      observedAt: startedAt,
+      maxAgeMs: maxFreshAgeMs
+    });
+    if (freshCoreOracle) {
+      return {
+        status: 'fulfilled',
+        value: freshCoreOracle.value,
+        observedAt: freshCoreOracle.observedAt,
+        fallback: false,
+        reusedCore: true
+      };
+    }
+  }
+  const fetchOracle = options.fetchOracle || ((context = {}) => fetchThorchain('/thorchain/oracle/prices', {
+    bases: config.poolDislocationThornodeUrls,
+    sharedCooldown: !context.bypassSharedCooldown,
+    validateResponse: (payload) => Array.isArray(payload?.prices) ? null : 'Invalid THORChain oracle response'
+  }));
+  const result = await retriedTimedResult(fetchOracle, options, options.now || (() => new Date()));
+  if (result.status === 'fulfilled') return result;
+
+  if (options.allowOracleCoreFallback !== false) {
+    try {
+      const snapshot = prefetchedCore || await loadCoreSnapshotSafe(options);
+      const fallback = resolvePoolDislocationCoreOracleFallback(snapshot, {
+        observedAt: startedAt,
+        maxAgeMs: options.coreFallbackMaxAgeMs
+      });
+      if (fallback) {
+        return {
+          status: 'fulfilled',
+          value: fallback.oracle,
+          observedAt: fallback.observedAt,
+          fallback: true,
+          fallbackAgeMs: fallback.ageMs,
+          reason: result.reason
+        };
+      }
+    } catch {
+      // Preserve live error below.
+    }
+  }
+  return result;
 }
 
 function allConfiguredBinanceSymbols() {
@@ -212,21 +355,23 @@ export async function loadPoolTradingStatus(options = {}) {
 export async function collectPoolDislocationSnapshot(options = {}) {
   const now = options.now || (() => new Date());
   const startedAt = now();
-  const fetchOracle = options.fetchOracle || ((context = {}) => fetchThorchain('/thorchain/oracle/prices', {
-    bases: config.poolDislocationThornodeUrls,
-    sharedCooldown: !context.bypassSharedCooldown,
-    validateResponse: (payload) => Array.isArray(payload?.prices) ? null : 'Invalid THORChain oracle response'
-  }));
+  const shouldPrefetchCore = !options.fetchPools || !options.fetchOracle || !options.fetchInboundAddresses;
+  const prefetchedCore = shouldPrefetchCore ? await loadCoreSnapshotSafe(options) : null;
   const fetchInboundAddresses = options.fetchInboundAddresses
-    || (() => loadPoolTradingStatus(options));
+    || (() => loadPoolTradingStatus({
+      ...options,
+      getThorNodeCoreSnapshot: prefetchedCore
+        ? async () => prefetchedCore
+        : options.getThorNodeCoreSnapshot
+    }));
   const fetchBinance = options.fetchBinance || ((context = {}) => fetchBinanceBookTickers(
     allConfiguredBinanceSymbols(),
     { sharedCooldown: !context.bypassSharedCooldown }
   ));
 
   const [poolResult, oracleResult, binanceResult, inboundResult] = await Promise.all([
-    collectRequiredPoolResult({ ...options, now }, startedAt),
-    retriedTimedResult(fetchOracle, options, now),
+    collectRequiredPoolResult({ ...options, now }, startedAt, prefetchedCore),
+    collectOracleResult({ ...options, now }, startedAt, prefetchedCore),
     retriedTimedResult(fetchBinance, options, now),
     timedResult(fetchInboundAddresses, now)
   ]);
@@ -253,7 +398,15 @@ export async function collectPoolDislocationSnapshot(options = {}) {
         error: errorMessage(poolResult.reason)
       }
       : sourceResult(poolResult),
-    oracle: sourceResult(oracleResult),
+    oracle: oracleResult.fallback
+      ? {
+        status: 'cached',
+        observed_at: oracleResult.observedAt,
+        provider: 'thornode-core-snapshot',
+        age_ms: oracleResult.fallbackAgeMs,
+        error: errorMessage(oracleResult.reason)
+      }
+      : sourceResult(oracleResult),
     binance: sourceResult(binanceResult),
     trading: {
       ...sourceResult(inboundResult),
@@ -264,7 +417,7 @@ export async function collectPoolDislocationSnapshot(options = {}) {
     pools_observed_at: poolResult.status === 'fulfilled' && !poolResult.fallback
       ? poolResult.observedAt
       : null,
-    oracle_observed_at: oracleResult.status === 'fulfilled'
+    oracle_observed_at: oracleResult.status === 'fulfilled' && !oracleResult.fallback
       ? oracleResult.observedAt
       : null,
     binance_observed_at: binanceResult.status === 'fulfilled'
@@ -309,6 +462,17 @@ export async function collectPoolDislocationSnapshot(options = {}) {
 export async function collectPoolDislocationLiveSpot(options = {}) {
   const now = options.now || (() => new Date());
   const providerMode = options.providerMode ?? 'fallback';
+  const maxFreshAgeMs = Math.max(0, Number(options.coreFreshReuseMaxAgeMs ?? CORE_FRESH_REUSE_MAX_AGE_MS));
+  const shouldPrefetchCore = !options.fetchPools || !options.fetchOracle;
+  const prefetchedCore = shouldPrefetchCore ? await loadCoreSnapshotSafe(options) : null;
+  const startedAt = prefetchedCore ? now() : null;
+  const freshCorePools = !options.fetchPools && prefetchedCore
+    ? resolveFreshCoreField(prefetchedCore, 'pools', { observedAt: startedAt, maxAgeMs: maxFreshAgeMs })
+    : null;
+  const freshCoreOracle = !options.fetchOracle && prefetchedCore
+    ? resolveFreshCoreField(prefetchedCore, 'oracle_prices', { observedAt: startedAt, maxAgeMs: maxFreshAgeMs })
+    : null;
+
   const fetchPools = options.fetchPools || ((context = {}) => fetchThorchain('/thorchain/pools', {
     bases: config.poolDislocationThornodeUrls,
     providerMode,
@@ -327,8 +491,12 @@ export async function collectPoolDislocationLiveSpot(options = {}) {
   ));
 
   const [poolResult, oracleResult, binanceResult] = await Promise.all([
-    retriedTimedResult(fetchPools, options, now),
-    retriedTimedResult(fetchOracle, options, now),
+    freshCorePools
+      ? Promise.resolve({ status: 'fulfilled', value: freshCorePools.value, observedAt: freshCorePools.observedAt })
+      : retriedTimedResult(fetchPools, options, now),
+    freshCoreOracle
+      ? Promise.resolve({ status: 'fulfilled', value: freshCoreOracle.value, observedAt: freshCoreOracle.observedAt })
+      : retriedTimedResult(fetchOracle, options, now),
     retriedTimedResult(fetchBinance, options, now)
   ]);
 
@@ -457,7 +625,10 @@ export async function runPoolDislocationLiveSpot(options = {}) {
       return { ok: true, skipped: true, reason: 'missing_grid_summary' };
     }
 
-    const collected = await (options.collectLiveSpot || collectPoolDislocationLiveSpot)(options);
+    const collected = await (options.collectLiveSpot || collectPoolDislocationLiveSpot)({
+      ...options,
+      client
+    });
     if (!collected?.liveSpot) {
       return {
         ok: true,
