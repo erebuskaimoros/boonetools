@@ -48,6 +48,9 @@ with canonical_events as (
   ) ranked
   where canonical_rank = 1
 )`;
+// The live-state timer supplies earnings. Allow one extra interval for scheduling jitter.
+const EARNINGS_REFRESH_SECONDS = 5 * 60;
+const EARNINGS_STALE_AFTER_MS = 2 * EARNINGS_REFRESH_SECONDS * 1000;
 const COMPLETED_DAY_RECONCILIATION_LAG_MS = 15 * 60 * 1000;
 
 let seedPromise;
@@ -640,7 +643,7 @@ export function buildRujiraBaseLayerEarningsPayload(seed, databaseRows, now = ne
 
   const latestDatabaseRow = sortedDatabaseRows.at(-1) || null;
   const latestSnapshotMs = Date.parse(latestDatabaseRow?.snapshot_time || '');
-  const stale = !Number.isFinite(latestSnapshotMs) || now.getTime() - latestSnapshotMs > 5 * 60 * 1000;
+  const stale = !Number.isFinite(latestSnapshotMs) || now.getTime() - latestSnapshotMs >= EARNINGS_STALE_AFTER_MS;
   const totalInflowUsd = daily.at(-1)?.cumulative_usd || baselineInventoryUsd;
   const unpricedDenoms = [...unpricedDenomSet].sort();
   const generatedAt = latestDatabaseRow?.snapshot_time || seed?.meta?.generatedAt || null;
@@ -668,7 +671,7 @@ export function buildRujiraBaseLayerEarningsPayload(seed, databaseRows, now = ne
       method: 'weighted-routable-balance-delta-live',
       live: Boolean(latestDatabaseRow),
       stale,
-      refreshIntervalSeconds: 120,
+      refreshIntervalSeconds: EARNINGS_REFRESH_SECONDS,
       historicalSeedGeneratedAt: seed?.meta?.generatedAt || null,
       lastDay: daily.at(-1)?.day_start || null,
       dayCount: daily.length,

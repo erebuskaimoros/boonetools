@@ -387,8 +387,18 @@ Midgard reconciliation only after a WebSocket reconnect/generation bump or once
 per 24 hours (advancing `fromHeight` to `max_height + 1` and sharing one
 `/health` lookup across all three VS contracts). Historical backfill retries
 use a 30-second timeout with exponential backoff (1h up to 24h) on repeated
-failures. Shared daily and weekly open RUNE price buckets use a
-60-minute TTL and route `/health` through `midgard-health:v1`. Saved RUNE fees
+failures.
+
+Generated fees use Midgard `/history/rune?interval=hour` for the UTC hour of
+each swap. Migration `095_rujira_base_fee_hourly_prices.sql` creates
+`rujira_base_fee_rune_price_hours` and queues existing locally priced history.
+An open hour has a five-minute cache lifetime. Its events are revalued once
+the hour closes and Midgard confirms coverage via `midgard-health:v1`.
+The daily and weekly charts sum event values and show a fee-weighted rate.
+Imported Dune rows keep their original USD amounts. Reserve and POL settlements
+continue to use daily prices with a 60-minute cache for the open day.
+
+Saved RUNE fees
 remain usable while USD valuation is pending. `unpriced_events`,
 `unpriced_fee_rune`, and `priced_fee_usd` describe each aggregate;
 `liquidity_fee_usd` is null when positive fees lack prices. Corresponding global

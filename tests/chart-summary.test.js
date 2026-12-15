@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { summarizeMetric, buildSummaryCards, selectSummaryRows, selectIndexSummaryRows, formatSummaryValue } from '../src/lib/charts/summary.js';
-import { appLayerSummaryMetrics, prepareAppLayerChart } from '../src/lib/app-layer/charts.js';
+import { appLayerSummary, appLayerSummaryMetrics, prepareAppLayerChart } from '../src/lib/app-layer/charts.js';
 import { buildSystemIncomePolChart, buildSystemIncomePolFeeChart } from '../src/lib/system-income-pol/model.js';
 import { POL_TRACKER_SERIES } from '../src/lib/pol-tracker/model.js';
 
@@ -143,4 +143,19 @@ test('App Layer fee summaries count only valued observations, not unpriced fees 
   const unpriced = summarizeMetric([rows.at(-1)], appLayerSummaryMetrics('generated')[0]);
   assert.equal(unpriced.total, null);
   assert.equal(unpriced.count, 0);
+});
+
+test('App Layer distinguishes a partial subtotal from fully priced day statistics in the selected window', () => {
+  const rows = prepareAppLayerChart({ grain: 'daily', rows: [
+    { bucket_start: '2026-12-13', liquidity_fee_usd: 12, unpriced_events: 0 },
+    { bucket_start: '2026-12-15', liquidity_fee_usd: null, priced_fee_usd: 438.64, unpriced_events: 26, unpriced_fee_rune: 1.6382, swap_events: 617 }
+  ] }, 'generated');
+  const today = appLayerSummary(rows, 'generated', { startDay: '2026-12-15', endDay: '2026-12-15' });
+  assert.equal(today.cards[0].value, 438.64);
+  assert.equal(today.partiallyPriced, true);
+  const all = appLayerSummary(rows, 'generated');
+  assert.deepEqual(all.cards.map(card => card.value), [450.64, 12, 12, 12]);
+  const prior = appLayerSummary(rows, 'generated', { startDay: '2026-12-13', endDay: '2026-12-13' });
+  assert.equal(prior.partiallyPriced, false);
+  assert.equal(prior.cards[0].value, 12);
 });

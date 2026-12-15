@@ -5,10 +5,10 @@ import { config } from '../lib/config.js';
 import { isProviderRateLimitError } from '../../../shared/provider-policy.js';
 
 const NAMESPACE = 'midgard-rune-history:v1';
-const DAY_MS = 86400000;
+const HOUR_MS = 3600000;
+const DAY_MS = 24 * HOUR_MS;
 export const RUJIRA_RUNE_PRICE_OPEN_TTL_MS = 60 * 60 * 1000;
 function day(value) { return new Date(value).toISOString().slice(0, 10); }
-function startMs(value) { return Date.parse(`${day(value)}T00:00:00Z`); }
 const MAX_RECOVERY_RETRIES = 2;
 const MAX_RECOVERY_WAIT_MS = 120_000;
 
@@ -33,10 +33,13 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   const currentTime = () => options.now ? new Date(typeof options.now === 'function' ? options.now() : options.now) : new Date();
   const now = currentTime();
   const nowMs = now.getTime();
-  const interval = options.interval === 'week' ? 'week' : 'day';
-  const width = interval === 'week' ? 7 * DAY_MS : DAY_MS;
+  const interval = ['hour', 'week'].includes(options.interval) ? options.interval : 'day';
+  const hourly = interval === 'hour';
+  const width = hourly ? HOUR_MS : interval === 'week' ? 7 * DAY_MS : DAY_MS;
+  const format = hourly ? ms => new Date(ms).toISOString() : day;
+  const precision = hourly ? HOUR_MS : DAY_MS;
   const base = (options.bases || MIDGARD_BASES)[0];
-  const openTtlMs = Math.max(60_000, Number(options.openTtlMs) || RUJIRA_RUNE_PRICE_OPEN_TTL_MS);
+  const openTtlMs = Math.max(60_000, Number(options.openTtlMs) || (hourly ? 300_000 : RUJIRA_RUNE_PRICE_OPEN_TTL_MS));
   const fetcher = options.fetchMidgard || fetchMidgard;
   const healthFetcher = options.fetchMidgardHealth || fetchMidgardHealth;
   const signal = options.signal || options.request?.signal;
@@ -71,9 +74,10 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   }
   const load = options.loadCached || loadAcquisition;
   const save = options.saveCached || saveAcquisition;
-  const wanted = [...new Set(starts.map(day))].sort().map((start) => ({
-    start, end: day(startMs(start) + width), from: startMs(start), to: startMs(start) + width
-  })).filter((bucket) => bucket.from <= nowMs);
+  const startTimes = starts.map(value => Math.floor(new Date(value).getTime() / precision) * precision);
+  const wanted = [...new Set(startTimes)].filter(from => from <= nowMs)
+    .sort((a, b) => a - b)
+    .map(from => ({ start: format(from), end: format(from + width), from, to: from + width }));
   const rows = [];
   const missing = [];
   const errors = [];
@@ -105,7 +109,12 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   const closed = ranges.filter((range) => range.closed);
   const requestLimit = Math.max(1, Number(options.requestLimit) || 2);
   const available = Math.max(0, requestLimit - open.length);
-  const offset = closed.length > available && available > 0 ? Math.floor(nowMs / openTtlMs) % closed.length : 0;
+  // Finalize the hour that just ended first. Rotate other disjoint ranges
+  // so an unavailable historical price cannot indefinitely block its peers.
+  if (hourly) closed.reverse();
+  const justClosed = hourly && closed[0]?.to === Math.floor(nowMs / HOUR_MS) * HOUR_MS;
+  const offset = !justClosed && closed.length > available && available > 0
+    ? Math.floor(nowMs / openTtlMs) % closed.length : 0;
   const selected = [...open, ...closed.slice(offset), ...closed.slice(0, offset)].slice(0, requestLimit);
   let watermark = 0;
   const selectedClosed = selected.filter((range) => range.closed);
@@ -125,7 +134,7 @@ export async function loadRujiraRunePrices(client, starts, options = {}) {
   }
   for (const range of selected) {
     if (range.closed && watermark < range.to) {
-      errors.push(`Midgard has not completed ${day(range.to - width)}`);
+      errors.push(`Midgard has not completed ${format(range.to - width)}`);
       continue;
     }
     try {

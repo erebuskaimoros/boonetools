@@ -242,3 +242,19 @@ test('dashboard payload replaces static days with DB snapshots and rebuilds tota
   assert.equal(payload.meta.live, true);
   assert.equal(payload.meta.stale, false);
 });
+
+test('earnings allow scheduler jitter on a five-minute cadence and flag missed updates', () => {
+  const rows = [{
+    day_start: '2026-12-14',
+    snapshot_time: '2026-12-14T08:46:59Z',
+    inflow_usd: 0
+  }];
+  const metadataAt = (time) => buildRujiraBaseLayerEarningsPayload(
+    {}, rows, new Date(time)
+  ).meta;
+
+  assert.equal(metadataAt('2026-12-14T08:52:08Z').stale, false);
+  assert.equal(metadataAt('2026-12-14T08:52:08Z').refreshIntervalSeconds, 300);
+  assert.equal(metadataAt('2026-12-14T08:57:00Z').stale, true);
+  assert.equal(buildRujiraBaseLayerEarningsPayload({}, []).meta.stale, true);
+});

@@ -190,26 +190,26 @@ No database migration or cache reset is required. See
 
 ### App Layer generated-fee pricing recovery
 
-Deploy backend before frontend. No migration, new timer, quota reset, cache
-deletion, or historical action rescan is required. The normal five-minute
-`boonetools-rujira-base-fees.service` prices already saved events using the
-matching weekly RUNE/USD observation. Let an active job finish; an idle job may
-be started once deliberately to verify recovery.
+Deploy the backend first. Migration `095_rujira_base_fee_hourly_prices.sql`
+queues the UTC hours of existing included, positive non-Dune fees. The normal
+five-minute `boonetools-rujira-base-fees.service` handles up to 48 hours per
+pass, prioritizing the current and previous hours. Conversion runs gradually
+without clearing old USD values, resetting quotas or rescanning swaps.
+A finalized hourly price also covers late events in that hour.
 
-Ordinary `/history/rune` failures have their own cooldown family. Pricing has
-a shared bound of two recovery retries and 120 seconds of waiting across the
-invocation; gateway 429/Retry-After and request-budget deferrals remain binding.
-The configured primary, interval boundaries, cache provenance, and existing
-nonzero event valuations remain unchanged.
+The pricing worker requests at most two Midgard history ranges per pass,
+plus the shared recovery allowance of two retries and 120 seconds of waiting.
+Gateway rate limits and request budgets still apply. The current hour is
+provisional. Midgard must confirm aggregation through the end of an hour
+before its price can be finalized.
 
-Check the recorded job's pricing result and the public
-`app-layer-base-fees` response: unpriced event/RUNE counts should decrease and
-known USD subtotals should increase without changing native fee totals.
-Missing prices must remain nullable USD values, including mixed buckets and
-cumulative totals. Reload the dashboard and verify Unpriced/partial labels,
-native RUNE amounts, chart gaps, and daily/weekly/monthly summaries. A successful
-pricing pass does not repair missing legacy action history; those gaps remain
-unavailable instead of becoming zero-fee days.
+Check `stats_json.pricing` for request counts, errors and updated events.
+On `/functions/v1/app-layer-base-fees`, track `pendingPriceHours` and
+`provisionalPriceHours` separately from `unpricedEventCount`. An hour may
+still have a previous USD valuation during conversion. USD totals can move
+in either direction while the RUNE amounts stay fixed. Check that a partially
+priced day displays a marked subtotal and that a wholly unpriced day stays
+blank. Historical activity gaps remain unknown.
 
 ### Pool Analysis endpoint isolation and short health recovery
 

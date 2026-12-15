@@ -35,8 +35,8 @@ presentation-only field.
 | `/rapid-swaps-summary` | `rapid-swaps-summary:v1` | `boonetools-analytics-read-models` | 1m / 150s |
 | `/rapid-swaps-swap-history` | `rapid-swaps-market-history:v1` | `boonetools-rapid-swaps-market-history` | 30m / 60m |
 | `/node-votes-summary` | `node-votes-summary:v1` | `boonetools-node-votes-summary` | 1m / 150s |
-| `/app-layer-live-state` | `app-layer-live-state:v3` | `boonetools-app-layer-live-state` | 2m / 5m minimum |
-| `/app-layer-base-layer-earnings` | `app-layer-base-layer-earnings:v1` | `boonetools-analytics-read-models` | 1m / 330s |
+| `/app-layer-live-state` | `app-layer-live-state:v3` | `boonetools-app-layer-live-state` | 5m / 10m minimum |
+| `/app-layer-base-layer-earnings` | `app-layer-base-layer-earnings:v1` | `boonetools-analytics-read-models` | 1m / 330s for publication, 5m / 10m for the live-state source |
 | `/app-layer-base-fees` | `app-layer-base-fees:v1` | `boonetools-analytics-read-models` | 1m / 330s |
 | `/app-layer-reserve-payments` | `app-layer-reserve-payments:v1` | `boonetools-analytics-read-models` | 1m / 330s |
 | `/tc-fee-dash` | `tc-fee-dash:v1` | `boonetools-analytics-read-models` | 1m / 15m |

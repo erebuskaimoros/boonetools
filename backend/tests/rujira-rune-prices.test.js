@@ -21,7 +21,7 @@ function fixture() {
         lastAggregated: { height: 100, timestamp: unix(NOW) } };
       const params = new URL(requestPath, base).searchParams;
       const from = Number(params.get('from')); const to = Number(params.get('to'));
-      const width = params.get('interval') === 'week' ? 7 * 86400 : 86400;
+      const width = { hour: 3600, day: 86400, week: 7 * 86400 }[params.get('interval')];
       const intervals = [];
       for (let cursor = from; cursor < to; cursor += width) intervals.push({ startTime: cursor, endTime: cursor + width, runePriceUSD: '2' });
       return { intervals };
@@ -218,4 +218,37 @@ test('open daily and weekly RUNE buckets default to a 60m TTL and route /health 
   assert.equal(weekly.rows[0].completed, false);
   assert.equal(Date.parse(weekly.rows[0].expiresAt) - Date.parse(NOW), 60 * 60 * 1000);
   assert.equal(healthCalls.length, 1, 'open-only weekly refresh should not call /health');
+});
+
+test('hourly prices use distinct UTC hours, including an open hour that must be finalized again', async () => {
+  const f = fixture();
+  const starts = ['2026-09-02T10:00:00Z', '2026-09-02T11:00:00Z', '2026-09-02T12:00:00Z'];
+  const options = { ...f.options, interval: 'hour' };
+  const result = await loadRujiraRunePrices({}, starts, options);
+  assert.equal(result.requests, 2);
+  assert.deepEqual(result.rows.map(row => row.start).sort(), starts.map(start => new Date(start).toISOString()));
+  assert.equal(result.rows.every(row => Date.parse(row.end) - Date.parse(row.start) === 3600000), true);
+  assert.equal(result.rows.filter(row => row.completed).length, 2);
+  const open = result.rows.find(row => !row.completed);
+  assert.equal(Date.parse(open.expiresAt) - Date.parse(NOW), 300000);
+  assert.equal([...f.stored.values()].every(entry => entry.identity.interval === 'hour'), true);
+  f.requests.length = 0;
+  const later = '2026-09-02T13:01:00Z';
+  const closed = await loadRujiraRunePrices({}, starts, {
+    ...options, now: later, healthNow: later,
+    fetchMidgardHealth: async () => ({ database: true, inSync: true, lastAggregated: { height: 101, timestamp: unix(later) } })
+  });
+  assert.equal(closed.rows.every(row => row.completed), true);
+  assert.equal(closed.requests, 1);
+  assert.equal(new URL(f.requests[0], base).searchParams.get('from'), String(unix(starts[2])));
+});
+
+test('a daily interval cannot price an hour even with the same start', async () => {
+  const f = fixture();
+  const result = await loadRujiraRunePrices({}, ['2026-09-02T00:00:00Z'], {
+    ...f.options, interval: 'hour',
+    fetchMidgard: (route, opts) => f.options.fetchMidgard(route.replace('interval=hour', 'interval=day'), opts)
+  });
+  assert.equal(result.rows.length, 0);
+  assert.equal(result.pending_buckets, 1);
 });

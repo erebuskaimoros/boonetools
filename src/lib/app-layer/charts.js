@@ -5,7 +5,7 @@ import { denomLabel, fillBucketGaps, formatWeekLabel } from './model.js';
 import { buildAccruedValueTooltipDetails, buildPolAccrualTooltipDetails } from './chart-tooltips.js';
 import { buildTimeSeriesOption, timeSeriesTooltip } from '../charts/time-series.js';
 import { utcDayWindow } from '../charts/viewport.js';
-import { buildSummaryCards, selectSummaryRows } from '../charts/summary.js';
+import { buildSummaryCards, selectSummaryRows, summarizeMetric } from '../charts/summary.js';
 import { reduceObservations } from '../charts/analytics.js';
 import { generatedFeeCoverage, normalizeGeneratedFeeHistory } from './fee-pricing.js';
 
@@ -124,7 +124,7 @@ export const APP_LAYER_CHARTS = Object.freeze({
     details: row => [
       Number.isFinite(row.liquidity_fee_rune)
         ? `${number4.format(row.liquidity_fee_rune)} ${row.fee_coverage_unknown ? 'observed ' : ''}RUNE fees` : 'RUNE fees unavailable',
-      ...(row.rune_price_usd > 0 ? [`${number4.format(row.rune_price_usd)} RUNE/USD`] : []),
+      ...(row.rune_price_usd > 0 ? [`${number4.format(row.rune_price_usd)} fee-weighted RUNE/USD`] : []),
       Number.isFinite(row.cumulative_rune) && !row.history_incomplete
         ? `${number4.format(row.cumulative_rune)} cumulative RUNE` : 'Cumulative RUNE unavailable'
     ]
@@ -161,6 +161,18 @@ function chartValue(row, field, key) {
   return value === null || key === 'generated' || key === 'accrued' && row.fee_coverage_tracked && field !== 'inflow_usd' ? null : 0;
 }
 
+// A subtotal is a display value only. Keep the complete observation null for
+// cumulative lines, rolling windows and per-bucket statistics.
+function partialFeeUsd(row) {
+  return !row.fee_coverage_unknown && row.unpriced_events > 0 && row.priced_fee_usd > 0
+    ? row.priced_fee_usd : null;
+}
+
+function plotValue(row, field, key) {
+  if (field === 'liquidity_fee_usd' && row.unpriced_events > 0) return partialFeeUsd(row);
+  return chartValue(row, field, key);
+}
+
 export function appLayerSummaryMetrics(key) {
   const labels = { accrued: 'Accrued value', collected: 'Retained earnings', paid: 'Payments', pol: 'POL accrued', generated: 'Liquidity fees' };
   const fields = key === 'accrued'
@@ -171,18 +183,43 @@ export function appLayerSummaryMetrics(key) {
 
 export function appLayerSummary(rows, key, window = null, bucket = 'day') {
   const selected = selectSummaryRows(rows, window);
+  const cards = buildSummaryCards(selected, appLayerSummaryMetrics(key), bucket)
+    .map(card => ({ ...card, unavailableLabel: 'Unavailable' }));
+  const tracksFees = key === 'generated' || key === 'accrued' && rows.some(row => row.fee_coverage_tracked);
+  if (!tracksFees) return {
+    cards, partiallyPriced: false, pricedFeeUsd: null,
+    note: 'Statistics use individual periods, including confirmed zeros.'
+  };
+
   const coverage = generatedFeeCoverage(selected);
-  const cards = buildSummaryCards(selected, appLayerSummaryMetrics(key), bucket).map((card, index) => ({
-    ...card,
-    unavailableLabel: coverage.unpricedEvents && (key === 'generated' || key === 'accrued' && index >= 2) ? 'Unpriced' : 'Unavailable'
-  }));
-  const feeNote = [
-    ...(coverage.unpricedEvents ? [`${number4.format(coverage.unpricedRune)} RUNE in ${number2.format(coverage.unpricedEvents)} fee events is unpriced; ${usd2.format(coverage.pricedUsd)} is the known USD subtotal.`] : []),
-    ...(coverage.unknownBuckets ? [`${coverage.unknownBuckets} ${bucket} buckets have unknown fee coverage.`] : []),
-    'Unpriced fees and unknown fee buckets are excluded from USD statistics; they are not zero.'
-  ].join(' ');
-  return { cards, note: key === 'generated' || key === 'accrued' && rows.some(row => row.fee_coverage_tracked)
-    ? feeNote : 'Periodic values, including known empty activity buckets; never sums of the cumulative line.' };
+  const feeIndex = key === 'generated' ? 0 : 2;
+  const feeTotal = cards[feeIndex];
+  const priced = summarizeMetric(selected, { value: row => plotValue(row, 'liquidity_fee_usd', key) });
+  const partiallyPriced = coverage.unpricedEvents > 0 && priced.total > 0;
+  if (partiallyPriced) {
+    feeTotal.value = priced.total;
+    feeTotal.label = 'Liquidity fee subtotal';
+    feeTotal.detail = `${priced.count}/${selected.length} ${bucket}s with priced fees`;
+  }
+  if (coverage.unpricedEvents) {
+    feeTotal.unavailableLabel = 'Unpriced';
+    for (const card of cards.slice(feeIndex + 1)) {
+      if (card.value == null) {
+        card.unavailableLabel = '—';
+        card.detail = `No fully priced ${bucket}s`;
+      }
+    }
+  }
+  const note = [
+    coverage.unpricedEvents && unpricedFeeDetail(coverage.unpricedRune, coverage.unpricedEvents) + '.',
+    coverage.unknownBuckets && `Unknown fee coverage for ${coverage.unknownBuckets} ${bucket}${coverage.unknownBuckets === 1 ? '' : 's'}.`,
+    `Fee averages, highs and lows use only fully priced ${bucket}s.`
+  ].filter(Boolean).join(' ');
+  return { cards, partiallyPriced, pricedFeeUsd: priced.total, note };
+}
+
+function unpricedFeeDetail(rune, events) {
+  return `${number4.format(rune)} RUNE across ${number2.format(events)} fee event${events === 1 ? '' : 's'} awaiting a USD price`;
 }
 
 export function appLayerPresetWindow(rows, range = '30d', grain = 'daily') {
@@ -201,15 +238,25 @@ export function appLayerSeries(key, view = 'bars') {
 
 export function appLayerTooltip(row, { key, view = 'bars', grain = 'daily', hidden = [] }) {
   const config = APP_LAYER_CHARTS[key];
+  const subtotal = partialFeeUsd(row);
+  const missingPrice = view === 'cumulative' ? row.cumulative_unpriced_events : row.unpriced_events;
+  const details = key === 'accrued' && subtotal !== null && Number.isFinite(row.inflow_usd)
+    ? [`TC-retained 01 + 03: ${usd2.format(row.inflow_usd + subtotal)} · known subtotal`]
+    : config.details?.(row, grain) || [];
   return timeSeriesTooltip([
     `${row.day} · ${grain === 'weekly' || grain === 'week' ? 'WEEK' : grain === 'month' ? 'MONTH' : 'DAY'} (UTC)`,
-    ...appLayerSeries(key, view).filter(item => !hidden.includes(item.id)).map(item => ({
-      id: item.id, color: item.colors.mark, fill: view === 'bars' ? item.colors.fill : item.colors.faint,
-      text: `${item.label}: ${Number.isFinite(chartValue(row, item.valueField, key)) ? usd2.format(chartValue(row, item.valueField, key))
-        : (view === 'cumulative' ? row.cumulative_unpriced_events : row.unpriced_events) > 0 ? 'Unpriced' : 'Unavailable'}`
-    })),
-    ...(config.details?.(row, grain) || []),
-    ...(row.unpriced_events > 0 ? [`${number4.format(row.unpriced_fee_rune)} RUNE in ${number2.format(row.unpriced_events)} fee events is unpriced`, `${usd2.format(row.priced_fee_usd || 0)} known USD subtotal`] : []),
+    ...appLayerSeries(key, view).filter(item => !hidden.includes(item.id)).map(item => {
+      const value = plotValue(row, item.valueField, key);
+      const isSubtotal = item.valueField === 'liquidity_fee_usd' && subtotal !== null;
+      const amount = Number.isFinite(value) ? usd2.format(value) : missingPrice > 0 ? 'Unpriced' : 'Unavailable';
+      return {
+        id: item.id, color: item.colors.mark, fill: view === 'bars' ? item.colors.fill : item.colors.faint,
+        text: `${item.label}: ${amount}${isSubtotal ? ' · priced subtotal' : ''}`
+      };
+    }),
+    ...details,
+    ...(row.unpriced_events > 0 ? [unpricedFeeDetail(row.unpriced_fee_rune, row.unpriced_events)] : []),
+    ...(view === 'cumulative' && subtotal !== null ? [`${usd2.format(subtotal)} priced fees this period`] : []),
     ...(view === 'cumulative' && row.cumulative_unpriced_events > 0 ? [`${number4.format(row.cumulative_unpriced_fee_rune)} cumulative RUNE fees are unpriced`] : []),
     ...(row.fee_coverage_unknown ? ['Fee coverage unavailable · not a verified zero']
       : row.filledBucket ? ['Empty activity bucket · cumulative carried forward'] : []),
@@ -231,21 +278,34 @@ export function buildAppLayerOption(rows, { key = 'accrued', view = 'bars', grai
       stack: view === 'bars' && descriptors.length > 1 ? 'app-value' : undefined,
       areaFill: view === 'cumulative' ? item.colors.faint : undefined,
       symbolSize: view === 'cumulative' && rows.length <= 45 ? 5 : 0,
-      data: rows.map(row => chartValue(row, item.valueField, key))
+      data: rows.map(row => {
+        const value = plotValue(row, item.valueField, key);
+        return item.valueField === 'liquidity_fee_usd' && partialFeeUsd(row) !== null
+          ? { value, itemStyle: { borderColor: TERMINAL_CHART_PALETTE.amber } }
+          : value;
+      }),
+      ...(item.valueField === 'liquidity_fee_usd' ? {
+        rollingData: rows.map(row => chartValue(row, item.valueField, key))
+      } : {})
     })),
     tooltip: row => appLayerTooltip(row, { key, view, grain, hidden }),
     groupedTooltip: key === 'generated' || key === 'accrued' ? (row, context) => {
       const selected = context.rows;
       const coverage = generatedFeeCoverage(selected);
+      const sum = field => reduceObservations(selected, selected.map(point => plotValue(point, field, key)), 'sum');
+      const fees = sum('liquidity_fee_usd');
       const combined = {
         ...selected.at(-1), day: `${row.fromDay} → ${row.throughDay}`,
         unpriced_events: coverage.unpricedEvents, unpriced_fee_rune: coverage.unpricedRune,
-        priced_fee_usd: coverage.pricedUsd, fee_coverage_unknown: coverage.unknownBuckets > 0,
+        priced_fee_usd: fees,
+        liquidity_fee_usd: coverage.unpricedEvents ? null : fees,
+        inflow_usd: sum('inflow_usd'),
+        fee_coverage_unknown: coverage.unknownBuckets > 0,
+        rune_price_usd: null,
         liquidity_fee_rune: selected.some(point => Number.isFinite(point.liquidity_fee_rune))
           ? selected.reduce((sum, point) => sum + (point.liquidity_fee_rune || 0), 0) : null,
-        accrued_value_usd: reduceObservations(selected, selected.map(point => chartValue(point, 'accrued_value_usd', key)), 'sum')
+        accrued_value_usd: sum('accrued_value_usd')
       };
-      for (const item of descriptors) combined[item.valueField] = reduceObservations(selected, selected.map(point => chartValue(point, item.valueField, key)), view === 'cumulative' ? 'last' : 'sum');
       return appLayerTooltip(combined, { key, view, grain: context.grain, hidden: context.hidden });
     } : null
   });

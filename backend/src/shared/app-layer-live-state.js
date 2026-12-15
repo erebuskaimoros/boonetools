@@ -11,7 +11,7 @@ import { refreshRujiraBaseLayerEarnings } from './rujira-base-layer-earnings.js'
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import {
   getThorNodeCoreSnapshot,
-  isThorNodeCoreSnapshotStale
+  isThorNodeCoreFieldUsable
 } from './thornode-core-snapshot.js';
 
 // The v2 snapshot adds per-collector balances and conversion actions. Keep it
@@ -396,14 +396,14 @@ export async function fetchAppLayerLiveStatePayload(options = {}) {
   const previous = options.previousSnapshot || null;
   const invalidation = options.collectorInvalidation || null;
   const core = options.coreSnapshot?.payload || options.coreSnapshot || null;
-  const coreStale = isThorNodeCoreSnapshotStale(options.coreSnapshot, ['network', 'pools']);
   const fetchThor = options.fetchThorchain || ((path) => fetchThorchain(path, {
     cooldownClient: options.cooldownClient
   }));
   let network;
   let pools;
   if (core) {
-    if (coreStale || !core.network || !Array.isArray(core.pools)) {
+    if (!isThorNodeCoreFieldUsable(options.coreSnapshot, 'network', { nowMs })
+      || !isThorNodeCoreFieldUsable(options.coreSnapshot, 'pools', { nowMs })) {
       throw new Error('Durable THORNode core snapshot is stale or incomplete');
     }
     network = core.network;

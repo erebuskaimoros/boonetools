@@ -208,3 +208,40 @@ test('unpriced fee coverage survives weekly/monthly grouping and rolling average
   assert.match(groupedTooltip, /observed RUNE fees/);
   assert.match(groupedTooltip, /Fee coverage unavailable/);
 });
+
+test('App Layer plots a known fee subtotal without converting gaps or unpriced days to zero', () => {
+  const partial = {
+    bucket_start: '2026-12-15', liquidity_fee_usd: null, priced_fee_usd: 438.64180781,
+    liquidity_fee_rune: 1015.00114981, swap_events: 617, unpriced_events: 26,
+    unpriced_fee_rune: 1.63815528, pricing_complete: false, cumulative_usd: null
+  };
+  const points = prepareAppLayerChart({ grain: 'daily', rows: [
+    { ...partial, bucket_start: '2026-12-13', priced_fee_usd: 0, unpriced_events: 617 },
+    partial
+  ] }, 'generated');
+  const option = buildAppLayerOption(points, { key: 'generated' });
+  assert.deepEqual(option.series[0].data.map(barValue), [null, null, partial.priced_fee_usd]);
+  assert.equal(points.at(-1).liquidity_fee_usd, null);
+  assert.equal(points.at(-1).cumulative_usd, null);
+  const accrued = prepareAppLayerChart({ grain: 'daily', rows: [
+    { ...partial, fee_coverage_tracked: true, inflow_usd: 17, accrued_value_usd: null }
+  ] }, 'accrued');
+  const stack = buildAppLayerOption(accrued, { key: 'accrued' });
+  assert.deepEqual(stack.series.map(item => barValue(item.data[0])), [17, partial.priced_fee_usd]);
+});
+
+test('grouped fee bars include partial USD while the rolling average waits for all prices', () => {
+  const daily = Array.from({ length: 7 }, (_, i) => ({
+    bucket_start: '2026-12-' + (14 + i), liquidity_fee_usd: 3, priced_fee_usd: 3,
+    unpriced_events: 0, cumulative_usd: (i + 1) * 3
+  }));
+  const pending = { ...daily[6], liquidity_fee_usd: null, priced_fee_usd: 2, unpriced_events: 1 };
+  const points = prepareAppLayerChart({ grain: 'daily', rows: [...daily.slice(0, 6), pending] }, 'generated');
+  const options = { key: 'generated', analysis: { grain: 'week', rolling: ['generated-7d'] } };
+  const week = buildAppLayerOption(points, options);
+  assert.equal(barValue(week.series[0].data[0]), 20);
+  assert.equal(week.series[1].data[0], null);
+  const complete = buildAppLayerOption(prepareAppLayerChart({ grain: 'daily', rows: daily }, 'generated'), options);
+  assert.equal(barValue(complete.series[0].data[0]), 21);
+  assert.equal(complete.series[1].data[0], 3);
+});

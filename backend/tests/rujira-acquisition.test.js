@@ -43,6 +43,7 @@ test('Reserve and Base Fee prices use completed buckets before making another pr
   try {
     const client = { query: async (sql) => ({ rows: sql.includes('select min(block_time)')
       ? [{ min_time: '2026-08-01T00:00:00Z', max_time: '2026-08-01T12:00:00Z' }]
+      : sql.includes('hour_start') ? [{ hour_start: new Date('2026-08-01T00:00:00Z'), completed_at: new Date() }]
       : sql.includes('distinct') ? [{ day: '2026-08-01', bucket_start: '2026-08-01' }] : [], rowCount: 0 }) };
     const options = { loadPrices: async () => [{ start: '2026-08-01', end: '2026-08-02', price: 2, completed: true }] };
     await refreshRujiraReservePaymentPrices(client, options);

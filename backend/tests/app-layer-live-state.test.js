@@ -429,3 +429,56 @@ test('handleAppLayerLiveState serves app-layer-live-state:v3 with max-age=10, mu
   assert.equal(legacyResult.body.stale, true);
   assert.equal(legacyResult.body.model_revision, '2026-12-05T17:00:00.000Z#legacyetag99');
 });
+
+test('App Layer can refresh collector balances with recent network and pool data during a core slowdown', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { fetchAppLayerLiveStatePayload } = await import('../src/shared/app-layer-live-state.js');
+  const now = () => new Date('2026-12-14T08:55:44Z');
+  const calls = [];
+  const payload = {
+    stale: true,
+    network: fallbackPayload('/thorchain/network'),
+    pools: fallbackPayload('/thorchain/pools'),
+    field_meta: {
+      network: { status: 'reused', fetched_at: '2026-12-14T08:53:34Z' },
+      pools: { status: 'reused', fetched_at: '2026-12-14T08:53:03Z' },
+      brune_nodes: { status: 'reused', fetched_at: '2026-12-14T02:14:53Z' }
+    }
+  };
+  const result = await fetchAppLayerLiveStatePayload({
+    now,
+    coreSnapshot: { payload },
+    fetchThorchain: async (route) => {
+      calls.push(route);
+      return fallbackPayload(route);
+    }
+  });
+
+  assert.deepEqual(result.network, payload.network);
+  assert.deepEqual(result.pools, payload.pools);
+  assert.equal(calls.filter((route) => route.includes('/balances/')).length, 5);
+  assert.equal(calls.some((route) => route.startsWith('/thorchain/')), false);
+});
+
+test('App Layer rejects expired or failed pricing inputs even on a fresh core snapshot', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { fetchAppLayerLiveStatePayload } = await import('../src/shared/app-layer-live-state.js');
+  const current = { status: 'cached', fetched_at: '2026-12-14T08:54:30Z' };
+  for (const key of ['pools', 'network']) {
+    for (const invalid of [
+      { status: 'cached', fetched_at: '2026-12-14T08:44:00Z' },
+      { ...current, status: 'error' }
+    ]) {
+      const payload = {
+        network: fallbackPayload('/thorchain/network'),
+        pools: fallbackPayload('/thorchain/pools'),
+        field_meta: { network: current, pools: current, [key]: invalid }
+      };
+      await assert.rejects(fetchAppLayerLiveStatePayload({
+        now: () => new Date('2026-12-14T08:55:44Z'),
+        coreSnapshot: { payload },
+        fetchThorchain: async (route) => fallbackPayload(route)
+      }), /stale or incomplete/);
+    }
+  }
+});

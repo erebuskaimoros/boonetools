@@ -925,7 +925,7 @@
               class="spot-usd"
               class:pending={item.usdPending}
               title={item.usdPending
-                ? 'Cached RUNE spot price unavailable; authoritative weekly/daily pricing pending'
+                ? (item.kind === 'base_fee' ? 'Waiting for hourly RUNE/USD pricing' : 'Waiting for daily RUNE/USD pricing')
                 : `Spot estimate at $${number4.format(item.spotRunePriceUsd)}/RUNE${item.spotPriceAsOf ? ` (${formatDateTime(item.spotPriceAsOf)})` : ''}`}
             >
               {item.usdPending ? 'USD PENDING' : `~${usd2.format(item.spotUsdEstimate)}`}
@@ -1426,6 +1426,17 @@
       {generatedFeeSource} · {generatedFeeBackfillLabel}. Scan scope:
       {generatedFeeScope}
     </p>
+    {#if generatedFeeMeta?.priceBasis}
+      <p class="scope-note">
+        {generatedFeeMeta.priceBasis}
+        {#if generatedFeeMeta.provisionalPriceHours}
+          Open hours use provisional prices until Midgard confirms them.
+        {/if}
+        {#if generatedFeeMeta.pendingPriceHours}
+          {number2.format(generatedFeeMeta.pendingPriceHours)} UTC hours awaiting prices. Prior valuations remain visible during conversion.
+        {/if}
+      </p>
+    {/if}
     {#if generatedFeePricingNote}<TerminalAlert tone="warn">{generatedFeePricingNote}</TerminalAlert>{/if}
     {#if generatedFeeTrackedContracts.length}
       <p class="scope-note">
@@ -1451,7 +1462,7 @@
         <AppLayerChart bind:this={generatedFeesChart} chartKey="generated" pick={generatedPick}
           view={view.generated} range={chartRange.generated} onZoom={(active) => markZoomed('generated', active)}
           loading={generatedFeesLoading} loadingText="loading generated-fee scan" emptyText="no generated-fee rows available"
-          ariaLabel="Weekly and cumulative generated base-layer fees" />
+          ariaLabel="Generated base-layer liquidity fees" />
       </div>
 
       <div class="side-panel blue-p">

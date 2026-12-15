@@ -2020,46 +2020,77 @@ export async function processRujiraBaseFeeBlocks(client, options = {}) {
   return stats;
 }
 
+// The partial index finds new events. The small hours table also queues the
+// historical conversion and revisits provisional prices after the hour closes.
 export async function refreshRujiraBaseFeePrices(client, options = {}) {
+  const now = new Date(typeof options.now === 'function' ? options.now() : options.now ?? Date.now());
   const { rows } = await client.query(
-    `select distinct to_char(date_trunc('week', block_time at time zone 'UTC'), 'YYYY-MM-DD') as bucket_start
-     from rujira_base_fee_events
-     where block_time is not null and included = true and source <> 'dune'
-       and rune_price_usd = 0 and liquidity_fee_rune > 0
-     order by bucket_start`
+    `with needed as (
+       select distinct date_trunc('hour', block_time, 'UTC') as hour_start
+       from rujira_base_fee_events
+       where block_time is not null and included and source <> 'dune'
+         and rune_price_usd = 0 and liquidity_fee_rune > 0
+       union
+       select hour_start from rujira_base_fee_rune_price_hours where completed_at is null
+     )
+     select hour_start, completed_at
+     from needed left join rujira_base_fee_rune_price_hours using (hour_start)
+     where hour_start <= $1::timestamptz
+     order by (hour_start >= date_trunc('hour', $1::timestamptz, 'UTC') - interval '1 hour') desc,
+              last_attempt_at nulls first, hour_start desc
+     limit 48`,
+    [now]
   );
-  if (!rows.length) return { weeks: 0, priced_events: 0 };
-  const neededWeeks = rows.map((row) => row.bucket_start);
-  const loaded = await (options.loadPrices || loadRujiraRunePrices)(client, neededWeeks, {
-    ...options, interval: 'week', bases: config.rujiraBaseFeesMidgardUrls
-  });
+  if (!rows.length) return { hours: 0, priced_events: 0 };
+  const needed = rows.filter(row => !row.completed_at).map(row => row.hour_start.toISOString());
+  const loaded = needed.length ? await (options.loadPrices || loadRujiraRunePrices)(client, needed, {
+    ...options, interval: 'hour', bases: config.rujiraBaseFeesMidgardUrls
+  }) : [];
   const prices = Array.isArray(loaded) ? loaded : loaded.rows;
-  if (prices.length) await client.query(
-    `insert into rujira_base_fee_rune_price_weeks as current (week_start, week_end, rune_price_usd, source_json, fetched_at)
-     select start::date, "end"::date, price, source_json, coalesce("observedAt", now())
-     from jsonb_to_recordset($1::jsonb) as price(start text, "end" text, price double precision, source_json jsonb, "observedAt" timestamptz)
-     on conflict (week_start) do update set week_end = excluded.week_end,
-       rune_price_usd = excluded.rune_price_usd, source_json = excluded.source_json, fetched_at = excluded.fetched_at
-     where (current.week_end, current.rune_price_usd, current.source_json, current.fetched_at)
-       is distinct from (excluded.week_end, excluded.rune_price_usd, excluded.source_json, excluded.fetched_at)`,
-    [JSON.stringify(prices)]
-  );
-  // Historical event valuations are preserved once assigned. An included
-  // unpriced event triggers only its matching week; excluded events in that
-  // same week retain the previous pricing behavior. The explicit boolean keys
-  // allow both sides of the pending-price index to use bounded UTC time ranges.
+
+  // Publish an observation and revalue its events atomically. Failed lookups
+  // leave existing USD intact. Late arrivals in a finalized hour only need
+  // the already stored rate. Always use half-open UTC bounds on block_time.
   const updateResult = await client.query(
-    `update rujira_base_fee_events event
-     set rune_price_usd = price.rune_price_usd, liquidity_fee_usd = event.liquidity_fee_rune * price.rune_price_usd, updated_at = now()
-     from rujira_base_fee_rune_price_weeks price
-     where price.week_start = any($1::date[]) and price.rune_price_usd > 0
-       and event.block_time is not null and event.source <> 'dune' and event.rune_price_usd = 0
+    `with observations as (
+       select * from jsonb_to_recordset($1::jsonb) as p(
+         start timestamptz, "end" timestamptz, price double precision,
+         source_json jsonb, "observedAt" timestamptz, completed boolean
+       ) where "end" = start + interval '1 hour' and price > 0 and price < 'Infinity'
+     ), refreshed as (
+       insert into rujira_base_fee_rune_price_hours as saved
+         (hour_start, rune_price_usd, source_json, fetched_at, completed_at, last_attempt_at)
+       select hour_start, price, coalesce(source_json, '{}'::jsonb),
+              case when price is not null then coalesce("observedAt", now()) end,
+              case when completed then coalesce("observedAt", now()) end, now()
+       from unnest($2::timestamptz[]) as wanted(hour_start)
+       left join observations on start = hour_start
+       on conflict (hour_start) do update set
+         rune_price_usd = coalesce(excluded.rune_price_usd, saved.rune_price_usd),
+         source_json = case when excluded.fetched_at is null then saved.source_json else excluded.source_json end,
+         fetched_at = coalesce(excluded.fetched_at, saved.fetched_at),
+         completed_at = excluded.completed_at,
+         last_attempt_at = excluded.last_attempt_at
+       where saved.completed_at is null
+       returning hour_start, rune_price_usd
+     ), applicable as (
+       select hour_start, rune_price_usd from refreshed
+       union all
+       select hour_start, rune_price_usd from rujira_base_fee_rune_price_hours
+       where completed_at is not null and hour_start = any($3::timestamptz[])
+     )
+     update rujira_base_fee_events event
+     set rune_price_usd = price.rune_price_usd,
+         liquidity_fee_usd = event.liquidity_fee_rune * price.rune_price_usd, updated_at = now()
+     from applicable price
+     where price.rune_price_usd > 0 and event.source <> 'dune' and event.liquidity_fee_rune > 0
        and event.included = any(array[true, false])
-       and event.block_time >= (price.week_start::timestamp at time zone 'UTC')
-       and event.block_time < ((price.week_start + 7)::timestamp at time zone 'UTC')`,
-    [neededWeeks]
+       and event.block_time >= price.hour_start and event.block_time < price.hour_start + interval '1 hour'
+       and (event.rune_price_usd, event.liquidity_fee_usd) is distinct from
+           (price.rune_price_usd, event.liquidity_fee_rune * price.rune_price_usd)`,
+    [JSON.stringify(prices), needed, rows.map(row => row.hour_start)]
   );
-  return { weeks: prices.length, priced_events: Number(updateResult.rowCount) || 0,
+  return { hours: prices.length, priced_events: Number(updateResult.rowCount) || 0,
     requests: loaded.requests || 0, pending_buckets: loaded.pending_buckets || 0,
     recovery_retries: loaded.recovery_retries || 0, recovery_wait_ms: loaded.recovery_wait_ms || 0,
     ...(loaded.errors?.length ? { error: loaded.errors.join('; ') } : {}) };
@@ -2161,6 +2192,10 @@ async function fetchDashboardStats(client) {
   );
   const events = await client.query(
     `select count(*)::bigint as total_events,
+            (select count(*) from rujira_base_fee_rune_price_hours
+              where rune_price_usd is null) as pending_price_hours,
+            (select count(*) from rujira_base_fee_rune_price_hours
+              where rune_price_usd is not null and completed_at is null) as provisional_price_hours,
             count(*) filter (where included)::bigint as included_events,
             count(*) filter (where not included)::bigint as excluded_events,
             count(distinct height) filter (where included)::bigint as active_heights,
@@ -2266,7 +2301,8 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
             coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
             coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
             ${PRICING_AGGREGATES},
-            coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
+            coalesce(sum(liquidity_fee_usd) filter (where rune_price_usd > 0)
+              / nullif(sum(liquidity_fee_rune) filter (where rune_price_usd > 0), 0), 0) as rune_price_usd
      from rujira_base_fee_events
      where included = true
        and block_time is not null
@@ -2280,7 +2316,8 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
             coalesce(sum(liquidity_fee_rune), 0) as liquidity_fee_rune,
             coalesce(sum(liquidity_fee_usd), 0) as liquidity_fee_usd,
             ${PRICING_AGGREGATES},
-            coalesce(avg(nullif(rune_price_usd, 0)), 0) as rune_price_usd
+            coalesce(sum(liquidity_fee_usd) filter (where rune_price_usd > 0)
+              / nullif(sum(liquidity_fee_rune) filter (where rune_price_usd > 0), 0), 0) as rune_price_usd
      from rujira_base_fee_events
      where included = true
        and block_time is not null
@@ -2375,8 +2412,10 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
   const firstHeight = Number(stats.events.min_height) || 0;
   const latestHeight = Number(stats.events.max_height) || Number(recentResult.rows[0]?.height) || 0;
   const updatedAt = toIsoString(stats.events.updated_at || sync.updated_at);
+  const pendingPriceHours = Number(stats.events.pending_price_hours) || 0;
+  const provisionalPriceHours = Number(stats.events.provisional_price_hours) || 0;
   const revisionHash = sha256(JSON.stringify({
-    latestHeight,
+    latestHeight, pendingPriceHours, provisionalPriceHours,
     includedEvents: Number(stats.events.included_events) || 0,
     totalFeeRune: roundNumber(totalFeeRune, 8),
     totalFeeUsd: pricing.liquidity_fee_usd,
@@ -2449,6 +2488,11 @@ export async function getRujiraBaseFeesDashboardPayload(client = { query }) {
       unpricedEventCount: pricing.unpriced_events,
       unpricedFeeRune: pricing.unpriced_fee_rune,
       pricingComplete: pricing.pricing_complete,
+      priceBasis: sourceProvider === 'dune' ? 'Imported fees retain their source USD values.'
+        : 'Each fee uses the Midgard RUNE/USD price for its UTC hour.'
+          + (usesDune ? ' Imported Dune fees retain their source USD values.' : ''),
+      pendingPriceHours,
+      provisionalPriceHours,
       updatedAt,
       wsListener: stats.listener
         ? {
