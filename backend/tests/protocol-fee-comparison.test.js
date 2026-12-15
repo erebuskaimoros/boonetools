@@ -288,19 +288,21 @@ test('20221 deployed mint-event evidence reconciles the direct upgrade and compo
   assert.equal(proof.observations[2].executionVersion, 20221);
 });
 
-test('runtime 20307 is refused once fee-funded rewards replace minted emissions', async () => {
+test('runtimes 20307 and 20310 are refused once fee-funded rewards replace minted emissions', async () => {
   // From 20307 a governance-set epoch switches validator rewards from newly
   // minted FLIP to collected fees; the stored emission rate then mints nothing.
-  for (const feeRewardsActivationEpoch of [497, 400]) {
-    const fixture = rpcFixture(20307, { feeRewardsActivationEpoch });
-    await assert.rejects(createChainflipReader(fixture).issuance('2026-09-17'), {
-      code: 'CHAINFLIP_RUNTIME_REVIEW', message: /fee-funded rewards/
-    });
-  }
-  // A later epoch, or no stored value (the pallet default), still mints.
-  for (const feeRewardsActivationEpoch of [498, 4294967295, null]) {
-    const row = await createChainflipReader(rpcFixture(20307, { feeRewardsActivationEpoch })).issuance('2026-09-17');
-    assert.deepEqual(row.runtimes, [20307]);
+  for (const specVersion of [20307, 20310]) {
+    for (const feeRewardsActivationEpoch of [497, 400]) {
+      const fixture = rpcFixture(specVersion, { feeRewardsActivationEpoch });
+      await assert.rejects(createChainflipReader(fixture).issuance('2026-09-17'), {
+        code: 'CHAINFLIP_RUNTIME_REVIEW', message: /fee-funded rewards/
+      });
+    }
+    // A later epoch, or no stored value (the pallet default), still mints.
+    for (const feeRewardsActivationEpoch of [498, 4294967295, null]) {
+      const row = await createChainflipReader(rpcFixture(specVersion, { feeRewardsActivationEpoch })).issuance('2026-09-17');
+      assert.deepEqual(row.runtimes, [specVersion]);
+    }
   }
   // Earlier runtimes have no such switch and are not asked for it.
   const earlier = rpcFixture(20222, { feeRewardsActivationEpoch: 400 });
@@ -327,7 +329,28 @@ test('20222 and 20307 deployed mint events equal the emission rate across both u
   assert.equal(at(15632241).executionVersion, 20307);
 });
 
-for (const specVersion of [20215, 20216, 20218, 20219, 20221, 20222, 20307]) {
+test('20310 deployed mint events equal the emission rate across the upgrade and compounding boundary', async () => {
+  const proof = JSON.parse(await readFile(new URL('../../knowledge/chainflip-runtime-20310-verification.json', import.meta.url), 'utf8'));
+  assert.equal(proof.deployedCodeHashes[20307], CHAINFLIP_REVIEWED_CODE_HASHES[20307]);
+  assert.equal(proof.deployedCodeHashes[20310], CHAINFLIP_REVIEWED_CODE_HASHES[20310]);
+  assert.deepEqual(proof.upgradeHeights, { 20310: 16123699 });
+  assert.equal(proof.observations.length, 8);
+  for (const row of proof.observations) {
+    assert.equal(row.codeHash, CHAINFLIP_REVIEWED_CODE_HASHES[row.postVersion]);
+    assert.equal(row.mintedAmountsAtomic.length, row.mintedEventCount);
+    const minted = row.mintedAmountsAtomic.reduce((sum, amount) => sum + BigInt(amount), 0n);
+    assert.equal(minted.toString(), row.mintedAtomic);
+    assert.equal(minted.toString(), row.authorityEmissionAtomic);
+    assert.equal(row.backupEmissionAtomic, '0');
+    assert.equal(row.feeRewardsActivationEpoch, null);
+  }
+  const at = height => proof.observations.find(row => row.height === height);
+  assert.deepEqual([at(16123699).executionVersion, at(16123699).postVersion], [20307, 20310]);
+  assert.equal(at(16123700).executionVersion, 20310);
+  assert.notEqual(at(16123800).authorityEmissionAtomic, at(16123799).authorityEmissionAtomic);
+});
+
+for (const specVersion of [20215, 20216, 20218, 20219, 20221, 20222, 20307, 20310]) {
   test(`post-September-29 Chainflip runtime ${specVersion} collects exact daily issuance`, async () => {
     assert.match(CHAINFLIP_REVIEWED_CODE_HASHES[specVersion], /^0x[0-9a-f]{64}$/);
     const fixture = rpcFixture(specVersion);

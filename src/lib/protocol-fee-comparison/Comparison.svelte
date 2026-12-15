@@ -19,10 +19,13 @@
     request?.abort(); request = new AbortController();
     try {
       let result;
-      if (import.meta.env.DEV) {
+      try {
+        result = await booneToolsApi.get('/protocol-fee-comparison', { signal: request.signal });
+      } catch (backendFailure) {
+        if (!import.meta.env.DEV || backendFailure?.name === 'AbortError') throw backendFailure;
         const response = await fetch('/__protocol-fee-comparison', { signal: request.signal });
         result = await response.json(); if (!response.ok) throw new Error(result.error);
-      } else result = await booneToolsApi.get('/protocol-fee-comparison', { signal: request.signal });
+      }
       if (destroyed || current !== generation) return;
       payload = result; error = '';
       if (!Chart) {

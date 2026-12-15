@@ -9,9 +9,10 @@ const TIMESTAMP_KEY = '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d
 // Delegated runtimes refresh every 150 blocks before authorship; all cuts,
 // including the operator's rounding remainder, sum exactly to the mint budget.
 // Legacy runtimes use the separately guarded one-block-delayed rate below.
-// 20222 has identical emission sources to 20221. 20307 is admitted only while
-// its fee-reward switch is inactive, checked at each day's last block; evidence
-// is in knowledge/chainflip-runtime-20307-verification.json.
+// 20222 has identical emission sources to 20221. 20307 and 20310 are admitted
+// only while their fee-reward switch is inactive, checked at each day's last
+// block; evidence is in knowledge/chainflip-runtime-20307-verification.json and
+// knowledge/chainflip-runtime-20310-verification.json.
 // Unknown runtimes fail closed.
 export const LEGACY_CHAINFLIP_RUNTIMES = new Set([11003, 11005, 11006]);
 export const AUDITED_CHAINFLIP_RUNTIMES = new Set([
@@ -22,11 +23,11 @@ export const AUDITED_CHAINFLIP_RUNTIMES = new Set([
   20112, 20113, 20114, 20115, 20116, 20117, 20118, 20119, 20120,
   20200, 20201, 20202, 20203, 20204, 20205, 20206, 20207, 20208, 20209, 20210, 20211, 20212, 20213, 20214,
   20215, 20216, 20218, 20219, 20221, 20222,
-  20307
+  20307, 20310
 ]);
 // Runtimes where validator rewards switch from minted FLIP to collected fees
 // once Validator.CurrentEpoch >= Flip.FeeRewardsActivationEpoch.
-export const FEE_REWARD_SWITCH_CHAINFLIP_RUNTIMES = new Set([20307]);
+export const FEE_REWARD_SWITCH_CHAINFLIP_RUNTIMES = new Set([20307, 20310]);
 const FEE_REWARDS_ACTIVATION_KEY = '0xeb20d33519ac778c3e52b5f3678a05c84ed00ccd7fce2be012d284c859cdad44';
 const CURRENT_EPOCH_KEY = '0xb6f721401e7d28a603334d8815fea1682fab6b64c3edd8d1058aa85954ea5db9';
 const FEE_REWARDS_INACTIVE_EPOCH = 4294967295n; // pallet default (u32::MAX) when unset
@@ -39,7 +40,8 @@ export const CHAINFLIP_REVIEWED_CODE_HASHES = Object.freeze({
   20219: '0x9643c0fc68dbecf366fb348422c66573c05eaf2e5019ee045ca154cd069ffb09',
   20221: '0x919738d09a31a59288cceadb76161280312bdcaea56c6cf9c9ed74f654bfa952',
   20222: '0xa096af48573cf28d5012dfff0a3a87d7fed3b4dd9813b72d023db442c95794ba',
-  20307: '0x3fd3b50f343fce22605dec320a70f1ee117ff2899b45471c6c2c6a82d595eff6'
+  20307: '0x3fd3b50f343fce22605dec320a70f1ee117ff2899b45471c6c2c6a82d595eff6',
+  20310: '0x82ef3b561e9b3de585846c08186543b6af0d3cf4f91528579ed2adbc9c8201bc'
 });
 export const COMPOUNDING_BLOCKS = 150;
 
