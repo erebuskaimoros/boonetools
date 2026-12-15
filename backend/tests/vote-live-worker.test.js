@@ -1147,3 +1147,161 @@ test('vote-live-worker stop executes unlisten queries sequentially without overl
     `unlisten ${CHAIN_HEAD_NOTIFY_CHANNEL}`
   ]);
 });
+
+test('vote-live handler schedules one bounded follow-up verify when a protocol set_mimir wake reads stale unchanged mimir', async () => {
+  const clock = createFakeClock();
+  const coreCalls = [];
+  let statusCalls = 0;
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    mimirVerifyDelayMs: 12_000,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields, minimumHeight }) => {
+      const attempt = coreCalls.length + 1;
+      coreCalls.push({ attempt, fields: [...forceFields].sort(), minimumHeight });
+      // Attempt 1 hits a lagging replica (HALTSIGNINGBTC unchanged);
+      // Attempt 2 (verify at height + 1) observes HALTSIGNINGBTC changed.
+      const changedMimirKeys = attempt === 1 ? [] : ['HALTSIGNINGBTC'];
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: `rev-${attempt}`,
+        height: minimumHeight,
+        observedSourceHeight: minimumHeight,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: [],
+        changedMimirKeys
+      };
+    },
+    runNodeVotesSummary: async () => ({
+      ok: true,
+      committed: true,
+      revision: `sum-${clock.now()}`,
+      model: {
+        generatedAt: new Date(clock.now()).toISOString(),
+        publishedAt: new Date(clock.now()).toISOString(),
+        payload: { stats: { latest_height: 29110395, total_vote_events: 100 } }
+      }
+    }),
+    runStatusLiveScheduler: async () => {
+      statusCalls += 1;
+      return {
+        ok: true,
+        runId: `st-${statusCalls}`,
+        model: {
+          generatedAt: new Date(clock.now()).toISOString(),
+          publishedAt: new Date(clock.now()).toISOString()
+        }
+      };
+    },
+    notifyModelReady: async () => ({ ok: true, notified: true })
+  });
+
+  handler.handleWake({
+    kind: 'vote',
+    height: 29110394,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+
+  // Initial debounced flush at 1.5s hits the lagging replica.
+  await clock.advanceBy(2_000);
+  assert.equal(coreCalls.length, 1);
+  assert.equal(coreCalls[0].minimumHeight, 29110394);
+  assert.deepEqual(coreCalls[0].fields, ['inbound_addresses', 'lastblock', 'mimir', 'node_mimirs']);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+
+  // 12s after the first flush, the bounded one-shot verify runs at height + 1 with minimal fields.
+  await clock.advanceBy(13_000);
+  assert.equal(coreCalls.length, 2);
+  assert.equal(coreCalls[1].minimumHeight, 29110395);
+  assert.deepEqual(coreCalls[1].fields, ['inbound_addresses', 'lastblock', 'mimir']);
+  assert.equal(statusCalls, 2);
+
+  // No further retries after the one-shot verify.
+  await clock.advanceBy(30_000);
+  assert.equal(coreCalls.length, 2);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+
+  // When a protocol wake already sees the changed key on the first fetch, no verify is scheduled.
+  handler.handleWake({
+    kind: 'vote',
+    height: 29110420,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(20_000);
+  assert.equal(coreCalls.length, 3);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+
+  await handler.stop();
+});
+
+test('vote-live handler never loops verify on truly unchanged values and skips verify for individual set_node_mimir votes', async () => {
+  const clock = createFakeClock();
+  const coreCalls = [];
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    mimirVerifyDelayMs: 12_000,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    refreshThorNodeCoreFields: async ({ forceFields, minimumHeight }) => {
+      coreCalls.push({ fields: [...forceFields].sort(), minimumHeight });
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: `rev-${coreCalls.length}`,
+        height: minimumHeight,
+        observedSourceHeight: minimumHeight,
+        refreshedFields: [...forceFields],
+        reusedFields: [],
+        failedFields: [],
+        changedMimirKeys: []
+      };
+    },
+    runNodeVotesSummary: async () => ({ ok: true, committed: false, skipped: true }),
+    runStatusLiveScheduler: async () => ({ ok: true, skipped: true }),
+    notifyModelReady: async () => ({ ok: true, notified: true })
+  });
+
+  // Individual validator vote on a halt key (set_node_mimir, no quorum set_mimir) must NOT trigger verify.
+  handler.handleWake({
+    kind: 'vote',
+    height: 29110500,
+    keys: ['HALTBTCTRADING'],
+    eventKinds: ['set_node_mimir'],
+    mimirChanged: true,
+    statusHaltChanged: false
+  });
+  await clock.advanceBy(30_000);
+  assert.equal(coreCalls.length, 1);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 0);
+
+  // Protocol set_mimir where value stays identical even on verify must run at most 1 follow-up verify.
+  handler.handleWake({
+    kind: 'vote',
+    height: 29110510,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(60_000);
+  assert.equal(coreCalls.length, 3);
+  assert.equal(coreCalls[2].minimumHeight, 29110511);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+
+  await handler.stop();
+});

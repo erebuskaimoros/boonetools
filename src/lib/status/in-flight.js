@@ -500,9 +500,10 @@ export function buildHaltsModel(mimir = {}, inboundAddresses = [], currentHeight
           });
         }
       }
-      if (inbound?.halted && !globalChainHalt && !globalNodePauseActive) {
-        signingHaltedChains.add(chain);
-      }
+      // Note: THORNode's `/thorchain/inbound_addresses` sets `halted` to
+      // `global_trading_paused || chain_trading_paused` (not signing halts).
+      // `signingHaltedChains` is derived strictly from Mimir above to match
+      // `shared/status/model.js` and Bifrost's signing halt checks.
     }
   }
 

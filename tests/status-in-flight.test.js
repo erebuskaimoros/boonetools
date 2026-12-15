@@ -1147,3 +1147,50 @@ test('buildInFlightModel resolves affiliate logos/names for streaming, completed
   assert.equal(limit.affiliates[0].brandId, 'vultisig');
   assert.equal(limit.affiliates[0].name, 'Vultisig');
 });
+
+test('buildHaltsModel and buildInFlightModel do not treat trading-only inbound.halted as a signing halt', () => {
+  const currentHeight = 29_110_400;
+  // Mirrors THORNode /thorchain/inbound_addresses when HALTBTCTRADING=1 and HALTSIGNINGBTC=0:
+  // Halted = isGlobalTradingPaused || isChainTradingPaused -> true even though signing is enabled.
+  const tradingOnlyHalts = buildHaltsModel(
+    { HALTBTCTRADING: 1, HALTSIGNINGBTC: 0, HALTBTCCHAIN: 0 },
+    [{ chain: 'BTC', halted: true, global_trading_paused: false, chain_trading_paused: true }],
+    currentHeight,
+    6
+  );
+  assert.equal(tradingOnlyHalts.tradingHaltedChains.has('BTC'), true);
+  assert.equal(tradingOnlyHalts.signingHaltedChains.has('BTC'), false);
+
+  const model = buildInFlightModel({
+    currentHeight,
+    secondsPerBlock: 6,
+    pools: [{ asset: 'BTC.BTC', asset_tor_price: '10000000000000' }],
+    network: { rune_price_in_tor: '50000000' },
+    mimir: { HALTBTCTRADING: 1, HALTSIGNINGBTC: 0, HALTBTCCHAIN: 0 },
+    inboundAddresses: [
+      { chain: 'BTC', halted: true, global_trading_paused: false, chain_trading_paused: true }
+    ],
+    outboundQueue: [
+      {
+        chain: 'BTC',
+        coin: { asset: 'BTC.BTC', amount: '10000000' },
+        to_address: 'bc1qdest',
+        in_hash: 'AAA111',
+        memo: 'OUT:AAA111',
+        height: currentHeight - 5
+      }
+    ]
+  });
+  assert.equal(model.outboundQueue.signingPausedCount, 0);
+  assert.equal(model.outboundQueue.byChain[0].signingHalted, false);
+  assert.equal(model.outboundQueue.rows[0].status, 'signing');
+
+  // Actual signing halt or full chain halt still marks BTC signing paused.
+  const signingHalt = buildHaltsModel(
+    { HALTBTCTRADING: 1, HALTSIGNINGBTC: 1 },
+    [{ chain: 'BTC', halted: true, chain_trading_paused: true }],
+    currentHeight,
+    6
+  );
+  assert.equal(signingHalt.signingHaltedChains.has('BTC'), true);
+});

@@ -3,9 +3,12 @@ import test from 'node:test';
 
 import {
   BRUNE_STATE_QUERY_PATH,
+  MIMIR_DISAGREEMENT_COOLDOWN_MS,
   THORNODE_CORE_FIELDS,
   buildTargetedThorNodeCoreSnapshot,
   buildThorNodeCoreSnapshot,
+  diffMimirKeys,
+  hasInboundMimirHaltDisagreement,
   isThorNodeCoreFieldUsable,
   isThorNodeCoreSnapshotStale,
   refreshThorNodeCoreFields
@@ -877,4 +880,119 @@ test('isThorNodeCoreFieldUsable reuses valid recent fields even when outer snaps
     }
   };
   assert.equal(isThorNodeCoreFieldUsable(errored, 'upgrade_proposals', { nowMs }), false);
+});
+
+test('buildThorNodeCoreSnapshot reconciles cached mimir immediately when fresh inbound_addresses disagrees', async () => {
+  const providers = {
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({ nextChurnHeight: '123456' }),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  };
+
+  let inboundState = [{ chain: 'BTC', halted: false, global_trading_paused: false, chain_trading_paused: false, chain_lp_actions_paused: false }];
+  let mimirState = { HALTTRADING: 0, HALTBTCTRADING: 0 };
+
+  const initial = await buildThorNodeCoreSnapshot({
+    ...providers,
+    now: () => START,
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/inbound_addresses') return inboundState;
+      if (path === '/thorchain/mimir') return mimirState;
+      return payloadFor(path);
+    }
+  });
+  assert.equal(hasInboundMimirHaltDisagreement(initial.inbound_addresses, initial.mimir, 27957812), false);
+
+  // 60s later: inbound_addresses refreshes and reports BTC trading paused, while
+  // cached mimir (10m cadence) still says HALTBTCTRADING=0 -> reconcile mimir immediately.
+  inboundState = [{ chain: 'BTC', halted: true, global_trading_paused: false, chain_trading_paused: true, chain_lp_actions_paused: false }];
+  mimirState = { HALTTRADING: 0, HALTBTCTRADING: 1 };
+
+  const reconcileCalls = [];
+  const reconciled = await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: initial,
+    now: () => new Date(START.getTime() + 60_001),
+    fetchThorchain: async (path) => {
+      reconcileCalls.push(path);
+      if (path === '/thorchain/inbound_addresses') return inboundState;
+      if (path === '/thorchain/mimir') return mimirState;
+      return payloadFor(path);
+    }
+  });
+  assert.equal(reconcileCalls.includes('/thorchain/inbound_addresses'), true);
+  assert.equal(reconcileCalls.includes('/thorchain/mimir'), true);
+  assert.equal(reconciled.mimir.HALTBTCTRADING, 1);
+  assert.equal(reconciled.field_meta.mimir.status, 'fresh');
+  assert.equal(reconciled.field_meta.mimir.refresh_reason, 'inbound_halt_disagreement');
+
+  // If mimir was fetched less than MIMIR_DISAGREEMENT_COOLDOWN_MS ago, do not thrash.
+  const recentMismatch = {
+    ...reconciled,
+    mimir: { HALTTRADING: 0, HALTBTCTRADING: 0 },
+    field_meta: {
+      ...reconciled.field_meta,
+      inbound_addresses: { ...reconciled.field_meta.inbound_addresses, fetched_at: START.toISOString() },
+      mimir: { ...reconciled.field_meta.mimir, fetched_at: new Date(START.getTime() + 60_001).toISOString() }
+    }
+  };
+  const cooledCalls = [];
+  await buildThorNodeCoreSnapshot({
+    ...providers,
+    previousSnapshot: recentMismatch,
+    now: () => new Date(START.getTime() + 60_001 + Math.floor(MIMIR_DISAGREEMENT_COOLDOWN_MS / 2)),
+    fetchThorchain: async (path) => {
+      cooledCalls.push(path);
+      if (path === '/thorchain/inbound_addresses') return inboundState;
+      if (path === '/thorchain/mimir') return mimirState;
+      return payloadFor(path);
+    }
+  });
+  assert.equal(cooledCalls.includes('/thorchain/inbound_addresses'), true);
+  assert.equal(cooledCalls.includes('/thorchain/mimir'), false);
+});
+
+test('buildTargetedThorNodeCoreSnapshot reports changedMimirKeys cleanly', async () => {
+  assert.deepEqual(
+    diffMimirKeys({ HALTSIGNINGBTC: 0, HALTBTCTRADING: 1 }, { haltsigningbtc: 1, HALTBTCTRADING: 1 }),
+    ['HALTSIGNINGBTC']
+  );
+  assert.deepEqual(
+    diffMimirKeys({ HALTSIGNINGBTC: 0 }, { HALTSIGNINGBTC: 0 }),
+    []
+  );
+
+  const previous = await buildThorNodeCoreSnapshot({
+    now: () => START,
+    fetchThorchain: async (path) => (
+      path === '/thorchain/mimir' ? { HALTSIGNINGBTC: 0, HALTTRADING: 0 } : payloadFor(path)
+    ),
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({}),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  });
+
+  const lagged = await buildTargetedThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 2_000),
+    previousSnapshot: previous,
+    forceFields: ['mimir'],
+    minimumHeight: 27957812,
+    fetchThorchain: async (path) => (
+      path === '/thorchain/mimir' ? { HALTSIGNINGBTC: 0, HALTTRADING: 0 } : payloadFor(path)
+    )
+  });
+  assert.deepEqual(lagged.changedMimirKeys, []);
+
+  const updated = await buildTargetedThorNodeCoreSnapshot({
+    now: () => new Date(START.getTime() + 14_000),
+    previousSnapshot: lagged.payload,
+    forceFields: ['mimir'],
+    minimumHeight: 27957813,
+    fetchThorchain: async (path) => {
+      if (path === '/thorchain/lastblock') return [{ chain: 'BTC', thorchain: 27957813 }];
+      if (path === '/thorchain/mimir') return { HALTSIGNINGBTC: 1, HALTTRADING: 0 };
+      return payloadFor(path);
+    }
+  });
+  assert.deepEqual(updated.changedMimirKeys, ['HALTSIGNINGBTC']);
 });

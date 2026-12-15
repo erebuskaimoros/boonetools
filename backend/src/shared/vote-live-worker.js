@@ -37,6 +37,7 @@ export const VOTE_LIVE_NODES_MIN_SPACING_MS = 15_000;
 export const VOTE_LIVE_LOCK_RETRY_LIMIT = 3;
 export const VOTE_LIVE_LOCK_RETRY_BACKOFF_MS = 600;
 export const VOTE_LIVE_MAX_META_ITEMS = 20;
+export const VOTE_LIVE_MIMIR_VERIFY_DELAY_MS = 12_000;
 export const WORK_WAKE_PROBE_INTERVAL_MS = 30_000;
 export const WORK_WAKE_PROBE_TIMEOUT_MS = 5_000;
 export const WORK_WAKE_RECONNECT_MS = 3_000;
@@ -189,12 +190,14 @@ function createEmptyBatch(nowMs) {
       versionChanged: false,
       churnChanged: false,
       mimirChanged: false,
+      protocolMimirChanged: false,
       statusHaltChanged: false,
       upgradeChanged: false,
       bondChanged: false,
       bruneChanged: false,
       truncated: false
     },
+    isMimirVerify: false,
     summaryDirty: false,
     firstDirtyAt: nowMs,
     lastDirtyAt: nowMs
@@ -231,6 +234,7 @@ export function createVoteLiveHandler(options = {}) {
   const minNodesSpacingMs = nonNegativeInt(options.minNodesSpacingMs, VOTE_LIVE_NODES_MIN_SPACING_MS);
   const lockRetryLimit = nonNegativeInt(options.lockRetryLimit, VOTE_LIVE_LOCK_RETRY_LIMIT);
   const lockRetryBackoffMs = nonNegativeInt(options.lockRetryBackoffMs, VOTE_LIVE_LOCK_RETRY_BACKOFF_MS);
+  const mimirVerifyDelayMs = nonNegativeInt(options.mimirVerifyDelayMs, VOTE_LIVE_MIMIR_VERIFY_DELAY_MS);
   const maxFlushesPerHour = nonNegativeInt(
     options.maxFlushesPerHour,
     config.nodeVotesLiveMaxFlushesPerHour
@@ -255,6 +259,8 @@ export function createVoteLiveHandler(options = {}) {
   let inFlightBatch = null;
   let inFlightPromise = null;
   let flushTimer = null;
+  let mimirVerifyTimer = null;
+  let pendingMimirVerify = null;
   let lastFlushAt = 0;
   let lastNodesFlushAt = 0;
   let stopped = false;
@@ -269,6 +275,7 @@ export function createVoteLiveHandler(options = {}) {
     coreLockSkips: 0,
     summaryCommits: 0,
     statusLiveCommits: 0,
+    mimirVerifyScheduled: 0,
     budgetDeferred: 0,
     lastFlushError: null
   };
@@ -278,6 +285,14 @@ export function createVoteLiveHandler(options = {}) {
       clearTimeoutFn(flushTimer);
       flushTimer = null;
     }
+  }
+
+  function clearMimirVerifyTimer() {
+    if (mimirVerifyTimer != null) {
+      clearTimeoutFn(mimirVerifyTimer);
+      mimirVerifyTimer = null;
+    }
+    pendingMimirVerify = null;
   }
 
   function pruneBudget(currentMs) {
@@ -314,9 +329,14 @@ export function createVoteLiveHandler(options = {}) {
     flags = {},
     summaryDirty = false,
     preserveFirstDirtyAt = null,
-    markWakeArrival = true
+    markWakeArrival = true,
+    isMimirVerify = false,
+    immediate = false
   }) {
     const currentMs = now();
+    const hadExistingRealDirtyFields = Boolean(
+      pendingBatch && pendingBatch.dirtyFields.size > 0 && !pendingBatch.isMimirVerify
+    );
     if (!pendingBatch) {
       pendingBatch = createEmptyBatch(preserveFirstDirtyAt ?? currentMs);
     } else if (preserveFirstDirtyAt != null) {
@@ -344,14 +364,20 @@ export function createVoteLiveHandler(options = {}) {
     pendingBatch.flags.versionChanged = pendingBatch.flags.versionChanged || Boolean(flags.versionChanged);
     pendingBatch.flags.churnChanged = pendingBatch.flags.churnChanged || Boolean(flags.churnChanged);
     pendingBatch.flags.mimirChanged = pendingBatch.flags.mimirChanged || Boolean(flags.mimirChanged);
+    pendingBatch.flags.protocolMimirChanged = pendingBatch.flags.protocolMimirChanged || Boolean(flags.protocolMimirChanged);
     pendingBatch.flags.statusHaltChanged = pendingBatch.flags.statusHaltChanged || Boolean(flags.statusHaltChanged);
     pendingBatch.flags.upgradeChanged = pendingBatch.flags.upgradeChanged || Boolean(flags.upgradeChanged);
     pendingBatch.flags.bondChanged = pendingBatch.flags.bondChanged || Boolean(flags.bondChanged);
     pendingBatch.flags.bruneChanged = pendingBatch.flags.bruneChanged || Boolean(flags.bruneChanged);
     pendingBatch.flags.truncated = pendingBatch.flags.truncated || Boolean(flags.truncated);
+    if (isMimirVerify) {
+      pendingBatch.isMimirVerify = !hadExistingRealDirtyFields;
+    } else if (markWakeArrival) {
+      pendingBatch.isMimirVerify = false;
+    }
     pendingBatch.summaryDirty = pendingBatch.summaryDirty || Boolean(summaryDirty);
     if (markWakeArrival) {
-      pendingBatch.lastDirtyAt = currentMs;
+      pendingBatch.lastDirtyAt = immediate ? Math.max(0, currentMs - trailingDebounceMs) : currentMs;
     }
   }
 
@@ -541,6 +567,7 @@ export function createVoteLiveHandler(options = {}) {
         ? capturedBatch.flags.churnChanged
         : false,
       mimirChanged: capturedBatch.flags.mimirChanged,
+      protocolMimirChanged: capturedBatch.flags.protocolMimirChanged,
       statusHaltChanged: capturedBatch.flags.statusHaltChanged,
       upgradeChanged: capturedBatch.flags.upgradeChanged,
       bondChanged: fieldsToFlush.includes('nodes') ? capturedBatch.flags.bondChanged : false,
@@ -570,6 +597,7 @@ export function createVoteLiveHandler(options = {}) {
       keys: new Set(capturedBatch.keys),
       nodes: new Set(capturedBatch.nodes),
       flags: flushedFlags,
+      isMimirVerify: Boolean(capturedBatch.isMimirVerify),
       firstDirtyAt: capturedBatch.firstDirtyAt
     };
     stats.flushesStarted += 1;
@@ -708,6 +736,8 @@ export function createVoteLiveHandler(options = {}) {
         }
       }
 
+      const hasNewProtocolWakePending = Boolean(pendingBatch?.flags?.protocolMimirChanged);
+
       // B4: Retain any unrefreshed fields (or un-committed summary) in pendingBatch
       // so safety-net timers or the next wake carry dirtiness forward cleanly.
       if (remainingDirtyFields.length > 0 || retainedSummaryDirty) {
@@ -721,6 +751,10 @@ export function createVoteLiveHandler(options = {}) {
           preserveFirstDirtyAt: inFlightBatch.firstDirtyAt,
           markWakeArrival: false
         });
+      }
+
+      if (!hasNewProtocolWakePending && needsProtocolMimirVerify(inFlightBatch, coreResult)) {
+        scheduleMimirVerify(inFlightBatch);
       }
 
       return {
@@ -747,6 +781,80 @@ export function createVoteLiveHandler(options = {}) {
     return runPromise;
   }
 
+  function needsProtocolMimirVerify(batch, coreResult) {
+    if (stopped || !enabled || mimirVerifyDelayMs <= 0) return false;
+    if (!batch || batch.isMimirVerify) return false;
+    if (!batch.flags.protocolMimirChanged) return false;
+    if (coreResult?.committed !== true) return false;
+    if (!Array.isArray(coreResult.refreshedFields) || !coreResult.refreshedFields.includes('mimir')) {
+      return false;
+    }
+    if (!Array.isArray(coreResult.changedMimirKeys)) return false;
+    const changedSet = new Set(
+      coreResult.changedMimirKeys.map((key) => String(key || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const wokenKeys = [...batch.keys]
+      .map((key) => String(key || '').trim().toUpperCase())
+      .filter(Boolean);
+    if (wokenKeys.length > 0 && !batch.flags.truncated) {
+      const haltKeys = batch.flags.statusHaltChanged
+        ? wokenKeys.filter((key) => isStatusHaltMimirKey(key))
+        : [];
+      const targetKeys = haltKeys.length > 0 ? haltKeys : wokenKeys;
+      return !targetKeys.some((key) => changedSet.has(key));
+    }
+    return changedSet.size === 0;
+  }
+
+  function scheduleMimirVerify(batch) {
+    clearMimirVerifyTimer();
+    const verifyFields = ['lastblock', 'mimir'];
+    if (batch.flags.statusHaltChanged) {
+      verifyFields.push('inbound_addresses');
+    }
+    const sourceHeight = Math.max(0, Number(batch.maxDirtyHeight) || 0);
+    const targetHeight = sourceHeight > 0 ? sourceHeight + 1 : 0;
+    pendingMimirVerify = {
+      sourceHeight,
+      targetHeight,
+      dirtyFields: verifyFields,
+      keys: new Set(batch.keys),
+      nodes: new Set(batch.nodes),
+      flags: {
+        versionChanged: false,
+        churnChanged: false,
+        mimirChanged: true,
+        protocolMimirChanged: true,
+        statusHaltChanged: Boolean(batch.flags.statusHaltChanged),
+        upgradeChanged: false,
+        bondChanged: false,
+        bruneChanged: false,
+        truncated: Boolean(batch.flags.truncated)
+      }
+    };
+    stats.mimirVerifyScheduled += 1;
+    mimirVerifyTimer = setTimeoutFn(() => {
+      const verify = pendingMimirVerify;
+      mimirVerifyTimer = null;
+      pendingMimirVerify = null;
+      if (stopped || !enabled || !verify) return;
+      mergeIntoPending({
+        height: verify.targetHeight,
+        dirtyFields: verify.dirtyFields,
+        keys: verify.keys,
+        nodes: verify.nodes,
+        flags: verify.flags,
+        summaryDirty: false,
+        markWakeArrival: true,
+        isMimirVerify: true,
+        immediate: true
+      });
+      wakeArrivalSeq += 1;
+      scheduleFlush();
+    }, mimirVerifyDelayMs);
+    mimirVerifyTimer?.unref?.();
+  }
+
   function handleWake(wake = {}) {
     if (stopped || !enabled) return false;
     stats.wakesReceived += 1;
@@ -760,18 +868,34 @@ export function createVoteLiveHandler(options = {}) {
     );
     const hasStatusHalt = Boolean(wake.statusHaltChanged)
       || keys.some((key) => isStatusHaltMimirKey(key));
+    const hasExplicitSetMimir = eventKinds.some((k) => k.toLowerCase() === 'set_mimir');
+    const hasProtocolMimir = Boolean(wake.protocolMimirChanged)
+      || hasExplicitSetMimir
+      || (Boolean(wake.statusHaltChanged) && eventKinds.length === 0);
+
+    let mergedKeys = keys;
+    let mergedStatusHalt = hasStatusHalt;
+    let mergedForceFields = forceFields;
+    if (hasProtocolMimir && pendingMimirVerify) {
+      const carried = pendingMimirVerify;
+      clearMimirVerifyTimer();
+      mergedKeys = normalizeStringList([...carried.keys, ...keys]);
+      mergedStatusHalt = mergedStatusHalt || Boolean(carried.flags.statusHaltChanged);
+      mergedForceFields = normalizeStringList([...carried.dirtyFields, ...forceFields]);
+    }
 
     wakeArrivalSeq += 1;
     mergeIntoPending({
       height: wake.height,
-      dirtyFields: forceFields,
-      keys,
+      dirtyFields: mergedForceFields,
+      keys: mergedKeys,
       nodes,
       flags: {
         versionChanged: Boolean(wake.versionChanged) || eventKinds.some((k) => k.toLowerCase().startsWith('set_version')),
         churnChanged: Boolean(wake.churnChanged) || eventKinds.some((k) => k === 'UpdateNodeAccountStatus' || k.toLowerCase() === 'validator_updates'),
         mimirChanged: Boolean(wake.mimirChanged) || eventKinds.some((k) => k === 'set_node_mimir' || k === 'set_mimir'),
-        statusHaltChanged: hasStatusHalt,
+        protocolMimirChanged: hasProtocolMimir,
+        statusHaltChanged: mergedStatusHalt,
         upgradeChanged: Boolean(wake.upgradeChanged) || eventKinds.some((k) => k.toLowerCase().endsWith('upgrade')),
         bondChanged: Boolean(wake.bondChanged) || eventKinds.some((k) => k.toLowerCase() === 'bond'),
         bruneChanged: Boolean(wake.bruneChanged) || eventKinds.some((k) => k.toLowerCase() === 'brune_execute'),
@@ -824,6 +948,7 @@ export function createVoteLiveHandler(options = {}) {
   async function stop() {
     stopped = true;
     clearFlushTimer();
+    clearMimirVerifyTimer();
     if (inFlightPromise) {
       await inFlightPromise.catch(() => {});
     }

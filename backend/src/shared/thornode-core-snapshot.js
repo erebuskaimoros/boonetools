@@ -36,6 +36,7 @@ const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
 const CHURN_FAST_CADENCE_MS = 120_000;
 const OPTIONAL_ERROR_BACKOFF_CAP_MS = 900_000;
+export const MIMIR_DISAGREEMENT_COOLDOWN_MS = 30_000;
 // Only truly auxiliary optional fields take the long cadence error backoff.
 // Status/vote/pool core fields (lastblock, inbound_addresses, mimir, nodes,
 // node_mimirs, pools, oracle_prices, network) retry as soon as provider
@@ -243,6 +244,101 @@ function mimirNumber(mimir, key) {
   const entry = Object.entries(mimir).find(([candidate]) => candidate.toUpperCase() === key);
   const value = Number(entry?.[1]);
   return Number.isFinite(value) ? value : 0;
+}
+
+function buildMimirUpperMap(mimir) {
+  const map = new Map();
+  if (!objectValue(mimir)) return map;
+  for (const [key, value] of Object.entries(mimir)) {
+    const normalized = String(key || '').trim().toUpperCase();
+    if (!normalized) continue;
+    const numeric = Number(value);
+    map.set(normalized, Number.isFinite(numeric) ? numeric : 0);
+  }
+  return map;
+}
+
+function isHeightMimirActiveInMap(mimirByKey, key, height) {
+  const value = mimirByKey.get(key) || 0;
+  return value > 0 && height > 0 && value <= height;
+}
+
+/**
+ * Detect disagreement between a freshly fetched `/thorchain/inbound_addresses`
+ * array and cached `/thorchain/mimir` flags (mirroring THORNode's
+ * `queryInboundAddresses` / `keeper_halt.go`).
+ */
+export function hasInboundMimirHaltDisagreement(inboundAddresses, mimir, currentHeight) {
+  if (!Array.isArray(inboundAddresses) || inboundAddresses.length === 0) return false;
+  if (!objectValue(mimir)) return false;
+  const height = Number(currentHeight) || 0;
+  if (height <= 0) return false;
+
+  const mimirByKey = buildMimirUpperMap(mimir);
+  const nodePauseUntil = mimirByKey.get('NODEPAUSECHAINGLOBAL') || 0;
+  const globalChainHalt = isHeightMimirActiveInMap(mimirByKey, 'HALTCHAINGLOBAL', height)
+    || nodePauseUntil >= height;
+  const globalTradingHalt = isHeightMimirActiveInMap(mimirByKey, 'HALTTRADING', height);
+  const globalLpPaused = isHeightMimirActiveInMap(mimirByKey, 'PAUSELP', height);
+
+  for (const inbound of inboundAddresses) {
+    const chain = String(inbound?.chain || '').trim().toUpperCase();
+    if (!chain) continue;
+
+    const chainHalted = globalChainHalt
+      || isHeightMimirActiveInMap(mimirByKey, `HALT${chain}CHAIN`, height)
+      || isHeightMimirActiveInMap(mimirByKey, `SOLVENCYHALT${chain}CHAIN`, height);
+    const chainTradingPaused = chainHalted
+      || isHeightMimirActiveInMap(mimirByKey, `HALT${chain}TRADING`, height);
+    const chainLpPaused = globalLpPaused
+      || isHeightMimirActiveInMap(mimirByKey, `PAUSELP${chain}`, height);
+
+    if (typeof inbound.chain_trading_paused === 'boolean' && inbound.chain_trading_paused !== chainTradingPaused) {
+      return true;
+    }
+    if (typeof inbound.global_trading_paused === 'boolean' && inbound.global_trading_paused !== globalTradingHalt) {
+      return true;
+    }
+    if (typeof inbound.chain_lp_actions_paused === 'boolean' && inbound.chain_lp_actions_paused !== chainLpPaused) {
+      return true;
+    }
+    if (
+      typeof inbound.halted === 'boolean'
+      && typeof inbound.chain_trading_paused !== 'boolean'
+      && typeof inbound.global_trading_paused !== 'boolean'
+      && inbound.halted !== (globalTradingHalt || chainTradingPaused)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Return sorted uppercase Mimir keys whose effective values differ between
+ * two `/thorchain/mimir` payloads, or `null` if either payload is unavailable.
+ */
+export function diffMimirKeys(previousMimir, nextMimir) {
+  if (!objectValue(previousMimir) || !objectValue(nextMimir)) return null;
+  const prevByUpper = new Map();
+  for (const [key, value] of Object.entries(previousMimir)) {
+    const normalized = String(key || '').trim().toUpperCase();
+    if (normalized) prevByUpper.set(normalized, String(value ?? ''));
+  }
+  const nextByUpper = new Map();
+  for (const [key, value] of Object.entries(nextMimir)) {
+    const normalized = String(key || '').trim().toUpperCase();
+    if (normalized) nextByUpper.set(normalized, String(value ?? ''));
+  }
+  const changed = [];
+  const allKeys = new Set([...prevByUpper.keys(), ...nextByUpper.keys()]);
+  for (const key of allKeys) {
+    if (prevByUpper.get(key) !== nextByUpper.get(key)) {
+      changed.push(key);
+    }
+  }
+  return changed.sort();
 }
 
 function isChurnPaused(mimir, height) {
@@ -507,6 +603,56 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
       payload.warnings.push(`${result.field.key}: ${result.error}${reused ? '; reused last successful value' : ''}`);
     }
   }
+
+  const inboundRefreshed = results.some((result) => result.field.key === 'inbound_addresses' && result.ok);
+  const mimirField = THORNODE_CORE_FIELD_BY_KEY.get('mimir');
+  const mimirMeta = payload.field_meta.mimir || {};
+  const mimirAgeMs = nowMs - timestampMs(mimirMeta.fetched_at);
+  if (
+    inboundRefreshed
+    && mimirField
+    && mimirMeta.status !== 'fresh'
+    && thorSource
+    && !thorSourceError
+    && mimirAgeMs >= MIMIR_DISAGREEMENT_COOLDOWN_MS
+    && hasInboundMimirHaltDisagreement(payload.inbound_addresses, payload.mimir, currentHeight)
+  ) {
+    try {
+      const reconciledMimir = await fetchThor(mimirField.path, {
+        bases: thorSource.base ? [thorSource.base] : options.thornodeBases,
+        providerMode,
+        cooldownClient: options.client,
+        sharedCooldown: options.sharedCooldown,
+        validateResponse: (value) => mimirField.valid(value) ? null : `Invalid ${mimirField.path} response`
+      });
+      if (!mimirField.valid(reconciledMimir)) {
+        throw new Error(`Invalid ${mimirField.path} response`);
+      }
+      payload.mimir = reconciledMimir;
+      payload.field_meta.mimir = {
+        provider: mimirField.provider,
+        cadence_ms: mimirField.cadenceMs,
+        fetched_at: nowIso,
+        status: 'fresh',
+        refresh_reason: 'inbound_halt_disagreement',
+        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {})
+      };
+      delete payload.errors.mimir;
+    } catch (error) {
+      const errText = message(error);
+      payload.field_meta.mimir = {
+        ...mimirMeta,
+        provider: mimirField.provider,
+        cadence_ms: mimirField.cadenceMs,
+        status: Object.prototype.hasOwnProperty.call(payload, 'mimir') ? 'reused' : 'error',
+        last_error_at: nowIso,
+        error: errText
+      };
+      payload.errors.mimir = errText;
+      payload.warnings.push(`mimir: ${errText}; reused last successful value`);
+    }
+  }
+
   const observedChurnInterval = mimirNumber(payload.mimir, 'CHURNINTERVAL') || null;
   const observedMigrating = payload.network?.vaults_migrating === true;
   for (const key of ['midgard_network', 'churns']) {
@@ -727,6 +873,9 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
     : null;
 
   const height = lastblockValue(payload.lastblock) ? extractThorHeight(payload.lastblock) : previousHeight;
+  const changedMimirKeys = refreshedFields.includes('mimir')
+    ? diffMimirKeys(previous?.mimir, payload.mimir)
+    : null;
   return {
     payload,
     height,
@@ -734,6 +883,7 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
     refreshedFields,
     reusedFields,
     failedFields,
+    changedMimirKeys,
     thorSourceError
   };
 }
@@ -846,6 +996,7 @@ export async function refreshThorNodeCoreFields(options = {}) {
       refreshedFields: built.refreshedFields,
       reusedFields: built.reusedFields,
       failedFields: built.failedFields,
+      changedMimirKeys: built.changedMimirKeys,
       runId: published?.runId || null,
       model: published?.model || null
     };
