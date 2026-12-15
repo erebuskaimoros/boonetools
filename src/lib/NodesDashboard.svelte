@@ -2834,7 +2834,14 @@
     background: var(--term-accent-soft);
   }
   .node-row.starred {
+    background: var(--term-amber-soft);
     box-shadow: inset 2px 0 0 var(--term-amber);
+  }
+  .node-row.starred:hover {
+    background: rgba(242, 190, 54, 0.14);
+  }
+  .node-row.starred.expanded {
+    background: rgba(242, 190, 54, 0.13);
   }
   .node-row.churn-out {
     box-shadow: inset 2px 0 0 var(--term-error);
@@ -2858,6 +2865,12 @@
   }
   .matrix-mode .node-row:hover .sticky-node {
     background: var(--term-surface-hover);
+  }
+  .matrix-mode .node-row.starred .sticky-node {
+    background: #1d180c;
+  }
+  .matrix-mode .node-row.starred:hover .sticky-node {
+    background: #27200e;
   }
 
   .col-num { width: 32px; text-align: right; }
