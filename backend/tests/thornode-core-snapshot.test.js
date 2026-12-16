@@ -8,6 +8,7 @@ import {
   buildTargetedThorNodeCoreSnapshot,
   buildThorNodeCoreSnapshot,
   diffMimirKeys,
+  extractCosmosBlockHeight,
   hasInboundMimirHaltDisagreement,
   isThorNodeCoreFieldUsable,
   isThorNodeCoreSnapshotStale,
@@ -995,4 +996,238 @@ test('buildTargetedThorNodeCoreSnapshot reports changedMimirKeys cleanly', async
     }
   });
   assert.deepEqual(updated.changedMimirKeys, ['HALTSIGNINGBTC']);
+  assert.deepEqual(updated.mimir, { HALTSIGNINGBTC: 1, HALTTRADING: 0 });
+});
+
+test('targeted mimir and node_mimirs refresh rejects edge-cached primary behind minimumHeight, falls back to height-verified secondary without tripping cooldown, and guards unverified fallbacks', async () => {
+  assert.equal(extractCosmosBlockHeight({ headers: new Headers({ 'Grpc-Metadata-X-Cosmos-Block-Height': '29124579' }) }), 29124579);
+  assert.equal(extractCosmosBlockHeight({ headers: { 'grpc-metadata-x-cosmos-block-height': '29124578' } }), 29124578);
+  assert.equal(extractCosmosBlockHeight({ headers: new Headers() }), 0);
+
+  const previous = await buildThorNodeCoreSnapshot({
+    now: () => START,
+    fetchThorchain: async (path) => (
+      path === '/thorchain/mimir' ? { HALTSIGNINGBTC: 1, HALTTRADING: 0 } : payloadFor(path)
+    ),
+    fetchMidgardChurns: async () => [],
+    fetchMidgardNetwork: async () => ({}),
+    fetchBifrostScannerInfo: async () => scannerPayload()
+  });
+
+  const originalFetch = globalThis.fetch;
+  const primaryBase = 'https://edge-cached-primary.example';
+  const fallbackBase = 'https://dynamic-fallback.example';
+  const calls = [];
+  const breakerQueries = [];
+  const fakeCooldownClient = {
+    query: async (sql, params) => {
+      breakerQueries.push({ sql: String(sql), params });
+      return { rows: [] };
+    }
+  };
+
+  // 1. Primary /lastblock is current (29124579), but primary /mimir and /mimir/nodes_all
+  // are edge-cached behind minimumHeight (29124578). Secondary proves height >= 29124578.
+  globalThis.fetch = async (url) => {
+    const request = new URL(url);
+    calls.push({ base: request.origin, path: request.pathname });
+    if (request.pathname === '/thorchain/lastblock') {
+      return new Response(JSON.stringify([{ chain: 'BTC', thorchain: 29124579 }]), {
+        headers: {
+          'Content-Type': 'application/json',
+          'Grpc-Metadata-X-Cosmos-Block-Height': '29124579'
+        }
+      });
+    }
+    if (request.pathname === '/thorchain/mimir') {
+      const fromPrimary = request.origin === primaryBase;
+      return new Response(JSON.stringify({ HALTSIGNINGBTC: fromPrimary ? 1 : 0, HALTTRADING: 0 }), {
+        headers: {
+          'Content-Type': 'application/json',
+          'Grpc-Metadata-X-Cosmos-Block-Height': fromPrimary ? '29124570' : '29124579'
+        }
+      });
+    }
+    if (request.pathname === '/thorchain/mimir/nodes_all') {
+      const fromPrimary = request.origin === primaryBase;
+      return new Response(JSON.stringify({ mimirs: fromPrimary ? [] : [{ key: 'HALTSIGNINGBTC', value: 0, signer: 'thor1a' }] }), {
+        headers: {
+          'Content-Type': 'application/json',
+          'Grpc-Metadata-X-Cosmos-Block-Height': fromPrimary ? '29124565' : '29124579'
+        }
+      });
+    }
+    return new Response(JSON.stringify(payloadFor(`${request.pathname}${request.search}`)), {
+      headers: {
+        'Content-Type': 'application/json',
+        'Grpc-Metadata-X-Cosmos-Block-Height': '29124579'
+      }
+    });
+  };
+
+  try {
+    const refreshed = await buildTargetedThorNodeCoreSnapshot({
+      now: () => new Date(START.getTime() + 5_000),
+      previousSnapshot: previous,
+      forceFields: ['mimir', 'node_mimirs'],
+      minimumHeight: 29124578,
+      thornodeBases: [primaryBase, fallbackBase],
+      client: fakeCooldownClient,
+      sharedCooldown: true
+    });
+
+    assert.deepEqual(refreshed.refreshedFields.sort(), ['lastblock', 'mimir', 'node_mimirs']);
+    assert.deepEqual(refreshed.staleRejectedFields, []);
+    assert.equal(refreshed.mimir.HALTSIGNINGBTC, 0);
+    assert.deepEqual(refreshed.changedMimirKeys, ['HALTSIGNINGBTC']);
+    assert.equal(refreshed.payload.field_meta.mimir.response_height, 29124579);
+    assert.equal(refreshed.payload.field_meta.node_mimirs.response_height, 29124579);
+    assert.equal(refreshed.payload.node_mimirs.mimirs.length, 1);
+    assert.ok(calls.some((call) => call.base === primaryBase && call.path === '/thorchain/mimir'));
+    assert.ok(calls.some((call) => call.base === fallbackBase && call.path === '/thorchain/mimir'));
+    assert.equal(
+      breakerQueries.some((entry) => /insert into provider_circuit_breakers/i.test(entry.sql)),
+      false,
+      'stale-height edge cache rejection must not record a cooldown breaker failure'
+    );
+
+    // 2. Fallback missing grpc-metadata-x-cosmos-block-height is rejected (never accepts unverified fallback).
+    calls.length = 0;
+    globalThis.fetch = async (url) => {
+      const request = new URL(url);
+      calls.push({ base: request.origin, path: request.pathname });
+      if (request.pathname === '/thorchain/lastblock') {
+        return new Response(JSON.stringify([{ chain: 'BTC', thorchain: 29124585 }]), {
+          headers: { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124585' }
+        });
+      }
+      if (request.pathname === '/thorchain/mimir') {
+        const fromPrimary = request.origin === primaryBase;
+        return new Response(JSON.stringify({ HALTSIGNINGBTC: 99, HALTTRADING: 0 }), {
+          headers: fromPrimary
+            ? { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124580' }
+            : { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify(payloadFor(`${request.pathname}${request.search}`)), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const unverifiedFallback = await buildTargetedThorNodeCoreSnapshot({
+      now: () => new Date(START.getTime() + 10_000),
+      previousSnapshot: refreshed.payload,
+      forceFields: ['mimir'],
+      minimumHeight: 29124585,
+      thornodeBases: [primaryBase, fallbackBase],
+      sharedCooldown: false
+    });
+    assert.deepEqual(unverifiedFallback.refreshedFields, ['lastblock']);
+    assert.deepEqual(unverifiedFallback.failedFields, ['mimir']);
+    assert.deepEqual(unverifiedFallback.staleRejectedFields, ['mimir']);
+    assert.equal(unverifiedFallback.payload.mimir.HALTSIGNINGBTC, 0, 'must preserve prior mimir instead of accepting unverified fallback');
+
+    // 3. HTTP 503 on the verified primary still stops without falling back to the secondary.
+    calls.length = 0;
+    globalThis.fetch = async (url) => {
+      const request = new URL(url);
+      calls.push({ base: request.origin, path: request.pathname });
+      if (request.pathname === '/thorchain/lastblock') {
+        return new Response(JSON.stringify([{ chain: 'BTC', thorchain: 29124590 }]), {
+          headers: { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124590' }
+        });
+      }
+      if (request.pathname === '/thorchain/mimir') {
+        return new Response('unavailable', { status: 503 });
+      }
+      return new Response(JSON.stringify(payloadFor(`${request.pathname}${request.search}`)), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const primary503 = await buildTargetedThorNodeCoreSnapshot({
+      now: () => new Date(START.getTime() + 15_000),
+      previousSnapshot: refreshed.payload,
+      forceFields: ['mimir'],
+      minimumHeight: 29124590,
+      thornodeBases: [primaryBase, fallbackBase],
+      sharedCooldown: false
+    });
+    assert.deepEqual(primary503.failedFields, ['mimir']);
+    assert.deepEqual(primary503.staleRejectedFields, []);
+    assert.equal(
+      calls.some((call) => call.base === fallbackBase && call.path === '/thorchain/mimir'),
+      false,
+      '503 on verified primary must not fall back to secondary'
+    );
+
+    // 4. Scheduled buildThorNodeCoreSnapshot inbound_halt_disagreement reconcile also rejects
+    // an edge-cached primary /thorchain/mimir and falls back to the height-verified secondary.
+    const disagreementPrevious = {
+      ...refreshed.payload,
+      mimir: { HALTTRADING: 0, HALTBTCTRADING: 0 },
+      inbound_addresses: [{
+        chain: 'BTC',
+        halted: false,
+        global_trading_paused: false,
+        chain_trading_paused: false,
+        chain_lp_actions_paused: false
+      }],
+      field_meta: {
+        ...refreshed.payload.field_meta,
+        lastblock: { ...refreshed.payload.field_meta.lastblock, fetched_at: START.toISOString() },
+        inbound_addresses: { ...refreshed.payload.field_meta.inbound_addresses, fetched_at: START.toISOString() },
+        mimir: { ...refreshed.payload.field_meta.mimir, status: 'cached', fetched_at: START.toISOString() }
+      }
+    };
+    calls.length = 0;
+    globalThis.fetch = async (url) => {
+      const request = new URL(url);
+      calls.push({ base: request.origin, path: request.pathname });
+      if (request.pathname === '/thorchain/lastblock') {
+        return new Response(JSON.stringify([{ chain: 'BTC', thorchain: 29124610 }]), {
+          headers: { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124610' }
+        });
+      }
+      if (request.pathname === '/thorchain/inbound_addresses') {
+        return new Response(JSON.stringify([{
+          chain: 'BTC',
+          halted: true,
+          global_trading_paused: false,
+          chain_trading_paused: true,
+          chain_lp_actions_paused: false
+        }]), {
+          headers: { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124610' }
+        });
+      }
+      if (request.pathname === '/thorchain/mimir') {
+        const fromPrimary = request.origin === primaryBase;
+        return new Response(JSON.stringify({ HALTTRADING: 0, HALTBTCTRADING: fromPrimary ? 0 : 1 }), {
+          headers: {
+            'Content-Type': 'application/json',
+            'Grpc-Metadata-X-Cosmos-Block-Height': fromPrimary ? '29124605' : '29124610'
+          }
+        });
+      }
+      return new Response(JSON.stringify(payloadFor(`${request.pathname}${request.search}`)), {
+        headers: { 'Content-Type': 'application/json', 'Grpc-Metadata-X-Cosmos-Block-Height': '29124610' }
+      });
+    };
+
+    const reconciled = await buildThorNodeCoreSnapshot({
+      now: () => new Date(START.getTime() + 60_001),
+      previousSnapshot: disagreementPrevious,
+      thornodeBases: [primaryBase, fallbackBase],
+      sharedCooldown: false,
+      fetchMidgardChurns: async () => [],
+      fetchMidgardNetwork: async () => ({}),
+      fetchBifrostScannerInfo: async () => scannerPayload()
+    });
+    assert.equal(reconciled.mimir.HALTBTCTRADING, 1);
+    assert.equal(reconciled.field_meta.mimir.refresh_reason, 'inbound_halt_disagreement');
+    assert.equal(reconciled.field_meta.mimir.response_height, 29124610);
+    assert.ok(calls.some((call) => call.base === fallbackBase && call.path === '/thorchain/mimir'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

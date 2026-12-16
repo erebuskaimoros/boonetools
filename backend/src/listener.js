@@ -943,6 +943,23 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
   const statusHaltChanged = committedProtocol.some((row) => isStatusHaltMimirKey(row.mimir_key));
   const bondChanged = bondEvents.length > 0;
   const bruneChanged = bruneEvents.length > 0;
+  const expectedMimirValues = {};
+  let expectedMimirCount = 0;
+  let expectedMimirTruncated = false;
+  for (const row of committedProtocol) {
+    const key = String(row?.mimir_key || '').trim().toUpperCase();
+    if (!key || row?.mimir_value === undefined || row?.mimir_value === null) continue;
+    const value = String(row.mimir_value).trim();
+    if (!value) continue;
+    if (!Object.prototype.hasOwnProperty.call(expectedMimirValues, key)) {
+      if (expectedMimirCount >= GOVERNANCE_WAKE_LIST_CAP) {
+        expectedMimirTruncated = true;
+        continue;
+      }
+      expectedMimirCount += 1;
+    }
+    expectedMimirValues[key] = value;
+  }
 
   const wakePayload = {
     kind: 'vote',
@@ -954,10 +971,11 @@ export async function processGovernanceEvents(events, envelope = {}, deps = {}) 
     churnChanged,
     mimirChanged,
     statusHaltChanged,
+    ...(expectedMimirCount > 0 ? { expectedMimirValues } : {}),
     ...(bondChanged ? { bondChanged: true } : {}),
     ...(bruneChanged ? { bruneChanged: true } : {}),
     ...(versionFromFinalizeBlock ? { versionFromFinalizeBlock: true } : {}),
-    ...(cappedKeys.truncated || cappedNodes.truncated ? { truncated: true } : {})
+    ...(cappedKeys.truncated || cappedNodes.truncated || expectedMimirTruncated ? { truncated: true } : {})
   };
 
   let woke = false;

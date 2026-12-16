@@ -1305,3 +1305,133 @@ test('vote-live handler never loops verify on truly unchanged values and skips v
 
   await handler.stop();
 });
+
+test('vote-live handler verifies expectedMimirValues on rapid A->B->A flips and schedules one-shot safety verify when mimir is stale-rejected', async () => {
+  const clock = createFakeClock();
+  const coreCalls = [];
+  const logs = [];
+  let scenario = 'rapid-flip';
+
+  const handler = createVoteLiveHandler({
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    mimirVerifyDelayMs: 35_000,
+    notifyClient: { query: async () => ({ rows: [] }) },
+    log: (msg) => logs.push(msg),
+    refreshThorNodeCoreFields: async ({ forceFields, minimumHeight }) => {
+      const attempt = coreCalls.length + 1;
+      coreCalls.push({ attempt, scenario, fields: [...forceFields].sort(), minimumHeight });
+      if (scenario === 'rapid-flip') {
+        // Attempt 1 sees changedMimirKeys=['HALTSIGNINGBTC'], YET its value is stale '1'
+        // from an earlier 0->1 flip while the wake committed expectedMimirValues={HALTSIGNINGBTC:'0'}!
+        const value = attempt === 1 ? 1 : 0;
+        return {
+          ok: true,
+          skipped: false,
+          committed: true,
+          revision: `rev-${attempt}`,
+          height: minimumHeight,
+          observedSourceHeight: minimumHeight,
+          refreshedFields: [...forceFields],
+          reusedFields: [],
+          failedFields: [],
+          staleRejectedFields: [],
+          changedMimirKeys: ['HALTSIGNINGBTC'],
+          mimir: { HALTSIGNINGBTC: value }
+        };
+      }
+      if (scenario === 'already-fresh') {
+        return {
+          ok: true,
+          skipped: false,
+          committed: true,
+          revision: `rev-${attempt}`,
+          height: minimumHeight,
+          observedSourceHeight: minimumHeight,
+          refreshedFields: [...forceFields],
+          reusedFields: [],
+          failedFields: [],
+          staleRejectedFields: [],
+          changedMimirKeys: ['HALTSIGNINGBTC'],
+          mimir: { HALTSIGNINGBTC: 0 }
+        };
+      }
+      // scenario === 'stale-rejected': both primary and fallback lag on mimir!
+      return {
+        ok: true,
+        skipped: false,
+        committed: true,
+        revision: `rev-${attempt}`,
+        height: minimumHeight,
+        observedSourceHeight: minimumHeight,
+        refreshedFields: ['lastblock'],
+        reusedFields: ['mimir'],
+        failedFields: ['mimir'],
+        staleRejectedFields: ['mimir'],
+        changedMimirKeys: null,
+        mimir: null
+      };
+    },
+    runNodeVotesSummary: async () => ({ ok: true, committed: false, skipped: true }),
+    runStatusLiveScheduler: async () => ({ ok: true, skipped: true }),
+    notifyModelReady: async () => ({ ok: true, notified: true })
+  });
+
+  // 1. Rapid 0->1->0 flip: changedMimirKeys is non-empty, yet value=1 !== expected '0' -> verify MUST run!
+  handler.handleWake({
+    kind: 'vote',
+    height: 29124578,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    expectedMimirValues: { HALTSIGNINGBTC: '0' },
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(2_000);
+  assert.equal(coreCalls.length, 1);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+  assert.ok(logs.some((line) => /scheduled mimir verify/i.test(line)));
+
+  // 35s later, verify reconciles HALTSIGNINGBTC=0 at height + 1.
+  await clock.advanceBy(36_000);
+  assert.equal(coreCalls.length, 2);
+  assert.equal(coreCalls[1].minimumHeight, 29124579);
+
+  // 2. When initial fetch already matches expectedMimirValues, zero verify is scheduled.
+  scenario = 'already-fresh';
+  handler.handleWake({
+    kind: 'vote',
+    height: 29124600,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    expectedMimirValues: { HALTSIGNINGBTC: '0' },
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(45_000);
+  assert.equal(coreCalls.length, 3);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 1);
+
+  // 3. When mimir is stale-rejected on both primary & fallback, schedule ONE bounded safety-net verify (no loop).
+  scenario = 'stale-rejected';
+  handler.handleWake({
+    kind: 'vote',
+    height: 29124700,
+    keys: ['HALTSIGNINGBTC'],
+    eventKinds: ['set_mimir'],
+    expectedMimirValues: { HALTSIGNINGBTC: '0' },
+    mimirChanged: true,
+    statusHaltChanged: true
+  });
+  await clock.advanceBy(2_000);
+  assert.equal(coreCalls.length, 4);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 2);
+
+  await clock.advanceBy(90_000);
+  assert.equal(coreCalls.length, 5, 'stale-rejected verify must fire once at 35s and never loop');
+  assert.equal(coreCalls[4].minimumHeight, 29124701);
+  assert.equal(handler.getState().stats.mimirVerifyScheduled, 2);
+
+  await handler.stop();
+});

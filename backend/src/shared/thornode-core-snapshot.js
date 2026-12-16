@@ -31,6 +31,11 @@ export const TARGETED_THORNODE_CORE_FIELDS = Object.freeze([
 ]);
 
 const TARGETED_THORNODE_CORE_FIELD_SET = new Set(TARGETED_THORNODE_CORE_FIELDS);
+const HEIGHT_VERIFIED_TARGETED_FIELDS = new Set([
+  'mimir',
+  'node_mimirs',
+  'inbound_addresses'
+]);
 
 const THORNODE_CORE_RECOVERY_GAP_BLOCKS = 100;
 const CHURN_BASELINE_CADENCE_MS = 3_600_000;
@@ -99,6 +104,106 @@ async function knownChainHeight(options) {
 
 function resolveThorNodeProviderMode(options = {}) {
   return options.providerMode ?? config.thornodeCoreProviderMode ?? 'fallback';
+}
+
+export function extractCosmosBlockHeight(response) {
+  let raw = null;
+  if (typeof response?.headers?.get === 'function') {
+    raw = response.headers.get('grpc-metadata-x-cosmos-block-height');
+  } else if (response?.headers && typeof response.headers === 'object') {
+    for (const [key, value] of Object.entries(response.headers)) {
+      if (String(key).toLowerCase() === 'grpc-metadata-x-cosmos-block-height') {
+        raw = value;
+        break;
+      }
+    }
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function createStaleHeightError(detail) {
+  return Object.assign(new Error(detail), {
+    skipProvider: true,
+    staleResponseHeight: true
+  });
+}
+
+function orderedFallbackBases(primaryBase, configuredBases) {
+  const all = Array.isArray(configuredBases) && configuredBases.length > 0
+    ? configuredBases
+    : config.thornodeUrls;
+  const ordered = [];
+  if (primaryBase) ordered.push(primaryBase);
+  for (const base of all || []) {
+    if (base && !ordered.includes(base)) ordered.push(base);
+  }
+  return ordered;
+}
+
+function buildFieldFetchOptions(field, {
+  thorSource,
+  thornodeBases,
+  providerMode,
+  client,
+  sharedCooldown,
+  requiredHeight = 0,
+  onStaleRejected = null,
+  onResponseHeight = null
+}) {
+  const verifyHeight = requiredHeight > 0 && HEIGHT_VERIFIED_TARGETED_FIELDS.has(field.key);
+  const bases = verifyHeight && thorSource?.base
+    ? orderedFallbackBases(thorSource.base, thornodeBases)
+    : (thorSource?.base ? [thorSource.base] : thornodeBases);
+  return {
+    bases,
+    providerMode,
+    cooldownClient: client,
+    sharedCooldown,
+    validateResponse: (candidate, context = {}) => {
+      const normalized = field.normalize ? field.normalize(candidate) : candidate;
+      if (!field.valid(normalized)) {
+        return `Invalid ${field.path} response`;
+      }
+      const headerHeight = extractCosmosBlockHeight(context?.response);
+      if (!verifyHeight) {
+        if (headerHeight > 0) onResponseHeight?.(headerHeight);
+        return null;
+      }
+      const isFallbackProvider = Boolean(
+        thorSource?.base
+        && context?.base
+        && context.base !== thorSource.base
+      );
+      if (isFallbackProvider) {
+        // Fallback away from the /lastblock-verified source is only permitted
+        // when the fallback proves its own response height >= requiredHeight.
+        if (headerHeight < requiredHeight) {
+          onStaleRejected?.(field.key, headerHeight, context.base);
+          return createStaleHeightError(
+            `Fallback THORNode ${field.path} response height (${headerHeight || 'missing'}) is behind required height ${requiredHeight}`
+          );
+        }
+        if (headerHeight > 0) onResponseHeight?.(headerHeight);
+        return null;
+      }
+      if (headerHeight > 0 && headerHeight < requiredHeight) {
+        onStaleRejected?.(field.key, headerHeight, context?.base || thorSource?.base || '');
+        return createStaleHeightError(
+          `THORNode ${field.path} response height (${headerHeight}) is behind required height ${requiredHeight}`
+        );
+      }
+      if (headerHeight > 0) onResponseHeight?.(headerHeight);
+      return null;
+    },
+    ...(verifyHeight && thorSource?.base
+      ? {
+        shouldStop: (error, context = {}) => Boolean(
+          context?.base === thorSource.base && !error?.staleResponseHeight
+        )
+      }
+      : {})
+  };
 }
 
 export function buildThorNodeCoreRevision(model, height = null) {
@@ -618,13 +723,16 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
     && hasInboundMimirHaltDisagreement(payload.inbound_addresses, payload.mimir, currentHeight)
   ) {
     try {
-      const reconciledMimir = await fetchThor(mimirField.path, {
-        bases: thorSource.base ? [thorSource.base] : options.thornodeBases,
+      let reconcileResponseHeight = 0;
+      const reconciledMimir = await fetchThor(mimirField.path, buildFieldFetchOptions(mimirField, {
+        thorSource,
+        thornodeBases: options.thornodeBases,
         providerMode,
-        cooldownClient: options.client,
+        client: options.client,
         sharedCooldown: options.sharedCooldown,
-        validateResponse: (value) => mimirField.valid(value) ? null : `Invalid ${mimirField.path} response`
-      });
+        requiredHeight: observedSourceHeight,
+        onResponseHeight: (height) => { reconcileResponseHeight = height; }
+      }));
       if (!mimirField.valid(reconciledMimir)) {
         throw new Error(`Invalid ${mimirField.path} response`);
       }
@@ -635,7 +743,8 @@ export async function buildThorNodeCoreSnapshot(options = {}) {
         fetched_at: nowIso,
         status: 'fresh',
         refresh_reason: 'inbound_halt_disagreement',
-        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {})
+        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {}),
+        ...(reconcileResponseHeight > 0 ? { response_height: reconcileResponseHeight } : {})
       };
       delete payload.errors.mimir;
     } catch (error) {
@@ -745,6 +854,9 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
       refreshedFields: [],
       reusedFields: [],
       failedFields: [],
+      staleRejectedFields: [],
+      changedMimirKeys: null,
+      mimir: null,
       thorSourceError: null
     };
   }
@@ -754,6 +866,9 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
   const knownHeight = await knownChainHeight(options);
   const requestedMinHeight = Math.max(0, Math.trunc(Number(options.minimumHeight) || 0));
   const minimumHeight = Math.max(previousHeight, knownHeight - 2, requestedMinHeight);
+  const requiredFieldHeight = requestedMinHeight > 0
+    ? Math.max(previousHeight, requestedMinHeight)
+    : 0;
   const fetchThor = options.fetchThorchain || fetchThorchain;
   const providerMode = resolveThorNodeProviderMode(options);
 
@@ -770,22 +885,32 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
     targetFields,
     Math.max(1, Math.trunc(Number(options.concurrency) || 3)),
     async (field) => {
+      let staleRejected = false;
+      let responseHeight = 0;
       try {
         if (thorSourceError) throw thorSourceError;
         const value = field.key === 'lastblock'
           ? thorSource.lastblock
-          : (field.normalize || ((candidate) => candidate))(await fetchThor(field.path, {
-            bases: thorSource.base ? [thorSource.base] : options.thornodeBases,
+          : (field.normalize || ((candidate) => candidate))(await fetchThor(field.path, buildFieldFetchOptions(field, {
+            thorSource,
+            thornodeBases: options.thornodeBases,
             providerMode,
-            cooldownClient: options.client,
+            client: options.client,
             sharedCooldown: options.sharedCooldown,
-            validateResponse: (candidate) => field.valid(field.normalize ? field.normalize(candidate) : candidate)
-              ? null : `Invalid ${field.path} response`
-          }));
+            requiredHeight: requiredFieldHeight,
+            onStaleRejected: () => { staleRejected = true; },
+            onResponseHeight: (height) => { responseHeight = height; }
+          })));
         if (!field.valid(value)) throw new Error(`Invalid ${field.path} response`);
-        return { field, ok: true, value };
+        return { field, ok: true, value, responseHeight, staleRejected: false };
       } catch (error) {
-        return { field, ok: false, error: message(error) };
+        return {
+          field,
+          ok: false,
+          error: message(error),
+          responseHeight: 0,
+          staleRejected: staleRejected || Boolean(error?.staleResponseHeight)
+        };
       }
     }
   );
@@ -818,6 +943,7 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
   const refreshedFields = [];
   const reusedFields = [];
   const failedFields = [];
+  const staleRejectedFields = [];
 
   for (const result of results) {
     const key = result.field.key;
@@ -829,7 +955,8 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
         cadence_ms: result.field.cadenceMs,
         fetched_at: nowIso,
         status: 'fresh',
-        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {})
+        ...(observedSourceHeight > 0 ? { observed_source_height: observedSourceHeight } : {}),
+        ...(result.responseHeight > 0 ? { response_height: result.responseHeight } : {})
       };
       delete payload.errors[key];
       refreshedFields.push(key);
@@ -845,6 +972,7 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
       };
       payload.errors[key] = result.error;
       failedFields.push(key);
+      if (result.staleRejected) staleRejectedFields.push(key);
       if (reused) reusedFields.push(key);
     }
   }
@@ -876,6 +1004,7 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
   const changedMimirKeys = refreshedFields.includes('mimir')
     ? diffMimirKeys(previous?.mimir, payload.mimir)
     : null;
+  const mimir = refreshedFields.includes('mimir') ? payload.mimir : null;
   return {
     payload,
     height,
@@ -883,7 +1012,9 @@ export async function buildTargetedThorNodeCoreSnapshot(options = {}) {
     refreshedFields,
     reusedFields,
     failedFields,
+    staleRejectedFields,
     changedMimirKeys,
+    mimir,
     thorSourceError
   };
 }
@@ -950,6 +1081,9 @@ export async function refreshThorNodeCoreFields(options = {}) {
         refreshedFields: [],
         reusedFields: built.reusedFields,
         failedFields: built.failedFields,
+        staleRejectedFields: built.staleRejectedFields,
+        changedMimirKeys: null,
+        mimir: null,
         model: null
       };
     }
@@ -996,7 +1130,9 @@ export async function refreshThorNodeCoreFields(options = {}) {
       refreshedFields: built.refreshedFields,
       reusedFields: built.reusedFields,
       failedFields: built.failedFields,
+      staleRejectedFields: built.staleRejectedFields,
       changedMimirKeys: built.changedMimirKeys,
+      mimir: built.mimir,
       runId: published?.runId || null,
       model: published?.model || null
     };

@@ -681,6 +681,7 @@ test('B4/H1/H2: processGovernanceEvents deduplicates Tx vs finalize_block, prese
   assert.equal(finalizeWake.churnChanged, true);
   assert.equal(finalizeWake.mimirChanged, true);
   assert.equal(finalizeWake.statusHaltChanged, true);
+  assert.deepEqual(finalizeWake.expectedMimirValues, { HALTBTCTRADING: '1' });
   assert.ok(finalizeWake.eventKinds.includes('UpdateNodeAccountStatus'));
   assert.ok(finalizeWake.eventKinds.includes('set_mimir'));
   assert.ok(finalizeWake.nodes.includes('thor1validator3xxxxxxxxxxxxxxxxxxxxxxxx'));

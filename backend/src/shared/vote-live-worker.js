@@ -37,7 +37,7 @@ export const VOTE_LIVE_NODES_MIN_SPACING_MS = 15_000;
 export const VOTE_LIVE_LOCK_RETRY_LIMIT = 3;
 export const VOTE_LIVE_LOCK_RETRY_BACKOFF_MS = 600;
 export const VOTE_LIVE_MAX_META_ITEMS = 20;
-export const VOTE_LIVE_MIMIR_VERIFY_DELAY_MS = 12_000;
+export const VOTE_LIVE_MIMIR_VERIFY_DELAY_MS = 35_000;
 export const WORK_WAKE_PROBE_INTERVAL_MS = 30_000;
 export const WORK_WAKE_PROBE_TIMEOUT_MS = 5_000;
 export const WORK_WAKE_RECONNECT_MS = 3_000;
@@ -72,6 +72,46 @@ function normalizeStringList(values) {
     list.push(value);
   }
   return list;
+}
+
+function normalizeExpectedMimirValues(input) {
+  const map = new Map();
+  if (!input) return map;
+  const entries = input instanceof Map
+    ? input.entries()
+    : (typeof input === 'object' && !Array.isArray(input) ? Object.entries(input) : []);
+  for (const [rawKey, rawValue] of entries) {
+    const key = String(rawKey || '').trim().toUpperCase();
+    if (!key || rawValue === undefined || rawValue === null) continue;
+    const value = String(rawValue).trim();
+    if (!value) continue;
+    map.set(key, value);
+  }
+  return map;
+}
+
+function mimirMatchesExpectedValues(mimirPayload, expectedValues) {
+  if (!mimirPayload || typeof mimirPayload !== 'object' || Array.isArray(mimirPayload)) {
+    return null;
+  }
+  const actualByUpper = new Map();
+  for (const [key, value] of Object.entries(mimirPayload)) {
+    const normalized = String(key || '').trim().toUpperCase();
+    if (normalized) actualByUpper.set(normalized, value);
+  }
+  for (const [key, expected] of expectedValues.entries()) {
+    const actual = actualByUpper.get(key);
+    if (expected === '-1') {
+      if (actual !== undefined && actual !== null && String(actual).trim() !== '-1') {
+        return false;
+      }
+      continue;
+    }
+    if (actual === undefined || actual === null || String(actual).trim() !== expected) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function capList(iterable, limit = VOTE_LIVE_MAX_META_ITEMS) {
@@ -186,6 +226,7 @@ function createEmptyBatch(nowMs) {
     dirtyFields: new Set(),
     keys: new Set(),
     nodes: new Set(),
+    expectedMimirValues: new Map(),
     flags: {
       versionChanged: false,
       churnChanged: false,
@@ -198,6 +239,7 @@ function createEmptyBatch(nowMs) {
       truncated: false
     },
     isMimirVerify: false,
+    hasNewProtocolWake: false,
     summaryDirty: false,
     firstDirtyAt: nowMs,
     lastDirtyAt: nowMs
@@ -326,6 +368,7 @@ export function createVoteLiveHandler(options = {}) {
     dirtyFields = [],
     keys = [],
     nodes = [],
+    expectedMimirValues = null,
     flags = {},
     summaryDirty = false,
     preserveFirstDirtyAt = null,
@@ -334,9 +377,6 @@ export function createVoteLiveHandler(options = {}) {
     immediate = false
   }) {
     const currentMs = now();
-    const hadExistingRealDirtyFields = Boolean(
-      pendingBatch && pendingBatch.dirtyFields.size > 0 && !pendingBatch.isMimirVerify
-    );
     if (!pendingBatch) {
       pendingBatch = createEmptyBatch(preserveFirstDirtyAt ?? currentMs);
     } else if (preserveFirstDirtyAt != null) {
@@ -360,6 +400,12 @@ export function createVoteLiveHandler(options = {}) {
       const normalized = String(node || '').trim();
       if (normalized) pendingBatch.nodes.add(normalized);
     }
+    for (const [key, value] of normalizeExpectedMimirValues(expectedMimirValues).entries()) {
+      // Preserve newer wake values when re-merging an older in-flight batch.
+      if (markWakeArrival || !pendingBatch.expectedMimirValues.has(key)) {
+        pendingBatch.expectedMimirValues.set(key, value);
+      }
+    }
 
     pendingBatch.flags.versionChanged = pendingBatch.flags.versionChanged || Boolean(flags.versionChanged);
     pendingBatch.flags.churnChanged = pendingBatch.flags.churnChanged || Boolean(flags.churnChanged);
@@ -371,8 +417,11 @@ export function createVoteLiveHandler(options = {}) {
     pendingBatch.flags.bruneChanged = pendingBatch.flags.bruneChanged || Boolean(flags.bruneChanged);
     pendingBatch.flags.truncated = pendingBatch.flags.truncated || Boolean(flags.truncated);
     if (isMimirVerify) {
-      pendingBatch.isMimirVerify = !hadExistingRealDirtyFields;
+      pendingBatch.isMimirVerify = !pendingBatch.hasNewProtocolWake;
     } else if (markWakeArrival) {
+      if (flags.protocolMimirChanged) {
+        pendingBatch.hasNewProtocolWake = true;
+      }
       pendingBatch.isMimirVerify = false;
     }
     pendingBatch.summaryDirty = pendingBatch.summaryDirty || Boolean(summaryDirty);
@@ -596,6 +645,7 @@ export function createVoteLiveHandler(options = {}) {
       fieldsToFlush,
       keys: new Set(capturedBatch.keys),
       nodes: new Set(capturedBatch.nodes),
+      expectedMimirValues: new Map(capturedBatch.expectedMimirValues),
       flags: flushedFlags,
       isMimirVerify: Boolean(capturedBatch.isMimirVerify),
       firstDirtyAt: capturedBatch.firstDirtyAt
@@ -746,6 +796,7 @@ export function createVoteLiveHandler(options = {}) {
           dirtyFields: remainingDirtyFields,
           keys: inFlightBatch.keys,
           nodes: inFlightBatch.nodes,
+          expectedMimirValues: inFlightBatch.expectedMimirValues,
           flags: inFlightBatch.flags,
           summaryDirty: retainedSummaryDirty,
           preserveFirstDirtyAt: inFlightBatch.firstDirtyAt,
@@ -785,9 +836,23 @@ export function createVoteLiveHandler(options = {}) {
     if (stopped || !enabled || mimirVerifyDelayMs <= 0) return false;
     if (!batch || batch.isMimirVerify) return false;
     if (!batch.flags.protocolMimirChanged) return false;
-    if (coreResult?.committed !== true) return false;
+    if (!coreResult) return false;
+    if (
+      Array.isArray(coreResult.staleRejectedFields)
+      && coreResult.staleRejectedFields.includes('mimir')
+      && (!coreResult.committed || !Array.isArray(coreResult.refreshedFields) || !coreResult.refreshedFields.includes('mimir'))
+    ) {
+      return true;
+    }
+    if (coreResult.committed !== true) return false;
     if (!Array.isArray(coreResult.refreshedFields) || !coreResult.refreshedFields.includes('mimir')) {
       return false;
+    }
+    if (batch.expectedMimirValues && batch.expectedMimirValues.size > 0) {
+      const matched = mimirMatchesExpectedValues(coreResult.mimir, batch.expectedMimirValues);
+      if (matched !== null) {
+        return !matched;
+      }
     }
     if (!Array.isArray(coreResult.changedMimirKeys)) return false;
     const changedSet = new Set(
@@ -820,6 +885,7 @@ export function createVoteLiveHandler(options = {}) {
       dirtyFields: verifyFields,
       keys: new Set(batch.keys),
       nodes: new Set(batch.nodes),
+      expectedMimirValues: new Map(batch.expectedMimirValues),
       flags: {
         versionChanged: false,
         churnChanged: false,
@@ -833,6 +899,9 @@ export function createVoteLiveHandler(options = {}) {
       }
     };
     stats.mimirVerifyScheduled += 1;
+    log(
+      `Vote live scheduled mimir verify in ${mimirVerifyDelayMs}ms (target height ${targetHeight || 'latest'}, keys: ${[...batch.keys].slice(0, 6).join(', ') || 'none'})`
+    );
     mimirVerifyTimer = setTimeoutFn(() => {
       const verify = pendingMimirVerify;
       mimirVerifyTimer = null;
@@ -843,6 +912,7 @@ export function createVoteLiveHandler(options = {}) {
         dirtyFields: verify.dirtyFields,
         keys: verify.keys,
         nodes: verify.nodes,
+        expectedMimirValues: verify.expectedMimirValues,
         flags: verify.flags,
         summaryDirty: false,
         markWakeArrival: true,
@@ -876,12 +946,19 @@ export function createVoteLiveHandler(options = {}) {
     let mergedKeys = keys;
     let mergedStatusHalt = hasStatusHalt;
     let mergedForceFields = forceFields;
+    const mergedExpectedMimirValues = new Map();
     if (hasProtocolMimir && pendingMimirVerify) {
       const carried = pendingMimirVerify;
       clearMimirVerifyTimer();
       mergedKeys = normalizeStringList([...carried.keys, ...keys]);
       mergedStatusHalt = mergedStatusHalt || Boolean(carried.flags.statusHaltChanged);
       mergedForceFields = normalizeStringList([...carried.dirtyFields, ...forceFields]);
+      for (const [key, value] of normalizeExpectedMimirValues(carried.expectedMimirValues).entries()) {
+        mergedExpectedMimirValues.set(key, value);
+      }
+    }
+    for (const [key, value] of normalizeExpectedMimirValues(wake.expectedMimirValues).entries()) {
+      mergedExpectedMimirValues.set(key, value);
     }
 
     wakeArrivalSeq += 1;
@@ -890,6 +967,7 @@ export function createVoteLiveHandler(options = {}) {
       dirtyFields: mergedForceFields,
       keys: mergedKeys,
       nodes,
+      expectedMimirValues: mergedExpectedMimirValues,
       flags: {
         versionChanged: Boolean(wake.versionChanged) || eventKinds.some((k) => k.toLowerCase().startsWith('set_version')),
         churnChanged: Boolean(wake.churnChanged) || eventKinds.some((k) => k === 'UpdateNodeAccountStatus' || k.toLowerCase() === 'validator_updates'),
