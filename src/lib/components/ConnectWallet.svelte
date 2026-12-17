@@ -114,7 +114,11 @@
   }
 
   function handleKeydown(event) {
-    if (open && !pairing && event.key === 'Escape') close();
+    if (open && !pairing && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    }
   }
 
   function handleBackdropKeydown(event) {
@@ -664,7 +668,7 @@
   }
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown|capture={handleKeydown} />
 
 {#if open && !pairing}
   <div
@@ -1144,7 +1148,7 @@
     inset: 0;
     background: rgba(0, 0, 0, 0.74);
     backdrop-filter: blur(5px);
-    z-index: 9999;
+    z-index: 1100;
     display: flex;
     align-items: center;
     justify-content: center;

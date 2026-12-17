@@ -411,6 +411,7 @@
   }
 
   function onKeydown(event) {
+    if (event.defaultPrevented || document.querySelector('.ptrack-modal-backdrop.wallet-modal')) return;
     if (event.key === 'Escape') close();
   }
 </script>

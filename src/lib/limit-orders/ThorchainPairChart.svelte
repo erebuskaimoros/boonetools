@@ -774,7 +774,7 @@
     max-width: 22rem;
     pointer-events: none;
     opacity: 0;
-    z-index: 100;
+    z-index: 50;
   }
   .pair-chart__info-icon:hover::after {
     opacity: 1;

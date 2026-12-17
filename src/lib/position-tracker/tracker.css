@@ -259,6 +259,7 @@
   position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, 0.72); display: flex; align-items: flex-start; justify-content: center;
   padding: 72px 16px 24px; overflow-y: auto; font-family: 'DM Sans', -apple-system, sans-serif; color: var(--pt-body); font-size: 13px;
 }
+.ptrack-modal-backdrop.wallet-modal { z-index: 1100; }
 .ptrack-modal { width: min(520px, 100%); background: var(--pt-surface); border: 1px solid #2a2a2a; }
 .ptrack-modal-backdrop.bond-yield-modal { padding-bottom: 72px; }
 .ptrack-modal.wide { width: min(640px, 100%); }

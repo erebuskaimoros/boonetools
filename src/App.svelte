@@ -625,6 +625,13 @@
     font-size: 100%;
   }
 
+  /* @walletconnect/modal writes --wcm-z-index: 89 onto :root, which layers behind
+     site chrome (footer 100, sidebar 500) and app modals (1000+). Setting it on
+     wcm-modal overrides the inherited :root value inside its shadow DOM. */
+  :global(wcm-modal) {
+    --wcm-z-index: 10050 !important;
+  }
+
   :root {
     --background-color: #080808;
     --text-color: var(--term-text-body);
@@ -905,8 +912,10 @@
     overscroll-behavior-y: contain;
     scrollbar-color: #242424 #080808;
     scrollbar-width: thin;
+    /* Keep z-index: auto so page modals/tooltips aren't trapped in a z-index: 1
+       stacking context behind the footer (100), docked panels (150), sidebar (500),
+       or mobile topbar (620). Positioned DOM order still keeps .content above Snow (0). */
     position: relative;
-    z-index: 1;
   }
 
   .content::-webkit-scrollbar {

@@ -924,8 +924,6 @@
 </section>
 
 {#if !censorExposure}
-  <WalletModal bind:open={walletOpen} />
-
   {#if actionSpec}
     <ActionModal
       spec={actionSpec}
@@ -939,6 +937,8 @@
       on:submitted={handleSubmitted}
     />
   {/if}
+
+  <WalletModal bind:open={walletOpen} />
 {/if}
 
 <style>

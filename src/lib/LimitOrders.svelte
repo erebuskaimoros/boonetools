@@ -1823,7 +1823,7 @@
     max-width: 20rem;
     pointer-events: none;
     opacity: 0;
-    z-index: 9999;
+    z-index: 50;
   }
   .panel__info-icon:hover::after {
     opacity: 1;
@@ -2169,7 +2169,7 @@
     position: fixed;
     inset: 0;
     background: rgba(0, 0, 0, 0.5);
-    z-index: 9998;
+    z-index: 900;
   }
 
   .pairs-drawer {
@@ -2183,7 +2183,7 @@
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    z-index: 9999;
+    z-index: 910;
   }
 
   .pairs-drawer__head {
@@ -2999,7 +2999,7 @@
     align-items: center;
     gap: 0.5rem;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
-    z-index: 1000;
+    z-index: 1200;
   }
 
   /* =========================================================

@@ -121,7 +121,11 @@
   }
 
   function onKeydown(event) {
-    if (open && !pairing && event.key === 'Escape') close();
+    if (open && !pairing && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    }
   }
 
   $: grouped = $connectedWallets.map((provider) => ({
@@ -131,11 +135,11 @@
   }));
 </script>
 
-<svelte:window on:keydown={onKeydown} />
+<svelte:window on:keydown|capture={onKeydown} />
 
 {#if open && !pairing}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-  <div class="ptrack-modal-backdrop" on:click|self={close}>
+  <div class="ptrack-modal-backdrop wallet-modal" on:click|self={close}>
     <div class="ptrack-modal" role="dialog" aria-modal="true" aria-label="Wallet">
       <div class="modal-head">
         <span><span class="prompt">$</span> wallet {selected ? `--connect ${selected.label.toLowerCase()}` : ''}</span>

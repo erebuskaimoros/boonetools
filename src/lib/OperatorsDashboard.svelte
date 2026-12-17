@@ -1943,7 +1943,7 @@
 
   .term-tooltip {
     position: fixed;
-    z-index: 95;
+    z-index: 700;
     width: 330px;
     max-width: calc(100vw - 24px);
     padding: 10px 12px;
