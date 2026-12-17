@@ -1,8 +1,10 @@
 import {
   buildChurnTrackerModel,
   decodeKeygenBlockAbciResponse,
+  decodeObservedTxInAbciResponse,
   decodeTxOutAbciResponse,
   encodeKeygenStoreKeyHex,
+  encodeObservedTxInStoreKeyHex,
   encodeTxOutStoreKeyHex,
   parseMsgTssPoolTxSearchResults,
   parseTssKeygenTxSearchResults,
@@ -43,11 +45,61 @@ const MAX_TSS_POOL_PAGES = 3;
 const MAX_KEYGEN_BLOCK_CACHE = 8;
 const MAX_PENDING_TXOUT_LOOKUPS = 4;
 const MAX_PENDING_TXOUT_CACHE = 16;
+const MAX_MIGRATE_ROUND_TXOUT_LOOKUPS = 8;
+const MAX_MIGRATE_TXOUT_CACHE = 32;
+const MAX_CREDITED_MIGRATE_CACHE = 2_048;
+const MAX_UNCREDITED_CHECK_CACHE = 256;
+const MAX_OBSERVED_TX_IN_LOOKUPS_PER_REFRESH = 16;
+const MIGRATE_TXOUT_REFETCH_MS = 30_000;
+const UNCREDITED_SAFETY_RECHECK_MS = 120_000;
+const UNCREDITED_TAIL_RECHECK_MS = 30_000;
+const MAX_CONFIRMATION_TAIL_BLOCKS = 20_000;
+const CREDIT_CONSERVATION_GAP_RATIO = 0.98;
+const CREDIT_STEP_DEBIT_MIN_USD = 100;
 
 /** @type {Map<number, ReturnType<typeof decodeKeygenBlockAbciResponse>>} */
 const keygenBlockCache = new Map();
 /** @type {Map<string, ReturnType<typeof decodeTxOutAbciResponse>>} */
 const pendingTxOutCache = new Map();
+/** @type {Map<string, { decoded: ReturnType<typeof decodeTxOutAbciResponse>, fetchedAtMs: number, settled: boolean }>} */
+const migrateRoundTxOutCache = new Map();
+/** @type {Set<string>} */
+const creditedMigrateTxCache = new Set();
+/** @type {Map<string, { checkedAtMs: number, toVaultInboundCount: number | null, toVaultAssetAmount: number | null }>} */
+const uncreditedCheckStateCache = new Map();
+
+export function resetStatusChurnCreditCaches() {
+  migrateRoundTxOutCache.clear();
+  creditedMigrateTxCache.clear();
+  uncreditedCheckStateCache.clear();
+}
+
+function rememberMigrateRoundTxOut(cacheKey, entry) {
+  if (!cacheKey || !entry) return;
+  migrateRoundTxOutCache.set(cacheKey, entry);
+  if (migrateRoundTxOutCache.size > MAX_MIGRATE_TXOUT_CACHE) {
+    const oldestKey = migrateRoundTxOutCache.keys().next().value;
+    if (oldestKey !== undefined) migrateRoundTxOutCache.delete(oldestKey);
+  }
+}
+
+function rememberCreditedMigrateTx(cacheKey) {
+  if (!cacheKey) return;
+  creditedMigrateTxCache.add(cacheKey);
+  if (creditedMigrateTxCache.size > MAX_CREDITED_MIGRATE_CACHE) {
+    const oldestKey = creditedMigrateTxCache.values().next().value;
+    if (oldestKey !== undefined) creditedMigrateTxCache.delete(oldestKey);
+  }
+}
+
+function rememberUncreditedCheckState(cacheKey, state) {
+  if (!cacheKey || !state) return;
+  uncreditedCheckStateCache.set(cacheKey, state);
+  if (uncreditedCheckStateCache.size > MAX_UNCREDITED_CHECK_CACHE) {
+    const oldestKey = uncreditedCheckStateCache.keys().next().value;
+    if (oldestKey !== undefined) uncreditedCheckStateCache.delete(oldestKey);
+  }
+}
 
 function rememberKeygenBlock(height, decoded) {
   if (!height || !decoded) return;
@@ -343,7 +395,15 @@ export async function buildStatusChurnSnapshot(options = {}) {
     : 0;
 
   const readyNodes = nodes.filter((node) => node?.status === 'Ready');
-  const isMigrating = network?.vaults_migrating === true || retiringVaults.length > 0;
+  const prevUncreditedMigrates = Array.isArray(previousPayload?.migration?.uncredited_migrates)
+    ? previousPayload.migration.uncredited_migrates
+    : [];
+  const prevRotationHeight = Math.max(0, intValue(previousPayload?.migration?.rotation_height, 0));
+  const withinConfirmationTailWindow = prevUncreditedMigrates.length > 0
+    && (prevRotationHeight <= 0 || currentHeight <= 0 || (currentHeight - prevRotationHeight) <= MAX_CONFIRMATION_TAIL_BLOCKS);
+  const isMigrating = network?.vaults_migrating === true
+    || retiringVaults.length > 0
+    || withinConfirmationTailWindow;
   const hasKeygenEventKind = eventKinds.some((kind) => (
     ['tss_keygen_success', 'tss_keygen_failure', 'security', 'UpdateNodeAccountStatus'].includes(kind)
   ));
@@ -552,9 +612,13 @@ export async function buildStatusChurnSnapshot(options = {}) {
 
   // Stage-gated MIGRATING fetches: reuse fresh status-in-flight /queue/outbound
   // whenever available to avoid duplicate upstream fetches + one-time origin vault
-  // archive cache + cached abci_query txout//{height} for aged unobserved batches.
+  // archive cache + cached abci_query txout//{height} for aged unobserved batches
+  // + credit verification via observed_tx_in//{out_hash} so funds debited from
+  // retiring vaults are not counted complete until THORChain credits ActiveVaults.
   /** @type {Record<number, ReturnType<typeof decodeTxOutAbciResponse>>} */
   const pendingTxOuts = {};
+  /** @type {Array<{ out_hash: string, chain: string, asset: string, amount: string, to_address: string, vault_pub_key: string, round_height: number }>} */
+  const uncreditedMigrates = [];
   if (isMigrating) {
     const inFlightAsOfMs = Date.parse(String(inFlightPayload?.as_of || ''));
     const inFlightHeight = Math.max(0, intValue(inFlightPayload?.height, 0));
@@ -679,6 +743,357 @@ export async function buildStatusChurnSnapshot(options = {}) {
         }
       });
     }
+
+    // Credit-aware migration verification:
+    // Determine whether any chain has funds that left retiring vaults without
+    // yet being credited on ActiveVaults (e.g. BTC MIGRATE txs sitting in the
+    // mempool after ObservedTxOut debits RetiringVault, before ObservedTxIn
+    // credits ActiveVault via ObservedTxInVoter.updated_vault === true).
+    const disableCreditCache = Boolean(options.disableCreditCache || options.disablePendingTxOutCache);
+    const activeRotationHeight = Math.max(
+      0,
+      ...retiringVaults.map((v) => Math.max(0, intValue(v?.status_since, 0))),
+      retiringVaults.length === 0 ? prevRotationHeight : 0,
+      lastChurnHeight
+    );
+    const mergedOriginVaults = {
+      ...prevOriginVaults,
+      ...fetchedOriginVaults
+    };
+
+    const priceByAsset = new Map();
+    for (const pool of pools) {
+      const asset = String(pool?.asset || '').trim().toUpperCase();
+      const torPrice = Number(pool?.asset_tor_price);
+      if (asset && Number.isFinite(torPrice) && torPrice > 0) {
+        priceByAsset.set(asset, torPrice / 1e8);
+      }
+    }
+    const chainTotalsFromVaults = (vaultList) => {
+      /** @type {Map<string, number>} */
+      const totals = new Map();
+      for (const vault of vaultList) {
+        for (const coin of Array.isArray(vault?.coins) ? vault.coins : []) {
+          const amt = Number(coin?.amount);
+          if (!Number.isFinite(amt) || amt <= 0) continue;
+          const asset = String(coin?.asset || '').trim().toUpperCase();
+          const chain = asset.includes('.') ? asset.split('.')[0] : '';
+          if (!chain || chain === 'THOR') continue;
+          const usd = (amt / 1e8) * (priceByAsset.get(asset) || 0);
+          totals.set(chain, (totals.get(chain) || 0) + (usd > 0 ? usd : amt / 1e8));
+        }
+      }
+      return totals;
+    };
+
+    const activeChainTotals = chainTotalsFromVaults(activeVaults);
+    const retiringChainTotals = chainTotalsFromVaults(retiringVaults);
+    const originVaultList = retiringVaults.length > 0
+      ? retiringVaults
+        .map((v) => {
+          const pk = String(v?.pub_key || '').trim();
+          const ss = Math.max(0, intValue(v?.status_since, 0));
+          return (ss > 0 && mergedOriginVaults[`${pk}:${ss}`]) || mergedOriginVaults[pk] || null;
+        })
+        .filter(Boolean)
+      : Object.values(mergedOriginVaults).filter((v) => (
+        activeRotationHeight <= 0 || intValue(v?.status_since, 0) === activeRotationHeight
+      ));
+    const originChainTotals = chainTotalsFromVaults(originVaultList);
+
+    /** @type {Set<string>} */
+    const suspectChains = new Set();
+    // Trigger 1: Conservation gap between origin vault balances and (active + retiring).
+    if (originVaultList.length > 0 && (retiringVaults.length === 0 || originVaultList.length === retiringVaults.length)) {
+      for (const [chain, originVal] of originChainTotals.entries()) {
+        if (originVal <= 0) continue;
+        const accounted = (activeChainTotals.get(chain) || 0) + (retiringChainTotals.get(chain) || 0);
+        if (accounted < originVal * CREDIT_CONSERVATION_GAP_RATIO) {
+          suspectChains.add(chain);
+        }
+      }
+    }
+    // Trigger 2: Retiring value dropped since previous snapshot without matching active credit.
+    const prevChains = Array.isArray(previousPayload?.migration?.chains)
+      ? previousPayload.migration.chains
+      : [];
+    for (const prevChain of prevChains) {
+      const ch = String(prevChain?.chain || '').trim().toUpperCase();
+      if (!ch || ch === 'THOR') continue;
+      const prevRetUsd = Number(prevChain?.remaining_value_usd) || 0;
+      const prevActUsd = Number(prevChain?.active_value_usd) || 0;
+      const curRetUsd = retiringChainTotals.get(ch) || 0;
+      const curActUsd = activeChainTotals.get(ch) || 0;
+      const retDrop = prevRetUsd - curRetUsd;
+      const actGain = curActUsd - prevActUsd;
+      if (retDrop >= CREDIT_STEP_DEBIT_MIN_USD && actGain < retDrop * 0.75) {
+        suspectChains.add(ch);
+      }
+    }
+    // Trigger 3: Previously known uncredited migrates still awaiting ActiveVault credit.
+    for (const item of prevUncreditedMigrates) {
+      const ch = String(item?.chain || '').trim().toUpperCase();
+      if (ch) suspectChains.add(ch);
+    }
+
+    if (suspectChains.size > 0 && activeRotationHeight > 0) {
+      // Build destination ActiveVault index for zero-poll change detection.
+      /** @type {Map<string, { inboundCount: number, coins: Map<string, number> }>} */
+      const activeVaultByAddr = new Map();
+      for (const vault of activeVaults) {
+        const inboundCount = Math.max(0, intValue(vault?.inbound_tx_count, 0));
+        const coins = new Map();
+        for (const coin of Array.isArray(vault?.coins) ? vault.coins : []) {
+          const asset = String(coin?.asset || '').trim().toUpperCase();
+          const amt = Number(coin?.amount);
+          if (asset && Number.isFinite(amt) && amt > 0) coins.set(asset, amt);
+        }
+        for (const addrEntry of Array.isArray(vault?.addresses) ? vault.addresses : []) {
+          const ch = String(addrEntry?.chain || '').trim().toUpperCase();
+          const addr = String(addrEntry?.address || '').trim().toLowerCase();
+          if (ch && addr) {
+            activeVaultByAddr.set(`${ch}:${addr}`, { inboundCount, coins });
+          }
+        }
+      }
+
+      // Discover all scheduled migration round heights for this churn.
+      /** @type {Set<number>} */
+      const roundHeightSet = new Set();
+      const intervalBlocks = Math.max(0, intValue(churnConfig.fundMigrationInterval, 0));
+      if (intervalBlocks > 0 && currentHeight >= activeRotationHeight) {
+        const maxRounds = Math.min(
+          MAX_MIGRATE_ROUND_TXOUT_LOOKUPS,
+          Math.floor((currentHeight - activeRotationHeight) / intervalBlocks) + 1
+        );
+        const startIndex = Math.max(
+          0,
+          Math.floor((currentHeight - activeRotationHeight) / intervalBlocks) + 1 - maxRounds
+        );
+        for (let k = startIndex; k < startIndex + maxRounds; k += 1) {
+          roundHeightSet.add(activeRotationHeight + (k * intervalBlocks));
+        }
+      } else {
+        roundHeightSet.add(activeRotationHeight);
+      }
+      for (const vault of retiringVaults) {
+        for (const rawH of Array.isArray(vault?.pending_tx_block_heights) ? vault.pending_tx_block_heights : []) {
+          const h = Math.max(0, intValue(rawH, 0));
+          if (h >= activeRotationHeight) roundHeightSet.add(h);
+        }
+      }
+      for (const item of prevUncreditedMigrates) {
+        const rh = Math.max(0, intValue(item?.round_height, 0));
+        if (rh >= activeRotationHeight) roundHeightSet.add(rh);
+      }
+
+      const candidateRoundHeights = [...roundHeightSet]
+        .filter((h) => h > 0 && (currentHeight <= 0 || h <= currentHeight))
+        .sort((a, b) => b - a)
+        .slice(0, MAX_MIGRATE_ROUND_TXOUT_LOOKUPS);
+
+      /** @type {Array<{ height: number, cacheKey: string, keyHex: string }>} */
+      const txOutHeightsToFetch = [];
+      /** @type {Map<number, NonNullable<ReturnType<typeof decodeTxOutAbciResponse>>>} */
+      const decodedRounds = new Map();
+
+      for (const h of candidateRoundHeights) {
+        if (pendingTxOuts[h]) {
+          decodedRounds.set(h, pendingTxOuts[h]);
+          continue;
+        }
+        const cacheKey = `${activeRotationHeight}:${h}`;
+        const cached = !disableCreditCache ? migrateRoundTxOutCache.get(cacheKey) : null;
+        if (cached) {
+          const needsRefresh = !cached.settled && (nowMs - cached.fetchedAtMs) >= MIGRATE_TXOUT_REFETCH_MS;
+          if (!needsRefresh) {
+            if (cached.decoded) decodedRounds.set(h, cached.decoded);
+            continue;
+          }
+        }
+        const keyHex = encodeTxOutStoreKeyHex(h);
+        if (keyHex) txOutHeightsToFetch.push({ height: h, cacheKey, keyHex });
+      }
+
+      if (txOutHeightsToFetch.length > 0) {
+        upstreamCalls += txOutHeightsToFetch.length;
+        const roundSettled = await Promise.allSettled(
+          txOutHeightsToFetch.map(({ keyHex }) => fetchRpc('/abci_query', {
+            path: '"store/thorchain/key"',
+            data: `0x${keyHex}`
+          }, rpcOptions))
+        );
+        roundSettled.forEach((result, index) => {
+          const { height: h, cacheKey } = txOutHeightsToFetch[index];
+          if (result.status === 'fulfilled') {
+            const decoded = decodeTxOutAbciResponse(result.value);
+            const settled = !decoded
+              ? (currentHeight > 0 && (currentHeight - h) > 20)
+              : (decoded.unobserved_migrates === 0);
+            if (!disableCreditCache) {
+              rememberMigrateRoundTxOut(cacheKey, {
+                decoded,
+                fetchedAtMs: nowMs,
+                settled
+              });
+            }
+            if (decoded) decodedRounds.set(h, decoded);
+          } else {
+            // Preserve last cached round on transient RPC failure.
+            const fallbackCached = !disableCreditCache ? migrateRoundTxOutCache.get(cacheKey) : null;
+            if (fallbackCached?.decoded) decodedRounds.set(h, fallbackCached.decoded);
+            warnings.push(`abci_query(txout/${h}): ${result.reason?.message || 'unavailable'}`);
+          }
+        });
+      }
+
+      // Collect broadcast MIGRATE items belonging to suspect chains (plus any
+      // previously uncredited items in case their round txout fetch failed).
+      /** @type {Map<string, { out_hash: string, chain: string, asset: string, amount: string, to_address: string, vault_pub_key: string, round_height: number }>} */
+      const broadcastByHash = new Map();
+      for (const decoded of decodedRounds.values()) {
+        for (const item of Array.isArray(decoded?.migrates) ? decoded.migrates : []) {
+          if (!suspectChains.has(item.chain)) continue;
+          if (!broadcastByHash.has(item.out_hash)) {
+            broadcastByHash.set(item.out_hash, item);
+          }
+        }
+      }
+      for (const prevItem of prevUncreditedMigrates) {
+        const hash = String(prevItem?.out_hash || '').trim().toUpperCase();
+        if (!hash || /^0+$/.test(hash) || broadcastByHash.has(hash)) continue;
+        broadcastByHash.set(hash, {
+          out_hash: hash,
+          chain: String(prevItem?.chain || '').trim().toUpperCase(),
+          asset: String(prevItem?.asset || '').trim().toUpperCase(),
+          amount: String(prevItem?.amount_e8 ?? prevItem?.amount ?? '0'),
+          to_address: String(prevItem?.to_address || '').trim(),
+          vault_pub_key: String(prevItem?.vault_pub_key || '').trim(),
+          round_height: Math.max(0, intValue(prevItem?.round_height, activeRotationHeight))
+        });
+      }
+
+      /** @type {Set<string>} */
+      const prevUncreditedHashSet = new Set(
+        prevUncreditedMigrates
+          .map((item) => String(item?.out_hash || '').trim().toUpperCase())
+          .filter(Boolean)
+      );
+
+      // Group broadcast items by (chain, to_address, asset) to skip checking
+      // old settled items whose destination ActiveVault already holds >= sum(migrated).
+      /** @type {Map<string, number>} */
+      const migratedSumByTargetAsset = new Map();
+      for (const item of broadcastByHash.values()) {
+        const key = `${item.chain}:${String(item.to_address || '').toLowerCase()}:${item.asset}`;
+        migratedSumByTargetAsset.set(key, (migratedSumByTargetAsset.get(key) || 0) + (Number(item.amount) || 0));
+      }
+
+      /** @type {Array<{ item: any, cacheKey: string, keyHex: string, toVaultState: { inboundCount: number, coins: Map<string, number> } | null }>} */
+      const hashesToCheck = [];
+      /** @type {Array<any>} */
+      const retainedUncreditedWithoutPoll = [];
+      const recheckIntervalMs = retiringVaults.length === 0
+        ? UNCREDITED_TAIL_RECHECK_MS
+        : UNCREDITED_SAFETY_RECHECK_MS;
+
+      const sortedCandidates = [...broadcastByHash.values()].sort((a, b) => {
+        const aPrev = prevUncreditedHashSet.has(a.out_hash) ? 1 : 0;
+        const bPrev = prevUncreditedHashSet.has(b.out_hash) ? 1 : 0;
+        if (aPrev !== bPrev) return bPrev - aPrev;
+        if (a.round_height !== b.round_height) return b.round_height - a.round_height;
+        const aUsd = (Number(a.amount) / 1e8) * (priceByAsset.get(a.asset) || 0);
+        const bUsd = (Number(b.amount) / 1e8) * (priceByAsset.get(b.asset) || 0);
+        return bUsd - aUsd;
+      });
+
+      for (const item of sortedCandidates) {
+        const cacheKey = `${activeRotationHeight}:${item.out_hash}`;
+        if (!disableCreditCache && creditedMigrateTxCache.has(cacheKey)) {
+          continue;
+        }
+        const targetKey = `${item.chain}:${String(item.to_address || '').toLowerCase()}`;
+        const toVaultState = item.to_address ? (activeVaultByAddr.get(targetKey) || null) : null;
+        const toVaultAssetAmt = toVaultState ? (toVaultState.coins.get(item.asset) || 0) : null;
+        const isPrevUncredited = prevUncreditedHashSet.has(item.out_hash);
+
+        if (!isPrevUncredited && toVaultState && toVaultAssetAmt !== null) {
+          const sumTarget = migratedSumByTargetAsset.get(`${targetKey}:${item.asset}`) || 0;
+          const isOldRound = currentHeight > 0 && item.round_height > 0 && (currentHeight - item.round_height) > 300;
+          if (isOldRound && sumTarget > 0 && toVaultAssetAmt >= sumTarget * 0.999) {
+            // Destination ActiveVault already holds the migrated balance for an older round.
+            continue;
+          }
+        }
+
+        // Zero-poll guard for confirmed-uncredited txs sitting in the mempool:
+        // ObservedTxInVoter.updated_vault can only flip to true when the destination
+        // ActiveVault's inbound_tx_count increments and coins[asset] increases.
+        const checkState = !disableCreditCache ? uncreditedCheckStateCache.get(cacheKey) : null;
+        if (isPrevUncredited && checkState && toVaultState) {
+          const inboundUnchanged = checkState.toVaultInboundCount === toVaultState.inboundCount;
+          const assetNotIncreased = checkState.toVaultAssetAmount !== null
+            && toVaultAssetAmt !== null
+            && toVaultAssetAmt <= checkState.toVaultAssetAmount;
+          const withinSafetyWindow = (nowMs - checkState.checkedAtMs) < recheckIntervalMs;
+          if (withinSafetyWindow && (inboundUnchanged || assetNotIncreased)) {
+            retainedUncreditedWithoutPoll.push(item);
+            continue;
+          }
+        }
+
+        if (hashesToCheck.length >= MAX_OBSERVED_TX_IN_LOOKUPS_PER_REFRESH) {
+          if (isPrevUncredited) retainedUncreditedWithoutPoll.push(item);
+          continue;
+        }
+
+        const keyHex = encodeObservedTxInStoreKeyHex(item.out_hash);
+        if (keyHex) {
+          hashesToCheck.push({ item, cacheKey, keyHex, toVaultState });
+        }
+      }
+
+      uncreditedMigrates.push(...retainedUncreditedWithoutPoll);
+
+      if (hashesToCheck.length > 0) {
+        upstreamCalls += hashesToCheck.length;
+        const creditSettled = await Promise.allSettled(
+          hashesToCheck.map(({ keyHex }) => fetchRpc('/abci_query', {
+            path: '"store/thorchain/key"',
+            data: `0x${keyHex}`
+          }, rpcOptions))
+        );
+        creditSettled.forEach((result, index) => {
+          const { item, cacheKey, toVaultState } = hashesToCheck[index];
+          if (result.status === 'fulfilled') {
+            const decoded = decodeObservedTxInAbciResponse(result.value);
+            if (decoded && (decoded.updated_vault || decoded.reverted)) {
+              if (!disableCreditCache) {
+                rememberCreditedMigrateTx(cacheKey);
+                uncreditedCheckStateCache.delete(cacheKey);
+              }
+            } else if (decoded) {
+              uncreditedMigrates.push(item);
+              if (!disableCreditCache) {
+                rememberUncreditedCheckState(cacheKey, {
+                  checkedAtMs: nowMs,
+                  toVaultInboundCount: toVaultState ? toVaultState.inboundCount : null,
+                  toVaultAssetAmount: toVaultState ? (toVaultState.coins.get(item.asset) || 0) : null
+                });
+              }
+            } else if (prevUncreditedHashSet.has(item.out_hash)) {
+              // Invalid/non-zero ABCI error on a previously uncredited tx: stay conservative.
+              uncreditedMigrates.push(item);
+            }
+          } else {
+            if (prevUncreditedHashSet.has(item.out_hash)) {
+              uncreditedMigrates.push(item);
+            }
+            warnings.push(`abci_query(observed_tx_in/${item.out_hash.slice(0, 8)}): ${result.reason?.message || 'unavailable'}`);
+          }
+        });
+      }
+    }
   }
 
   const payload = buildChurnTrackerModel({
@@ -697,6 +1112,7 @@ export async function buildStatusChurnSnapshot(options = {}) {
     tssPoolVotes,
     originVaults: fetchedOriginVaults,
     pendingTxOuts,
+    uncreditedMigrates,
     previousPayload,
     chainMismatchEvents: eventKinds.includes('security'),
     warnings

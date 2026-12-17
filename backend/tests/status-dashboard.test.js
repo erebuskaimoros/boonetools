@@ -17,6 +17,7 @@ import {
   STATUS_CHURN_MODEL_KEY,
   STATUS_CHURN_WAKE_KIND,
   buildStatusChurnSnapshot,
+  resetStatusChurnCreditCaches,
   runStatusChurnRefresh
 } from '../src/shared/status-churn.js';
 import {
@@ -1628,4 +1629,209 @@ test('buildStatusInFlightSnapshot attaches swapAffiliateByTx from WS tables and 
   assert.ok(feeQuery);
   assert.equal(feeQuery.params[0].includes('LIVE_AFF_1'), false);
   assert.equal(feeQuery.params[0].includes('NEW_ZERO_SUBSWAP'), true);
+});
+
+test('buildStatusChurnSnapshot detects uncredited BTC migrates via observed_tx_in, avoids mempool polling, and credits only when updated_vault flips true', async () => {
+  resetStatusChurnCreditCaches();
+  const encodeVarint = (num) => {
+    const out = [];
+    let n = BigInt(num);
+    while (n >= 0x80n) {
+      out.push(Number((n & 0x7fn) | 0x80n));
+      n >>= 7n;
+    }
+    out.push(Number(n));
+    return Uint8Array.from(out);
+  };
+  const concat = (...arrs) => {
+    const len = arrs.reduce((s, a) => s + a.length, 0);
+    const out = new Uint8Array(len);
+    let offset = 0;
+    for (const a of arrs) { out.set(a, offset); offset += a.length; }
+    return out;
+  };
+  const fieldBytes = (field, bytes) => concat(encodeVarint((field << 3) | 2), encodeVarint(bytes.length), bytes);
+  const fieldStr = (field, text) => fieldBytes(field, new TextEncoder().encode(text));
+  const fieldVarint = (field, val) => concat(encodeVarint((field << 3) | 0), encodeVarint(val));
+
+  const rotationHeight = 29_125_592;
+  const btcTxHash = '5CAF9E2BC2AE39BDC3DC7FDE13040B74935DEBCB5D540B9508EA8ADA86472DC5';
+  const retPub = 'thorpub1ret000000000000000000000000000000000000000000000000hnyh';
+  const actPub = 'thorpub1act000000000000000000000000000000000000000000000000rhum';
+  const txOutBytes = concat(
+    fieldVarint(1, rotationHeight),
+    fieldBytes(2, concat(
+      fieldStr(1, 'BTC'),
+      fieldStr(2, 'bc1qactive01'),
+      fieldStr(3, retPub),
+      fieldBytes(4, concat(
+        fieldBytes(1, concat(fieldStr(1, 'BTC'), fieldStr(2, 'BTC'), fieldStr(3, 'BTC'))),
+        fieldStr(2, '1000000000')
+      )),
+      fieldStr(5, `MIGRATE:${rotationHeight}`),
+      fieldStr(9, btcTxHash)
+    ))
+  );
+  const creditedVoterBytes = concat(
+    fieldStr(1, btcTxHash),
+    fieldVarint(3, rotationHeight + 40),
+    fieldVarint(7, rotationHeight + 40),
+    fieldVarint(8, 1)
+  );
+
+  const coreSnap = {
+    payload: {
+      mimir: { CHURNMIGRATEROUNDS: 2, FUNDMIGRATIONINTERVAL: 720, HALTCHURNING: 0 },
+      constants: { int_64_values: { SigningTransactionPeriod: 300 } },
+      pools: [
+        { asset: 'BTC.BTC', balance_rune: '1000000000000', balance_asset: '1000000000', asset_tor_price: '10000000000000' },
+        { asset: 'ETH.ETH', balance_rune: '500000000000', balance_asset: '10000000000', asset_tor_price: '300000000000' }
+      ],
+      nodes: [{ node_address: 'thor1a1', status: 'Active', status_since: rotationHeight }],
+      lastblock: [{ chain: 'BTC', thorchain: rotationHeight + 10 }]
+    }
+  };
+  const prevOrigin = {
+    [`${retPub}:${rotationHeight}`]: {
+      pub_key: retPub,
+      status_since: rotationHeight,
+      coins: [
+        { asset: 'BTC.BTC', amount: '1000000000' },
+        { asset: 'ETH.ETH', amount: '10000000000' }
+      ]
+    }
+  };
+
+  let btcCredited = false;
+  let activeBtcAmt = '0';
+  let activeInboundCount = 10;
+  let retiringActive = true;
+  const rpcQueries = [];
+
+  const fetchThor = async (path) => {
+    if (path === '/thorchain/network') {
+      return { vaults_migrating: retiringActive, block_time_ms: 6000, rune_price_in_tor: '100000000' };
+    }
+    if (path === '/thorchain/vaults/asgard') {
+      const list = [{
+        status: 'ActiveVault',
+        pub_key: actPub,
+        status_since: rotationHeight,
+        inbound_tx_count: activeInboundCount,
+        chains: ['BTC', 'ETH'],
+        addresses: [{ chain: 'BTC', address: 'bc1qactive01' }],
+        coins: [
+          ...(Number(activeBtcAmt) > 0 ? [{ asset: 'BTC.BTC', amount: activeBtcAmt }] : []),
+          ...(!retiringActive ? [{ asset: 'ETH.ETH', amount: '10000000000' }] : [])
+        ]
+      }];
+      if (retiringActive) {
+        list.push({
+          status: 'RetiringVault',
+          pub_key: retPub,
+          status_since: rotationHeight,
+          chains: ['BTC', 'ETH'],
+          coins: [{ asset: 'ETH.ETH', amount: '10000000000' }] // BTC already debited to 0!
+        });
+      }
+      return list;
+    }
+    if (path === '/thorchain/queue/outbound') return [];
+    throw new Error(`Unexpected path: ${path}`);
+  };
+  const fetchRpc = async (_path, params) => {
+    const keyUtf8 = Buffer.from(String(params?.data || '').replace(/^0x/, ''), 'hex').toString('utf8');
+    rpcQueries.push(keyUtf8);
+    if (keyUtf8 === `txout//${rotationHeight}`) {
+      return { result: { response: { code: 0, value: Buffer.from(txOutBytes).toString('base64') } } };
+    }
+    if (keyUtf8 === `observed_tx_in//${btcTxHash}`) {
+      return {
+        result: {
+          response: {
+            code: 0,
+            value: btcCredited ? Buffer.from(creditedVoterBytes).toString('base64') : null
+          }
+        }
+      };
+    }
+    return { result: { response: { code: 0, value: null } } };
+  };
+
+  // Step 1: BTC just debited from retiring vault into mempool -> triggers txout + observed_tx_in once.
+  const snap1 = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-17T03:56:00.000Z',
+    height: rotationHeight + 10,
+    getThorNodeCoreSnapshot: async () => coreSnap,
+    loadLatestChainHead: async () => ({ height: rotationHeight + 10 }),
+    getPreviousStatusChurn: async () => ({
+      payload: { active: true, stage: 'MIGRATING', origin_vaults: prevOrigin, migration: { rotation_height: rotationHeight } }
+    }),
+    getStatusInFlight: async () => ({ payload: { as_of: '2026-12-17T03:55:58.000Z', height: rotationHeight + 10, raw: { outboundQueue: [] } } }),
+    fetchThorchain: fetchThor,
+    fetchThorchainRpc: fetchRpc
+  });
+
+  assert.equal(snap1.payload.stage, 'MIGRATING');
+  assert.equal(snap1.payload.migration.uncredited_migrate_count, 1);
+  assert.equal(snap1.payload.migration.chains.find((c) => c.chain === 'BTC')?.progress_pct, 0);
+  assert.deepEqual(rpcQueries, [`txout//${rotationHeight}`, `observed_tx_in//${btcTxHash}`]);
+
+  // Step 2: 15s later, BTC still in mempool (destination ActiveVault unchanged) -> 0 RPC calls!
+  rpcQueries.length = 0;
+  const snap2 = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-17T03:56:15.000Z',
+    height: rotationHeight + 13,
+    getThorNodeCoreSnapshot: async () => coreSnap,
+    loadLatestChainHead: async () => ({ height: rotationHeight + 13 }),
+    getPreviousStatusChurn: async () => ({ payload: snap1.payload }),
+    getStatusInFlight: async () => ({ payload: { as_of: '2026-12-17T03:56:12.000Z', height: rotationHeight + 13, raw: { outboundQueue: [] } } }),
+    fetchThorchain: fetchThor,
+    fetchThorchainRpc: fetchRpc
+  });
+
+  assert.deepEqual(rpcQueries, []);
+  assert.equal(snap2.payload.migration.uncredited_migrate_count, 1);
+  assert.equal(snap2.payload.migration.chains.find((c) => c.chain === 'BTC')?.progress_pct, 0);
+
+  // Step 3: Retiring vault empties ETH & becomes InactiveVault while BTC is STILL in mempool ->
+  // tracker must stay active in MIGRATING_CONFIRMING!
+  retiringActive = false;
+  rpcQueries.length = 0;
+  const snap3 = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-17T03:56:20.000Z',
+    height: rotationHeight + 14,
+    getThorNodeCoreSnapshot: async () => coreSnap,
+    loadLatestChainHead: async () => ({ height: rotationHeight + 14 }),
+    getPreviousStatusChurn: async () => ({ payload: snap2.payload }),
+    getStatusInFlight: async () => ({ payload: { as_of: '2026-12-17T03:56:18.000Z', height: rotationHeight + 14, raw: { outboundQueue: [] } } }),
+    fetchThorchain: fetchThor,
+    fetchThorchainRpc: fetchRpc
+  });
+
+  assert.equal(snap3.payload.active, true);
+  assert.equal(snap3.payload.stage, 'MIGRATING');
+  assert.equal(snap3.payload.substage, 'MIGRATING_CONFIRMING');
+  assert.equal(snap3.payload.migration.uncredited_migrate_count, 1);
+
+  // Step 4: Bitcoin confirms & THORChain credits ActiveVault -> observed_tx_in returns updated_vault=true -> IDLE!
+  btcCredited = true;
+  activeBtcAmt = '1000000000';
+  activeInboundCount = 11;
+  rpcQueries.length = 0;
+  const snap4 = await buildStatusChurnSnapshot({
+    generatedAt: '2026-12-17T03:57:00.000Z',
+    height: rotationHeight + 20,
+    getThorNodeCoreSnapshot: async () => coreSnap,
+    loadLatestChainHead: async () => ({ height: rotationHeight + 20 }),
+    getPreviousStatusChurn: async () => ({ payload: snap3.payload }),
+    getStatusInFlight: async () => ({ payload: { as_of: '2026-12-17T03:56:58.000Z', height: rotationHeight + 20, raw: { outboundQueue: [] } } }),
+    fetchThorchain: fetchThor,
+    fetchThorchainRpc: fetchRpc
+  });
+
+  assert.deepEqual(rpcQueries, [`observed_tx_in//${btcTxHash}`]);
+  assert.equal(snap4.payload.active, false);
+  assert.equal(snap4.payload.stage, 'IDLE');
+  resetStatusChurnCreditCaches();
 });

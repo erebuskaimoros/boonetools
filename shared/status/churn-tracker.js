@@ -552,6 +552,123 @@ export function encodeTxOutStoreKeyHex(height) {
   return hex;
 }
 
+/**
+ * Encode the ThorNode KVStore key `observed_tx_in//{txId}` as hex for CometBFT
+ * `/abci_query?path="store/thorchain/key"&data=0x...`.
+ *
+ * @param {string} txId
+ * @returns {string}
+ */
+export function encodeObservedTxInStoreKeyHex(txId) {
+  const normalized = String(txId || '').trim().toUpperCase();
+  if (!normalized || /^0+$/.test(normalized)) return '';
+  const text = `observed_tx_in//${normalized}`;
+  let hex = '';
+  for (let i = 0; i < text.length; i += 1) {
+    hex += text.charCodeAt(i).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Decode a `types.ObservedTxVoter` protobuf from CometBFT `/abci_query`
+ * (`observed_tx_in//{txId}`), raw base64, Uint8Array, or pass through an
+ * already-decoded summary object.
+ *
+ * In ThorNode (`handler_observed_tx_helpers.go`), `updated_vault = true`
+ * (protobuf field 8) is set atomically when `vault.AddFunds(tx.Tx.Coins)`
+ * credits the destination ActiveVault for an inbound MIGRATE transaction.
+ *
+ * @param {any} input
+ * @returns {{ tx_id: string, exists: boolean, updated_vault: boolean, reverted: boolean, height: number, finalised_height: number } | null}
+ */
+export function decodeObservedTxInAbciResponse(input) {
+  if (!input) return null;
+
+  if (
+    typeof input === 'object'
+    && !(input instanceof Uint8Array)
+    && typeof input.updated_vault === 'boolean'
+    && typeof input.exists === 'boolean'
+  ) {
+    return {
+      tx_id: String(input.tx_id || '').trim().toUpperCase(),
+      exists: Boolean(input.exists),
+      updated_vault: Boolean(input.updated_vault),
+      reverted: Boolean(input.reverted),
+      height: Math.max(0, intValue(input.height, 0)),
+      finalised_height: Math.max(0, intValue(input.finalised_height, 0))
+    };
+  }
+
+  let rawBytes = null;
+  if (input instanceof Uint8Array) {
+    rawBytes = input;
+  } else if (typeof input === 'string') {
+    rawBytes = base64ToUint8Array(input);
+  } else if (typeof input === 'object') {
+    const abciResp = input?.result?.response ?? input?.response ?? input;
+    if (abciResp && typeof abciResp === 'object') {
+      const code = intValue(abciResp.code, 0);
+      if (code !== 0) return null;
+      const valB64 = abciResp.value;
+      if (valB64 === null || valB64 === undefined || valB64 === '') {
+        return {
+          tx_id: '',
+          exists: false,
+          updated_vault: false,
+          reverted: false,
+          height: 0,
+          finalised_height: 0
+        };
+      }
+      if (typeof valB64 === 'string') {
+        rawBytes = base64ToUint8Array(valB64);
+      }
+    }
+  }
+
+  if (!rawBytes || rawBytes.length === 0) {
+    return {
+      tx_id: '',
+      exists: false,
+      updated_vault: false,
+      reverted: false,
+      height: 0,
+      finalised_height: 0
+    };
+  }
+
+  let txId = '';
+  let height = 0;
+  let finalisedHeight = 0;
+  let updatedVault = false;
+  let reverted = false;
+
+  iterProtoFields(rawBytes, (fieldNumber, wireType, val) => {
+    if (fieldNumber === 1 && wireType === 2 && val instanceof Uint8Array) {
+      txId = bytesToUtf8(val).trim().toUpperCase();
+    } else if (fieldNumber === 3 && wireType === 0) {
+      height = Math.max(0, intValue(val, 0));
+    } else if (fieldNumber === 7 && wireType === 0) {
+      finalisedHeight = Math.max(0, intValue(val, 0));
+    } else if (fieldNumber === 8 && wireType === 0) {
+      updatedVault = Boolean(val);
+    } else if (fieldNumber === 9 && wireType === 0) {
+      reverted = Boolean(val);
+    }
+  });
+
+  return {
+    tx_id: txId,
+    exists: true,
+    updated_vault: updatedVault,
+    reverted,
+    height,
+    finalised_height: finalisedHeight
+  };
+}
+
 function base64ToUint8Array(base64) {
   if (typeof base64 !== 'string' || !base64.trim()) return null;
   try {
@@ -635,10 +752,12 @@ function iterProtoFields(bytes, onField) {
 /**
  * Decode a `types.TxOut` protobuf from CometBFT `/abci_query` (`txout//{height}`),
  * raw base64, Uint8Array, or pass through an already-decoded summary object.
- * Extracts MIGRATE txout counts (observed vs unobserved) and per-chain breakdown.
+ * Extracts MIGRATE txout counts (observed vs unobserved), per-chain breakdown,
+ * and broadcast (non-pruned) MIGRATE items with their out_hash/coin/vault routing
+ * so callers can verify inbound vault credit (`observed_tx_in//{out_hash}`).
  *
  * @param {any} input
- * @returns {{ height: number, total_migrates: number, observed_migrates: number, unobserved_migrates: number, by_chain: Array<{ chain: string, count: number }> } | null}
+ * @returns {{ height: number, total_migrates: number, observed_migrates: number, unobserved_migrates: number, pruned_migrates: number, by_chain: Array<{ chain: string, count: number }>, migrates: Array<{ chain: string, asset: string, amount: string, to_address: string, vault_pub_key: string, out_hash: string, memo: string, round_height: number }> } | null}
  */
 export function decodeTxOutAbciResponse(input) {
   if (!input) return null;
@@ -653,6 +772,7 @@ export function decodeTxOutAbciResponse(input) {
     const total = Math.max(0, intValue(input.total_migrates, 0));
     const observed = Math.max(0, intValue(input.observed_migrates, 0));
     const unobserved = Math.max(0, intValue(input.unobserved_migrates, 0));
+    const pruned = Math.max(0, intValue(input.pruned_migrates, 0));
     const byChain = input.by_chain
       .map((entry) => ({
         chain: String(entry?.chain || '').trim().toUpperCase(),
@@ -660,12 +780,36 @@ export function decodeTxOutAbciResponse(input) {
       }))
       .filter((entry) => entry.chain && entry.count > 0)
       .sort((a, b) => (b.count - a.count) || a.chain.localeCompare(b.chain));
+    const migrates = Array.isArray(input.migrates)
+      ? input.migrates
+        .map((item) => {
+          const outHash = String(item?.out_hash || '').trim().toUpperCase();
+          if (!outHash || /^0+$/.test(outHash)) return null;
+          const chain = String(item?.chain || '').trim().toUpperCase();
+          const asset = String(item?.asset || '').trim().toUpperCase();
+          const amount = String(item?.amount ?? '0').trim();
+          if (!chain || !asset || positiveAmount(amount) <= 0) return null;
+          return {
+            chain,
+            asset,
+            amount,
+            to_address: String(item?.to_address || '').trim(),
+            vault_pub_key: String(item?.vault_pub_key || '').trim(),
+            out_hash: outHash,
+            memo: String(item?.memo || '').trim(),
+            round_height: Math.max(0, intValue(item?.round_height, height))
+          };
+        })
+        .filter(Boolean)
+      : [];
     return height > 0 ? {
       height,
       total_migrates: total,
       observed_migrates: observed,
       unobserved_migrates: unobserved,
-      by_chain: byChain
+      pruned_migrates: pruned,
+      by_chain: byChain,
+      migrates
     } : null;
   }
 
@@ -686,26 +830,70 @@ export function decodeTxOutAbciResponse(input) {
   let totalMigrates = 0;
   let observedMigrates = 0;
   let unobservedMigrates = 0;
+  let prunedMigrates = 0;
   /** @type {Map<string, number>} */
   const unobservedByChain = new Map();
+  /** @type {Array<{ chain: string, asset: string, amount: string, to_address: string, vault_pub_key: string, out_hash: string, memo: string, round_height: number }>} */
+  const broadcastMigrates = [];
 
   iterProtoFields(rawBytes, (fieldNumber, wireType, val) => {
     if (fieldNumber === 1 && wireType === 0) {
       height = Math.max(0, intValue(val, 0));
     } else if (fieldNumber === 2 && wireType === 2 && val instanceof Uint8Array) {
       let chain = '';
+      let toAddress = '';
+      let vaultPubKey = '';
+      let coinAssetChain = '';
+      let coinAssetSymbol = '';
+      let coinAssetTicker = '';
+      let coinAmount = '';
       let memo = '';
       let outHash = '';
       iterProtoFields(val, (itemField, itemWire, itemVal) => {
         if (itemWire !== 2 || !(itemVal instanceof Uint8Array)) return;
         if (itemField === 1) chain = bytesToUtf8(itemVal).trim().toUpperCase();
-        else if (itemField === 5) memo = bytesToUtf8(itemVal).trim();
-        else if (itemField === 9) outHash = bytesToUtf8(itemVal).trim();
+        else if (itemField === 2) toAddress = bytesToUtf8(itemVal).trim();
+        else if (itemField === 3) vaultPubKey = bytesToUtf8(itemVal).trim();
+        else if (itemField === 4) {
+          iterProtoFields(itemVal, (coinField, coinWire, coinVal) => {
+            if (coinWire !== 2 || !(coinVal instanceof Uint8Array)) return;
+            if (coinField === 1) {
+              iterProtoFields(coinVal, (assetField, assetWire, assetVal) => {
+                if (assetWire !== 2 || !(assetVal instanceof Uint8Array)) return;
+                if (assetField === 1) coinAssetChain = bytesToUtf8(assetVal).trim().toUpperCase();
+                else if (assetField === 2) coinAssetSymbol = bytesToUtf8(assetVal).trim().toUpperCase();
+                else if (assetField === 3) coinAssetTicker = bytesToUtf8(assetVal).trim().toUpperCase();
+              });
+            } else if (coinField === 2) {
+              coinAmount = bytesToUtf8(coinVal).trim();
+            }
+          });
+        } else if (itemField === 5) memo = bytesToUtf8(itemVal).trim();
+        else if (itemField === 9) outHash = bytesToUtf8(itemVal).trim().toUpperCase();
       });
       if (!memo.toUpperCase().startsWith('MIGRATE:')) return;
       totalMigrates += 1;
       if (outHash) {
         observedMigrates += 1;
+        if (/^0+$/.test(outHash)) {
+          prunedMigrates += 1;
+        } else {
+          const assetChainPart = coinAssetChain || chain;
+          const assetSymPart = coinAssetSymbol || coinAssetTicker;
+          const asset = assetChainPart && assetSymPart ? `${assetChainPart}.${assetSymPart}` : '';
+          if (chain && asset && positiveAmount(coinAmount) > 0) {
+            broadcastMigrates.push({
+              chain,
+              asset,
+              amount: coinAmount,
+              to_address: toAddress,
+              vault_pub_key: vaultPubKey,
+              out_hash: outHash,
+              memo,
+              round_height: 0
+            });
+          }
+        }
       } else {
         unobservedMigrates += 1;
         if (chain) {
@@ -716,6 +904,9 @@ export function decodeTxOutAbciResponse(input) {
   });
 
   if (height <= 0 && totalMigrates <= 0) return null;
+  for (const item of broadcastMigrates) {
+    item.round_height = height;
+  }
   const byChain = [...unobservedByChain.entries()]
     .map(([chain, count]) => ({ chain, count }))
     .sort((a, b) => (b.count - a.count) || a.chain.localeCompare(b.chain));
@@ -725,7 +916,9 @@ export function decodeTxOutAbciResponse(input) {
     total_migrates: totalMigrates,
     observed_migrates: observedMigrates,
     unobserved_migrates: unobservedMigrates,
-    by_chain: byChain
+    pruned_migrates: prunedMigrates,
+    by_chain: byChain,
+    migrates: broadcastMigrates
   };
 }
 
@@ -1530,7 +1723,9 @@ function buildMigrationSteps({
     : (substage === 'MIGRATING_GAS_HOLD' || hasStalledChain ? 'warn' : 'active');
   const migrationSummary = substage === 'MIGRATING_PAUSED'
     ? 'Paused (interval=0)'
-    : `R${currentRound} · ${progressPct.toFixed(1)}%`;
+    : substage === 'MIGRATING_CONFIRMING'
+      ? `Confirming · ${progressPct.toFixed(1)}%`
+      : `R${currentRound} · ${progressPct.toFixed(1)}%`;
 
   return [
     {
@@ -1564,8 +1759,10 @@ function computeMigrationSubstage({
   currentRound,
   configuredRounds,
   allSubDust,
-  hasGasHold
+  hasGasHold,
+  confirmingOnly = false
 }) {
+  if (confirmingOnly) return 'MIGRATING_CONFIRMING';
   if (intervalBlocks <= 0) return 'MIGRATING_PAUSED';
   if (currentRound > configuredRounds + 1 || allSubDust) return 'MIGRATING_DUST_CLEANUP';
   if (currentRound === configuredRounds + 1) return 'MIGRATING_GAS_SWEEP';
@@ -2015,13 +2212,24 @@ export function buildChurnTrackerModel(input = {}) {
     || validFailures.length > 0
     || hasValidKeygenBlock;
 
-  // Determine whether migration is active (strictly RetiringVault or network.vaults_migrating).
+  // Determine whether migration is active:
+  // - RetiringVaults exist or network.vaults_migrating is true, OR
+  // - Broadcast MIGRATE outbounds have left retiring vaults but have NOT yet been
+  //   credited on the new ActiveVaults (ObservedTxInVoter.updated_vault !== true).
+  const rawUncreditedInput = Array.isArray(input.uncreditedMigrates) ? input.uncreditedMigrates : [];
+  const hasUncreditedMigratesInput = rawUncreditedInput.some((item) => {
+    const hash = String(item?.out_hash || '').trim().toUpperCase();
+    const amt = positiveAmount(item?.amount_e8 ?? item?.amount);
+    return Boolean(hash) && !/^0+$/.test(hash) && amt > 0;
+  });
   const pricing = buildPricingTable(input.pools, network);
   const retiringHasSubstantialFunds = retiringVaults.some((vault) => {
     const coins = (Array.isArray(vault?.coins) ? vault.coins : []).filter((c) => positiveAmount(c?.amount) > 0);
     return coins.some((coin) => !isCoinSubDust(coin, pricing));
-  });
-  const isMigrating = network?.vaults_migrating === true || retiringVaults.length > 0;
+  }) || hasUncreditedMigratesInput;
+  const isMigrating = network?.vaults_migrating === true
+    || retiringVaults.length > 0
+    || hasUncreditedMigratesInput;
 
   // Priority:
   // - If a brand-new keygen started while only sub-dust retiring remainders exist,
@@ -2701,9 +2909,11 @@ export function buildChurnTrackerModel(input = {}) {
   // =========================================================================
   // STAGE 3: MIGRATING
   // =========================================================================
+  const prevRotationHeight = Math.max(0, intValue(input.previousPayload?.migration?.rotation_height, 0));
   const rotationHeight = Math.max(
     0,
     ...retiringVaults.map((vault) => Math.max(0, intValue(vault?.status_since, 0))),
+    retiringVaults.length === 0 ? prevRotationHeight : 0,
     lastChurnHeight
   );
   const elapsedBlocks = rotationHeight > 0 && currentHeight > 0
@@ -2928,23 +3138,135 @@ export function buildChurnTrackerModel(input = {}) {
   const retainedOriginVaults = {};
   let matchedOriginCount = 0;
 
-  for (const vault of retiringVaults) {
-    const pubKey = String(vault?.pub_key || '').trim();
-    const statusSince = Math.max(0, intValue(vault?.status_since, 0));
-    if (!pubKey) continue;
-    const cacheKey = statusSince > 0 ? `${pubKey}:${statusSince}` : pubKey;
-    const found = (statusSince > 0 && originMap.get(cacheKey)) || originMap.get(pubKey);
-    if (found && Array.isArray(found.coins) && found.coins.length > 0) {
-      retainedOriginVaults[cacheKey] = {
-        pub_key: pubKey,
-        status_since: statusSince || found.status_since,
-        coins: found.coins
-      };
-      matchedOriginCount += 1;
+  if (retiringVaults.length > 0) {
+    for (const vault of retiringVaults) {
+      const pubKey = String(vault?.pub_key || '').trim();
+      const statusSince = Math.max(0, intValue(vault?.status_since, 0));
+      if (!pubKey) continue;
+      const cacheKey = statusSince > 0 ? `${pubKey}:${statusSince}` : pubKey;
+      const found = (statusSince > 0 && originMap.get(cacheKey)) || originMap.get(pubKey);
+      if (found && Array.isArray(found.coins) && found.coins.length > 0) {
+        retainedOriginVaults[cacheKey] = {
+          pub_key: pubKey,
+          status_since: statusSince || found.status_since,
+          coins: found.coins
+        };
+        matchedOriginCount += 1;
+      }
+    }
+  } else if (hasUncreditedMigratesInput) {
+    // Preserve origin snapshot across the post-drain confirmation tail (when all
+    // retiring vaults have already dropped to InactiveVault while L1 migrates
+    // still sit in the mempool awaiting ActiveVault credit).
+    for (const [key, found] of originMap.entries()) {
+      if (!key.includes(':')) continue;
+      if (rotationHeight > 0 && found.status_since > 0 && found.status_since !== rotationHeight) continue;
+      if (Array.isArray(found.coins) && found.coins.length > 0) {
+        retainedOriginVaults[key] = {
+          pub_key: found.pub_key,
+          status_since: found.status_since,
+          coins: found.coins
+        };
+        matchedOriginCount += 1;
+      }
     }
   }
 
-  const useOriginBasis = retiringVaults.length > 0 && matchedOriginCount === retiringVaults.length;
+  const useOriginBasis = retiringVaults.length > 0
+    ? matchedOriginCount === retiringVaults.length
+    : matchedOriginCount > 0;
+
+  // Normalize confirmed-uncredited broadcast MIGRATE transactions (debited from
+  // RetiringVault via ObservedTxOut, awaiting L1 confirmation & ActiveVault credit
+  // via ObservedTxInVoter.updated_vault === true).
+  /** @type {Set<string>} */
+  const seenUncreditedHashes = new Set();
+  /** @type {Map<string, { count: number, value_usd: number, weight: number, oldest_round_height: number }>} */
+  const uncreditedByChain = new Map();
+  /** @type {Map<string, { count: number, value_usd: number, weight: number }>} */
+  const uncreditedByVault = new Map();
+  /** @type {Array<{ out_hash: string, chain: string, asset: string, symbol: string, amount_e8: string, amount: number, value_usd: number, from_vault: string, vault_pub_key: string, to_address: string, to_vault: string | null, round_height: number, age_blocks: number }>} */
+  const uncreditedMigratesRaw = [];
+  let totalUncreditedUsd = 0;
+  let totalUncreditedWeight = 0;
+
+  for (const item of rawUncreditedInput) {
+    const outHash = String(item?.out_hash || '').trim().toUpperCase();
+    if (!outHash || /^0+$/.test(outHash) || seenUncreditedHashes.has(outHash)) continue;
+    const rawAsset = String(item?.asset || '').trim().toUpperCase();
+    const chain = String(item?.chain || assetChain(rawAsset) || '').trim().toUpperCase();
+    const amountRaw = positiveAmount(item?.amount_e8 ?? item?.amount);
+    if (!chain || chain === 'THOR' || !rawAsset || amountRaw <= 0) continue;
+    seenUncreditedHashes.add(outHash);
+
+    const amount = amountRaw / E8;
+    const price = pricing.byAsset.get(rawAsset) || { usdPerUnit: 0, weightPerUnit: 0 };
+    const valueUsd = amount * price.usdPerUnit;
+    const weight = amount * price.weightPerUnit;
+    const vaultPubKey = String(item?.vault_pub_key || '').trim();
+    const fromVault = String(item?.from_vault || shortSuffix(vaultPubKey) || '').trim();
+    const toAddr = String(item?.to_address || '').trim().toLowerCase();
+    const toVault = String(item?.to_vault || (toAddr ? (activeVaultAddrToShort.get(`${chain}:${toAddr}`) || '') : '')).trim() || null;
+    const roundHeight = Math.max(0, intValue(item?.round_height, 0));
+    const ageBlocks = roundHeight > 0 && currentHeight > 0
+      ? Math.max(0, currentHeight - roundHeight)
+      : Math.max(0, intValue(item?.age_blocks, 0));
+    const symbolPart = rawAsset.includes('.') ? rawAsset.split('.').slice(1).join('.') : rawAsset;
+    const symbol = symbolPart.includes('-') ? symbolPart.split('-')[0] : symbolPart;
+
+    totalUncreditedUsd += valueUsd;
+    totalUncreditedWeight += weight;
+
+    const chainEntry = uncreditedByChain.get(chain) || {
+      count: 0,
+      value_usd: 0,
+      weight: 0,
+      oldest_round_height: Infinity
+    };
+    chainEntry.count += 1;
+    chainEntry.value_usd += valueUsd;
+    chainEntry.weight += weight;
+    if (roundHeight > 0 && roundHeight < chainEntry.oldest_round_height) {
+      chainEntry.oldest_round_height = roundHeight;
+    }
+    uncreditedByChain.set(chain, chainEntry);
+
+    if (vaultPubKey) {
+      const vaultEntry = uncreditedByVault.get(vaultPubKey) || { count: 0, value_usd: 0, weight: 0 };
+      vaultEntry.count += 1;
+      vaultEntry.value_usd += valueUsd;
+      vaultEntry.weight += weight;
+      uncreditedByVault.set(vaultPubKey, vaultEntry);
+    }
+
+    uncreditedMigratesRaw.push({
+      out_hash: outHash,
+      chain,
+      asset: rawAsset,
+      symbol: symbol || chain,
+      amount_e8: String(Math.round(amountRaw)),
+      amount: round2(amount),
+      value_usd: round2(valueUsd),
+      from_vault: fromVault,
+      vault_pub_key: vaultPubKey,
+      to_address: item?.to_address ? String(item.to_address).trim() : '',
+      to_vault: toVault,
+      round_height: roundHeight,
+      age_blocks: ageBlocks
+    });
+  }
+
+  const uncreditedMigratesAll = uncreditedMigratesRaw
+    .sort((a, b) => (b.value_usd - a.value_usd) || (b.age_blocks - a.age_blocks) || a.chain.localeCompare(b.chain));
+  const uncreditedMigratesOut = uncreditedMigratesAll.slice(0, MAX_ACTIVE_MIGRATE_ITEMS);
+  const uncreditedMigrateChainsOut = [...uncreditedByChain.entries()]
+    .map(([chain, stats]) => ({
+      chain,
+      count: stats.count,
+      value_usd: round2(stats.value_usd),
+      oldest_round_height: stats.oldest_round_height < Infinity ? stats.oldest_round_height : null
+    }))
+    .sort((a, b) => (b.value_usd - a.value_usd) || (b.count - a.count) || a.chain.localeCompare(b.chain));
 
   /** @type {Map<string, any>} */
   const chainStats = new Map();
@@ -2960,6 +3282,10 @@ export function buildChurnTrackerModel(input = {}) {
         retiringWeight: 0,
         originUsd: 0,
         originWeight: 0,
+        uncreditedMigrates: 0,
+        uncreditedUsd: 0,
+        uncreditedWeight: 0,
+        oldestUncreditedRoundHeight: Infinity,
         remainingAssets: 0,
         allRemainingSubDust: true,
         gasHold: false,
@@ -2968,6 +3294,15 @@ export function buildChurnTrackerModel(input = {}) {
     }
     return chainStats.get(key);
   };
+  for (const [chain, stats] of uncreditedByChain.entries()) {
+    const entry = ensureChain(chain);
+    if (entry) {
+      entry.uncreditedMigrates = stats.count;
+      entry.uncreditedUsd = stats.value_usd;
+      entry.uncreditedWeight = stats.weight;
+      entry.oldestUncreditedRoundHeight = stats.oldest_round_height;
+    }
+  }
 
   let totalActiveUsd = 0;
   let totalActiveWeight = 0;
@@ -3100,12 +3435,15 @@ export function buildChurnTrackerModel(input = {}) {
         : intValue(vault?.deficit_count, 0) > 0;
 
       const vaultOrigin = originStatsByPubKey.get(pubKey) || null;
+      const vaultUncredited = uncreditedByVault.get(pubKey) || { count: 0, value_usd: 0, weight: 0 };
+      const vaultUnmigratedWeight = vaultRemainingWeight + vaultUncredited.weight;
+      const vaultIsComplete = nonZeroCoins.length === 0 && vaultUncredited.count === 0;
       let vaultProgressPct = null;
-      if (nonZeroCoins.length === 0) {
+      if (vaultIsComplete) {
         vaultProgressPct = 100;
       } else if (vaultOrigin && vaultOrigin.originWeight > 0) {
-        const denom = Math.max(vaultOrigin.originWeight, vaultRemainingWeight);
-        const rawPct = ((denom - vaultRemainingWeight) / denom) * 100;
+        const denom = Math.max(vaultOrigin.originWeight, vaultUnmigratedWeight);
+        const rawPct = ((denom - vaultUnmigratedWeight) / denom) * 100;
         vaultProgressPct = Math.min(99.9, Math.max(0, round1(rawPct)));
       }
 
@@ -3116,18 +3454,20 @@ export function buildChurnTrackerModel(input = {}) {
         status_since: statusSince,
         remaining_coins_count: nonZeroCoins.length,
         remaining_value_usd: round2(vaultRemainingUsd),
+        uncredited_migrates: vaultUncredited.count,
+        uncredited_value_usd: round2(vaultUncredited.value_usd),
         origin_value_usd: vaultOrigin ? round2(vaultOrigin.originUsd) : null,
         origin_coins_count: vaultOrigin ? vaultOrigin.originCoins : null,
         progress_pct: vaultProgressPct,
         pending_tx_count: pendingTxCount,
         has_deficit: hasDeficit,
         gas_hold_chains: gasHoldChains,
-        sub_dust_only: Boolean(allCoinsSubDust && nonZeroCoins.length > 0)
+        sub_dust_only: Boolean(allCoinsSubDust && nonZeroCoins.length > 0 && vaultUncredited.count === 0)
       };
     })
     .sort((left, right) => (
-      (right.remaining_value_usd - left.remaining_value_usd)
-      || (right.remaining_coins_count - left.remaining_coins_count)
+      ((right.remaining_value_usd + right.uncredited_value_usd) - (left.remaining_value_usd + left.uncredited_value_usd))
+      || ((right.remaining_coins_count + right.uncredited_migrates) - (left.remaining_coins_count + left.uncredited_migrates))
       || left.pub_key.localeCompare(right.pub_key)
     ));
 
@@ -3150,20 +3490,25 @@ export function buildChurnTrackerModel(input = {}) {
         retiringSigningHaltedChains.push(entry.chain);
       }
       const pendingMigrates = pendingMigratesByChain.get(entry.chain) || 0;
+      const uncreditedMigratesCount = entry.uncreditedMigrates || 0;
+      const unmigratedWeight = entry.retiringWeight + (entry.uncreditedWeight || 0);
+      const isChainCredited = entry.remainingAssets === 0
+        && pendingMigrates === 0
+        && uncreditedMigratesCount === 0;
       let rawPct;
-      if (entry.remainingAssets === 0) {
+      if (isChainCredited) {
         rawPct = 100;
       } else if (useOriginBasis && entry.originWeight > 0) {
-        const denom = Math.max(entry.originWeight, entry.retiringWeight);
-        rawPct = ((denom - entry.retiringWeight) / denom) * 100;
-      } else if (entry.activeWeight + entry.retiringWeight > 0) {
-        rawPct = (entry.activeWeight / (entry.activeWeight + entry.retiringWeight)) * 100;
+        const denom = Math.max(entry.originWeight, unmigratedWeight);
+        rawPct = ((denom - unmigratedWeight) / denom) * 100;
+      } else if (entry.activeWeight + unmigratedWeight > 0) {
+        rawPct = (entry.activeWeight / (entry.activeWeight + unmigratedWeight)) * 100;
       } else {
         rawPct = 0;
       }
-      const progressPct = entry.remainingAssets > 0
-        ? Math.min(99.9, Math.max(0, round1(rawPct)))
-        : 100;
+      const progressPct = isChainCredited
+        ? 100
+        : Math.min(99.9, Math.max(0, round1(rawPct)));
 
       const oldestMigrate = oldestMigrateHeightByChain.get(entry.chain) || Infinity;
       const oldestMigrateHeight = oldestMigrate < Infinity ? oldestMigrate : null;
@@ -3208,51 +3553,69 @@ export function buildChurnTrackerModel(input = {}) {
         progress_pct: progressPct,
         remaining_value_usd: round2(entry.retiringUsd),
         active_value_usd: round2(entry.activeUsd),
+        uncredited_migrates: uncreditedMigratesCount,
+        uncredited_value_usd: round2(entry.uncreditedUsd || 0),
+        oldest_uncredited_round_height: entry.oldestUncreditedRoundHeight < Infinity
+          ? entry.oldestUncreditedRoundHeight
+          : null,
         remaining_assets: entry.remainingAssets,
         pending_migrates: pendingMigrates,
         oldest_migrate_height: oldestMigrateHeight,
         oldest_migrate_age_blocks: oldestMigrateAgeBlocks,
         held_migrate_count: heldInfo ? heldInfo.count : 0,
         held_prune_height: heldInfo ? heldInfo.pruneHeight : null,
-        all_remaining_sub_dust: Boolean(entry.remainingAssets > 0 && entry.allRemainingSubDust),
+        all_remaining_sub_dust: Boolean(entry.remainingAssets > 0 && entry.allRemainingSubDust && uncreditedMigratesCount === 0),
         signing_halted: signingHalted,
         gas_hold: entry.gasHold,
         stalled,
         stall_reason: stallReason
       };
     })
-    .filter((row) => row.remaining_assets > 0 || row.pending_migrates > 0 || row.active_value_usd > 0)
+    .filter((row) => (
+      row.remaining_assets > 0
+      || row.pending_migrates > 0
+      || row.uncredited_migrates > 0
+      || row.active_value_usd > 0
+    ))
     .sort((left, right) => (
-      (right.remaining_value_usd - left.remaining_value_usd)
-      || (right.remaining_assets - left.remaining_assets)
+      ((right.remaining_value_usd + right.uncredited_value_usd) - (left.remaining_value_usd + left.uncredited_value_usd))
+      || ((right.remaining_assets + right.uncredited_migrates) - (left.remaining_assets + left.uncredited_migrates))
       || left.chain.localeCompare(right.chain)
     ));
 
   const effectiveBasis = useOriginBasis && totalOriginWeight > 0 ? 'origin_vaults' : 'active_share';
+  const totalUnmigratedWeight = totalRetiringWeight + totalUncreditedWeight;
+  const allFundsCredited = totalRemainingCoins === 0
+    && migrateOutbounds.length === 0
+    && uncreditedMigratesAll.length === 0;
   let overallRawPct;
-  if (totalRemainingCoins === 0) {
+  if (allFundsCredited) {
     overallRawPct = 100;
   } else if (effectiveBasis === 'origin_vaults') {
-    const denom = Math.max(totalOriginWeight, totalRetiringWeight);
-    overallRawPct = denom > 0 ? ((denom - totalRetiringWeight) / denom) * 100 : 0;
-  } else if (totalActiveWeight + totalRetiringWeight > 0) {
-    overallRawPct = (totalActiveWeight / (totalActiveWeight + totalRetiringWeight)) * 100;
+    const denom = Math.max(totalOriginWeight, totalUnmigratedWeight);
+    overallRawPct = denom > 0 ? ((denom - totalUnmigratedWeight) / denom) * 100 : 0;
+  } else if (totalActiveWeight + totalUnmigratedWeight > 0) {
+    overallRawPct = (totalActiveWeight / (totalActiveWeight + totalUnmigratedWeight)) * 100;
   } else {
     overallRawPct = 0;
   }
-  const progressPct = totalRemainingCoins > 0
-    ? Math.min(99.9, Math.max(0, round1(overallRawPct)))
-    : 100;
+  const progressPct = allFundsCredited
+    ? 100
+    : Math.min(99.9, Math.max(0, round1(overallRawPct)));
 
-  const allSubDust = retiringVaultsOut.length > 0 && retiringVaultsOut.every((vault) => vault.sub_dust_only);
+  const allSubDust = retiringVaultsOut.length > 0
+    && retiringVaultsOut.every((vault) => vault.sub_dust_only)
+    && uncreditedMigratesAll.length === 0;
   const hasGasHold = chainsOut.some((chain) => chain.gas_hold);
   const hasStalledChain = chainsOut.some((chain) => chain.stalled);
+  const confirmingOnly = retiringVaults.length === 0 && uncreditedMigratesAll.length > 0;
   const substage = computeMigrationSubstage({
     intervalBlocks,
     currentRound,
     configuredRounds,
     allSubDust,
-    hasGasHold
+    hasGasHold,
+    confirmingOnly
   });
 
   // Derive validator rotation IN/OUT delta at rotationHeight from /thorchain/nodes.
@@ -3367,6 +3730,10 @@ export function buildChurnTrackerModel(input = {}) {
       progress_basis: effectiveBasis,
       active_value_usd: round2(totalActiveUsd),
       retiring_value_usd: round2(totalRetiringUsd),
+      uncredited_migrate_count: uncreditedMigratesAll.length,
+      uncredited_value_usd: round2(totalUncreditedUsd),
+      uncredited_migrates: uncreditedMigratesOut,
+      uncredited_migrate_chains: uncreditedMigrateChainsOut,
       pending_migrate_count: migrateOutbounds.length,
       stale_pending_count: stalePendingCount,
       active_migrates: activeMigratesOut,
@@ -3528,16 +3895,21 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
 
     const retiringVaults = Array.isArray(mig.retiring_vaults) ? mig.retiring_vaults : [];
     const chains = Array.isArray(mig.chains) ? mig.chains : [];
-    const allSubDust = retiringVaults.length > 0 && retiringVaults.every((v) => v?.sub_dust_only === true);
+    const uncreditedCount = Math.max(0, intValue(mig.uncredited_migrate_count, 0));
+    const allSubDust = retiringVaults.length > 0
+      && retiringVaults.every((v) => v?.sub_dust_only === true)
+      && uncreditedCount === 0;
     const hasGasHold = chains.some((c) => c?.gas_hold === true);
     const hasStalledChain = chains.some((c) => c?.stalled === true);
     const hasSigningHaltOnRetiring = chains.some((c) => c?.signing_halted === true && intValue(c?.remaining_assets, 0) > 0);
+    const confirmingOnly = retiringVaults.length === 0 && uncreditedCount > 0;
     const substage = computeMigrationSubstage({
       intervalBlocks,
       currentRound,
       configuredRounds,
       allSubDust,
-      hasGasHold
+      hasGasHold,
+      confirmingOnly
     });
     const nextRoundCountdown = nextRoundHeight != null && intervalBlocks > 0
       ? estimateTargetHeightCountdown({
@@ -3589,6 +3961,13 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
         };
       })
       : [];
+    const overlaidUncreditedMigrates = Array.isArray(mig.uncredited_migrates)
+      ? mig.uncredited_migrates.map((item) => {
+        const rh = intValue(item?.round_height, 0);
+        const age = rh > 0 ? Math.max(0, headHeight - rh) : intValue(item?.age_blocks, 0);
+        return { ...item, age_blocks: age };
+      })
+      : [];
     const overlaidStalePendingCount = overlaidPendingBatches
       .filter((batch) => batch.past_signing_window)
       .reduce((sum, batch) => sum + intValue(batch.pending_count, 0), 0);
@@ -3618,6 +3997,7 @@ export function applyChurnTrackerHeadOverlay(model, head, nowMs = Date.now()) {
         next_round_eta_ms: nextRoundCountdown?.etaMs || 0,
         stale_pending_count: overlaidStalePendingCount,
         active_migrates: overlaidActiveMigrates,
+        uncredited_migrates: overlaidUncreditedMigrates,
         pending_batches: overlaidPendingBatches
       }
     };

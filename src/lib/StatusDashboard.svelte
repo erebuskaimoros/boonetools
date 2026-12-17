@@ -675,6 +675,7 @@
       return `KEYGEN · ${model.keygen.completed_vaults}/${model.keygen.expected_vaults} VAULTS`;
     }
     if (model.stage === 'MIGRATING' && model.migration) {
+      if (model.substage === 'MIGRATING_CONFIRMING') return 'MIGRATING · CONFIRMING';
       if (model.substage === 'MIGRATING_PAUSED') return 'MIGRATING · PAUSED';
       if (model.substage === 'MIGRATING_GAS_HOLD') {
         return `R${model.migration.current_round} · GAS HOLD`;

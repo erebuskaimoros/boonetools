@@ -143,10 +143,17 @@
 
   $: panelTone = resolvePanelTone(stage, substage, keygen, migration, signingHaltedMigrationChains);
   $: stagePillLabel = resolveStagePillLabel(stage, substage, migration);
+  $: uncreditedMigrates = Array.isArray(migration?.uncredited_migrates) ? migration.uncredited_migrates : [];
+  $: uncreditedMigrateChains = Array.isArray(migration?.uncredited_migrate_chains) ? migration.uncredited_migrate_chains : [];
+  $: uncreditedMigrateCount = Math.max(0, Number(migration?.uncredited_migrate_count || 0));
+  $: uncreditedValueUsd = Math.max(0, Number(migration?.uncredited_value_usd || 0));
+  $: totalUnmigratedUsd = (Number(migration?.retiring_value_usd) || 0) + uncreditedValueUsd;
   $: collapsedSummary = stage === 'KEYGEN' && keygen
     ? `${number.format(keygen.completed_vaults)}/${number.format(keygen.expected_vaults)} vaults`
     : (stage === 'MIGRATING' && migration
-      ? `${migrationPct.toFixed(1)}% · ${formatUsd(migration.retiring_value_usd)} left`
+      ? (Number(migration.retiring_value_usd || 0) === 0 && uncreditedValueUsd > 0
+        ? `${migrationPct.toFixed(1)}% · ${formatUsd(uncreditedValueUsd)} confirming`
+        : `${migrationPct.toFixed(1)}% · ${formatUsd(totalUnmigratedUsd)} left`)
       : '');
 
   $: keygenVaultPct = keygen && keygen.expected_vaults > 0
@@ -189,7 +196,12 @@
   $: migrationChains = Array.isArray(migration?.chains) ? migration.chains : [];
   $: retiringVaults = Array.isArray(migration?.retiring_vaults) ? migration.retiring_vaults : [];
   $: drainedChainsCount = migrationChains.filter(
-    (row) => !row.signing_halted && !row.gas_hold && !row.stalled && (row.remaining_assets === 0 || Number(row.progress_pct) >= 99.95)
+    (row) => !row.signing_halted
+      && !row.gas_hold
+      && !row.stalled
+      && Number(row.remaining_assets || 0) === 0
+      && Number(row.pending_migrates || 0) === 0
+      && Number(row.uncredited_migrates || 0) === 0
   ).length;
   $: migrationPct = migration ? Math.max(0, Math.min(100, Number(migration.progress_pct) || 0)) : 0;
   $: activeMigrates = Array.isArray(migration?.active_migrates) ? migration.active_migrates : [];
@@ -205,7 +217,9 @@
   $: nextPruneBatch = stalePendingBatches.length > 0 ? stalePendingBatches[0] : null;
   $: gasHoldChainNames = migrationChains.filter((row) => row.gas_hold).map((row) => row.chain);
   $: remainingChainsCount = migrationChains.filter(
-    (row) => Number(row.remaining_assets || 0) > 0 || Number(row.pending_migrates || 0) > 0
+    (row) => Number(row.remaining_assets || 0) > 0
+      || Number(row.pending_migrates || 0) > 0
+      || Number(row.uncredited_migrates || 0) > 0
   ).length;
   $: totalRemainingCoins = retiringVaults.reduce((sum, vault) => sum + (Number(vault?.remaining_coins_count) || 0), 0);
   $: subDustVaultsCount = retiringVaults.filter((vault) => vault?.sub_dust_only).length;
@@ -286,6 +300,7 @@
       return 'KEYGEN · SIGNING';
     }
     if (currentStage === 'MIGRATING') {
+      if (currentSubstage === 'MIGRATING_CONFIRMING') return 'MIGRATING · CONFIRMING';
       if (currentSubstage === 'MIGRATING_PAUSED') return 'MIGRATING · PAUSED';
       if (currentSubstage === 'MIGRATING_GAS_HOLD') return 'MIGRATING · GAS HOLD';
       if (currentSubstage === 'MIGRATING_GAS_SWEEP') return 'MIGRATING · GAS SWEEP';
@@ -300,6 +315,7 @@
    * @param {string} currentSubstage
    */
   function resolveMigrationRoundBadge(currentSubstage) {
+    if (currentSubstage === 'MIGRATING_CONFIRMING') return { label: 'CONFIRMING', tone: 'info' };
     if (currentSubstage === 'MIGRATING_PAUSED') return { label: 'PAUSED', tone: 'err' };
     if (currentSubstage === 'MIGRATING_GAS_HOLD') return { label: 'GAS HOLD', tone: 'warn' };
     if (currentSubstage === 'MIGRATING_GAS_SWEEP') return { label: 'GAS SWEEP', tone: 'info' };
@@ -608,18 +624,26 @@
         title: `Gas asset deferred until the Round ${sweepRound} gas sweep so token migrates have gas to pay fees`
       };
     }
-    if (row.all_remaining_sub_dust && Number(row.pending_migrates || 0) === 0) {
+    if (row.all_remaining_sub_dust && Number(row.pending_migrates || 0) === 0 && Number(row.uncredited_migrates || 0) === 0) {
       return {
         label: 'SUB-DUST',
         tone: 'info',
         title: `Only sub-dust gas remainders left on ${row.chain}; burned once migration completes`
       };
     }
-    if (row.remaining_assets === 0 && Number(row.pending_migrates || 0) === 0) {
+    if (Number(row.uncredited_migrates || 0) > 0 && row.remaining_assets === 0 && Number(row.pending_migrates || 0) === 0) {
+      const count = Number(row.uncredited_migrates);
       return {
-        label: 'DRAINED',
+        label: 'CONFIRMING',
+        tone: 'info',
+        title: `${number.format(count)} ${row.chain} MIGRATE tx${count === 1 ? '' : 's'} (${formatUsd(row.uncredited_value_usd)}) broadcast & debited from retiring vaults, awaiting L1 confirmation to credit new ActiveVaults`
+      };
+    }
+    if (row.remaining_assets === 0 && Number(row.pending_migrates || 0) === 0 && Number(row.uncredited_migrates || 0) === 0) {
+      return {
+        label: 'CREDITED',
         tone: 'ok',
-        title: `All retiring vault balances on ${row.chain} have migrated`
+        title: `All retiring vault balances on ${row.chain} have migrated and been credited to active vaults`
       };
     }
     return {
@@ -627,7 +651,9 @@
       tone: 'ok',
       title: Number(row.pending_migrates || 0) > 0
         ? `${number.format(row.pending_migrates)} MIGRATE outbound${row.pending_migrates === 1 ? '' : 's'} currently signing on ${row.chain}`
-        : `Remaining ${row.chain} balance scheduled for the next migration round`
+        : (Number(row.uncredited_migrates || 0) > 0
+          ? `${number.format(row.uncredited_migrates)} ${row.chain} MIGRATE tx${row.uncredited_migrates === 1 ? '' : 's'} (${formatUsd(row.uncredited_value_usd)}) awaiting L1 credit; remaining retiring balance queued for next round`
+          : `Remaining ${row.chain} balance scheduled for the next migration round`)
     };
   }
 
@@ -885,6 +911,7 @@
           <div class="ct-bar" aria-hidden="true">
             <i
               style={`width: ${migrationPct}%`}
+              class:info={substage === 'MIGRATING_CONFIRMING'}
               class:warn={substage === 'MIGRATING_GAS_HOLD' || substage === 'MIGRATING_DUST_CLEANUP'}
               class:err={substage === 'MIGRATING_PAUSED' || signingHaltedMigrationChains.length > 0}
             ></i>
@@ -892,10 +919,14 @@
           <small
             class="ct-cell-sub"
             title={migration.progress_basis === 'origin_vaults'
-              ? 'Weighted against retiring vaults at rotation height'
-              : 'Weighted by active vs retiring vault RUNE value'}
+              ? 'Weighted against retiring vaults at rotation height — excludes unconfirmed MIGRATE txs until THORChain credits ActiveVaults'
+              : 'Weighted by credited ActiveVault balances vs remaining retiring + unconfirmed MIGRATE balances'}
           >
-            {formatUsd(migration.retiring_value_usd)} left · {formatUsd(migration.active_value_usd)} active
+            {#if uncreditedValueUsd > 0}
+              {formatUsd(migration.retiring_value_usd)} retiring · {formatUsd(uncreditedValueUsd)} confirming · {formatUsd(migration.active_value_usd)} credited
+            {:else}
+              {formatUsd(migration.retiring_value_usd)} left · {formatUsd(migration.active_value_usd)} credited
+            {/if}
           </small>
         </div>
 
@@ -932,11 +963,19 @@
         <div class="ct-cell">
           <span class="ct-cell-idx">04</span>
           <span class="ct-cell-label">IN-FLIGHT MIGRATES</span>
-          <strong class="ct-cell-val" class:tone-ok={migration.pending_migrate_count > 0}>
-            {number.format(migration.pending_migrate_count)}
+          <strong
+            class="ct-cell-val"
+            class:tone-ok={migration.pending_migrate_count > 0 && uncreditedMigrateCount === 0}
+            class:tone-info={uncreditedMigrateCount > 0}
+          >
+            {number.format((Number(migration.pending_migrate_count) || 0) + uncreditedMigrateCount)}
           </strong>
           <small class="ct-cell-sub">
-            outbound{migration.pending_migrate_count === 1 ? '' : 's'} · {number.format(retiringVaults.length)} retiring vault{retiringVaults.length === 1 ? '' : 's'}
+            {#if uncreditedMigrateCount > 0}
+              {number.format(migration.pending_migrate_count)} signing · {number.format(uncreditedMigrateCount)} confirming
+            {:else}
+              outbound{migration.pending_migrate_count === 1 ? '' : 's'} · {number.format(retiringVaults.length)} retiring vault{retiringVaults.length === 1 ? '' : 's'}
+            {/if}
           </small>
         </div>
       </div>
@@ -1437,7 +1476,7 @@
           <div class="ct-subpanel">
             <div class="ct-subhead">
               <h3>PER-CHAIN MIGRATION</h3>
-              <span>[{number.format(drainedChainsCount)}/{number.format(migrationChains.length)} DRAINED]</span>
+              <span>[{number.format(drainedChainsCount)}/{number.format(migrationChains.length)} CREDITED]</span>
             </div>
 
             {#if migrationChains.length === 0}
@@ -1459,6 +1498,10 @@
                       {@const statusBadge = chainMigrationBadge(row)}
                       {@const logo = getChainLogo(row.chain)}
                       {@const rowPct = Math.max(0, Math.min(100, Number(row.progress_pct) || 0))}
+                      {@const rowUncreditedCount = Math.max(0, Number(row.uncredited_migrates || 0))}
+                      {@const rowUncreditedUsd = Math.max(0, Number(row.uncredited_value_usd || 0))}
+                      {@const rowTotalLeftUsd = (Number(row.remaining_value_usd) || 0) + rowUncreditedUsd}
+                      {@const rowConfirmingOnly = !row.signing_halted && !row.stalled && !row.gas_hold && row.remaining_assets === 0 && rowUncreditedCount > 0}
                       <tr class:row-err={row.signing_halted} class:row-warn={!row.signing_halted && (row.stalled || row.gas_hold)}>
                         <td>
                           <div class="ct-chain-cell">
@@ -1471,10 +1514,16 @@
                           </div>
                         </td>
                         <td class="ct-prog-cell">
-                          <div class="ct-prog-inline">
+                          <div
+                            class="ct-prog-inline"
+                            title={rowUncreditedCount > 0
+                              ? `${rowPct.toFixed(1)}% credited to new vaults · ${formatUsd(rowUncreditedUsd)} across ${number.format(rowUncreditedCount)} tx${rowUncreditedCount === 1 ? '' : 's'} awaiting L1 confirmation`
+                              : `${rowPct.toFixed(1)}% credited to new vaults`}
+                          >
                             <div class="ct-bar ct-bar-sm" aria-hidden="true">
                               <i
                                 style={`width: ${rowPct}%`}
+                                class:info={rowConfirmingOnly}
                                 class:warn={row.gas_hold || row.stalled}
                                 class:err={row.signing_halted}
                               ></i>
@@ -1482,14 +1531,36 @@
                             <span class="ct-prog-pct">{rowPct.toFixed(1)}%</span>
                           </div>
                         </td>
-                        <td class="num">
-                          <span class="ct-mono-strong">{formatUsd(row.remaining_value_usd)}</span>
-                          <span class="ct-muted"> · {number.format(row.remaining_assets)}a</span>
+                        <td
+                          class="num"
+                          title={rowUncreditedCount > 0
+                            ? `${formatUsd(row.remaining_value_usd)} in retiring vaults + ${formatUsd(rowUncreditedUsd)} across ${number.format(rowUncreditedCount)} broadcast MIGRATE tx${rowUncreditedCount === 1 ? '' : 's'} awaiting ActiveVault credit`
+                            : undefined}
+                        >
+                          <span class="ct-mono-strong">{formatUsd(rowTotalLeftUsd)}</span>
+                          {#if row.remaining_assets > 0 && rowUncreditedCount > 0}
+                            <span class="ct-muted"> · {number.format(row.remaining_assets)}a + {number.format(rowUncreditedCount)}u</span>
+                          {:else if rowUncreditedCount > 0}
+                            <span class="tone-info"> · {number.format(rowUncreditedCount)} unconf</span>
+                          {:else}
+                            <span class="ct-muted"> · {number.format(row.remaining_assets)}a</span>
+                          {/if}
                         </td>
-                        <td class="num">
-                          <span class:tone-info={row.pending_migrates > 0} class:ct-muted={row.pending_migrates === 0}>
-                            {number.format(row.pending_migrates)}
-                          </span>
+                        <td
+                          class="num"
+                          title={row.pending_migrates > 0
+                            ? `${number.format(row.pending_migrates)} MIGRATE outbound${row.pending_migrates === 1 ? '' : 's'} signing`
+                            : (rowUncreditedCount > 0
+                              ? `${number.format(rowUncreditedCount)} broadcast MIGRATE tx${rowUncreditedCount === 1 ? '' : 's'} awaiting L1 confirmation & ActiveVault credit`
+                              : undefined)}
+                        >
+                          {#if row.pending_migrates > 0}
+                            <span class="tone-info">{number.format(row.pending_migrates)}</span>
+                          {:else if rowUncreditedCount > 0}
+                            <span class="tone-info">{number.format(rowUncreditedCount)}</span>
+                          {:else}
+                            <span class="ct-muted">0</span>
+                          {/if}
                         </td>
                         <td>
                           <span
@@ -1516,7 +1587,13 @@
             </div>
 
             {#if retiringVaults.length === 0}
-              <div class="ct-empty-row">All retiring vaults drained.</div>
+              <div class="ct-empty-row">
+                {#if uncreditedMigrateCount > 0}
+                  All retiring vaults broadcast; awaiting L1 confirmation for {number.format(uncreditedMigrateCount)} tx{uncreditedMigrateCount === 1 ? '' : 's'} ({formatUsd(uncreditedValueUsd)}).
+                {:else}
+                  All retiring vaults drained.
+                {/if}
+              </div>
             {:else}
               <div class="ct-table-wrap">
                 <table class="ct-table ct-table-compact">
@@ -1533,6 +1610,9 @@
                     {#each retiringVaults as vault (vault.pub_key)}
                       {@const hasVaultPct = vault.progress_pct !== null && vault.progress_pct !== undefined && Number.isFinite(Number(vault.progress_pct))}
                       {@const vaultPct = hasVaultPct ? Math.max(0, Math.min(100, Number(vault.progress_pct))) : 0}
+                      {@const vaultUncredited = Math.max(0, Number(vault.uncredited_migrates || 0))}
+                      {@const vaultUncreditedUsd = Math.max(0, Number(vault.uncredited_value_usd || 0))}
+                      {@const vaultLeftUsd = (Number(vault.remaining_value_usd) || 0) + vaultUncreditedUsd}
                       {@const vaultWarn = vault.sub_dust_only || (vault.gas_hold_chains?.length || 0) > 0}
                       <tr class:row-err={vault.has_deficit} class:row-warn={!vault.has_deficit && vaultWarn}>
                         <td class="ct-vault-cell">
@@ -1546,12 +1626,13 @@
                             <div
                               class="ct-prog-inline"
                               title={vault.origin_value_usd != null
-                                ? `${vaultPct.toFixed(1)}% drained · ${formatUsd(vault.remaining_value_usd)} of ${formatUsd(vault.origin_value_usd)} remaining`
-                                : `${vaultPct.toFixed(1)}% drained`}
+                                ? `${vaultPct.toFixed(1)}% credited · ${formatUsd(vaultLeftUsd)} of ${formatUsd(vault.origin_value_usd)} left${vaultUncredited > 0 ? ` (${formatUsd(vaultUncreditedUsd)} confirming)` : ''}`
+                                : `${vaultPct.toFixed(1)}% credited`}
                             >
                               <div class="ct-bar ct-bar-sm" aria-hidden="true">
                                 <i
                                   style={`width: ${vaultPct}%`}
+                                  class:info={!vault.has_deficit && !vaultWarn && vaultUncredited > 0 && vault.remaining_coins_count === 0}
                                   class:warn={!vault.has_deficit && vaultWarn}
                                   class:err={vault.has_deficit}
                                 ></i>
@@ -1565,15 +1646,27 @@
                         <td
                           class="num"
                           title={vault.origin_value_usd != null
-                            ? `${formatUsd(vault.remaining_value_usd)} remaining of ${formatUsd(vault.origin_value_usd)} (${number.format(vault.remaining_coins_count)} coins)`
-                            : `${formatUsd(vault.remaining_value_usd)} (${number.format(vault.remaining_coins_count)} coins)`}
+                            ? `${formatUsd(vault.remaining_value_usd)} retiring${vaultUncredited > 0 ? ` + ${formatUsd(vaultUncreditedUsd)} confirming` : ''} of ${formatUsd(vault.origin_value_usd)} (${number.format(vault.remaining_coins_count)} coins)`
+                            : `${formatUsd(vaultLeftUsd)} (${number.format(vault.remaining_coins_count)} coins)`}
                         >
-                          <span class="ct-mono-strong">{formatUsd(vault.remaining_value_usd)}</span>
-                          <span class="ct-muted"> · {number.format(vault.remaining_coins_count)}c</span>
+                          <span class="ct-mono-strong">{formatUsd(vaultLeftUsd)}</span>
+                          {#if vaultUncredited > 0 && vault.remaining_coins_count === 0}
+                            <span class="tone-info"> · {number.format(vaultUncredited)}u</span>
+                          {:else if vaultUncredited > 0}
+                            <span class="ct-muted"> · {number.format(vault.remaining_coins_count)}c+{number.format(vaultUncredited)}u</span>
+                          {:else}
+                            <span class="ct-muted"> · {number.format(vault.remaining_coins_count)}c</span>
+                          {/if}
                         </td>
-                        <td class="num">{number.format(vault.pending_tx_count)}</td>
+                        <td class="num">{number.format((Number(vault.pending_tx_count) || 0) + vaultUncredited)}</td>
                         <td>
                           <div class="ct-flag-group">
+                            {#if vaultUncredited > 0}
+                              <span
+                                class="ct-badge info"
+                                title={`${number.format(vaultUncredited)} MIGRATE tx${vaultUncredited === 1 ? '' : 's'} (${formatUsd(vaultUncreditedUsd)}) awaiting L1 confirmation to credit new ActiveVault`}
+                              >CONFIRMING</span>
+                            {/if}
                             {#if vault.sub_dust_only}
                               <span class="ct-badge warn" title="Only sub-dust gas remainders left; burned after final round">SUB-DUST</span>
                             {/if}
@@ -1583,7 +1676,7 @@
                             {#if Array.isArray(vault.gas_hold_chains) && vault.gas_hold_chains.length > 0}
                               <span class="ct-badge warn" title={`Gas held for chains: ${vault.gas_hold_chains.join(', ')}`}>GAS HOLD</span>
                             {/if}
-                            {#if !vault.sub_dust_only && !vault.has_deficit && !(vault.gas_hold_chains?.length > 0)}
+                            {#if vaultUncredited === 0 && !vault.sub_dust_only && !vault.has_deficit && !(vault.gas_hold_chains?.length > 0)}
                               <span class="ct-badge ok">DRAINING</span>
                             {/if}
                           </div>
@@ -1601,7 +1694,9 @@
               <h3>ACTIVE MIGRATION STEPS</h3>
               <span>
                 {#if Number(migration.pending_migrate_count || 0) > 0}
-                  [{number.format(migration.pending_migrate_count)} SIGNING NOW]
+                  [{number.format(migration.pending_migrate_count)} SIGNING NOW{#if uncreditedMigrateCount > 0} · {number.format(uncreditedMigrateCount)} CONFIRMING{/if}]
+                {:else if uncreditedMigrateCount > 0}
+                  [{number.format(uncreditedMigrateCount)} CONFIRMING ON L1]
                 {:else if stalePendingCount > 0 && nextPruneBatch}
                   [{number.format(stalePendingCount)} HELD · PRUNE IN {formatTickingCountdown(nextPruneBatch.blocks_until_prune, nextPruneBatch.prune_eta_ms, countdownNowMs)}]
                 {:else if stalePendingCount > 0}
@@ -1626,6 +1721,11 @@
                       </span>
                       <strong class="ct-motion-title">
                         {number.format(migration.pending_migrate_count)} MIGRATE outbound{migration.pending_migrate_count === 1 ? '' : 's'} signing now
+                      </strong>
+                    {:else if uncreditedMigrateCount > 0}
+                      <span class="ct-badge info">CONFIRMING</span>
+                      <strong class="ct-motion-title">
+                        {number.format(uncreditedMigrateCount)} MIGRATE tx{uncreditedMigrateCount === 1 ? '' : 's'} awaiting L1 confirmation &amp; vault credit
                       </strong>
                     {:else if stalePendingCount > 0}
                       <span class="ct-badge warn">RETRY HOLD</span>
@@ -1655,6 +1755,8 @@
                   </div>
                   {#if Number(migration.pending_migrate_count || 0) > 0 && activeMigratesTotalUsd > 0}
                     <span class="ct-motion-meta">{formatUsd(activeMigratesTotalUsd)}</span>
+                  {:else if Number(migration.pending_migrate_count || 0) === 0 && uncreditedValueUsd > 0}
+                    <span class="ct-motion-meta">{formatUsd(uncreditedValueUsd)}</span>
                   {/if}
                 </div>
 
@@ -1692,6 +1794,65 @@
                           <span class="ct-active-tx-age" class:tone-warn={item.overdue}>
                             +{number.format(item.age_blocks)}b
                           </span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if uncreditedMigrateCount > 0 && uncreditedMigrateChains.length > 0}
+                    <div class="ct-motion-pills">
+                      {#each uncreditedMigrateChains as entry (entry.chain)}
+                        <span
+                          class="ct-motion-pill"
+                          title={`${entry.count} broadcast ${entry.chain} MIGRATE tx${entry.count === 1 ? '' : 's'} (${formatUsd(entry.value_usd)}) awaiting L1 confirmation & ActiveVault credit`}
+                        >
+                          <b>{entry.chain}</b> {number.format(entry.count)} confirming
+                          {#if entry.value_usd > 0}
+                            <em class="ct-muted">· {formatUsd(entry.value_usd)}</em>
+                          {/if}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if uncreditedMigrateCount > 0}
+                  <p class="ct-motion-desc">
+                    Broadcast &amp; debited from retiring vaults, but THORChain has not credited the destination ActiveVaults yet — waiting on L1 confirmations.
+                  </p>
+                  {#if uncreditedMigrateChains.length > 0}
+                    <div class="ct-motion-pills">
+                      {#each uncreditedMigrateChains as entry (entry.chain)}
+                        <span
+                          class="ct-motion-pill"
+                          title={`${entry.count} ${entry.chain} MIGRATE tx${entry.count === 1 ? '' : 's'} (${formatUsd(entry.value_usd)}) awaiting L1 confirmation`}
+                        >
+                          <b>{entry.chain}</b> {number.format(entry.count)}
+                          {#if entry.value_usd > 0}
+                            <em class="ct-muted">· {formatUsd(entry.value_usd)}</em>
+                          {/if}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if uncreditedMigrates.length > 0}
+                    <div class="ct-active-tx-list">
+                      {#each uncreditedMigrates.slice(0, 5) as item (`${item.out_hash}`)}
+                        <div class="ct-active-tx-row">
+                          <span class="ct-active-tx-route">
+                            <b>{item.from_vault || 'vault'}</b>
+                            {#if item.to_vault}
+                              <span class="ct-muted">→</span> <b>{item.to_vault}</b>
+                            {/if}
+                          </span>
+                          <span class="ct-active-tx-coin">
+                            {number.format(item.amount)} {item.symbol}
+                          </span>
+                          <span class="ct-active-tx-usd">{formatUsd(item.value_usd)}</span>
+                          <a
+                            class="ct-inline-link"
+                            href={txUrl(item.out_hash)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={item.out_hash}
+                          >tx ↗</a>
                         </div>
                       {/each}
                     </div>
@@ -1803,22 +1964,28 @@
                 <div class="ct-motion-top">
                   <div class="ct-motion-head">
                     <span class="ct-motion-idx">03</span>
-                    <span class="ct-badge {subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'warn' : 'muted'}">
-                      {subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'FINALIZING' : 'PENDING'}
+                    <span class="ct-badge {retiringVaults.length === 0 && uncreditedMigrateCount > 0 ? 'info' : (subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'warn' : 'muted')}">
+                      {retiringVaults.length === 0 && uncreditedMigrateCount > 0 ? 'CONFIRMING' : (subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length ? 'FINALIZING' : 'PENDING')}
                     </span>
                     <strong class="ct-motion-title">
-                      Retire {number.format(retiringVaults.length)} draining vault{retiringVaults.length === 1 ? '' : 's'} to finish churn
+                      {#if retiringVaults.length === 0 && uncreditedMigrateCount > 0}
+                        Credit {number.format(uncreditedMigrateCount)} unconfirmed MIGRATE tx{uncreditedMigrateCount === 1 ? '' : 's'} to finish churn
+                      {:else}
+                        Retire {number.format(retiringVaults.length)} draining vault{retiringVaults.length === 1 ? '' : 's'} to finish churn
+                      {/if}
                     </strong>
                   </div>
                   <span class="ct-motion-meta">
-                    {number.format(drainedChainsCount)}/{number.format(migrationChains.length)} chains
+                    {number.format(drainedChainsCount)}/{number.format(migrationChains.length)} credited
                   </span>
                 </div>
                 <p class="ct-motion-desc">
-                  {#if subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length}
+                  {#if retiringVaults.length === 0 && uncreditedMigrateCount > 0}
+                    All retiring vaults have broadcast their balances; waiting on L1 confirmations for {formatUsd(uncreditedValueUsd)} so THORChain credits the new ActiveVaults.
+                  {:else if subDustVaultsCount > 0 && subDustVaultsCount === retiringVaults.length}
                     Only sub-dust gas remainders left — burned automatically on retirement to unlock the next churn.
                   {:else}
-                    {formatUsd(migration.retiring_value_usd)} across {number.format(totalRemainingCoins)} coins remaining{#if subDustVaultsCount > 0} ({number.format(subDustVaultsCount)} vault{subDustVaultsCount === 1 ? '' : 's'} sub-dust only){/if}; churn completes once all retiring vaults empty.
+                    {formatUsd(migration.retiring_value_usd)} across {number.format(totalRemainingCoins)} coins remaining{#if uncreditedMigrateCount > 0}{' '}plus {formatUsd(uncreditedValueUsd)} across {number.format(uncreditedMigrateCount)} unconfirmed tx{uncreditedMigrateCount === 1 ? '' : 's'} awaiting vault credit{/if}{#if subDustVaultsCount > 0}{' '}({number.format(subDustVaultsCount)} vault{subDustVaultsCount === 1 ? '' : 's'} sub-dust only){/if}; churn completes once all retiring vaults empty and every MIGRATE is credited.
                   {/if}
                 </p>
               </li>
@@ -2285,6 +2452,7 @@
     height: 100%;
     background: var(--term-accent, #18e078);
   }
+  .ct-bar i.info { background: #64d2ff; }
   .ct-bar i.warn { background: var(--term-amber, #f2be36); }
   .ct-bar i.err { background: var(--term-error, #ff6b78); }
   .ct-bar-sm {

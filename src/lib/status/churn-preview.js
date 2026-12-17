@@ -69,6 +69,7 @@ export const CHURN_PREVIEW_SCENARIOS = Object.freeze([
   'keygen-blamed',
   'keygen-xmr',
   'migrating',
+  'migrating-confirming',
   'migrating-gas-hold',
   'migrating-halt',
   'idle'
@@ -438,6 +439,7 @@ function buildMigrationDataset({
   activeCoinsByVault,
   originCoinsByVault,
   outboundQueue = [],
+  uncreditedMigrates = [],
   nowMs
 }) {
   const prevChurnHeight = rotationHeight - 43_200;
@@ -511,6 +513,7 @@ function buildMigrationDataset({
     nodes: allNodes,
     pools: DEFAULT_POOLS,
     outboundQueue,
+    uncreditedMigrates,
     originVaults
   });
 }
@@ -677,6 +680,102 @@ export function buildChurnPreviewScenario(scenario, nowMs = Date.now()) {
         { chain: 'ETH', memo: `MIGRATE:${rotationHeight}`, height: rotationHeight, vault_pub_key: ret2Key, coin: { asset: 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48', amount: String(800_000 * E8) } },
         { chain: 'BSC', memo: `MIGRATE:${rotationHeight}`, height: rotationHeight, vault_pub_key: ret2Key, coin: { asset: 'BSC.BNB', amount: String(550 * E8) } },
         { chain: 'SOL', memo: `MIGRATE:${rotationHeight}`, height: rotationHeight, vault_pub_key: ret1Key, coin: { asset: 'SOL.SOL', amount: String(1_800 * E8) } }
+      ],
+      nowMs: effectiveNowMs
+    });
+  }
+
+  if (key === 'migrating-confirming') {
+    // Mirrors mainnet block 29,129,200 where BTC MIGRATE outbounds were broadcast &
+    // debited from retiring vaults (retiring BTC = 0) while still sitting in the
+    // Bitcoin mempool awaiting L1 confirmations & ActiveVault credit.
+    const rotationHeight = 29_125_592;
+    const round6Height = rotationHeight + (5 * 720);
+    const height = round6Height + 8;
+    const ret1Key = makePubKey('retasg', 1, 'hnyh');
+    const ret2Key = makePubKey('retasg', 2, 'tpll');
+    const ret3Key = makePubKey('retasg', 3, 'axzs');
+
+    return buildMigrationDataset({
+      height,
+      rotationHeight,
+      originCoinsByVault: [
+        [
+          { asset: 'BTC.BTC', amount: String(157.52 * E8) },
+          { asset: 'ETH.ETH', amount: String(1_200 * E8) },
+          { asset: 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48', amount: String(1_400_000 * E8) },
+          { asset: 'SOL.SOL', amount: String(9_000 * E8) }
+        ],
+        [
+          { asset: 'BTC.BTC', amount: String(90.61 * E8) },
+          { asset: 'ETH.ETH', amount: String(950 * E8) },
+          { asset: 'LTC.LTC', amount: String(14_000 * E8) }
+        ],
+        [
+          { asset: 'BTC.BTC', amount: String(61.87 * E8) },
+          { asset: 'ETH.ETH', amount: String(850 * E8) },
+          { asset: 'DOGE.DOGE', amount: String(15_000_000 * E8) }
+        ]
+      ],
+      activeCoinsByVault: [
+        [
+          { asset: 'BTC.BTC', amount: String(0.34 * E8) },
+          { asset: 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48', amount: String(1_400_000 * E8) },
+          { asset: 'SOL.SOL', amount: String(9_000 * E8) }
+        ],
+        [
+          { asset: 'LTC.LTC', amount: String(14_000 * E8) }
+        ],
+        [
+          { asset: 'DOGE.DOGE', amount: String(15_000_000 * E8) }
+        ]
+      ],
+      retiringVaultConfigs: [
+        {
+          pubKey: ret1Key,
+          suffix: 'hnyh',
+          coins: [{ asset: 'ETH.ETH', amount: String(1_200 * E8) }]
+        },
+        {
+          pubKey: ret2Key,
+          suffix: 'tpll',
+          coins: [{ asset: 'ETH.ETH', amount: String(950 * E8) }]
+        },
+        {
+          pubKey: ret3Key,
+          suffix: 'axzs',
+          coins: [{ asset: 'ETH.ETH', amount: String(850 * E8) }]
+        }
+      ],
+      outboundQueue: [],
+      uncreditedMigrates: [
+        {
+          out_hash: '5CAF9E2BC2AE39BDC3DC7FDE13040B74935DEBCB5D540B9508EA8ADA86472DC5',
+          chain: 'BTC',
+          asset: 'BTC.BTC',
+          amount: String(157.52 * E8),
+          vault_pub_key: ret1Key,
+          to_vault: '.nva1',
+          round_height: round6Height
+        },
+        {
+          out_hash: '95F228C938D492E8B9044BA05AE6BD8B2B7696525B543E6AE893C9C743E049D0',
+          chain: 'BTC',
+          asset: 'BTC.BTC',
+          amount: String(90.61 * E8),
+          vault_pub_key: ret2Key,
+          to_vault: '.nva2',
+          round_height: round6Height
+        },
+        {
+          out_hash: '4E27C4C3B6A15EFAE040D350DAA58955B3CDD21F2900D8A378854525AD0F69A5',
+          chain: 'BTC',
+          asset: 'BTC.BTC',
+          amount: String(61.53 * E8),
+          vault_pub_key: ret3Key,
+          to_vault: '.nva3',
+          round_height: round6Height
+        }
       ],
       nowMs: effectiveNowMs
     });

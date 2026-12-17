@@ -62,10 +62,18 @@ test('dev churn preview scenarios exercise every real churn stage through buildC
     'keygen-blamed',
     'keygen-xmr',
     'migrating',
+    'migrating-confirming',
     'migrating-gas-hold',
     'migrating-halt',
     'idle'
   ]);
+
+  const confirming = buildChurnPreviewScenario('migrating-confirming', nowMs);
+  assert.equal(confirming.active, true);
+  assert.equal(confirming.stage, 'MIGRATING');
+  assert.equal(confirming.migration.uncredited_migrate_count, 3);
+  assert.equal(confirming.migration.chains[0].chain, 'BTC');
+  assert.ok(confirming.migration.chains[0].progress_pct < 1);
 
   const signing = buildChurnPreviewScenario('keygen-signing', nowMs);
   assert.equal(signing.active, true);

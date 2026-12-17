@@ -6,8 +6,10 @@ import {
   buildChurnTrackerModel,
   computeChurnAttemptCandidates,
   decodeKeygenBlockAbciResponse,
+  decodeObservedTxInAbciResponse,
   decodeTxOutAbciResponse,
   encodeKeygenStoreKeyHex,
+  encodeObservedTxInStoreKeyHex,
   encodeTxOutStoreKeyHex,
   hasSuperMajorityCount,
   parseMsgTssPoolTxSearchResults,
@@ -1148,4 +1150,272 @@ test('MIGRATING decodes txout//{height} pending batches, maps active vault-to-va
   assert.equal(overlaid.migration.pending_batches[0].blocks_until_prune, 736);
   assert.equal(overlaid.migration.active_migrates[0].age_blocks, 348);
   assert.equal(overlaid.migration.active_migrates[0].overdue, true);
+});
+
+test('decodeObservedTxInAbciResponse and decodeTxOutAbciResponse extract real MIGRATE out_hashes and updated_vault credit state', () => {
+  const encodeVarint = (num) => {
+    const out = [];
+    let n = BigInt(num);
+    while (n >= 0x80n) {
+      out.push(Number((n & 0x7fn) | 0x80n));
+      n >>= 7n;
+    }
+    out.push(Number(n));
+    return Uint8Array.from(out);
+  };
+  const concat = (...arrs) => {
+    const len = arrs.reduce((s, a) => s + a.length, 0);
+    const out = new Uint8Array(len);
+    let offset = 0;
+    for (const a of arrs) { out.set(a, offset); offset += a.length; }
+    return out;
+  };
+  const fieldBytes = (field, bytes) => concat(encodeVarint((field << 3) | 2), encodeVarint(bytes.length), bytes);
+  const fieldStr = (field, text) => fieldBytes(field, new TextEncoder().encode(text));
+  const fieldVarint = (field, val) => concat(encodeVarint((field << 3) | 0), encodeVarint(val));
+
+  const btcTxId = '5CAF9E2BC2AE39BDC3DC7FDE13040B74935DEBCB5D540B9508EA8ADA86472DC5';
+  const blankTxId = '0'.repeat(64);
+  assert.equal(
+    Buffer.from(encodeObservedTxInStoreKeyHex(btcTxId), 'hex').toString('utf8'),
+    `observed_tx_in//${btcTxId}`
+  );
+  assert.equal(encodeObservedTxInStoreKeyHex(blankTxId), '');
+
+  // Empty ABCI value -> tx not observed inbound yet (unconfirmed in L1 mempool)
+  const missing = decodeObservedTxInAbciResponse({ result: { response: { code: 0, value: null } } });
+  assert.deepEqual(missing, {
+    tx_id: '',
+    exists: false,
+    updated_vault: false,
+    reverted: false,
+    height: 0,
+    finalised_height: 0
+  });
+
+  // Protobuf with field 8 (updated_vault = 1) -> destination ActiveVault credited!
+  const creditedBytes = concat(
+    fieldStr(1, btcTxId),
+    fieldVarint(3, 29_129_364),
+    fieldVarint(7, 29_129_364),
+    fieldVarint(8, 1)
+  );
+  const credited = decodeObservedTxInAbciResponse({
+    result: { response: { code: 0, value: Buffer.from(creditedBytes).toString('base64') } }
+  });
+  assert.deepEqual(credited, {
+    tx_id: btcTxId,
+    exists: true,
+    updated_vault: true,
+    reverted: false,
+    height: 29_129_364,
+    finalised_height: 29_129_364
+  });
+
+  // TxOut protobuf with 1 broadcast BTC migrate, 1 pruned blank-hash BTC migrate, 1 unobserved ETH migrate
+  const makeCoin = (ch, sym, amt) => fieldBytes(4, concat(
+    fieldBytes(1, concat(fieldStr(1, ch), fieldStr(2, sym), fieldStr(3, sym))),
+    fieldStr(2, amt)
+  ));
+  const txOutBytes = concat(
+    fieldVarint(1, 29_129_192),
+    fieldBytes(2, concat(
+      fieldStr(1, 'BTC'),
+      fieldStr(2, 'bc1qactive01'),
+      fieldStr(3, 'thorpub1rethnyh'),
+      makeCoin('BTC', 'BTC', '15751793911'),
+      fieldStr(5, 'MIGRATE:29129192'),
+      fieldStr(9, btcTxId)
+    )),
+    fieldBytes(2, concat(
+      fieldStr(1, 'BTC'),
+      fieldStr(2, 'bc1qactive01'),
+      fieldStr(3, 'thorpub1rethnyh'),
+      makeCoin('BTC', 'BTC', '7875886539'),
+      fieldStr(5, 'MIGRATE:29129192'),
+      fieldStr(9, blankTxId)
+    )),
+    fieldBytes(2, concat(
+      fieldStr(1, 'ETH'),
+      fieldStr(2, '0xactive01'),
+      fieldStr(3, 'thorpub1rethnyh'),
+      makeCoin('ETH', 'ETH', '50000000000'),
+      fieldStr(5, 'MIGRATE:29129192')
+    ))
+  );
+  const decodedTxOut = decodeTxOutAbciResponse({
+    result: { response: { value: Buffer.from(txOutBytes).toString('base64') } }
+  });
+  assert.equal(decodedTxOut?.total_migrates, 3);
+  assert.equal(decodedTxOut?.observed_migrates, 2);
+  assert.equal(decodedTxOut?.unobserved_migrates, 1);
+  assert.equal(decodedTxOut?.pruned_migrates, 1);
+  assert.equal(decodedTxOut?.migrates.length, 1);
+  assert.deepEqual(decodedTxOut?.migrates[0], {
+    chain: 'BTC',
+    asset: 'BTC.BTC',
+    amount: '15751793911',
+    to_address: 'bc1qactive01',
+    vault_pub_key: 'thorpub1rethnyh',
+    out_hash: btcTxId,
+    memo: 'MIGRATE:29129192',
+    round_height: 29_129_192
+  });
+});
+
+test('buildChurnTrackerModel does not count BTC migration complete while unconfirmed migrates await ActiveVault credit (including post-drain tail)', () => {
+  const rotationHeight = 29_125_592;
+  const round6Height = rotationHeight + (5 * 720);
+  const currentHeight = round6Height + 8;
+  const retPub = 'thorpub1ret000000000000000000000000000000000000000000000000hnyh';
+  const actPub = 'thorpub1act000000000000000000000000000000000000000000000000rhum';
+  const txHash = '5CAF9E2BC2AE39BDC3DC7FDE13040B74935DEBCB5D540B9508EA8ADA86472DC5';
+
+  // RetiringVault BTC dropped to 0 after outbound mempool observation, while ETH remains;
+  // BTC migrate tx is NOT yet credited on ActiveVault.
+  const model = buildChurnTrackerModel({
+    height: currentHeight,
+    asOf: '2026-12-17T03:56:00Z',
+    network: { ...SAMPLE_NETWORK, vaults_migrating: true },
+    mimir: MAINNET_MIMIR,
+    constants: MAINNET_CONSTANTS,
+    vaults: [
+      {
+        status: 'ActiveVault',
+        pub_key: actPub,
+        status_since: rotationHeight,
+        chains: ['BTC', 'ETH'],
+        addresses: [{ chain: 'BTC', address: 'bc1qactive01' }],
+        coins: [{ asset: 'BTC.BTC', amount: '10000000' }] // 0.1 BTC only
+      },
+      {
+        status: 'RetiringVault',
+        pub_key: retPub,
+        status_since: rotationHeight,
+        chains: ['BTC', 'ETH'],
+        coins: [{ asset: 'ETH.ETH', amount: '10000000000' }] // 100 ETH left; 0 BTC left!
+      }
+    ],
+    originVaults: {
+      [`${retPub}:${rotationHeight}`]: {
+        pub_key: retPub,
+        status_since: rotationHeight,
+        coins: [
+          { asset: 'BTC.BTC', amount: '1000000000' }, // 10 BTC = $1,000,000
+          { asset: 'ETH.ETH', amount: '10000000000' } // 100 ETH = $300,000
+        ]
+      }
+    },
+    uncreditedMigrates: [
+      {
+        out_hash: txHash,
+        chain: 'BTC',
+        asset: 'BTC.BTC',
+        amount: '990000000', // 9.9 BTC = $990,000 in mempool!
+        to_address: 'bc1qactive01',
+        vault_pub_key: retPub,
+        round_height: round6Height
+      }
+    ],
+    nodes: [makeNode(1, { status_since: rotationHeight })],
+    pools: SAMPLE_POOLS,
+    outboundQueue: []
+  });
+
+  assert.equal(model.stage, 'MIGRATING');
+  const btcRow = model.migration.chains.find((c) => c.chain === 'BTC');
+  assert.ok(btcRow);
+  assert.equal(btcRow.remaining_assets, 0);
+  assert.equal(btcRow.uncredited_migrates, 1);
+  assert.equal(btcRow.uncredited_value_usd, 990_000);
+  // Must NOT be 100% — only 0.1 / 10 BTC = 1.0% credited!
+  assert.equal(btcRow.progress_pct, 1);
+  // BTC ($990K uncredited) sorts above ETH ($300K retiring).
+  assert.equal(model.migration.chains[0].chain, 'BTC');
+
+  // Retiring vault must NOT report 100% or drop BTC out of its unmigrated balance.
+  assert.equal(model.migration.retiring_vaults[0].uncredited_migrates, 1);
+  assert.equal(model.migration.retiring_vaults[0].progress_pct < 5, true);
+
+  // Overall progress must NOT count $990K mempool BTC as migrated!
+  // $10K credited out of $1.3M origin => ~0.8%
+  assert.equal(model.migration.uncredited_migrate_count, 1);
+  assert.equal(model.migration.uncredited_value_usd, 990_000);
+  assert.equal(model.migration.progress_pct < 5, true);
+  assert.equal(model.migration.uncredited_migrates[0].to_vault, '.rhum');
+
+  // Post-drain confirmation tail: ALL retiring vaults are now InactiveVault and
+  // network.vaults_migrating is false, YET BTC migrate is STILL unconfirmed!
+  const tailModel = buildChurnTrackerModel({
+    height: currentHeight + 20,
+    asOf: '2026-12-17T03:58:00Z',
+    network: { ...SAMPLE_NETWORK, vaults_migrating: false },
+    mimir: MAINNET_MIMIR,
+    constants: MAINNET_CONSTANTS,
+    vaults: [
+      {
+        status: 'ActiveVault',
+        pub_key: actPub,
+        status_since: rotationHeight,
+        chains: ['BTC', 'ETH'],
+        addresses: [{ chain: 'BTC', address: 'bc1qactive01' }],
+        coins: [
+          { asset: 'BTC.BTC', amount: '10000000' },
+          { asset: 'ETH.ETH', amount: '10000000000' }
+        ]
+      }
+    ],
+    uncreditedMigrates: [
+      {
+        out_hash: txHash,
+        chain: 'BTC',
+        asset: 'BTC.BTC',
+        amount: '990000000',
+        to_address: 'bc1qactive01',
+        vault_pub_key: retPub,
+        round_height: round6Height
+      }
+    ],
+    previousPayload: model,
+    nodes: [makeNode(1, { status_since: rotationHeight })],
+    pools: SAMPLE_POOLS,
+    outboundQueue: []
+  });
+
+  assert.equal(tailModel.active, true);
+  assert.equal(tailModel.stage, 'MIGRATING');
+  assert.equal(tailModel.substage, 'MIGRATING_CONFIRMING');
+  assert.equal(tailModel.migration.chains.find((c) => c.chain === 'BTC')?.progress_pct, 1);
+  assert.equal(tailModel.migration.chains.find((c) => c.chain === 'ETH')?.progress_pct, 100);
+  assert.equal(tailModel.migration.progress_pct < 30, true);
+
+  // Once THORChain credits the new ActiveVault (uncreditedMigrates = []), churn completes to IDLE!
+  const doneModel = buildChurnTrackerModel({
+    height: currentHeight + 40,
+    asOf: '2026-12-17T04:00:00Z',
+    network: { ...SAMPLE_NETWORK, vaults_migrating: false },
+    mimir: MAINNET_MIMIR,
+    constants: MAINNET_CONSTANTS,
+    vaults: [
+      {
+        status: 'ActiveVault',
+        pub_key: actPub,
+        status_since: rotationHeight,
+        chains: ['BTC', 'ETH'],
+        addresses: [{ chain: 'BTC', address: 'bc1qactive01' }],
+        coins: [
+          { asset: 'BTC.BTC', amount: '1000000000' },
+          { asset: 'ETH.ETH', amount: '10000000000' }
+        ]
+      }
+    ],
+    uncreditedMigrates: [],
+    previousPayload: tailModel,
+    nodes: [makeNode(1, { status_since: rotationHeight })],
+    pools: SAMPLE_POOLS,
+    outboundQueue: []
+  });
+
+  assert.equal(doneModel.active, false);
+  assert.equal(doneModel.stage, 'IDLE');
 });
