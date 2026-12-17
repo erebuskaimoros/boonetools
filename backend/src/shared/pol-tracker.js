@@ -3,6 +3,7 @@ import { getReadModel } from './read-models.js';
 import {
   POL_TRACKER_SCHEMA_VERSION,
   POL_TRACKER_START_DATE,
+  POL_TRACKER_TCY_LAUNCH_HEIGHT,
   e8ToNumber
 } from '../../../shared/pol-tracker/model.js';
 import {
@@ -15,11 +16,15 @@ export const POL_TRACKER_TTL_MS = 36 * 60 * 60 * 1000;
 export { POL_TRACKER_SCHEMA_VERSION };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const PUBLIC_LANES = Object.freeze([
+const CORE_POOL_LANES = Object.freeze([
   'synth',
   'treasury',
   'reserve_pol',
   'system_income_pol'
+]);
+const PUBLIC_LANES = Object.freeze([
+  ...CORE_POOL_LANES,
+  'protocol_owned_tcy'
 ]);
 
 function dateString(value) {
@@ -66,9 +71,9 @@ function publicLaneWarnings(status) {
 
 function publicRowComplete(row, status) {
   const required = Number(row.anchor_height) >= config.systemIncomePolActivationHeight
-    ? PUBLIC_LANES
-    : PUBLIC_LANES.filter((key) => key !== 'system_income_pol');
-  if (!required.every((key) => status[key])) return Boolean(row.complete) && required.length < PUBLIC_LANES.length;
+    ? CORE_POOL_LANES
+    : CORE_POOL_LANES.filter((key) => key !== 'system_income_pol');
+  if (!required.every((key) => status[key])) return Boolean(row.complete) && required.length < CORE_POOL_LANES.length;
   return required.every((key) => status[key].status === 'complete');
 }
 
@@ -83,16 +88,30 @@ function publicDailyRow(row, day) {
       treasury_lp: { total_usd: null },
       reserve_pol: { deployed_rune: null, deployed_usd: null },
       system_income_pol: { position_rune: null, position_usd: null },
+      protocol_owned_tcy: {
+        tcy: null,
+        price_usd: null,
+        value_usd: null,
+        claim_module_tcy: null,
+        claim_module_rune: null,
+        added_tcy: null,
+        payout_tcy: null,
+        swap_fee_tcy: null,
+        payout_rune: null,
+        swap_fee_rune: null
+      },
       complete: false,
       status: { state: 'missing' },
       warnings: ['No completed same-height observation is stored for this UTC day']
     };
   }
   const status = publicLaneStatus(row.lane_status);
-  const systemIncomePolActive = Number(row.anchor_height) >= config.systemIncomePolActivationHeight;
+  const anchorHeight = Number(row.anchor_height) || 0;
+  const systemIncomePolActive = anchorHeight >= config.systemIncomePolActivationHeight;
+  const tcyActive = anchorHeight >= POL_TRACKER_TCY_LAUNCH_HEIGHT;
   return {
     day,
-    height: Number(row.anchor_height) || null,
+    height: anchorHeight || null,
     block_time: row.anchor_block_time ? new Date(row.anchor_block_time).toISOString() : null,
     rune_price_usd: e8ToNumber(row.rune_price_usd_e8),
     synth: {
@@ -109,6 +128,18 @@ function publicDailyRow(row, day) {
     system_income_pol: {
       position_rune: systemIncomePolActive ? e8ToNumber(row.system_income_pol_rune_e8) : 0,
       position_usd: systemIncomePolActive ? e8ToNumber(row.system_income_pol_usd_e8) : 0
+    },
+    protocol_owned_tcy: {
+      tcy: tcyActive ? e8ToNumber(row.protocol_owned_tcy_e8) : 0,
+      price_usd: tcyActive ? e8ToNumber(row.protocol_owned_tcy_price_usd_e8) : 0,
+      value_usd: tcyActive ? e8ToNumber(row.protocol_owned_tcy_usd_e8) : 0,
+      claim_module_tcy: tcyActive ? e8ToNumber(row.tcy_claim_module_tcy_e8) : 0,
+      claim_module_rune: tcyActive ? e8ToNumber(row.tcy_claim_module_rune_e8) : 0,
+      added_tcy: tcyActive ? e8ToNumber(row.tcy_added_tcy_e8) : 0,
+      payout_tcy: tcyActive ? e8ToNumber(row.tcy_payout_tcy_e8) : 0,
+      swap_fee_tcy: tcyActive ? e8ToNumber(row.tcy_swap_fee_tcy_e8) : 0,
+      payout_rune: tcyActive ? e8ToNumber(row.tcy_payout_rune_e8) : 0,
+      swap_fee_rune: tcyActive ? e8ToNumber(row.tcy_swap_fee_rune_e8) : 0
     },
     complete: publicRowComplete(row, status),
     status,
@@ -250,9 +281,10 @@ export function buildPolTrackerPayload(rows = [], poolRows = [], options = {}) {
       synth: 'Synth-unit share of pool liquidity, valued as 2 × asset depth × synth_units / pool_units.',
       reserve_pol: 'Gross value of LP positions held at the legacy Reserve module. The daily total comes from runepool.pol.value; each latest-pool value applies THORNode\'s rounded safe share to the module LP units and same-height RUNE depth, doubles it, and reconciles to the total.',
       system_income_pol: 'Two-sided value of LP positions held by the pol_reserve module and funded from System Income, valued independently at the same daily anchor height.',
-      aggregation: 'The tooltip total is the arithmetic sum of synth backing, Treasury locked LP, legacy Reserve POL, and System Income POL.',
-      swap_pool_share: 'Latest daily tracked total divided by the combined asset and RUNE USD value of all Available external-asset swap pools at the same height.',
-      exogenous: 'Latest daily asset legs only: half of synth backing, Treasury asset redeem value, and redeemable assets held by both POL modules, using same-height TOR prices. RUNE is excluded.'
+      protocol_owned_tcy: 'Surplus TCY held by the tcy_claim module in excess of outstanding tcy_claimers entitlements (/thorchain/tcy_protocol_owned), accumulated by claimingSwapRuneToTCY and valued at same-height THOR.TCY TOR price. Excludes Treasury TCY and user-staked TCY.',
+      aggregation: 'The tooltip total is the arithmetic sum of synth backing, Treasury locked LP, legacy Reserve POL, System Income POL, and protocol-owned TCY (when observed).',
+      swap_pool_share: 'Latest daily tracked pool liquidity (synth backing, Treasury LP, legacy Reserve POL, and System Income POL) divided by the combined asset and RUNE USD value of all Available external-asset swap pools at the same height. Protocol-owned TCY is excluded because it is held single-sided in tcy_claim rather than deployed in external swap pools.',
+      exogenous: 'Latest daily external asset legs only: half of synth backing, Treasury asset redeem value, and redeemable external assets held by both POL modules, using same-height TOR prices. Native RUNE and TCY are excluded.'
     }
   };
 }

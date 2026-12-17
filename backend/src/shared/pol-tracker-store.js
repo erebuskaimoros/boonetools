@@ -17,6 +17,16 @@ const DAILY_COLUMNS = [
   'reserve_pol_usd_e8',
   'system_income_pol_rune_e8',
   'system_income_pol_usd_e8',
+  'protocol_owned_tcy_e8',
+  'protocol_owned_tcy_price_usd_e8',
+  'protocol_owned_tcy_usd_e8',
+  'tcy_claim_module_tcy_e8',
+  'tcy_claim_module_rune_e8',
+  'tcy_added_tcy_e8',
+  'tcy_payout_tcy_e8',
+  'tcy_swap_fee_tcy_e8',
+  'tcy_payout_rune_e8',
+  'tcy_swap_fee_rune_e8',
   'runepool_provider_owned_rune_e8',
   'pool_count',
   'treasury_pool_count',
@@ -99,6 +109,11 @@ export async function loadPolTrackerStoredDays(client, startDate, endDate) {
             synth_face_usd_e8, treasury_total_usd_e8,
             reserve_pol_rune_e8, reserve_pol_usd_e8,
             system_income_pol_rune_e8, system_income_pol_usd_e8,
+            protocol_owned_tcy_e8, protocol_owned_tcy_price_usd_e8,
+            protocol_owned_tcy_usd_e8, tcy_claim_module_tcy_e8,
+            tcy_claim_module_rune_e8, tcy_added_tcy_e8,
+            tcy_payout_tcy_e8, tcy_swap_fee_tcy_e8,
+            tcy_payout_rune_e8, tcy_swap_fee_rune_e8,
             pool_count, treasury_pool_count, system_income_pol_pool_count,
             complete, lane_status, warnings,
             source, updated_at
@@ -113,6 +128,7 @@ export async function loadPolTrackerStoredDays(client, startDate, endDate) {
 export async function loadPolTrackerExistingDays(client, startDate, endDate) {
   const { rows } = await client.query(
     `select daily.day,
+            daily.anchor_height,
             daily.complete
               and daily.reserve_module_address is not null
               and daily.reserve_pool_count is not null

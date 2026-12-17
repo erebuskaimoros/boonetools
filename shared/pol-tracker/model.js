@@ -4,8 +4,141 @@ export const POL_TRACKER_SCHEMA_VERSION = 3;
 export const POL_TRACKER_START_DATE = '2025-02-01';
 export const POL_TRACKER_TREASURY_MODULE = 'thor1vmafl8f3s6uuzwnxkqz0eza47v6ecn0t086r2p';
 export const POL_TRACKER_RESERVE_MODULE = 'thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt';
+export const POL_TRACKER_TCY_CLAIM_MODULE = 'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd';
+export const POL_TRACKER_TCY_LAUNCH_HEIGHT = 20_985_460;
+export const POL_TRACKER_TCY_CLAIM_PERIOD_BLOCKS = 14_400;
+export const POL_TRACKER_TCY_TOTAL_SUPPLY = 210_000_000;
 
 const E8 = 100_000_000n;
+
+function decodeEventAttr(value) {
+  if (value === null || value === undefined) return '';
+  const text = String(value);
+  if (!text) return '';
+  if (text.startsWith('thor1') || text.includes(' ') || text.includes('.')) return text;
+  if (text.length >= 4 && text.length % 4 === 0 && /^[A-Za-z0-9+/]+=*$/.test(text)) {
+    try {
+      const decoded = typeof Buffer !== 'undefined'
+        ? Buffer.from(text, 'base64').toString('utf8')
+        : atob(text);
+      const reencoded = typeof Buffer !== 'undefined'
+        ? Buffer.from(decoded, 'utf8').toString('base64')
+        : btoa(decoded);
+      if (decoded.length > 0 && /^[\x20-\x7E]*$/.test(decoded) && reencoded === text) {
+        return decoded;
+      }
+    } catch {
+      // Keep original plaintext attribute.
+    }
+  }
+  return text;
+}
+
+function eventAttrMap(event) {
+  const attrs = {};
+  for (const attr of event?.attributes || []) {
+    const key = decodeEventAttr(attr?.key).trim();
+    if (!key) continue;
+    attrs[key] = decodeEventAttr(attr?.value).trim();
+  }
+  return attrs;
+}
+
+/**
+ * Return all TCY daily distribution / claiming-swap block heights (multiples of
+ * 14,400) strictly after `previousAnchorHeight` up to and including `currentAnchorHeight`.
+ */
+export function claimingSwapHeightsInWindow(previousAnchorHeight, currentAnchorHeight, periodBlocks = POL_TRACKER_TCY_CLAIM_PERIOD_BLOCKS) {
+  const prev = Math.trunc(Number(previousAnchorHeight) || 0);
+  const curr = Math.trunc(Number(currentAnchorHeight) || 0);
+  const period = Math.max(1, Math.trunc(Number(periodBlocks) || POL_TRACKER_TCY_CLAIM_PERIOD_BLOCKS));
+  if (prev <= 0 || curr <= prev) return [];
+  const first = (Math.floor(prev / period) + 1) * period;
+  const heights = [];
+  for (let height = first; height <= curr; height += period) {
+    heights.push(height);
+  }
+  return heights;
+}
+
+/**
+ * Parse one CometBFT `finalize_block_events` / `end_block_events` array from a
+ * `claimingSwapRuneToTCY` block into exact 1e8 integer breakdown between TCY
+ * staking payouts (`tcy_distribution` -> `tcy_claim`) and `THOR.TCY` pool swap
+ * fees (remainder of `pool_balance_change` `rune_amt` with `reason = "tcy claiming swap"`).
+ */
+export function parseTcyClaimingSwapBlockEvents(events = [], claimModuleAddress = POL_TRACKER_TCY_CLAIM_MODULE) {
+  const targetAddress = String(claimModuleAddress || POL_TRACKER_TCY_CLAIM_MODULE).trim().toLowerCase();
+  let payoutRuneE8 = 0n;
+  let totalRuneE8 = 0n;
+  let addedTcyE8 = 0n;
+  let foundSwap = false;
+
+  for (const event of Array.isArray(events) ? events : []) {
+    const type = String(event?.type || '').trim();
+    if (type === 'tcy_distribution') {
+      const attrs = eventAttrMap(event);
+      const addr = String(attrs.rune_address || '').trim().toLowerCase();
+      if (addr && addr === targetAddress) {
+        payoutRuneE8 += positive(attrs.rune_amount ?? attrs.amount);
+      }
+      continue;
+    }
+    if (type === 'pool_balance_change') {
+      const attrs = eventAttrMap(event);
+      const reason = String(attrs.reason || '').trim().toLowerCase();
+      const asset = String(attrs.asset || '').trim().toUpperCase();
+      if (reason === 'tcy claiming swap' && (!asset || asset === 'THOR.TCY')) {
+        foundSwap = true;
+        totalRuneE8 += positive(attrs.rune_amt);
+        addedTcyE8 += positive(attrs.asset_amt);
+      }
+    }
+  }
+
+  const clampedPayoutRuneE8 = payoutRuneE8 > totalRuneE8 ? totalRuneE8 : payoutRuneE8;
+  const swapFeeRuneE8 = totalRuneE8 - clampedPayoutRuneE8;
+  const payoutTcyE8 = totalRuneE8 > 0n
+    ? (addedTcyE8 * clampedPayoutRuneE8) / totalRuneE8
+    : 0n;
+  const swapFeeTcyE8 = addedTcyE8 - payoutTcyE8;
+
+  return {
+    foundSwap,
+    totalRuneE8,
+    payoutRuneE8: clampedPayoutRuneE8,
+    swapFeeRuneE8,
+    addedTcyE8,
+    payoutTcyE8,
+    swapFeeTcyE8
+  };
+}
+
+export function sumTcyClaimingSwapFlows(items = []) {
+  let totalRuneE8 = 0n;
+  let payoutRuneE8 = 0n;
+  let swapFeeRuneE8 = 0n;
+  let addedTcyE8 = 0n;
+  let payoutTcyE8 = 0n;
+  let swapFeeTcyE8 = 0n;
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item) continue;
+    totalRuneE8 += positive(item.totalRuneE8);
+    payoutRuneE8 += positive(item.payoutRuneE8);
+    swapFeeRuneE8 += positive(item.swapFeeRuneE8);
+    addedTcyE8 += positive(item.addedTcyE8);
+    payoutTcyE8 += positive(item.payoutTcyE8);
+    swapFeeTcyE8 += positive(item.swapFeeTcyE8);
+  }
+  return {
+    totalRuneE8,
+    payoutRuneE8,
+    swapFeeRuneE8,
+    addedTcyE8,
+    payoutTcyE8,
+    swapFeeTcyE8
+  };
+}
 
 function integer(value) {
   if (typeof value === 'bigint') return value;
@@ -49,12 +182,24 @@ function totalOrNull(values, complete) {
   return values.reduce((total, value) => total + positive(value), 0n).toString();
 }
 
+function moduleCoinAmount(moduleBalance, denom) {
+  const coins = Array.isArray(moduleBalance?.coins) ? moduleBalance.coins : null;
+  if (!coins) return null;
+  const target = String(denom || '').trim().toLowerCase();
+  const match = coins.find((coin) => String(coin?.denom || '').trim().toLowerCase() === target);
+  if (!match) return 0n;
+  const raw = String(match.amount ?? '').trim();
+  return /^\d+$/.test(raw) ? BigInt(raw) : null;
+}
+
 /**
  * Build one same-height POL Tracker observation. All returned monetary values
  * remain integer e8 strings until the public read model is assembled.
  */
 export function buildPolTrackerObservation(input = {}) {
-  const pools = (Array.isArray(input.pools) ? input.pools : [])
+  const rawPools = Array.isArray(input.pools) ? input.pools : [];
+  const tcyPool = rawPools.find((pool) => normalizedAsset(pool?.asset) === 'THOR.TCY') || null;
+  const pools = rawPools
     .filter((pool) => normalizedAsset(pool?.asset) && !normalizedAsset(pool?.asset).startsWith('THOR.'));
   const runePrice = positive(input.network?.rune_price_in_tor);
   if (!runePrice) throw new Error('Historical network state did not include a RUNE/USD price');
@@ -208,6 +353,60 @@ export function buildPolTrackerObservation(input = {}) {
       : systemIncomePolErrors.length
         ? `${systemIncomePolErrors.length} System Income POL LP lookup(s) were incomplete`
         : 'One or more System Income POL positions lacked same-height pool depth';
+
+  const tcyProtocolOwnedActive = Boolean(input.tcyProtocolOwnedActive);
+  const tcyRawAmount = String(input.tcyProtocolOwned?.amount ?? '').trim();
+  const tcyAmountValid = /^\d+$/.test(tcyRawAmount);
+  const tcyPriceE8 = tcyProtocolOwnedActive ? positive(tcyPool?.asset_tor_price) : 0n;
+  const protocolOwnedTcyE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyAmountValid && !input.tcyProtocolOwnedError ? BigInt(tcyRawAmount) : null);
+  const protocolOwnedTcyUsdE8 = protocolOwnedTcyE8 === null
+    ? null
+    : protocolOwnedTcyE8 === 0n
+      ? 0n
+      : tcyPriceE8 > 0n
+        ? e8Product(protocolOwnedTcyE8, tcyPriceE8)
+        : null;
+  const tcyClaimModuleTcyE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : moduleCoinAmount(input.tcyClaimModule, 'tcy');
+  const tcyClaimModuleRuneE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : moduleCoinAmount(input.tcyClaimModule, 'rune');
+  const tcyFlows = input.tcyClaimingFlows && typeof input.tcyClaimingFlows === 'object'
+    ? input.tcyClaimingFlows
+    : null;
+  const tcyAddedTcyE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyFlows ? positive(tcyFlows.addedTcyE8) : null);
+  const tcyPayoutTcyE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyFlows ? positive(tcyFlows.payoutTcyE8) : null);
+  const tcySwapFeeTcyE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyFlows ? positive(tcyFlows.swapFeeTcyE8) : null);
+  const tcyPayoutRuneE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyFlows ? positive(tcyFlows.payoutRuneE8) : null);
+  const tcySwapFeeRuneE8 = !tcyProtocolOwnedActive
+    ? 0n
+    : (tcyFlows ? positive(tcyFlows.swapFeeRuneE8) : null);
+  const tcyStatus = !tcyProtocolOwnedActive
+    ? 'complete'
+    : protocolOwnedTcyE8 === null
+      ? 'unavailable'
+      : protocolOwnedTcyUsdE8 === null
+        ? 'partial'
+        : 'complete';
+  const tcyWarning = !tcyProtocolOwnedActive
+    ? ''
+    : protocolOwnedTcyE8 === null
+      ? (input.tcyProtocolOwnedError || 'Historical protocol-owned TCY response was unavailable')
+      : protocolOwnedTcyUsdE8 === null
+        ? 'THOR.TCY pool lacked a same-height TOR price'
+        : '';
+
   const laneStatus = {
     synth: lane(synthComplete ? 'complete' : 'partial', synthComplete ? '' : 'One or more synth pools lacked same-height units or price data'),
     treasury: lane(treasuryComplete ? 'complete' : 'partial', treasuryWarning),
@@ -215,7 +414,8 @@ export function buildPolTrackerObservation(input = {}) {
     system_income_pol: lane(
       systemIncomePolComplete ? 'complete' : systemIncomePolModuleAddress ? 'partial' : 'unavailable',
       systemIncomePolWarning
-    )
+    ),
+    protocol_owned_tcy: lane(tcyStatus, tcyWarning)
   };
   const complete = Object.values(laneStatus).every(({ status }) => status === 'complete');
   const warnings = Object.values(laneStatus).map((item) => item.warning).filter(Boolean);
@@ -246,6 +446,18 @@ export function buildPolTrackerObservation(input = {}) {
         poolRows.map((row) => row.system_income_pol_usd_e8),
         systemIncomePolComplete
       ),
+      protocol_owned_tcy_e8: protocolOwnedTcyE8?.toString() ?? null,
+      protocol_owned_tcy_price_usd_e8: !tcyProtocolOwnedActive
+        ? '0'
+        : (tcyPriceE8 > 0n ? tcyPriceE8.toString() : null),
+      protocol_owned_tcy_usd_e8: protocolOwnedTcyUsdE8?.toString() ?? null,
+      tcy_claim_module_tcy_e8: tcyClaimModuleTcyE8?.toString() ?? null,
+      tcy_claim_module_rune_e8: tcyClaimModuleRuneE8?.toString() ?? null,
+      tcy_added_tcy_e8: tcyAddedTcyE8?.toString() ?? null,
+      tcy_payout_tcy_e8: tcyPayoutTcyE8?.toString() ?? null,
+      tcy_swap_fee_tcy_e8: tcySwapFeeTcyE8?.toString() ?? null,
+      tcy_payout_rune_e8: tcyPayoutRuneE8?.toString() ?? null,
+      tcy_swap_fee_rune_e8: tcySwapFeeRuneE8?.toString() ?? null,
       runepool_provider_owned_rune_e8: providerOwnedRune?.toString() ?? null,
       pool_count: poolRows.length,
       treasury_pool_count: poolRows.filter((row) => positive(row.treasury_lp_units) > 0n).length,

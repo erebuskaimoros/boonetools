@@ -50,6 +50,8 @@ const OPTIONAL_ERROR_BACKOFF_FIELDS = new Set([
   'brune_nodes',
   'bifrost_scanners',
   'rune_supply',
+  'tcy_protocol_owned',
+  'tcy_claim_module',
   'upgrade_proposals',
   'constants',
   'version',
@@ -64,6 +66,8 @@ export const THORNODE_CORE_FIELDS = Object.freeze([
   { key: 'inbound_addresses', path: '/thorchain/inbound_addresses', cadenceMs: 60_000, valid: Array.isArray, provider: 'thornode' },
   { key: 'mimir', path: '/thorchain/mimir', cadenceMs: 600_000, valid: objectValue, provider: 'thornode' },
   { key: 'rune_supply', path: '/cosmos/bank/v1beta1/supply/by_denom?denom=rune', cadenceMs: 300_000, valid: runeSupplyValue, provider: 'thornode' },
+  { key: 'tcy_protocol_owned', path: '/thorchain/tcy_protocol_owned', cadenceMs: 600_000, valid: tcyProtocolOwnedValue, provider: 'thornode' },
+  { key: 'tcy_claim_module', path: '/thorchain/balance/module/tcy_claim', cadenceMs: 600_000, valid: moduleBalanceValue, provider: 'thornode' },
   { key: 'node_mimirs', path: '/thorchain/mimir/nodes_all', cadenceMs: 600_000, valid: objectOrArray, provider: 'thornode' },
   { key: 'network', path: '/thorchain/network', cadenceMs: 120_000, valid: objectValue, provider: 'thornode' },
   { key: 'midgard_network', path: '/network', cadenceMs: CHURN_BASELINE_CADENCE_MS, valid: objectValue, provider: 'midgard' },
@@ -293,6 +297,16 @@ function runeSupplyValue(value) {
   return objectValue(value)
     && value.amount?.denom === 'rune'
     && /^\d+$/.test(String(value.amount?.amount || ''));
+}
+
+function tcyProtocolOwnedValue(value) {
+  return objectValue(value)
+    && /^\d+$/.test(String(value.amount ?? ''));
+}
+
+function moduleBalanceValue(value) {
+  return objectValue(value)
+    && Array.isArray(value.coins);
 }
 
 function bruneNodesValue(value) {

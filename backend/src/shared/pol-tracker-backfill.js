@@ -96,6 +96,11 @@ export async function loadPolTrackerBackfillPlan(client, options = {}) {
     endDate
   );
   const existingByDay = new Map(existing.map((row) => [dateString(row.day), Boolean(row.complete)]));
+  const anchorHeightByDay = new Map(
+    existing
+      .filter((row) => Number(row.anchor_height) > 0)
+      .map((row) => [dateString(row.day), Number(row.anchor_height)])
+  );
   const retryPartial = options.retryPartial !== false;
   const allDays = buildPolTrackerDays(startDate, endDate);
   const storedDays = [...existingByDay.keys()].sort();
@@ -105,6 +110,7 @@ export async function loadPolTrackerBackfillPlan(client, options = {}) {
     allDays,
     lastStoredDay: storedDays.at(-1) || null,
     targetEndDayComplete: existingByDay.get(endDate) === true,
+    anchorHeightByDay,
     pendingDays: allDays.filter((day) => !existingByDay.has(day) || (retryPartial && !existingByDay.get(day)))
   };
 }
@@ -145,6 +151,9 @@ export async function collectPolTrackerDay(anchor, options = {}) {
   const state = await fetchState(anchor.height, {
     client: options.client,
     thornodeUrls: options.thornodeUrls || config.polTrackerThornodeUrls,
+    rpcUrls: options.rpcUrls || config.polTrackerRpcUrls,
+    previousAnchorHeight: options.previousAnchorHeight,
+    fetchBlockResults: options.fetchBlockResults,
     moduleAddress: options.moduleAddress,
     reserveModuleAddress: options.reserveModuleAddress,
     systemIncomePolActivationHeight: options.systemIncomePolActivationHeight,
@@ -234,11 +243,13 @@ export async function ingestPolTrackerHistory(client, options = {}) {
         continue;
       }
       try {
+        const previousAnchorHeight = plan.anchorHeightByDay?.get(shiftUtcDay(anchor.day, -1)) || 0;
         const observation = await retryPolTrackerOperation(
-          () => (options.collectDay || collectPolTrackerDay)(anchor, { ...options, client }),
+          () => (options.collectDay || collectPolTrackerDay)(anchor, { ...options, client, previousAnchorHeight }),
           options
         );
         await (options.persist || persistPolTrackerObservation)(client, observation);
+        plan.anchorHeightByDay?.set(anchor.day, Number(anchor.height) || 0);
         processed += 1;
         if (observation.daily.complete) complete += 1;
         else partial += 1;

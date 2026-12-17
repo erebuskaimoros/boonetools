@@ -22,6 +22,14 @@ function payloadFor(path) {
   if (path === '/cosmos/bank/v1beta1/supply/by_denom?denom=rune') {
     return { amount: { denom: 'rune', amount: '35402165993252075' } };
   }
+  if (path === '/thorchain/tcy_protocol_owned') return { amount: '507395836152733' };
+  if (path === '/thorchain/balance/module/tcy_claim') {
+    return {
+      name: 'tcy_claim',
+      address: 'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd',
+      coins: [{ denom: 'tcy', amount: '2559955233122028' }, { denom: 'rune', amount: '1481075260' }]
+    };
+  }
   if (path === '/thorchain/mimir') return { HALTTRADING: 0 };
   if (path === '/thorchain/mimir/nodes_all') return { mimirs: [] };
   if (path === '/thorchain/network') return { rune_price_in_tor: '100000000' };

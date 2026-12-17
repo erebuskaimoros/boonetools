@@ -12,7 +12,7 @@ const rows = Array.from({ length: 100 }, (_, index) => ({
   volumeUsd: 120, incomeUsd: 12, volumeRune: 60, incomeRune: 6, bondingApr: 5,
   feesRune: 4, blockRewardsRune: 2, bondingEarningsRune: 2, activeBondRune: 100,
   feesUsd: 12, cumulativeFeesUsd: 100 + index, depthUsd: 1000, feesRuneBase: 400000000, volumeRuneBase: 6000000000,
-  synthBackingUsd: 100, treasuryTotalUsd: 20, reservePolUsd: 10, systemIncomePolUsd: 5,
+  synthBackingUsd: 100, treasuryTotalUsd: 20, reservePolUsd: 10, systemIncomePolUsd: 5, protocolOwnedTcyUsd: 2,
   ...Object.fromEntries(PROTOCOLS.map(({ id }) => [id, { incomeUsd: 20, subsidyUsd: 5, netUsd: 15 }]))
 }));
 

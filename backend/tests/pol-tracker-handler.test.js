@@ -153,3 +153,58 @@ test('POL Tracker handler marks a recently republished source-day lag stale', as
   assert.equal(result.body.read_model.stale, true);
   assert.equal(result.headers['X-Boone-Cache'], 'stale');
 });
+
+test('POL Tracker handler publishes live non-Treasury protocol-owned TCY from cached thornode-core:v1', async () => {
+  process.env.DATABASE_URL ||= 'postgresql://boonetools:test@127.0.0.1:5433/boonetools';
+  const { handlePolTracker } = await import('../src/handlers/pol-tracker.js');
+  const result = await handlePolTracker({ headers: {} }, null, {
+    now: NOW,
+    getReadModel: async () => ({
+      key: 'pol-tracker:v3',
+      schemaVersion: 3,
+      payload: {
+        as_of: '2026-08-18T23:59:58.000Z',
+        latest: { day: '2026-08-18' },
+        daily: [],
+        warnings: []
+      },
+      etag: 'stored',
+      generatedAt: NOW.toISOString(),
+      publishedAt: NOW.toISOString(),
+      ageSeconds: 2,
+      stale: false
+    }),
+    getThorNodeCoreSnapshot: async () => ({
+      payload: {
+        as_of: '2026-08-19T11:55:00.000Z',
+        tcy_protocol_owned: { amount: '507395836152733' },
+        tcy_claim_module: {
+          name: 'tcy_claim',
+          address: 'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd',
+          coins: [
+            { denom: 'tcy', amount: '2559955233122028' },
+            { denom: 'rune', amount: '1481075260' }
+          ]
+        },
+        pools: [
+          { asset: 'THOR.TCY', asset_tor_price: '10000000' }
+        ],
+        field_meta: {
+          tcy_protocol_owned: { fetched_at: '2026-08-19T11:54:00.000Z' }
+        }
+      }
+    })
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.current.protocol_owned_tcy.tcy, 5073958.36152733);
+  assert.equal(result.body.current.protocol_owned_tcy.price_usd, 0.1);
+  assert.equal(result.body.current.protocol_owned_tcy.value_usd, 507395.83615273);
+  assert.equal(result.body.current.protocol_owned_tcy.claim_module_tcy, 25599552.33122028);
+  assert.equal(result.body.current.protocol_owned_tcy.unclaimed_claimer_tcy, 20525593.96969295);
+  assert.equal(result.body.current.protocol_owned_tcy.pending_rune, 14.8107526);
+  assert.equal(
+    result.body.current.protocol_owned_tcy.module_address,
+    'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd'
+  );
+});

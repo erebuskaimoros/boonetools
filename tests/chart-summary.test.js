@@ -123,12 +123,12 @@ test('POL deposits and fees respect unit changes, known zero, and unavailable pr
 
 test('POL TVL summarizes each stock independently without summing dollars across days', () => {
   const rows = [
-    { synthBackingUsd: 10, treasuryTotalUsd: 20, reservePolUsd: 30, systemIncomePolUsd: 40 },
-    { synthBackingUsd: 20, treasuryTotalUsd: null, reservePolUsd: 40, systemIncomePolUsd: 0 }
+    { synthBackingUsd: 10, treasuryTotalUsd: 20, reservePolUsd: 30, systemIncomePolUsd: 40, protocolOwnedTcyUsd: 50 },
+    { synthBackingUsd: 20, treasuryTotalUsd: null, reservePolUsd: 40, systemIncomePolUsd: 0, protocolOwnedTcyUsd: 70 }
   ];
   const cards = buildSummaryCards(rows, POL_TRACKER_SERIES.map(metric => ({ ...metric, kind: 'level', unit: 'usd' })));
-  assert.deepEqual(cards.map(card => card.value), [15, 20, 35, 20]);
-  assert.deepEqual(cards.map(card => card.secondary.value), [20, null, 40, 0]);
+  assert.deepEqual(cards.map(card => card.value), [15, 20, 35, 20, 60]);
+  assert.deepEqual(cards.map(card => card.secondary.value), [20, null, 40, 0, 70]);
 });
 
 

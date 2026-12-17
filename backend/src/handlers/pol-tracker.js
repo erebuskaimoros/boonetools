@@ -1,8 +1,13 @@
 import { error, json } from '../lib/http.js';
 import { config } from '../lib/config.js';
+import {
+  POL_TRACKER_TCY_CLAIM_MODULE,
+  POL_TRACKER_TCY_TOTAL_SUPPLY
+} from '../../../shared/pol-tracker/model.js';
 import { createReadModelEtag } from '../shared/read-models.js';
 import { getPolTrackerReadModel } from '../shared/pol-tracker.js';
 import { getSystemIncomePolReadModel } from '../shared/system-income-pol.js';
+import { getThorNodeCoreSnapshot } from '../shared/thornode-core-snapshot.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -122,6 +127,58 @@ async function loadCurrentSystemIncomePol(options) {
   }
 }
 
+function currentProtocolOwnedTcy(coreModel) {
+  const payload = coreModel?.payload;
+  if (!payload || typeof payload !== 'object') return null;
+  const ownedE8 = e8Integer(payload.tcy_protocol_owned?.amount);
+  if (ownedE8 === null) return null;
+
+  const pools = Array.isArray(payload.pools) ? payload.pools : [];
+  const tcyPool = pools.find((pool) => String(pool?.asset || '').trim().toUpperCase() === 'THOR.TCY') || null;
+  const priceE8 = e8Integer(tcyPool?.asset_tor_price);
+  const valueUsdE8 = ownedE8 === 0n
+    ? 0n
+    : priceE8 !== null && priceE8 > 0n
+      ? (ownedE8 * priceE8) / 100_000_000n
+      : null;
+
+  const claimCoins = Array.isArray(payload.tcy_claim_module?.coins) ? payload.tcy_claim_module.coins : null;
+  const claimCoin = (denom) => {
+    if (!claimCoins) return null;
+    const match = claimCoins.find((coin) => String(coin?.denom || '').trim().toLowerCase() === denom);
+    return match ? e8Integer(match.amount) : 0n;
+  };
+  const claimModuleTcyE8 = claimCoin('tcy');
+  const pendingRuneE8 = claimCoin('rune');
+  const unclaimedClaimerTcyE8 = claimModuleTcyE8 !== null
+    ? (claimModuleTcyE8 >= ownedE8 ? claimModuleTcyE8 - ownedE8 : 0n)
+    : null;
+  const tcy = Number(ownedE8) / 1e8;
+
+  return {
+    as_of: payload.field_meta?.tcy_protocol_owned?.fetched_at || payload.as_of || coreModel.sourceUpdatedAt || coreModel.generatedAt || null,
+    tcy,
+    price_usd: priceE8 !== null && priceE8 > 0n ? Number(priceE8) / 1e8 : null,
+    value_usd: valueUsdE8 === null ? null : Number(valueUsdE8) / 1e8,
+    supply_share_pct: (tcy / POL_TRACKER_TCY_TOTAL_SUPPLY) * 100,
+    claim_module_tcy: claimModuleTcyE8 === null ? null : Number(claimModuleTcyE8) / 1e8,
+    unclaimed_claimer_tcy: unclaimedClaimerTcyE8 === null ? null : Number(unclaimedClaimerTcyE8) / 1e8,
+    pending_rune: pendingRuneE8 === null ? null : Number(pendingRuneE8) / 1e8,
+    module_address: String(payload.tcy_claim_module?.address || POL_TRACKER_TCY_CLAIM_MODULE)
+  };
+}
+
+async function loadCurrentProtocolOwnedTcy(options) {
+  const loadModel = options.getThorNodeCoreSnapshot
+    || (options.getReadModel ? null : getThorNodeCoreSnapshot);
+  if (!loadModel) return null;
+  try {
+    return await loadModel();
+  } catch {
+    return null;
+  }
+}
+
 export async function handlePolTracker(request, _url, options = {}) {
   const model = await (options.getReadModel || getPolTrackerReadModel)();
   if (!model) {
@@ -132,8 +189,12 @@ export async function handlePolTracker(request, _url, options = {}) {
   }
 
   const payload = model.payload || {};
-  const currentModel = await loadCurrentSystemIncomePol(options);
+  const [currentModel, coreModel] = await Promise.all([
+    loadCurrentSystemIncomePol(options),
+    loadCurrentProtocolOwnedTcy(options)
+  ]);
   const systemIncomePol = currentSystemIncomePol(currentModel);
+  const protocolOwnedTcy = currentProtocolOwnedTcy(coreModel);
   const freshness = sourceFreshness(payload, options);
   const stale = Boolean(model.stale || freshness.stale);
   const etag = createReadModelEtag({
@@ -141,7 +202,8 @@ export async function handlePolTracker(request, _url, options = {}) {
     current: {
       etag: currentModel?.etag || null,
       stale: Boolean(currentModel?.stale),
-      system_income_pol: systemIncomePol
+      system_income_pol: systemIncomePol,
+      protocol_owned_tcy: protocolOwnedTcy
     },
     stale
   });
@@ -158,7 +220,10 @@ export async function handlePolTracker(request, _url, options = {}) {
 
   return json({
     ...payload,
-    current: { system_income_pol: systemIncomePol },
+    current: {
+      system_income_pol: systemIncomePol,
+      protocol_owned_tcy: protocolOwnedTcy
+    },
     target_end_date: freshness.targetDay,
     ...(freshness.coverage ? { coverage: freshness.coverage } : {}),
     stale,

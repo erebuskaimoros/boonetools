@@ -1,8 +1,15 @@
 import { config } from '../lib/config.js';
+import { requestFromProviders } from '../lib/provider-client.js';
+import { providerLifecycleHooks } from '../shared/provider-cooldown.js';
 import { fetchThorchain } from '../shared/thornode.js';
 import {
   POL_TRACKER_RESERVE_MODULE,
-  POL_TRACKER_TREASURY_MODULE
+  POL_TRACKER_TCY_CLAIM_MODULE,
+  POL_TRACKER_TCY_LAUNCH_HEIGHT,
+  POL_TRACKER_TREASURY_MODULE,
+  claimingSwapHeightsInWindow,
+  parseTcyClaimingSwapBlockEvents,
+  sumTcyClaimingSwapFlows
 } from '../../../shared/pol-tracker/model.js';
 
 function sleep(delayMs) {
@@ -34,6 +41,15 @@ async function mapWithConcurrency(values, concurrency, operation) {
 function validRunepool(payload) {
   return payload && typeof payload === 'object'
     && payload.pol && typeof payload.pol.value === 'string';
+}
+
+function validTcyProtocolOwned(payload) {
+  return payload && typeof payload === 'object'
+    && /^\d+$/.test(String(payload.amount ?? ''));
+}
+
+function validModuleBalance(payload) {
+  return payload && typeof payload === 'object' && Array.isArray(payload.coins);
 }
 
 function validLiquidityPosition(payload) {
@@ -69,7 +85,18 @@ export async function fetchHistoricalPolTrackerState(height, options = {}) {
     options.systemIncomePolActivationHeight ?? config.systemIncomePolActivationHeight
   )) || 1);
   const systemIncomePolActive = normalizedHeight >= systemIncomePolActivationHeight;
-  const [network, pools, runepoolResult, systemIncomeModuleResult] = await Promise.all([
+  const tcyLaunchHeight = Math.max(1, Math.trunc(Number(
+    options.tcyLaunchHeight ?? POL_TRACKER_TCY_LAUNCH_HEIGHT
+  )) || POL_TRACKER_TCY_LAUNCH_HEIGHT);
+  const tcyProtocolOwnedActive = normalizedHeight >= tcyLaunchHeight;
+  const [
+    network,
+    pools,
+    runepoolResult,
+    systemIncomeModuleResult,
+    tcyProtocolOwnedResult,
+    tcyClaimModuleResult
+  ] = await Promise.all([
     fetchHistorical('/thorchain/network'),
     fetchHistorical('/thorchain/pools'),
     fetchHistorical('/thorchain/runepool').then(
@@ -78,6 +105,18 @@ export async function fetchHistoricalPolTrackerState(height, options = {}) {
     ),
     systemIncomePolActive
       ? fetchHistorical('/thorchain/balance/module/pol_reserve').then(
+          (value) => ({ value, error: null }),
+          (error) => ({ value: null, error })
+        )
+      : Promise.resolve({ value: null, error: null }),
+    tcyProtocolOwnedActive
+      ? fetchHistorical('/thorchain/tcy_protocol_owned').then(
+          (value) => ({ value, error: null }),
+          (error) => ({ value: null, error })
+        )
+      : Promise.resolve({ value: null, error: null }),
+    tcyProtocolOwnedActive
+      ? fetchHistorical('/thorchain/balance/module/tcy_claim').then(
           (value) => ({ value, error: null }),
           (error) => ({ value: null, error })
         )
@@ -167,6 +206,68 @@ export async function fetchHistoricalPolTrackerState(height, options = {}) {
   const runepoolError = runepoolResult.error
     ? runepoolResult.error?.message || String(runepoolResult.error)
     : validRunepool(runepoolResult.value) ? '' : 'Historical RUNEPool response was invalid';
+  const tcyProtocolOwnedError = !tcyProtocolOwnedActive
+    ? ''
+    : tcyProtocolOwnedResult.error
+      ? tcyProtocolOwnedResult.error?.message || String(tcyProtocolOwnedResult.error)
+      : validTcyProtocolOwned(tcyProtocolOwnedResult.value)
+        ? ''
+        : 'Historical protocol-owned TCY response was invalid';
+
+  const previousAnchorHeight = Math.max(0, Math.trunc(Number(options.previousAnchorHeight) || 0));
+  const claimingSwapHeights = tcyProtocolOwnedActive && previousAnchorHeight > 0
+    ? claimingSwapHeightsInWindow(previousAnchorHeight, normalizedHeight)
+    : [];
+  let tcyClaimingFlows = null;
+  const shouldFetchBlockResults = tcyProtocolOwnedActive
+    && previousAnchorHeight > 0
+    && (typeof options.fetchBlockResults === 'function' || !options.fetchHistorical);
+  if (shouldFetchBlockResults) {
+    if (claimingSwapHeights.length === 0) {
+      tcyClaimingFlows = sumTcyClaimingSwapFlows([]);
+    } else {
+      const rpcUrls = [...new Set((options.rpcUrls || config.polTrackerRpcUrls || []).filter(Boolean))];
+      const fetchBlockResults = options.fetchBlockResults || ((swapHeight) => requestFromProviders({
+        bases: rpcUrls,
+        path: `/block_results?height=${swapHeight}`,
+        timeoutMs: Math.max(15_000, Number(options.timeoutMs) || 15_000),
+        providerMode: 'fallback',
+        headers: {
+          Accept: 'application/json',
+          'x-client-id': config.providerClientId
+        },
+        ...providerLifecycleHooks({
+          client: options.client,
+          enabled: true,
+          scope: 'pol-tracker-tcy-claim-blocks'
+        }),
+        validateResponse: (payload) => (
+          payload && typeof payload === 'object' && payload.result
+            ? null
+            : `Invalid /block_results response at height ${swapHeight}`
+        )
+      }));
+      const claimAddr = String(tcyClaimModuleResult.value?.address || POL_TRACKER_TCY_CLAIM_MODULE);
+      const parsedBlocks = [];
+      let allBlocksSucceeded = true;
+      for (const swapHeight of claimingSwapHeights) {
+        try {
+          const blockResults = await fetchBlockResults(swapHeight);
+          const events = blockResults?.result?.finalize_block_events
+            || blockResults?.result?.end_block_events
+            || blockResults?.finalize_block_events
+            || [];
+          parsedBlocks.push(parseTcyClaimingSwapBlockEvents(events, claimAddr));
+        } catch {
+          allBlocksSucceeded = false;
+          break;
+        }
+      }
+      if (allBlocksSucceeded) {
+        tcyClaimingFlows = sumTcyClaimingSwapFlows(parsedBlocks);
+      }
+    }
+  }
 
   return {
     network,
@@ -179,6 +280,11 @@ export async function fetchHistoricalPolTrackerState(height, options = {}) {
     systemIncomePolModuleAddress,
     systemIncomePolLps,
     systemIncomePolErrors,
+    tcyProtocolOwnedActive,
+    tcyProtocolOwned: tcyProtocolOwnedError ? null : tcyProtocolOwnedResult.value,
+    tcyProtocolOwnedError,
+    tcyClaimModule: validModuleBalance(tcyClaimModuleResult.value) ? tcyClaimModuleResult.value : null,
+    tcyClaimingFlows,
     runepool: runepoolError ? null : runepoolResult.value,
     runepoolError,
     moduleAddress,

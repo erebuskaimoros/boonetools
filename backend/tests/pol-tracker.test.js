@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
   buildPolTrackerObservation,
+  claimingSwapHeightsInWindow,
   e8ToNumber,
+  parseTcyClaimingSwapBlockEvents,
   POL_TRACKER_RESERVE_MODULE,
+  POL_TRACKER_TCY_CLAIM_MODULE,
   POL_TRACKER_TREASURY_MODULE
 } from '../../shared/pol-tracker/model.js';
 import { fetchHistoricalPolTrackerState } from '../src/pol-tracker/providers.js';
@@ -692,4 +695,205 @@ test('scheduled and manual POL jobs lag archive ingestion by one completed UTC d
     startDate: '2025-02-01',
     endDate: '2026-08-17'
   });
+});
+
+test('same-height protocol-owned TCY is valued independently without inflating swap-pool share or exogenous assets', async () => {
+  const observation = buildPolTrackerObservation({
+    ...DAY_INPUT,
+    day: '2026-12-14',
+    anchor: { height: 29_098_971, blockTime: '2026-12-14T23:59:57.000Z' },
+    pools: [
+      DAY_INPUT.pools[0],
+      {
+        asset: 'THOR.TCY',
+        status: 'Available',
+        asset_tor_price: '10000000', // $0.10
+        balance_asset: '200000000000000',
+        balance_rune: '50000000000000',
+        pool_units: '30000000000000',
+        LP_units: '30000000000000',
+        synth_units: '0',
+        synth_supply: '0'
+      }
+    ],
+    tcyProtocolOwnedActive: true,
+    tcyProtocolOwned: { amount: '500000000000000' }, // 5,000,000 TCY -> $500,000
+    tcyClaimModule: {
+      name: 'tcy_claim',
+      address: 'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd',
+      coins: [
+        { denom: 'tcy', amount: '2500000000000000' }, // 25,000,000 TCY total in tcy_claim
+        { denom: 'rune', amount: '1500000000' } // 15 RUNE
+      ]
+    }
+  });
+
+  // THOR.TCY must stay excluded from external swap-pool rows and external pool count.
+  assert.equal(observation.pools.length, 1);
+  assert.equal(observation.pools[0].asset, 'BTC.BTC');
+  assert.equal(e8ToNumber(observation.daily.protocol_owned_tcy_e8), 5_000_000);
+  assert.equal(e8ToNumber(observation.daily.protocol_owned_tcy_price_usd_e8), 0.1);
+  assert.equal(e8ToNumber(observation.daily.protocol_owned_tcy_usd_e8), 500_000);
+  assert.equal(e8ToNumber(observation.daily.tcy_claim_module_tcy_e8), 25_000_000);
+  assert.equal(e8ToNumber(observation.daily.tcy_claim_module_rune_e8), 15);
+  assert.equal(observation.daily.lane_status.protocol_owned_tcy.status, 'complete');
+  assert.equal(observation.daily.complete, true);
+
+  const payload = buildPolTrackerPayload([observation.daily], observation.pools, {
+    startDate: '2026-12-14',
+    endDate: '2026-12-14'
+  });
+  assert.deepEqual(payload.daily[0].protocol_owned_tcy, {
+    tcy: 5_000_000,
+    price_usd: 0.1,
+    value_usd: 500_000,
+    claim_module_tcy: 25_000_000,
+    claim_module_rune: 15,
+    added_tcy: null,
+    payout_tcy: null,
+    swap_fee_tcy: null,
+    payout_rune: null,
+    swap_fee_rune: null
+  });
+  // Swap-pool share (417 / 800) and exogenous assets ($108) exclude native protocol-owned TCY.
+  assert.equal(payload.latest_metrics.swap_pool_tvl_usd, 800);
+  assert.equal(payload.latest_metrics.tracked_share_pct, 417 / 800 * 100);
+  assert.equal(payload.latest_metrics.exogenous_usd, 108);
+
+  // Historical provider fetches /thorchain/tcy_protocol_owned & tcy_claim balance at TCY-active heights.
+  const requestedPaths = [];
+  const fetched = await fetchHistoricalPolTrackerState(29_098_971, {
+    fetchHistorical: async (path) => {
+      requestedPaths.push(path);
+      if (path.startsWith('/thorchain/network')) return { rune_price_in_tor: '300000000' };
+      if (path.startsWith('/thorchain/pools')) return [];
+      if (path.startsWith('/thorchain/runepool')) return { pol: { value: '0' } };
+      if (path.startsWith('/thorchain/balance/module/pol_reserve')) return { address: 'thor1pol', coins: [] };
+      if (path.startsWith('/thorchain/tcy_protocol_owned')) return { amount: '500000000000000' };
+      if (path.startsWith('/thorchain/balance/module/tcy_claim')) {
+        return { address: 'thor1ss8rrf3twa20kf9frdyru05dmu2kg9ll2efcyd', coins: [{ denom: 'tcy', amount: '2500000000000000' }] };
+      }
+      return null;
+    }
+  });
+  assert.equal(fetched.tcyProtocolOwnedActive, true);
+  assert.equal(fetched.tcyProtocolOwned?.amount, '500000000000000');
+  assert.equal(requestedPaths.includes('/thorchain/tcy_protocol_owned?height=29098971'), true);
+  assert.equal(requestedPaths.includes('/thorchain/balance/module/tcy_claim?height=29098971'), true);
+});
+
+test('claimingSwapHeightsInWindow and parseTcyClaimingSwapBlockEvents split daily TCY additions exactly into payout vs swap fees', async () => {
+  assert.deepEqual(claimingSwapHeightsInWindow(29_102_500, 29_117_000), [29_116_800]);
+  assert.deepEqual(claimingSwapHeightsInWindow(29_102_500, 29_116_799), []);
+
+  // Mixed payout + swap fee block (mirrors real block 29116800)
+  const mixed = parseTcyClaimingSwapBlockEvents([
+    {
+      type: 'tcy_distribution',
+      attributes: [
+        { key: 'rune_address', value: POL_TRACKER_TCY_CLAIM_MODULE },
+        { key: 'rune_amount', value: '90000000000' } // 900 RUNE
+      ]
+    },
+    {
+      type: 'tcy_distribution',
+      attributes: [
+        { key: 'rune_address', value: POL_TRACKER_TCY_CLAIM_MODULE },
+        { key: 'rune_amount', value: '5000000000' } // 50 RUNE -> 950 RUNE payout total
+      ]
+    },
+    {
+      type: 'tcy_distribution',
+      attributes: [
+        { key: 'rune_address', value: 'thor1unrelatedstaker00000000000000000000000' },
+        { key: 'rune_amount', value: '500000000000' }
+      ]
+    },
+    {
+      type: 'pool_balance_change',
+      attributes: [
+        { key: 'asset', value: 'THOR.TCY' },
+        { key: 'rune_amt', value: '100000000000' }, // 1000 RUNE total (950 payout + 50 swap fee)
+        { key: 'asset_amt', value: '400000000000' }, // 4000 TCY added
+        { key: 'reason', value: 'tcy claiming swap' }
+      ]
+    }
+  ]);
+  assert.equal(mixed.foundSwap, true);
+  assert.equal(mixed.payoutRuneE8, 95_000_000_000n);
+  assert.equal(mixed.swapFeeRuneE8, 5_000_000_000n);
+  assert.equal(mixed.addedTcyE8, 400_000_000_000n);
+  assert.equal(mixed.payoutTcyE8, 380_000_000_000n);
+  assert.equal(mixed.swapFeeTcyE8, 20_000_000_000n);
+  assert.equal(mixed.payoutTcyE8 + mixed.swapFeeTcyE8, mixed.addedTcyE8);
+
+  // Swap-fee-only day (no tcy_distribution payout, like Dec 13 block 29073600)
+  const swapFeeOnly = parseTcyClaimingSwapBlockEvents([
+    {
+      type: 'pool_balance_change',
+      attributes: [
+        { key: 'asset', value: 'THOR.TCY' },
+        { key: 'rune_amt', value: '2115000000' },
+        { key: 'asset_amt', value: '9066000000' },
+        { key: 'reason', value: 'tcy claiming swap' }
+      ]
+    }
+  ]);
+  assert.equal(swapFeeOnly.payoutTcyE8, 0n);
+  assert.equal(swapFeeOnly.swapFeeTcyE8, 9_066_000_000n);
+
+  // End-to-end provider -> observation -> payload wiring
+  const blockResultHeights = [];
+  const fetched = await fetchHistoricalPolTrackerState(29_117_000, {
+    previousAnchorHeight: 29_102_500,
+    fetchHistorical: async (path) => {
+      if (path.startsWith('/thorchain/network')) return { rune_price_in_tor: '300000000' };
+      if (path.startsWith('/thorchain/pools')) return [{ asset: 'THOR.TCY', status: 'Available', asset_tor_price: '10000000', balance_asset: '1', balance_rune: '1', pool_units: '1', LP_units: '1', synth_units: '0', synth_supply: '0' }];
+      if (path.startsWith('/thorchain/runepool')) return { pol: { value: '0' } };
+      if (path.startsWith('/thorchain/balance/module/pol_reserve')) return { address: 'thor1pol', coins: [] };
+      if (path.startsWith('/thorchain/tcy_protocol_owned')) return { amount: '513914571430639' };
+      if (path.startsWith('/thorchain/balance/module/tcy_claim')) {
+        return { address: POL_TRACKER_TCY_CLAIM_MODULE, coins: [{ denom: 'tcy', amount: '2566473968399934' }] };
+      }
+      return null;
+    },
+    fetchBlockResults: async (swapHeight) => {
+      blockResultHeights.push(swapHeight);
+      return {
+        result: {
+          finalize_block_events: [
+            {
+              type: 'tcy_distribution',
+              attributes: [
+                { key: 'rune_address', value: POL_TRACKER_TCY_CLAIM_MODULE },
+                { key: 'rune_amount', value: '95000000000' }
+              ]
+            },
+            {
+              type: 'pool_balance_change',
+              attributes: [
+                { key: 'asset', value: 'THOR.TCY' },
+                { key: 'rune_amt', value: '100000000000' },
+                { key: 'asset_amt', value: '400000000000' },
+                { key: 'reason', value: 'tcy claiming swap' }
+              ]
+            }
+          ]
+        }
+      };
+    }
+  });
+  assert.deepEqual(blockResultHeights, [29_116_800]);
+  const obs = buildPolTrackerObservation({
+    day: '2026-12-16',
+    anchor: { height: 29_117_000, blockTime: '2026-12-16T23:59:57.000Z' },
+    ...fetched
+  });
+  assert.equal(obs.daily.tcy_added_tcy_e8, '400000000000');
+  assert.equal(obs.daily.tcy_payout_tcy_e8, '380000000000');
+  assert.equal(obs.daily.tcy_swap_fee_tcy_e8, '20000000000');
+  const payload = buildPolTrackerPayload([obs.daily], obs.pools, { startDate: '2026-12-16', endDate: '2026-12-16' });
+  assert.equal(payload.daily[0].protocol_owned_tcy.payout_tcy, 3800);
+  assert.equal(payload.daily[0].protocol_owned_tcy.swap_fee_tcy, 200);
+  assert.equal(payload.daily[0].protocol_owned_tcy.added_tcy, 4000);
 });
