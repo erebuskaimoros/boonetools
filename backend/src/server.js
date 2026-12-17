@@ -100,7 +100,7 @@ const routes = new Map([
   ['/rapid-swaps', route(handleRapidSwaps, 5, 3)],
   ['/rapid-swaps-summary', route(handleRapidSwapsSummary, 1, 64)],
   ['/rapid-swaps-swap-history', route(handleRapidSwapsSwapHistory, 1, 64)],
-  ['/bond-history', route(handleBondHistory, 4, 3)],
+  ['/bond-history', route(handleBondHistory, 2, 16)],
   ['/block-production', route(handleBlockProduction, 1, 64)],
   ['/chain-events', streamRoute(1, config.sseMaxClients)],
   ['/dynamic-fee-affiliate-volume', route(handleDynamicFeeAffiliateVolume, 2, 16)],

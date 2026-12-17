@@ -11,6 +11,7 @@ import {
 } from '../shared/bond-history.js';
 import {
   enqueueBondHistoryRefresh,
+  getBondHistoryRefreshState,
   isColdHistoricalEnqueueAllowed
 } from '../shared/bond-history-refresh-queue.js';
 import { fetchStockPrices } from '../shared/stock-prices.js';
@@ -468,12 +469,43 @@ function cachedHistoryResponse({
 
 const BOND_HISTORY_SELECT_COLUMNS =
   'churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee, node_addresses';
+const EMPTY_HISTORY_FALLBACK_FRESH_MS = 15 * 60 * 1000;
+
+async function getLatestChurnTimestampMs(getCoreSnapshotImpl) {
+  try {
+    const getCore = getCoreSnapshotImpl || getThorNodeCoreSnapshot;
+    const core = await getCore({ allowStale: true }).catch(() => null);
+    return latestChurnTimestampMsFromCore(core);
+  } catch {
+    return 0;
+  }
+}
+
+export function isFreshCompletedEmptyRefresh(refreshState, {
+  latestChurnTimestampMs = 0,
+  nowMs = Date.now(),
+  fallbackFreshMs = EMPTY_HISTORY_FALLBACK_FRESH_MS
+} = {}) {
+  if (!refreshState || refreshState.status !== 'completed' || !refreshState.completed_at) {
+    return false;
+  }
+  const completedAtMs = Date.parse(String(refreshState.completed_at));
+  if (!Number.isFinite(completedAtMs)) {
+    return false;
+  }
+  if (latestChurnTimestampMs > 0) {
+    return completedAtMs >= latestChurnTimestampMs;
+  }
+  return nowMs - completedAtMs <= fallbackFreshMs;
+}
 
 export async function handleBondHistory(request, url, options = {}) {
   const queryImpl = options.query || query;
   const getClientImpl = options.getClient || getClient;
   const getAllNodeAddressesImpl = options.getAllNodeAddresses || getAllNodeAddresses;
   const enqueueRefreshImpl = options.enqueueBondHistoryRefresh || enqueueBondHistoryRefresh;
+  const getRefreshStateImpl = options.getBondHistoryRefreshState
+    || ((address, targetScope) => getBondHistoryRefreshState(address, targetScope, { query: queryImpl }));
   const loadBondTxEventsImpl = options.loadBondTxEvents || ((address) => loadBondTxEvents(address));
   const backfillOperatorFeesImpl = options.backfillOperatorFees || backfillOperatorFees;
   const fetchChurnsImpl = options.fetchChurns
@@ -562,6 +594,25 @@ export async function handleBondHistory(request, url, options = {}) {
       });
     }
 
+    const refreshState = await getRefreshStateImpl(bondAddress, scope).catch(() => null);
+    if (refreshState?.status === 'completed') {
+      const cachedBondTxEvents = includeBondTxs ? await loadBondTxEventsImpl(bondAddress) : [];
+      return cachedHistoryResponse({
+        bondAddress,
+        cachedRows: [],
+        hasHistorical: inferHasHistoricalFromCache({
+          discoveredHasHistorical: false,
+          currentRows: currentCached,
+          historicalRows: historicalCached,
+          legacyRows: legacyCached,
+          bondTxEvents: cachedBondTxEvents
+        }),
+        minHeight: 0,
+        bondTxEvents: cachedBondTxEvents,
+        includeBondTxs
+      });
+    }
+
     return json({
       bond_address: bondAddress,
       history: [],
@@ -577,13 +628,37 @@ export async function handleBondHistory(request, url, options = {}) {
   // archive-node, or churn scans in the request path. Explicit refresh=sync is
   // reserved for the worker and operational repair tooling.
   if (refreshMode !== 'sync') {
-    if (scope === BOND_HISTORY_SCOPE_CURRENT && cached.length === 0) {
-      const coreNodes = options.getCoreNodes
-        ? await options.getCoreNodes()
-        : await getFreshCoreNodes(options.getCoreSnapshot);
-      if (Array.isArray(coreNodes) && findCurrentNodeAddresses(coreNodes, bondAddress).length === 0) {
-        return error('No active bonds found for this address', 404, {
-          'Cache-Control': 'public, max-age=60'
+    if (cached.length === 0) {
+      if (scope === BOND_HISTORY_SCOPE_CURRENT) {
+        const coreNodes = options.getCoreNodes
+          ? await options.getCoreNodes()
+          : await getFreshCoreNodes(options.getCoreSnapshot);
+        if (Array.isArray(coreNodes) && findCurrentNodeAddresses(coreNodes, bondAddress).length === 0) {
+          return error('No active bonds found for this address', 404, {
+            'Cache-Control': 'public, max-age=60'
+          });
+        }
+      }
+
+      const [refreshState, latestChurnTimestampMs] = await Promise.all([
+        getRefreshStateImpl(bondAddress, scope).catch(() => null),
+        getLatestChurnTimestampMs(options.getCoreSnapshot)
+      ]);
+      if (isFreshCompletedEmptyRefresh(refreshState, { latestChurnTimestampMs })) {
+        const cachedBondTxEvents = includeBondTxs ? await loadBondTxEventsImpl(bondAddress) : [];
+        return cachedHistoryResponse({
+          bondAddress,
+          cachedRows: [],
+          hasHistorical: inferHasHistoricalFromCache({
+            discoveredHasHistorical: false,
+            currentRows: currentCached,
+            historicalRows: historicalCached,
+            legacyRows: legacyCached,
+            bondTxEvents: cachedBondTxEvents
+          }),
+          minHeight: 0,
+          bondTxEvents: cachedBondTxEvents,
+          includeBondTxs
         });
       }
     }

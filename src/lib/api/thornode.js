@@ -78,6 +78,7 @@ class ThorNodeClient {
       headers = {},
       providerPool,
       providerMode,
+      shouldStop = null,
       ...fetchOptions
     } = options;
 
@@ -126,6 +127,7 @@ class ThorNodeClient {
       fetchImpl,
       providerPool,
       providerMode,
+      shouldStop,
       headers: ({ base }) => browserProviderHeaders(base, headers),
       request: fetchOptions
     }).then((data) => {

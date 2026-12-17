@@ -301,6 +301,10 @@
       loading = false;
       return;
     }
+    // Start public market context in parallel with the censor-node check to remove a serial round-trip.
+    const marketPromise = loadMarket();
+    marketPromise.catch(() => {});
+
     if (hasThorAddress) {
       censorChecking = true;
       try {
@@ -327,7 +331,7 @@
       censorCheckCompleted = true;
     }
     try {
-      const nextMarket = await loadMarket();
+      const nextMarket = await marketPromise;
       if (id !== requestId) return;
       market = nextMarket;
       const [bonds, liquidity, tcy, nextGates] = await Promise.all([

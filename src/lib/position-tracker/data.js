@@ -23,6 +23,9 @@ let bondRewardLoader;
 
 const MIDGARD_MEMBER_BATCH = 10;
 const LOOKUP_CONCURRENCY = 6;
+// Prefer Liquify first for interactive per-address lookups (fast 40-300ms responses,
+// with automatic failover to NativeSwap on cooldown/error) and cap per-provider stall at 5s.
+const INTERACTIVE_THORNODE_OPTS = { cache: false, providerMode: 'fallback', timeoutMs: 5000 };
 export const TCY_DISTRIBUTION_TTL_MS = 30 * 60 * 1000;
 const tcyDistributionCache = new Map();
 
@@ -162,7 +165,7 @@ export async function loadLiquidity(addresses, market, { fresh = false } = {}) {
   await mapLimited(active, LOOKUP_CONCURRENCY, async (pool) => {
     const lookup = pool.runeAddress || pool.assetAddress;
     try {
-      providers[`${pool.pool}|${lookup}`] = await thornode.getLiquidityProvider(pool.pool, lookup, { cache: false });
+      providers[`${pool.pool}|${lookup}`] = await thornode.getLiquidityProvider(pool.pool, lookup, INTERACTIVE_THORNODE_OPTS);
     } catch {
       // Keep Midgard deposit totals when the live redeem lookup fails.
     }
@@ -177,7 +180,7 @@ export async function loadLiquidity(addresses, market, { fresh = false } = {}) {
 // Share the bank lookup between liquid TCY and native RUNE holdings. Follow
 // pagination so synth/trade denominations cannot hide either native balance.
 async function loadWalletBalance(address) {
-  let page = await thornode.getBalance(address, { cache: false });
+  let page = await thornode.getBalance(address, INTERACTIVE_THORNODE_OPTS);
   const balances = [];
   const seen = new Set();
   while (true) {
@@ -189,7 +192,10 @@ async function loadWalletBalance(address) {
     if (!key) return { balances };
     if (seen.has(key)) throw new Error('Wallet balance pagination did not advance');
     seen.add(key);
-    page = await thornode.fetch(`/cosmos/bank/v1beta1/balances/${address}?pagination.key=${encodeURIComponent(key)}`, { cache: false });
+    page = await thornode.fetch(
+      `/cosmos/bank/v1beta1/balances/${address}?pagination.key=${encodeURIComponent(key)}`,
+      INTERACTIVE_THORNODE_OPTS
+    );
   }
 }
 
@@ -205,7 +211,12 @@ function isAbsentTcyStaker(error) {
 
 async function loadTcyStaker(address) {
   try {
-    const staker = await thornode.fetch(`/thorchain/tcy_staker/${address}`, { cache: false });
+    const staker = await thornode.fetch(`/thorchain/tcy_staker/${address}`, {
+      ...INTERACTIVE_THORNODE_OPTS,
+      // "TCYStaker doesn't exist" (HTTP 400) is an authoritative domain response;
+      // stop immediately rather than failing over to a second provider.
+      shouldStop: (error) => isAbsentTcyStaker(error)
+    });
     if (!/^\d+$/.test(String(staker?.amount)) || !Number.isFinite(Number(staker.amount))) {
       throw new Error('Invalid TCY stake response');
     }
@@ -228,7 +239,18 @@ export async function loadTcy(addresses, market, { fresh = false, nowMs = Date.n
   const errors = [];
 
   await mapLimited(thorAddresses, LOOKUP_CONCURRENCY, async (address) => {
-    const [staker, balance] = await Promise.all([
+    const cached = tcyDistributionCache.get(address);
+    const cacheFresh = Boolean(cached && nowMs - cached.at < TCY_DISTRIBUTION_TTL_MS);
+    // Start Midgard distribution fetch in parallel whenever we know we will need it;
+    // only wait for staker first when a stale empty cache can skip Midgard for zero-stake auto-refresh.
+    const needsStakerCheckBeforeDistribution = !fresh && !cacheFresh && cached?.empty === true;
+    const distributionPromise = (!fresh && cacheFresh)
+      ? Promise.resolve(cached.value)
+      : needsStakerCheckBeforeDistribution
+        ? null
+        : midgard.getTCYDistribution(address, { cache: !fresh }).catch(() => null);
+
+    const [staker, balance, eagerDistribution] = await Promise.all([
       loadTcyStaker(address).catch(() => {
         errors.push(`TCY stake for …${address.slice(-4)} is unavailable`);
         return null;
@@ -236,19 +258,20 @@ export async function loadTcy(addresses, market, { fresh = false, nowMs = Date.n
       loadWalletBalance(address).catch(() => {
         errors.push(`wallet balance for …${address.slice(-4)} is unavailable`);
         return null;
-      })
+      }),
+      distributionPromise
     ]);
 
-    const cached = tcyDistributionCache.get(address);
     const hasStake = staker !== null && Number(staker.amount || 0) > 0;
-    const cacheFresh = Boolean(cached && nowMs - cached.at < TCY_DISTRIBUTION_TTL_MS);
-    const skipEmptyZeroStake = !fresh && staker !== null && !hasStake && cached?.empty === true;
+    const skipEmptyZeroStake = needsStakerCheckBeforeDistribution && staker !== null && !hasStake;
     let distribution;
 
     if (!fresh && (cacheFresh || skipEmptyZeroStake)) {
       distribution = cached.value;
     } else {
-      distribution = await midgard.getTCYDistribution(address, { cache: !fresh }).catch(() => null);
+      distribution = distributionPromise
+        ? eagerDistribution
+        : await midgard.getTCYDistribution(address, { cache: !fresh }).catch(() => null);
       if (distribution) {
         const list = Array.isArray(distribution?.distributions) ? distribution.distributions : [];
         tcyDistributionCache.set(address, {
@@ -268,7 +291,7 @@ export async function loadTcy(addresses, market, { fresh = false, nowMs = Date.n
 
   await mapLimited(otherAddresses, LOOKUP_CONCURRENCY, async (address) => {
     try {
-      const data = await thornode.fetch(`/thorchain/tcy_claimer/${address}`, { cache: false });
+      const data = await thornode.fetch(`/thorchain/tcy_claimer/${address}`, INTERACTIVE_THORNODE_OPTS);
       claims.push(...(data?.tcy_claimer || []));
     } catch {
       // No unclaimed TCY for this address.
@@ -294,7 +317,22 @@ export async function loadTcy(addresses, market, { fresh = false, nowMs = Date.n
 const BOND_HISTORY_TTL_MS = 10 * 60 * 1000;
 const BOND_HISTORY_POLLS = 19;
 const BOND_HISTORY_POLL_MS = 5000;
+const BOND_HISTORY_BUSY_RETRIES = 3;
+const BOND_HISTORY_BUSY_BASE_MS = 750;
 const bondHistoryCache = new Map();
+
+async function fetchBondHistoryWithBusyRetry(requestOptions) {
+  for (let retry = 0; ; retry += 1) {
+    try {
+      return await booneToolsApi.get('/bond-history', requestOptions);
+    } catch (error) {
+      const status = Number(error?.status ?? error?.cause?.status);
+      const isBusy = status === 503 && /busy|retry/i.test(String(error?.message || ''));
+      if (!isBusy || retry >= BOND_HISTORY_BUSY_RETRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, BOND_HISTORY_BUSY_BASE_MS * (retry + 1)));
+    }
+  }
+}
 
 /**
  * Churn history for one bond address from the BooneTools backend. Cold
@@ -309,7 +347,7 @@ export function loadBondHistory(address, { includeHistorical = false, fresh = fa
   const promise = (async () => {
     let data = null;
     for (let attempt = 0; attempt < BOND_HISTORY_POLLS; attempt += 1) {
-      data = await booneToolsApi.get('/bond-history', {
+      data = await fetchBondHistoryWithBusyRetry({
         headers: attempt === 0 ? { Prefer: 'respond-async' } : {},
         query: {
           bond_address: address,

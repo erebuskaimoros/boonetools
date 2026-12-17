@@ -155,3 +155,50 @@ test('TCY distribution lookups cache for 30 minutes, skip zero-stake empty addre
   await client.loadLiquidity([A], market, { fresh: true });
   assert.deepEqual(memberCalls.map((call) => call.opts.cache), [true, false]);
 });
+
+test('loadTcy uses Liquify-first fallback mode, stops failover on absent staker 400, and retries busy 503 bond-history reads', async () => {
+  const seenFetchOpts = [];
+  const seenBalanceOpts = [];
+  let busyAttempts = 0;
+  const ctx = runInNewContext(`${dataSource}\n({ loadTcy, loadBondHistory })`, {
+    isThorAddress, buildTcyRows, buildTcyClaimRows, buildLpRows: () => [],
+    buildChurnHistory: (rows) => rows,
+    setTimeout: (fn) => { fn(); return 0; },
+    booneToolsApi: {
+      get: async () => {
+        busyAttempts += 1;
+        if (busyAttempts < 3) {
+          throw Object.assign(new Error('Endpoint is busy; retry shortly'), { status: 503 });
+        }
+        return { history: [{ churn_height: 100 }], bond_tx_map: {}, has_historical: false };
+      }
+    },
+    thornode: {
+      fetch: async (_path, opts) => {
+        seenFetchOpts.push(opts);
+        throw Object.assign(new Error("HTTP 400: TCYStaker doesn't exist"), { status: 400 });
+      },
+      getBalance: async (_addr, opts) => {
+        seenBalanceOpts.push(opts);
+        return { balances: [] };
+      },
+      getLiquidityProvider: async () => null
+    },
+    midgard: {
+      getTCYDistribution: async () => ({ distributions: [] }),
+      getMember: async () => ({ pools: [] })
+    }
+  });
+
+  const tcy = await ctx.loadTcy([A], market);
+  assert.equal(tcy.errors.length, 0);
+  assert.equal(seenFetchOpts[0].providerMode, 'fallback');
+  assert.equal(seenBalanceOpts[0].providerMode, 'fallback');
+  assert.equal(typeof seenFetchOpts[0].shouldStop, 'function');
+  assert.equal(seenFetchOpts[0].shouldStop(new Error("TCYStaker doesn't exist")), true);
+  assert.equal(seenFetchOpts[0].shouldStop(new Error('HTTP 503 Service Unavailable')), false);
+
+  const hist = await ctx.loadBondHistory(A);
+  assert.equal(busyAttempts, 3);
+  assert.equal(hist.history.length, 1);
+});

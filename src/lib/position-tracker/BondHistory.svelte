@@ -126,7 +126,22 @@
       return;
     }
     loading = true;
-    const settled = await Promise.allSettled(list.map((address) => loadBondHistory(address, { includeHistorical: historical, fresh })));
+    const isInitialScopeLoad = !loaded;
+    const partialResults = new Array(list.length);
+    const settled = await Promise.allSettled(list.map((address, index) => (
+      loadBondHistory(address, { includeHistorical: historical, fresh }).then((value) => {
+        if (id === requestId && isInitialScopeLoad) {
+          partialResults[index] = value;
+          const ready = partialResults.filter(Boolean);
+          if (ready.length > 0) {
+            history = combineChurnHistories(ready.map((result) => result.history));
+            txMap = mergeBondTxMaps(ready.map((result) => result.txMap));
+            hasHistorical = ready.some((result) => result.hasHistorical);
+          }
+        }
+        return value;
+      })
+    )));
     if (id !== requestId) return;
     const results = settled.filter((item) => item.status === 'fulfilled').map((item) => item.value);
     const failed = settled.flatMap((item, index) => (item.status === 'rejected' ? [`…${list[index].slice(-4)}: ${item.reason?.message || item.reason}`] : []));

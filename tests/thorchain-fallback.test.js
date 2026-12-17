@@ -113,3 +113,23 @@ test('development Financials shares the RPC provider pool without changing Midga
   assert.deepEqual(calls[1].bases, ['https://gateway.liquify.com/chain/thorchain_midgard/v2']);
   assert.throws(() => get('https://unrelated.example/health'), /service base/);
 });
+
+test('ThorNodeClient.fetch stops immediately when shouldStop matches a domain HTTP 400 response', async () => {
+  const { ThorNodeClient } = await import('../src/lib/api/thornode.js');
+  const client = new ThorNodeClient();
+  const calls = [];
+  await assert.rejects(
+    client.fetch('/thorchain/tcy_staker/thor1nostake', {
+      cache: false,
+      providerMode: 'fallback',
+      providerPool: createThorchainProviderPool(),
+      shouldStop: (error) => /TCYStaker doesn't exist/i.test(`${error.message} ${error.body}`),
+      fetchImpl: async (url) => {
+        calls.push(url);
+        return new Response(JSON.stringify({ message: "fail to tcy staker: TCYStaker doesn't exist" }), { status: 400 });
+      }
+    }),
+    /All THORNode providers failed/
+  );
+  assert.deepEqual(calls, [`${PRIMARY}/thorchain/tcy_staker/thor1nostake`], 'must not fail over to NativeSwap on authoritative absent staker');
+});

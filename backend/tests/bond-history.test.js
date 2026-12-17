@@ -739,3 +739,75 @@ test('handleBondHistory stops cleanly at RPC archive retention without marking p
   assert.deepEqual(res.body.history.map((row) => row.churn_height), [100, 200]);
   assert.equal(res.body.history[0].operator_fee, null, 'pruned older operator fee stays null, never fabricated as zero');
 });
+
+test('handleBondHistory returns 200 empty history without requeuing when an empty refresh already completed after the latest churn', async () => {
+  const db = createMemoryBondHistoryDb();
+  let enqueued = 0;
+  const activeNodes = [{
+    node_address: NODE_PRIMARY,
+    bond_providers: { providers: [{ bond_address: BOND_ADDR, bond: '50000000000' }] }
+  }];
+  const coreAfterChurn = {
+    payload: {
+      churns: [{ height: '29081664', date: String(1797200000 * 1e9) }]
+    }
+  };
+
+  // Fresh completed empty refresh (completed after latest churn) returns 200 [] without re-queuing.
+  const freshEmpty = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&include_bond_txs=true`),
+    {
+      query: db.query,
+      getCoreNodes: async () => activeNodes,
+      getCoreSnapshot: async () => coreAfterChurn,
+      loadBondTxEvents: async () => [],
+      getBondHistoryRefreshState: async () => ({
+        status: 'completed',
+        completed_at: new Date(1797200060 * 1000).toISOString()
+      }),
+      enqueueBondHistoryRefresh: async () => { enqueued += 1; }
+    }
+  );
+  assert.equal(freshEmpty.status, 200);
+  assert.deepEqual(freshEmpty.body.history, []);
+  assert.equal(freshEmpty.body.refresh_status, undefined);
+  assert.equal(enqueued, 0);
+
+  // refresh=status also returns 200 [] once the worker finishes an empty address.
+  const statusDone = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=status`),
+    {
+      query: db.query,
+      loadBondTxEvents: async () => [],
+      getBondHistoryRefreshState: async () => ({
+        status: 'completed',
+        completed_at: new Date(1797200060 * 1000).toISOString()
+      })
+    }
+  );
+  assert.equal(statusDone.status, 200);
+  assert.deepEqual(statusDone.body.history, []);
+
+  // Once a newer churn arrives after completed_at, a normal read re-enqueues (202 queued).
+  const staleEmpty = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}`),
+    {
+      query: db.query,
+      getCoreNodes: async () => activeNodes,
+      getCoreSnapshot: async () => ({
+        payload: { churns: [{ height: '29125000', date: String(1797500000 * 1e9) }] }
+      }),
+      getBondHistoryRefreshState: async () => ({
+        status: 'completed',
+        completed_at: new Date(1797200060 * 1000).toISOString()
+      }),
+      enqueueBondHistoryRefresh: async () => { enqueued += 1; }
+    }
+  );
+  assert.equal(staleEmpty.status, 202);
+  assert.equal(staleEmpty.body.refresh_status, 'queued');
+  assert.equal(enqueued, 1);
+});

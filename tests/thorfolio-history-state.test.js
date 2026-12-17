@@ -172,3 +172,20 @@ test('unavailable clipboard leaves a manually copyable link and explicit failure
   assert.equal(panel.state().copyState, 'failed');
   assert.match(panel.state().shareUrl, /addresses=thor1selected/);
 });
+
+test('initial multi-address history renders cached addresses progressively while a slower address is still resolving', async () => {
+  const { panel, requests } = createHistory();
+  const pending = panel.load('thor1fast,thor1slow', false, 0);
+  assert.equal(requests.length, 2);
+  requests[0].resolve(snapshot(10));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(panel.state().history.length, 1);
+  assert.equal(panel.state().history[0].height, 10);
+  assert.equal(panel.state().loading, true);
+  requests[1].resolve({ history: [], txMap: {}, hasHistorical: false });
+  await pending;
+  assert.equal(panel.state().loading, false);
+  assert.equal(panel.state().loaded, true);
+  assert.equal(panel.state().history[0].height, 10);
+});

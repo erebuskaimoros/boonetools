@@ -43,6 +43,32 @@ export async function isColdHistoricalEnqueueAllowed(bondAddress, dependencies =
   return Boolean(row.already_queued) || Number(row.recent_count || 0) < maxPerHour;
 }
 
+export async function getBondHistoryRefreshState(bondAddress, scope, dependencies = {}) {
+  const runQuery = dependencies.query || defaultQuery;
+  const normalized = String(bondAddress || '').trim().toLowerCase();
+  const normalizedScope = normalizeScope(scope);
+
+  if (!normalized || !VALID_SCOPES.has(normalizedScope)) {
+    return null;
+  }
+
+  const { rows = [] } = await runQuery(
+    `select status,
+            attempts,
+            requested_at,
+            started_at,
+            completed_at,
+            last_error,
+            updated_at
+     from bond_history_refresh_queue
+     where bond_address = $1 and scope = $2
+     limit 1`,
+    [normalized, normalizedScope]
+  );
+
+  return rows[0] || null;
+}
+
 export async function enqueueBondHistoryRefresh(payload, dependencies = {}) {
   const runQuery = dependencies.query || defaultQuery;
   const bondAddress = String(payload?.bondAddress || '').trim().toLowerCase();
