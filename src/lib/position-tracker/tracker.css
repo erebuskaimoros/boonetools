@@ -285,6 +285,202 @@
 .ptrack-modal .wallet-account { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 2px 0; }
 .ptrack-modal .wallet-account .chip-chain { border: 1px solid var(--pt-border); padding: 1px 6px; }
 
+/* Upgraded two-pane WalletModal */
+.ptrack-modal.wallet-dialog {
+  width: min(780px, 100%);
+  max-height: calc(100dvh - 104px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ptrack-modal .wallet-head-right { display: flex; align-items: center; gap: 10px; }
+.ptrack-modal .wallet-head-pill {
+  font-family: var(--pt-mono); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase;
+  padding: 2px 7px; border: 1px solid rgba(0, 204, 102, 0.45); color: var(--pt-accent); background: rgba(0, 204, 102, 0.08);
+}
+.ptrack-modal .wallet-connected-bar {
+  border-bottom: 1px solid var(--pt-border);
+  background: var(--pt-inset);
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.ptrack-modal .wallet-connected-group {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.ptrack-modal .wallet-connected-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.ptrack-modal .wallet-connected-name { font-family: var(--pt-mono); font-size: 11px; color: var(--pt-text); }
+.ptrack-modal .wallet-connected-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.ptrack-modal .wallet-acct-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-family: var(--pt-mono); font-size: 10px;
+  border: 1px solid var(--pt-border); background: var(--pt-surface); padding: 2px 6px; color: var(--pt-dim);
+}
+.ptrack-modal .wallet-acct-chain { color: var(--pt-accent); font-weight: 600; }
+
+.ptrack-modal .wallet-split {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  min-height: 410px;
+  max-height: calc(100dvh - 170px);
+  overflow: hidden;
+}
+.ptrack-modal .wallet-rail {
+  border-right: 1px solid var(--pt-border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #080808;
+}
+.ptrack-modal .wallet-rail-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px 6px;
+}
+.ptrack-modal .wallet-rail-head .modal-label { margin-bottom: 0; }
+.ptrack-modal .wallet-rail-list {
+  display: flex; flex-direction: column; gap: 4px; padding: 4px 10px 12px;
+  overflow-y: auto;
+}
+.ptrack-modal .wallet-row {
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 9px;
+  width: 100%; text-align: left; padding: 8px 9px;
+  background: var(--pt-surface); border: 1px solid var(--pt-border); color: var(--pt-text);
+  cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ptrack-modal .wallet-row:hover { border-color: rgba(0, 204, 102, 0.55); background: var(--pt-hover); }
+.ptrack-modal .wallet-row.active { border-color: var(--pt-accent); background: rgba(0, 204, 102, 0.08); }
+.ptrack-modal .wallet-row.undetected { opacity: 0.72; }
+.ptrack-modal .wallet-row.undetected.active, .ptrack-modal .wallet-row.undetected:hover { opacity: 1; }
+.ptrack-modal .wallet-row-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; }
+.ptrack-modal .wallet-row-icon img, .ptrack-modal .wallet-icon-md, .ptrack-modal .wallet-icon-sm { object-fit: contain; display: block; }
+.ptrack-modal .wallet-badge, .ptrack-modal .wallet-badge-sm {
+  display: inline-flex; align-items: center; justify-content: center; font-family: var(--pt-mono); font-weight: 700;
+  border: 1px solid var(--pt-border); background: var(--pt-inset); color: var(--pt-muted);
+}
+.ptrack-modal .wallet-badge { width: 20px; height: 20px; font-size: 9px; }
+.ptrack-modal .wallet-badge-sm { width: 16px; height: 16px; font-size: 8px; }
+.ptrack-modal .wallet-row-copy { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.ptrack-modal .wallet-row-name { font-family: var(--pt-mono); font-size: 12px; font-weight: 600; color: var(--pt-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ptrack-modal .wallet-row-status { font-family: var(--pt-mono); font-size: 9px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--pt-dim); }
+.ptrack-modal .wallet-row-status.ok { color: var(--pt-accent); }
+.ptrack-modal .wallet-row-status.muted { color: #8a8a8a; }
+.ptrack-modal .wallet-row-tag {
+  font-family: var(--pt-mono); font-size: 9px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  padding: 2px 5px; border: 1px solid var(--pt-border); color: var(--pt-dim);
+}
+.ptrack-modal .wallet-row-tag.thor { border-color: rgba(0, 204, 102, 0.45); color: var(--pt-accent); }
+
+.ptrack-modal .wallet-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--pt-surface); }
+.ptrack-modal .wallet-pane-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 11px 16px; border-bottom: 1px solid var(--pt-border-faint);
+}
+.ptrack-modal .wallet-pane-title { display: flex; align-items: center; gap: 9px; font-family: var(--pt-mono); font-size: 13px; color: var(--pt-text); }
+.ptrack-modal .wallet-mobile-back {
+  display: none; background: transparent; border: 1px solid var(--pt-border); color: var(--pt-muted);
+  font-family: var(--pt-mono); font-size: 11px; padding: 3px 7px; cursor: pointer;
+}
+.ptrack-modal .wallet-install-link { font-family: var(--pt-mono); font-size: 11px; color: var(--pt-accent); }
+.ptrack-modal .wallet-pane-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.ptrack-modal .wallet-pane-empty {
+  flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 24px 20px;
+}
+.ptrack-modal .wallet-block { display: flex; flex-direction: column; gap: 8px; }
+.ptrack-modal .wallet-block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ptrack-modal .wallet-block-head .modal-label { margin-bottom: 0; }
+.ptrack-modal .text-link-btn {
+  background: transparent; border: 0; padding: 0; cursor: pointer;
+  font-family: var(--pt-mono); font-size: 11px; color: var(--pt-accent); text-transform: lowercase;
+}
+.ptrack-modal .text-link-btn:hover { text-decoration: underline; }
+.ptrack-modal .text-link-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.ptrack-modal .chain-tile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.ptrack-modal .chain-tile {
+  display: flex; align-items: center; gap: 9px; text-align: left;
+  background: var(--pt-inset); border: 1px solid var(--pt-border); padding: 7px 10px;
+  cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ptrack-modal .chain-tile:hover { border-color: rgba(0, 204, 102, 0.5); }
+.ptrack-modal .chain-tile.on { border-color: var(--pt-accent); background: rgba(0, 204, 102, 0.08); }
+.ptrack-modal .chain-tile-icon { width: 18px; height: 18px; object-fit: contain; flex: none; }
+.ptrack-modal .chain-chip-icon { width: 14px; height: 14px; object-fit: contain; }
+.ptrack-modal .chain-stack { display: inline-flex; align-items: center; flex: none; }
+.ptrack-modal .chain-stack img {
+  width: 15px; height: 15px; object-fit: contain; background: var(--pt-inset); border-radius: 50%;
+  margin-left: -5px; border: 1px solid #111;
+}
+.ptrack-modal .chain-stack img:first-child { margin-left: 0; }
+.ptrack-modal .chain-tile-copy { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.ptrack-modal .chain-tile-copy b { font-family: var(--pt-mono); font-size: 11px; font-weight: 600; color: var(--pt-text); }
+.ptrack-modal .chain-tile-copy span { font-family: var(--pt-mono); font-size: 10px; color: var(--pt-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ptrack-modal .path-controls { display: grid; grid-template-columns: minmax(0, 1fr) 114px; gap: 8px; align-items: end; }
+.ptrack-modal .field-sublabel {
+  font-family: var(--pt-mono); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--pt-dim); margin-bottom: 4px; display: block;
+}
+.ptrack-modal .index-stepper { display: grid; grid-template-columns: 26px minmax(0, 1fr) 26px; align-items: stretch; }
+.ptrack-modal .index-stepper.compact { width: 112px; }
+.ptrack-modal .step-btn {
+  background: var(--pt-inset); border: 1px solid var(--pt-border); color: var(--pt-text);
+  font-family: var(--pt-mono); font-size: 13px; cursor: pointer; padding: 0;
+}
+.ptrack-modal .step-btn:hover:not(:disabled) { border-color: var(--pt-accent); color: var(--pt-accent); }
+.ptrack-modal .step-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.ptrack-modal .index-input { text-align: center; padding: 7px 4px; border-left: 0; border-right: 0; }
+.ptrack-modal .custom-path-field { margin-top: 2px; }
+.ptrack-modal .path-preview {
+  display: flex; align-items: baseline; gap: 8px; padding: 7px 10px;
+  background: #050505; border: 1px solid var(--pt-border); font-family: var(--pt-mono); font-size: 11px;
+}
+.ptrack-modal .path-preview.invalid { border-color: rgba(224, 82, 96, 0.55); }
+.ptrack-modal .path-preview-tag {
+  font-size: 9px; font-weight: 700; letter-spacing: 0.12em; color: var(--pt-dim); flex: none;
+}
+.ptrack-modal .path-preview code { color: var(--pt-accent); word-break: break-all; }
+.ptrack-modal .path-preview.invalid code { color: var(--pt-error); }
+
+.ptrack-modal .keystore-drop {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  min-height: 82px; padding: 14px 12px; text-align: center; cursor: pointer;
+  background: var(--pt-inset); border: 1px dashed #2e2e2e; transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ptrack-modal .keystore-drop:hover, .ptrack-modal .keystore-drop.dragging {
+  border-color: var(--pt-accent); background: rgba(0, 204, 102, 0.05);
+}
+.ptrack-modal .keystore-drop-title { font-family: var(--pt-mono); font-size: 12px; color: var(--pt-text); }
+.ptrack-modal .keystore-drop-sub { font-size: 11px; color: var(--pt-dim); }
+.ptrack-modal .keystore-loaded {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 11px; background: rgba(0, 204, 102, 0.06); border: 1px solid rgba(0, 204, 102, 0.45);
+}
+.ptrack-modal .keystore-file-name { font-family: var(--pt-mono); font-size: 12px; color: var(--pt-text); word-break: break-all; }
+.ptrack-modal .password-field { margin-top: 2px; }
+
+.ptrack-modal .wallet-pane-foot {
+  border-top: 1px solid var(--pt-border); padding: 11px 16px; background: #080808;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ptrack-modal .wallet-feedback { margin: 0; }
+.ptrack-modal .ok-text { color: var(--pt-accent); }
+.ptrack-modal .wallet-foot-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+
+@media (max-width: 679px) {
+  .ptrack-modal.wallet-dialog { max-height: calc(100dvh - 64px); }
+  .ptrack-modal .wallet-split { grid-template-columns: minmax(0, 1fr); min-height: 0; max-height: calc(100dvh - 130px); }
+  .ptrack-modal .wallet-split.has-selection .wallet-rail { display: none; }
+  .ptrack-modal .wallet-split:not(.has-selection) .wallet-pane { display: none; }
+  .ptrack-modal .wallet-rail { border-right: 0; }
+  .ptrack-modal .wallet-mobile-back { display: inline-flex; align-items: center; }
+  .ptrack-modal .path-controls { grid-template-columns: minmax(0, 1fr); }
+}
+
 .ptrack-modal .chain-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .ptrack-modal .chain-opt {
   display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--pt-border); padding: 4px 9px; cursor: pointer;

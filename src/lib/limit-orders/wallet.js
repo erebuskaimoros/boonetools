@@ -11,7 +11,7 @@ import { cosmostationWallet } from '@tcswap/wallets/cosmostation';
 import { ctrlWallet } from '@tcswap/wallets/ctrl';
 import { evmWallet } from '@tcswap/wallets/evm-extensions';
 import { keplrWallet } from '@tcswap/wallets/keplr';
-import { keystoreWallet } from '@tcswap/wallets/keystore';
+import { decryptFromKeystore, keystoreWallet, validatePhrase } from '@tcswap/wallets/keystore';
 import { ledgerWallet } from '@tcswap/wallets/ledger';
 import { okxWallet } from '@tcswap/wallets/okx';
 import { phantomWallet } from '@tcswap/wallets/phantom';
@@ -221,11 +221,19 @@ export function isWalletAvailable(option) {
   }
 }
 
+export function validateSeedPhrase(phrase) {
+  return validatePhrase(String(phrase ?? '').trim().replace(/\s+/g, ' '));
+}
+
+export async function decryptKeystoreFile(keystoreData, password) {
+  return decryptFromKeystore(keystoreData, password);
+}
+
 /**
  * Connect a wallet and return accounts
  * @param {string} option - WalletOption enum value
  * @param {string[]} chains - Chain enum values to connect
- * @param {Object} config - Optional config (phrase for keystore, derivationPath for ledger)
+ * @param {Object} config - Optional config (phrase for keystore, derivationPath for ledger/keystore)
  * @returns {Promise<Array<{address: string, network: string, provider: string}>>}
  */
 export async function connectWallet(option, chains, config) {
@@ -234,14 +242,17 @@ export async function connectWallet(option, chains, config) {
 
   const connectEach = async (connectFn) => {
     let successCount = 0;
+    let lastError = null;
     for (const chain of chains) {
       try {
         await connectFn([chain]);
         successCount++;
       } catch (error) {
+        lastError = error;
         console.warn(`Failed to connect ${chain}:`, error);
       }
     }
+    if (successCount === 0 && lastError) throw lastError;
     return successCount > 0;
   };
 
@@ -292,7 +303,7 @@ export async function connectWallet(option, chains, config) {
     })
     .filter(Boolean);
 
-  connectWalletAccounts(option, accounts);
+  connectWalletAccounts(option, accounts, { merge: option === WalletOption.LEDGER });
 
   return accounts;
 }

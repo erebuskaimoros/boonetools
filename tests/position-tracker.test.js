@@ -36,6 +36,20 @@ import {
   summarizeByAddress
 } from '../src/lib/position-tracker/model.js';
 import { pickSigner } from '../src/lib/position-tracker/actions-signer.js';
+import {
+  buildLedgerDerivationPath,
+  describeLedgerError,
+  getLedgerDerivationPresets,
+  keystorePathPreview,
+  normalizeSeedPhrase,
+  orderWallets,
+  parseCustomDerivationPath,
+  parseDerivationIndex,
+  parseKeystoreJson,
+  resolveLedgerConnectChains,
+  resolveLedgerTargets,
+  WALLETS
+} from '../src/lib/position-tracker/wallet-modal.js';
 import { createWalletConnectSession } from '../src/lib/limit-orders/wallet-connect-session.js';
 import { readSavedWalletConnectChains, WALLET_STORAGE_KEY } from '../src/lib/limit-orders/wallet-config.js';
 
@@ -514,4 +528,132 @@ test('pickRandomBondAddress excludes active censor-node bond providers', () => {
   ];
   assert.equal(pickRandomBondAddress(nodes, () => 0), cleanBp);
   assert.equal(pickRandomBondAddress(nodes, () => 0.99), cleanBp);
+});
+
+test('Ledger derivation path presets match swap.thorchain.org and asgardex conventions', () => {
+  assert.deepEqual(buildLedgerDerivationPath('thor_default', 0), {
+    pathArray: [44, 931, 0, 0, 0],
+    pathString: "m/44'/931'/0'/0/0"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('thor_default', 3), {
+    pathArray: [44, 931, 0, 0, 3],
+    pathString: "m/44'/931'/0'/0/3"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('thor_account', 2), {
+    pathArray: [44, 931, 2, 0, 0],
+    pathString: "m/44'/931'/2'/0/0"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('evm_ledger_live', 4), {
+    pathArray: [44, 60, 4, 0, 0],
+    pathString: "m/44'/60'/4'/0/0"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('evm_metamask', 1), {
+    pathArray: [44, 60, 0, 0, 1],
+    pathString: "m/44'/60'/0'/0/1"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('evm_legacy', 2), {
+    pathArray: [44, 60, 0, 2],
+    pathString: "m/44'/60'/0'/2"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('btc_segwit', 0), {
+    pathArray: [84, 0, 0, 0, 0],
+    pathString: "m/84'/0'/0'/0/0"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('btc_segwit_live', 2), {
+    pathArray: [84, 0, 2, 0, 0],
+    pathString: "m/84'/0'/2'/0/0"
+  });
+  assert.deepEqual(buildLedgerDerivationPath('btc_taproot', 1), {
+    pathArray: [86, 0, 0, 0, 1],
+    pathString: "m/86'/0'/0'/0/1"
+  });
+  assert.equal(parseDerivationIndex('-5'), 0);
+  assert.equal(parseDerivationIndex('abc'), 0);
+  assert.equal(parseDerivationIndex('7'), 7);
+  assert.ok(getLedgerDerivationPresets('THOR').some((p) => p.id === 'custom'));
+  assert.ok(getLedgerDerivationPresets('EVM').some((p) => p.id === 'evm_ledger_live'));
+});
+
+test('custom BIP32 derivation path parser validates 4- and 5-segment paths', () => {
+  assert.deepEqual(parseCustomDerivationPath("m/44'/931'/2'/0/5"), {
+    pathArray: [44, 931, 2, 0, 5],
+    pathString: "m/44'/931'/2'/0/5",
+    error: ''
+  });
+  assert.deepEqual(parseCustomDerivationPath("44h/60h/0h/3"), {
+    pathArray: [44, 60, 0, 3],
+    pathString: "m/44'/60'/0'/3",
+    error: ''
+  });
+  assert.equal(parseCustomDerivationPath('').pathArray, null);
+  assert.equal(parseCustomDerivationPath("m/44'/931'/0'").pathArray, null);
+  assert.equal(parseCustomDerivationPath("m/44'/abc'/0'/0/0").pathArray, null);
+});
+
+test('Ledger target resolution groups EVM chains and wallet ordering floats connected and detected providers', () => {
+  const supported = ['THOR', 'BTC', 'ETH', 'BASE', 'AVAX', 'ZEC'];
+  assert.deepEqual(resolveLedgerTargets(supported), ['THOR', 'EVM', 'BTC', 'ZEC']);
+  assert.deepEqual(resolveLedgerConnectChains('EVM', supported), ['ETH', 'BASE', 'AVAX']);
+  assert.deepEqual(resolveLedgerConnectChains('THOR', supported), ['THOR']);
+
+  const ordered = orderWallets(WALLETS, {
+    availableSet: new Set(['KEPLR', 'METAMASK']),
+    connectedSet: new Set(['LEDGER'])
+  });
+  assert.equal(ordered[0].option, 'LEDGER');
+  assert.equal(ordered[1].option, 'KEPLR');
+  assert.equal(ordered[2].option, 'METAMASK');
+  assert.equal(ordered[3].option, 'WALLETCONNECT');
+});
+
+test('keystore JSON parser, seed phrase normalizer, and Ledger error formatter handle edge cases', () => {
+  assert.equal(parseKeystoreJson('not json').keystore, null);
+  assert.equal(parseKeystoreJson('{"version":3}').keystore, null);
+  const valid = parseKeystoreJson(JSON.stringify({ crypto: { ciphertext: 'abc', kdf: 'scrypt' } }));
+  assert.equal(valid.error, '');
+  assert.ok(valid.keystore);
+
+  const phrase = normalizeSeedPhrase('  word1   word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12  ');
+  assert.equal(phrase.wordCount, 12);
+  assert.equal(phrase.validLength, true);
+  assert.match(keystorePathPreview(2), /931'\/0'\/0\/2/);
+
+  assert.match(describeLedgerError(new Error('Ledger device: UNKNOWN_ERROR (0x6511)'), 'THOR'), /THORChain app/i);
+  assert.match(describeLedgerError(new Error('Device locked (0x5515)'), 'BTC'), /locked/i);
+  assert.match(describeLedgerError(new Error('TransportOpenUserCancelled: No device selected'), 'EVM'), /No Ledger device/i);
+});
+
+test('connectWallet forwards Ledger derivationPath, merges Ledger chains, and surfaces Ledger errors', async () => {
+  const calls = [];
+  const storeCalls = [];
+  const sdk = {
+    async connectLedger(chains, derivationPath) {
+      calls.push({ chains: [...chains], derivationPath: [...derivationPath] });
+      return true;
+    },
+    getWallet(provider, chain) {
+      return provider === 'LEDGER' && chain === 'THOR' ? { address: THOR_A } : undefined;
+    }
+  };
+  const connect = await walletFunction('connectWallet', {
+    WalletOption: { WALLETCONNECT: 'WALLETCONNECT', LEDGER: 'LEDGER', KEYSTORE: 'KEYSTORE' },
+    getUSwap: () => sdk,
+    connectWalletAccounts: (provider, accounts, opts) => storeCalls.push({ provider, accounts, opts })
+  });
+
+  const accounts = await connect('LEDGER', ['THOR'], { derivationPath: [44, 931, 0, 0, 2] });
+  assert.deepEqual(calls, [{ chains: ['THOR'], derivationPath: [44, 931, 0, 0, 2] }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(accounts)), [{ address: THOR_A, network: 'THOR', provider: 'LEDGER' }]);
+  assert.equal(storeCalls[0].opts.merge, true);
+
+  const failingSdk = {
+    async connectLedger() { throw new Error('Ledger device: UNKNOWN_ERROR (0x6511)'); },
+    getWallet: () => undefined
+  };
+  const failingConnect = await walletFunction('connectWallet', {
+    WalletOption: { WALLETCONNECT: 'WALLETCONNECT', LEDGER: 'LEDGER', KEYSTORE: 'KEYSTORE' },
+    getUSwap: () => failingSdk,
+    connectWalletAccounts: () => {}
+  });
+  await assert.rejects(() => failingConnect('LEDGER', ['THOR'], { derivationPath: [44, 931, 0, 0, 0] }), /0x6511/);
 });

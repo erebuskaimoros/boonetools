@@ -359,12 +359,16 @@ export function clearTradeOwner() {
   tradeOwner.set(null);
 }
 
-export function connectWalletAccounts(provider, nextAccounts) {
+export function connectWalletAccounts(provider, nextAccounts, { merge = false } = {}) {
   const normalizedProvider = normalizeProvider(provider);
   const normalizedAccounts = uniqueAccounts(nextAccounts).filter((account) => account.provider === normalizedProvider);
   const existingAccounts = get(walletAccounts);
+  const replacedChains = merge ? new Set(normalizedAccounts.map((account) => account.network)) : null;
   const mergedAccounts = uniqueAccounts([
-    ...existingAccounts.filter((account) => account.provider !== normalizedProvider),
+    ...existingAccounts.filter((account) => {
+      if (account.provider !== normalizedProvider) return true;
+      return merge && !replacedChains.has(account.network);
+    }),
     ...normalizedAccounts
   ]);
 
