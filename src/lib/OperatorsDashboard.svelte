@@ -953,9 +953,11 @@
                           </div>
 
                           <!-- Drawer sub-tabs: Fleet Nodes, 2/3 Consensus Votes, Current-Churn Op Mimirs -->
-                          <div class="drawer-subtabs">
+                          <div class="drawer-subtabs" role="tablist" aria-label="Operator details">
                             <button
                               type="button"
+                              role="tab"
+                              aria-selected={activeDrawerTab === 'nodes'}
                               class="tab-btn"
                               class:active={activeDrawerTab === 'nodes'}
                               on:click={() => setDrawerTab(op.operatorAddress, 'nodes')}
@@ -964,6 +966,8 @@
                             </button>
                             <button
                               type="button"
+                              role="tab"
+                              aria-selected={activeDrawerTab === 'votes'}
                               class="tab-btn"
                               class:active={activeDrawerTab === 'votes'}
                               on:click={() => setDrawerTab(op.operatorAddress, 'votes')}
@@ -972,6 +976,8 @@
                             </button>
                             <button
                               type="button"
+                              role="tab"
+                              aria-selected={activeDrawerTab === 'operational'}
                               class="tab-btn"
                               class:active={activeDrawerTab === 'operational'}
                               on:click={() => setDrawerTab(op.operatorAddress, 'operational')}
@@ -1647,24 +1653,53 @@
   }
   .tab-strip { display: flex; flex-wrap: wrap; gap: 8px; }
   .tab-btn {
-    border: 1px solid var(--term-border);
-    background: var(--term-surface-inset);
-    color: var(--term-text-2);
+    border: 1px solid #383838;
+    background: #141414;
+    color: var(--term-text-body);
     font-family: var(--term-font-mono);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.06em;
-    padding: 5px 9px;
+    padding: 7px 11px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 7px;
     white-space: nowrap;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    transition: background var(--term-transition), border-color var(--term-transition), color var(--term-transition), box-shadow var(--term-transition);
   }
-  .tab-btn:hover { border-color: var(--term-accent); color: var(--term-text); }
-  .tab-btn.active { border-color: var(--term-accent); background: var(--term-accent-soft); color: var(--term-accent); }
-  .tab-count { font-size: 10.5px; color: var(--term-text-3); }
-  .tab-btn.active .tab-count { color: var(--term-accent); }
+  .tab-btn:hover {
+    border-color: var(--term-accent);
+    background: #1c1c1c;
+    color: var(--term-text);
+    box-shadow: inset 0 1px 0 rgba(24, 224, 120, 0.16);
+  }
+  .tab-btn:active { transform: translateY(1px); }
+  .tab-btn:focus-visible { outline: 1px solid var(--term-accent); outline-offset: 2px; }
+  .tab-btn.active {
+    border-color: var(--term-accent);
+    background: rgba(24, 224, 120, 0.14);
+    color: var(--term-accent);
+    box-shadow: inset 0 -2px 0 var(--term-accent), inset 0 1px 0 rgba(24, 224, 120, 0.2);
+  }
+  .tab-count {
+    font-size: 10px;
+    line-height: 1.3;
+    color: var(--term-text-2);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 1px 5px;
+  }
+  .tab-btn:hover .tab-count {
+    color: var(--term-text);
+    border-color: rgba(24, 224, 120, 0.35);
+  }
+  .tab-btn.active .tab-count {
+    color: var(--term-accent);
+    background: rgba(24, 224, 120, 0.16);
+    border-color: rgba(24, 224, 120, 0.45);
+  }
 
   .search-wrap {
     display: flex;
@@ -1895,7 +1930,9 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--term-border);
   }
   .subtype-pills {
     display: flex;
