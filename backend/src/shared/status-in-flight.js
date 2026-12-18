@@ -6,6 +6,7 @@ import {
 } from './chain-headers.js';
 import { notifyModelReady } from './live-events.js';
 import { buildAndPublishReadModel, getReadModel } from './read-models.js';
+import { isLikelyLimitSwapStreamingEntry } from '../../../shared/status/model.js';
 import { extractThorHeight, fetchThorchain } from './thornode.js';
 import { getThorNodeCoreSnapshot } from './thornode-core-snapshot.js';
 
@@ -17,7 +18,8 @@ export const STATUS_IN_FLIGHT_WAKE_KIND = 'status_in_flight_watch';
 export const STATUS_IN_FLIGHT_VIEWER_WINDOW_MS = 90_000;
 export const STATUS_IN_FLIGHT_MIN_SPACING_MS = 4_500;
 export const STATUS_IN_FLIGHT_COLD_REFRESH_MAX_AGE_MS = 6_000;
-export const STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE = 200;
+export const STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE = 1000;
+export const STATUS_IN_FLIGHT_LIMIT_SWAPS_MAX_PAGES = 5;
 export const STATUS_IN_FLIGHT_MEDIUM_CADENCE_MS = 30_000;
 export const STATUS_IN_FLIGHT_SLOW_CADENCE_MS = 60_000;
 export const STATUS_IN_FLIGHT_ERROR_BACKOFF_BASE_MS = 15_000;
@@ -252,8 +254,9 @@ export function resolveCompletedStreamingSwaps({
     return { streamingSwaps: currentList, completedStreamingSwaps: [] };
   }
 
+  const effectiveMimir = mimir ?? previousPayload?.raw?.mimir ?? null;
   const effectiveRapidSwapMax = positiveInt(rapidSwapMax, 0)
-    || resolveRapidSwapMaxFromMimir(mimir ?? previousPayload?.raw?.mimir, DEFAULT_RAPID_SWAP_MAX_FALLBACK);
+    || resolveRapidSwapMaxFromMimir(effectiveMimir, DEFAULT_RAPID_SWAP_MAX_FALLBACK);
 
   const prevHeight = positiveInt(previousPayload?.height, 0);
   const prevRaw = previousPayload?.raw && typeof previousPayload.raw === 'object'
@@ -285,7 +288,7 @@ export function resolveCompletedStreamingSwaps({
       const id = String(swap?.tx_id || '').trim().toUpperCase();
       const completedHeight = positiveInt(swap?.completed_height, 0);
       if (!id || completedHeight !== currentHeight) continue;
-      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id) || isLikelyLimitSwapStreamingEntry(swap, effectiveMimir)) continue;
       settledAtHeightTxIds.add(id);
       if (!isMultiBlockCompletedStreamingSwap(swap, {
         currentHeight,
@@ -305,7 +308,7 @@ export function resolveCompletedStreamingSwaps({
       const completedHeight = positiveInt(item?.completed_height, 0);
       const quantity = positiveInt(item?.quantity, 0);
       if (!id || completedHeight !== currentHeight || quantity <= 1) continue;
-      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id) || isLikelyLimitSwapStreamingEntry(item, effectiveMimir)) continue;
       settledAtHeightTxIds.add(id);
 
       const wasOpenPreviously = prevByTxId.has(id) && prevHeight > 0 && prevHeight < currentHeight;
@@ -356,7 +359,7 @@ export function resolveCompletedStreamingSwaps({
     // Fallback when WS completions are unavailable: carry forward market
     // streaming swaps that disappeared between immediately consecutive blocks.
     for (const [id, prevSwap] of prevByTxId.entries()) {
-      if (currentByTxId.has(id) || currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      if (currentByTxId.has(id) || currentLimitTxIds.has(id) || prevLimitTxIds.has(id) || isLikelyLimitSwapStreamingEntry(prevSwap, effectiveMimir)) continue;
       const quantity = positiveInt(prevSwap?.quantity, 0);
       if (quantity <= 1) continue;
       const prevCount = positiveInt(prevSwap?.count, 0);
@@ -527,26 +530,37 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     throw new Error('Unable to load live in-flight queue data from THORNode');
   }
 
-  // Fetch page 2 of standing limit swaps only when page 1 was freshly fetched.
+  // Paginate remaining standing limit swaps only when page 1 was freshly fetched.
   if (
     !reusedSlowFields.has('limitSwaps')
     && raw.limitSwaps?.pagination?.has_next
     && Array.isArray(raw.limitSwaps.limit_swaps)
   ) {
-    try {
-      const page2 = await fetchThor(
-        `/thorchain/queue/limit_swaps?limit=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}`,
-        thorOptions
-      );
-      if (Array.isArray(page2?.limit_swaps)) {
+    let offset = raw.limitSwaps.limit_swaps.length;
+    let pagesFetched = 1;
+    while (
+      raw.limitSwaps.pagination?.has_next
+      && pagesFetched < STATUS_IN_FLIGHT_LIMIT_SWAPS_MAX_PAGES
+      && offset > 0
+    ) {
+      try {
+        const nextPage = await fetchThor(
+          `/thorchain/queue/limit_swaps?limit=${STATUS_IN_FLIGHT_LIMIT_SWAPS_PAGE_SIZE}&offset=${offset}`,
+          thorOptions
+        );
+        const nextRows = Array.isArray(nextPage?.limit_swaps) ? nextPage.limit_swaps : [];
+        if (nextRows.length === 0) break;
         raw.limitSwaps = {
           ...raw.limitSwaps,
-          limit_swaps: [...raw.limitSwaps.limit_swaps, ...page2.limit_swaps],
-          pagination: page2.pagination || raw.limitSwaps.pagination
+          limit_swaps: [...raw.limitSwaps.limit_swaps, ...nextRows],
+          pagination: nextPage.pagination || raw.limitSwaps.pagination
         };
+        offset += nextRows.length;
+        pagesFetched += 1;
+      } catch {
+        // Earlier pages are already populated; stop paginating on error.
+        break;
       }
-    } catch {
-      // Page 1 is already populated; ignore optional page 2 failure.
     }
   }
 

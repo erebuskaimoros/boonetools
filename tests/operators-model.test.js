@@ -824,3 +824,252 @@ test('deriveRunebondOperatorName collapses numbered node names, joins distinct n
   const matchedByNodeName = filterOperators(model.operators, { search: 'coin phoenix' });
   assert.deepEqual(matchedByNodeName.map((o) => o.operatorAddress), ['thor1sg5j']);
 });
+
+test('buildOperatorsModel extracts current-churn operational Mimir votes per operator including split stances', () => {
+  const makeNode = (addr, op, bond = 100_000) => ({
+    node_address: addr,
+    node_operator_address: op,
+    status: 'Active',
+    version: '3.22.3',
+    total_bond: String(bond * 1e8),
+    bond_providers: {
+      node_operator_fee: '2000',
+      providers: [{ bond_address: op, bond: String(bond * 1e8) }]
+    }
+  });
+
+  const snapshot = {
+    network: { rune_price_in_tor: '100000000' },
+    lastblock: [{ thorchain: 29_146_084 }],
+    nodes: [
+      makeNode('thor1jnlg', 'thor1sg5j'),
+      makeNode('thor1c3aj', 'thor1sg5j'),
+      makeNode('thor1h5d6', 'thor1sg5j'),
+      makeNode('thor1maya', 'thor1mayaop'),
+      makeNode('thor1idle', 'thor1idleop')
+    ]
+  };
+
+  const votesSummary = {
+    chain_state: { complete: true, last_churn_height: 29_125_592 },
+    by_vote: [
+      {
+        mimir_key: 'HALTSIGNINGBTC',
+        vote_category: 'operational',
+        current_vote_source: 'thornode-active-node-mimir',
+        current_value: 0,
+        consensus_threshold: 3,
+        consensus_ready: true,
+        latest_vote_at: '2026-12-17T23:24:10.000Z',
+        latest_height: 29_141_494,
+        values: [
+          { value: '0', count: 3, is_active: true, votes_to_consensus: 0, nodes: ['thor1c3aj', 'thor1h5d6', 'thor1maya'] },
+          { value: '1', count: 2, is_active: false, votes_to_consensus: 1, nodes: ['thor1jnlg'] }
+        ]
+      },
+      {
+        mimir_key: 'HALTXMRCHAIN',
+        vote_category: 'operational',
+        current_vote_source: 'thornode-active-node-mimir',
+        current_value: 1,
+        consensus_threshold: 3,
+        consensus_ready: true,
+        latest_vote_at: '2026-12-17T15:11:06.000Z',
+        latest_height: 29_136_499,
+        values: [
+          { value: '1', count: 7, is_active: true, votes_to_consensus: 0, nodes: ['thor1jnlg', 'thor1c3aj', 'thor1maya'] }
+        ]
+      },
+      {
+        // Economic mimir must be excluded from operational tab.
+        mimir_key: 'ADR032',
+        vote_category: 'economic',
+        current_vote_source: 'thornode-active-node-mimir',
+        current_value: 1,
+        consensus_threshold: 62,
+        values: [{ value: '1', count: 70, is_active: true, nodes: ['thor1jnlg'] }]
+      },
+      {
+        // Historical fallback must not leak prior-churn stances.
+        mimir_key: 'HALTOLDCHAIN',
+        vote_category: 'operational',
+        current_vote_source: 'stored-latest-stance',
+        current_value: 0,
+        consensus_threshold: 3,
+        values: [{ value: '1', count: 4, is_active: false, nodes: ['thor1idle'] }]
+      }
+    ]
+  };
+
+  const model = buildOperatorsModel(snapshot, { votesSummary });
+  assert.equal(model.operationalVotesAvailable, true);
+  assert.equal(model.lastChurnHeight, 29_125_592);
+
+  const sg5j = model.operators.find((o) => o.operatorAddress === 'thor1sg5j');
+  const maya = model.operators.find((o) => o.operatorAddress === 'thor1mayaop');
+  const idle = model.operators.find((o) => o.operatorAddress === 'thor1idleop');
+
+  assert.equal(sg5j.operationalVoteKeyCount, 2);
+  assert.equal(sg5j.operationalVoteNodeCount, 5);
+  assert.equal(sg5j.operationalVotes.length, 3);
+  assert.deepEqual(
+    sg5j.operationalVotes.map((v) => ({
+      key: v.mimirKey,
+      val: v.voteValue,
+      cnt: v.opNodeCount,
+      split: v.isSplit,
+      active: v.isActiveValue
+    })),
+    [
+      { key: 'HALTSIGNINGBTC', val: '0', cnt: 2, split: true, active: true },
+      { key: 'HALTSIGNINGBTC', val: '1', cnt: 1, split: true, active: false },
+      { key: 'HALTXMRCHAIN', val: '1', cnt: 2, split: false, active: true }
+    ]
+  );
+
+  assert.equal(maya.operationalVoteKeyCount, 2);
+  assert.equal(maya.operationalVoteNodeCount, 2);
+  assert.equal(maya.operationalVotes.every((v) => !v.isSplit), true);
+
+  assert.equal(idle.operationalVoteKeyCount, 0);
+  assert.deepEqual(idle.operationalVotes, []);
+
+  // Incomplete chain_state disables current-churn operational votes rather than showing stale data.
+  const incompleteModel = buildOperatorsModel(snapshot, {
+    votesSummary: { ...votesSummary, chain_state: { complete: false } }
+  });
+  assert.equal(incompleteModel.operationalVotesAvailable, false);
+  assert.equal(incompleteModel.operators[0].operationalVoteKeyCount, 0);
+});
+
+test('2/3 consensus NODES VOTED counts only nodes active at proposal time (excluding standby/later-joined nodes)', () => {
+  const baseMs = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const hour = 3_600_000;
+  const opK6jt = 'thor1k6jtop00000000000000000000000000000001';
+  const opOther = 'thor1otherop000000000000000000000000000001';
+
+  const makeNode = (addr, op, status, activeHeight = 0) => ({
+    node_address: addr,
+    node_operator_address: op,
+    status,
+    version: '3.22.3',
+    active_block_height: activeHeight,
+    total_bond: String(300_000 * 1e8),
+    bond_providers: {
+      node_operator_fee: '2000',
+      providers: [{ bond_address: op, bond: String(300_000 * 1e8) }]
+    }
+  });
+
+  // k6jt has 7 Active nodes (5 since 25M, 1 since 28.7M, 1 since 29.125M) + 3 Standby nodes = 10 total.
+  const nodes = [
+    makeNode('thor1k1', opK6jt, 'Active', 25_000_000),
+    makeNode('thor1k2', opK6jt, 'Active', 25_000_000),
+    makeNode('thor1k3', opK6jt, 'Active', 25_000_000),
+    makeNode('thor1k4', opK6jt, 'Active', 25_000_000),
+    makeNode('thor1k5', opK6jt, 'Active', 25_000_000),
+    makeNode('thor1k6', opK6jt, 'Active', 28_766_910),
+    makeNode('thor1k7', opK6jt, 'Active', 29_125_592),
+    makeNode('thor1ks1', opK6jt, 'Standby', 0),
+    makeNode('thor1ks2', opK6jt, 'Standby', 0),
+    makeNode('thor1ks3', opK6jt, 'Standby', 0),
+    makeNode('thor1o1', opOther, 'Active', 25_000_000),
+    makeNode('thor1o2', opOther, 'Active', 25_000_000)
+  ];
+
+  const rows = [
+    // Proposal at 28,600,000: only 5 of k6jt's nodes were active; all 5 voted.
+    ...['thor1k1', 'thor1k2', 'thor1k3', 'thor1k4', 'thor1k5', 'thor1o1', 'thor1o2'].map((addr, idx) => ({
+      mimir_key: 'SOLANCHORMARGINSECONDS',
+      mimir_category: 'economic',
+      node_address: addr,
+      vote_value: '8',
+      height: 28_600_000 + idx,
+      block_time: new Date(baseMs - 48 * hour + idx * 60_000).toISOString()
+    })),
+    // Proposal at 29,139,000: all 7 active nodes of k6jt were active; k6jt missed it (0/7, NOT 0/10).
+    ...['thor1o1', 'thor1o2'].map((addr, idx) => ({
+      mimir_key: 'ENABLEMONOVAULTKEYGEN',
+      mimir_category: 'economic',
+      node_address: addr,
+      vote_value: '1',
+      height: 29_139_000 + idx,
+      block_time: new Date(baseMs + idx * 60_000).toISOString()
+    }))
+  ];
+
+  // Version rollout at 29,130,000: 7 active k6jt nodes + 2 standby k6jt nodes broadcast set_version.
+  // Standby nodes MUST NOT inflate nodes_voted or nodes_eligible!
+  const versionRows = [
+    ...['thor1k1', 'thor1k2', 'thor1k3', 'thor1k4', 'thor1k5', 'thor1k6', 'thor1k7'].map((addr, idx) => ({
+      node_address: addr,
+      node_operator_address: opK6jt,
+      node_status: 'Active',
+      version: '3.22.3',
+      height: 29_130_000 + idx,
+      block_time: new Date(baseMs - 10 * hour + idx * 60_000).toISOString(),
+      origin: 'tx'
+    })),
+    {
+      node_address: 'thor1ks1',
+      node_operator_address: opK6jt,
+      node_status: 'Standby',
+      version: '3.22.3',
+      height: 29_130_050,
+      block_time: new Date(baseMs - 9 * hour).toISOString(),
+      origin: 'tx'
+    },
+    {
+      node_address: 'thor1ks2',
+      node_operator_address: opK6jt,
+      node_status: 'Standby',
+      version: '3.22.3',
+      height: 29_130_060,
+      block_time: new Date(baseMs - 9 * hour).toISOString(),
+      origin: 'tx'
+    }
+  ];
+
+  const consensus = buildConsensusVoteResponse({
+    rows,
+    versionRows,
+    activeNodeCount: 9,
+    nodes,
+    minNodes: 2,
+    nowMs: baseMs + 2 * hour
+  });
+
+  const model = buildOperatorsModel(
+    { network: { rune_price_in_tor: '100000000' }, lastblock: [{ thorchain: 29_140_000 }], nodes },
+    { consensusResponse: consensus }
+  );
+  const op = model.operators.find((o) => o.operatorAddress === opK6jt);
+  assert.equal(op.totalNodeCount, 10);
+  assert.equal(op.activeNodeCount, 7);
+
+  const sol = op.voteProposals.find((p) => p.id === 'SOLANCHORMARGINSECONDS=8');
+  assert.equal(sol.nodesVoted, 5);
+  assert.equal(sol.nodesEligible, 5);
+
+  const mono = op.voteProposals.find((p) => p.id === 'ENABLEMONOVAULTKEYGEN=1');
+  assert.equal(mono.nodesVoted, 0);
+  assert.equal(mono.nodesEligible, 7);
+
+  const ver = op.voteProposals.find((p) => p.id === 'VERSION-3.22.3');
+  assert.equal(ver.nodesVoted, 7);
+  assert.equal(ver.nodesEligible, 7);
+
+  // Also test fallback when backend consensus_response omits nodes_eligible (e.g., pre-backend deploy).
+  const legacyConsensus = structuredClone(consensus);
+  for (const prop of Object.values(legacyConsensus.by_operator[opK6jt].proposals)) {
+    delete prop.nodes_eligible;
+  }
+  const fallbackModel = buildOperatorsModel(
+    { network: { rune_price_in_tor: '100000000' }, lastblock: [{ thorchain: 29_140_000 }], nodes },
+    { consensusResponse: legacyConsensus }
+  );
+  const fallbackOp = fallbackModel.operators.find((o) => o.operatorAddress === opK6jt);
+  assert.equal(fallbackOp.voteProposals.find((p) => p.id === 'SOLANCHORMARGINSECONDS=8').nodesEligible, 5);
+  assert.equal(fallbackOp.voteProposals.find((p) => p.id === 'ENABLEMONOVAULTKEYGEN=1').nodesEligible, 7);
+  assert.equal(fallbackOp.voteProposals.find((p) => p.id === 'VERSION-3.22.3').nodesEligible, 7);
+});

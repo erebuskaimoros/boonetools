@@ -328,10 +328,157 @@ export function deriveRunebondOperatorName(nodes = []) {
 }
 
 /**
+ * Extract active operational Mimir votes for the current churn from the live
+ * `node-votes-summary` (or legacy `/node-votes`) payload. THORNode purges all
+ * operational node Mimirs at every churn (`PurgeOperationalNodeMimirs`), so any
+ * live active node-mimir stance on an operational key belongs to the current churn.
+ */
+function extractCurrentChurnOperationalVotes(votesSummary, legacyVotes) {
+  const source = Array.isArray(votesSummary?.by_vote)
+    ? votesSummary
+    : (Array.isArray(legacyVotes?.by_vote) ? legacyVotes : null);
+  if (!source) {
+    return { available: false, rows: [] };
+  }
+  if (source.chain_state && source.chain_state.complete === false) {
+    return { available: false, rows: [] };
+  }
+
+  const rows = [];
+  for (const group of source.by_vote) {
+    const category = String(group?.vote_category || group?.mimir_category || '').toLowerCase();
+    if (category !== 'operational') continue;
+    if (group?.current_vote_source && group.current_vote_source !== 'thornode-active-node-mimir') {
+      continue;
+    }
+    const values = Array.isArray(group?.values) ? group.values : [];
+    if (values.length === 0) continue;
+
+    const mimirKey = String(group?.mimir_key || group?.vote_key || '').trim().toUpperCase();
+    if (!mimirKey) continue;
+    const threshold = Math.max(1, Math.trunc(Number(group?.consensus_threshold) || 3));
+    const currentValue = group?.current_value !== undefined && group?.current_value !== null && group?.current_value !== ''
+      ? String(group.current_value)
+      : null;
+    const consensusReady = Boolean(group?.consensus_ready);
+    const latestVoteAt = group?.latest_vote_at || null;
+    const latestHeight = toNonNegInt(group?.latest_height);
+
+    for (const valEntry of values) {
+      const voteValue = String(valEntry?.value ?? '').trim();
+      if (!voteValue) continue;
+      const numeric = Number(voteValue);
+      if (Number.isFinite(numeric) && numeric < 0) continue;
+      const nodes = Array.isArray(valEntry?.nodes)
+        ? [...new Set(valEntry.nodes.map((addr) => String(addr || '').trim()).filter(Boolean))]
+        : [];
+      if (nodes.length === 0) continue;
+      const networkCount = Math.max(nodes.length, toNonNegInt(valEntry?.count));
+      const isActiveValue = currentValue !== null
+        ? String(currentValue) === voteValue
+        : Boolean(valEntry?.is_active);
+      const votesToConsensus = Number.isFinite(Number(valEntry?.votes_to_consensus))
+        ? Math.max(0, Math.trunc(Number(valEntry.votes_to_consensus)))
+        : Math.max(0, threshold - networkCount);
+
+      rows.push({
+        mimirKey,
+        voteValue,
+        nodes,
+        networkCount,
+        threshold,
+        votesToConsensus,
+        currentValue,
+        isActiveValue,
+        consensusReady,
+        latestVoteAt,
+        latestHeight
+      });
+    }
+  }
+
+  return { available: true, rows };
+}
+
+function buildOperatorOperationalVotes(opAllNodes, operationalEntries = []) {
+  if (!operationalEntries.length || !opAllNodes.length) {
+    return { rows: [], keyCount: 0, nodeVoteCount: 0 };
+  }
+  const nodeByAddress = new Map();
+  for (const node of opAllNodes) {
+    nodeByAddress.set(node.nodeAddress, node);
+  }
+
+  const matched = [];
+  const keyValues = new Map();
+  let nodeVoteCount = 0;
+
+  for (const entry of operationalEntries) {
+    const opNodes = [];
+    for (const addr of entry.nodes) {
+      const found = nodeByAddress.get(addr);
+      if (found) {
+        opNodes.push({
+          nodeAddress: found.nodeAddress,
+          shortNode: found.shortNode,
+          isActive: found.isActive
+        });
+      }
+    }
+    if (opNodes.length === 0) continue;
+    opNodes.sort((a, b) => a.shortNode.localeCompare(b.shortNode));
+    nodeVoteCount += opNodes.length;
+    if (!keyValues.has(entry.mimirKey)) keyValues.set(entry.mimirKey, new Set());
+    keyValues.get(entry.mimirKey).add(entry.voteValue);
+
+    matched.push({
+      id: `${entry.mimirKey}:${entry.voteValue}`,
+      mimirKey: entry.mimirKey,
+      voteValue: entry.voteValue,
+      opNodes,
+      opNodeCount: opNodes.length,
+      networkCount: entry.networkCount,
+      threshold: entry.threshold,
+      votesToConsensus: entry.votesToConsensus,
+      currentValue: entry.currentValue,
+      isActiveValue: entry.isActiveValue,
+      consensusReady: entry.consensusReady,
+      latestVoteAt: entry.latestVoteAt,
+      latestHeight: entry.latestHeight
+    });
+  }
+
+  const rows = matched
+    .map((row) => ({
+      ...row,
+      isSplit: (keyValues.get(row.mimirKey)?.size || 0) > 1
+    }))
+    .sort((a, b) => {
+      const aTime = Date.parse(a.latestVoteAt || '') || 0;
+      const bTime = Date.parse(b.latestVoteAt || '') || 0;
+      if (a.mimirKey !== b.mimirKey) {
+        if (bTime !== aTime) return bTime - aTime;
+        return a.mimirKey.localeCompare(b.mimirKey);
+      }
+      if (a.isActiveValue !== b.isActiveValue) return a.isActiveValue ? -1 : 1;
+      if (b.opNodeCount !== a.opNodeCount) return b.opNodeCount - a.opNodeCount;
+      if (b.networkCount !== a.networkCount) return b.networkCount - a.networkCount;
+      return a.voteValue.localeCompare(b.voteValue);
+    });
+
+  return {
+    rows,
+    keyCount: keyValues.size,
+    nodeVoteCount
+  };
+}
+
+/**
  * Build the complete live Operators dashboard model.
  */
 export function buildOperatorsModel(snapshot = {}, {
   scope = 'active',
+  votesSummary = null,
   consensusResponse = null,
   legacyVotes = null,
   leaderboard = null,
@@ -374,6 +521,9 @@ export function buildOperatorsModel(snapshot = {}, {
     rawNodes: snapshot?.nodes,
     nowMs
   });
+  const operationalVoteData = extractCurrentChurnOperationalVotes(votesSummary, legacyVotes);
+  const resolvedLastChurnHeight = lastChurnHeight
+    || toNonNegInt(votesSummary?.chain_state?.last_churn_height);
   const voteProposalsCatalog = Array.isArray(voteStats?.proposals) ? voteStats.proposals : [];
   const trackedProposalCount = Number(voteStats?.tracked_proposals) || voteProposalsCatalog.length;
   const voteBreakdown = {
@@ -522,6 +672,24 @@ export function buildOperatorsModel(snapshot = {}, {
       const resp = opProposalsMap[prop.id] || null;
       const status = resp?.status || (resp?.voted_at ? 'voted' : 'not-active');
       const eligible = resp?.eligible ?? (status === 'voted' || status === 'missed');
+      const nodesVoted = resp ? (resp.nodes_voted || 0) : 0;
+      const explicitEligible = resp && Number.isFinite(Number(resp.nodes_eligible))
+        ? Math.max(0, Math.trunc(Number(resp.nodes_eligible)))
+        : null;
+      let nodesEligible = explicitEligible;
+      if (nodesEligible === null) {
+        if (status === 'not-active' && nodesVoted === 0) {
+          nodesEligible = 0;
+        } else {
+          const proposalHeight = toNonNegInt(prop?.first_vote_height);
+          const activeAtLaunch = activeNodes.filter((n) => (
+            proposalHeight <= 0
+            || n.activeBlockHeight <= 0
+            || n.activeBlockHeight <= proposalHeight
+          )).length;
+          nodesEligible = Math.max(activeAtLaunch, nodesVoted);
+        }
+      }
       return {
         ...prop,
         status,
@@ -530,7 +698,8 @@ export function buildOperatorsModel(snapshot = {}, {
         missed: status === 'missed',
         delayMs: resp ? (resp.delay_ms ?? null) : null,
         penaltyMs: resp ? (resp.penalty_ms ?? null) : null,
-        nodesVoted: resp ? (resp.nodes_voted || 0) : 0,
+        nodesVoted,
+        nodesEligible,
         votedAt: resp ? (resp.voted_at || null) : null,
         voteValue: resp ? (resp.vote_value || null) : null
       };
@@ -539,6 +708,7 @@ export function buildOperatorsModel(snapshot = {}, {
     const votedProposalCount = opVote?.voted_proposals ?? 0;
     const missedProposalCount = opVote?.missed_proposals ?? 0;
     const eligibleProposalCount = opVote?.eligible_proposals ?? (votedProposalCount + missedProposalCount);
+    const operationalVotes = buildOperatorOperationalVotes(opAllNodes, operationalVoteData.rows);
 
     for (const addr of uniqueBpSet) uniqueDustBpSet.delete(addr);
 
@@ -607,6 +777,9 @@ export function buildOperatorsModel(snapshot = {}, {
         ...(opVote?.by_subtype || {})
       },
       voteProposals,
+      operationalVotes: operationalVotes.rows,
+      operationalVoteKeyCount: operationalVotes.keyCount,
+      operationalVoteNodeCount: operationalVotes.nodeVoteCount,
       nodes: enrichedNodes
     });
   }
@@ -727,6 +900,8 @@ export function buildOperatorsModel(snapshot = {}, {
     highestActiveVersion,
     governance,
     votesAvailable: Boolean(voteStats),
+    operationalVotesAvailable: operationalVoteData.available,
+    lastChurnHeight: resolvedLastChurnHeight,
     leaderboardAvailable: leaderboardByNode.size > 0,
     summary: {
       operatorCount: operators.length,

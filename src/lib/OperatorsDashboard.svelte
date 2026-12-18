@@ -21,6 +21,7 @@
   const DEFAULT_PROPOSAL_PREVIEW = 10;
 
   let snapshot = null;
+  let votesSummary = null;
   let consensusResponse = null;
   let legacyVotes = null;
   let leaderboard = null;
@@ -102,6 +103,7 @@
       if (destroyed || seq !== requestSeq) return;
       if (bundle?.snapshot) {
         snapshot = bundle.snapshot;
+        if (bundle.votesSummary) votesSummary = bundle.votesSummary;
         if (bundle.consensusResponse) consensusResponse = bundle.consensusResponse;
         if (bundle.legacyVotes) legacyVotes = bundle.legacyVotes;
         if (bundle.leaderboard) leaderboard = bundle.leaderboard;
@@ -400,7 +402,7 @@
   }
 
   $: model = snapshot
-    ? buildOperatorsModel(snapshot, { scope, consensusResponse, legacyVotes, leaderboard, liveHeight })
+    ? buildOperatorsModel(snapshot, { scope, votesSummary, consensusResponse, legacyVotes, leaderboard, liveHeight })
     : null;
 
   $: scopeLabel = scope === 'all' ? 'All Bonded' : 'Active';
@@ -950,7 +952,7 @@
                             </div>
                           </div>
 
-                          <!-- Drawer sub-tabs: Fleet Nodes vs 2/3 Consensus Votes -->
+                          <!-- Drawer sub-tabs: Fleet Nodes, 2/3 Consensus Votes, Current-Churn Op Mimirs -->
                           <div class="drawer-subtabs">
                             <button
                               type="button"
@@ -968,7 +970,25 @@
                             >
                               2/3 CONSENSUS VOTES <span class="tab-count">{op.votedProposalCount}/{op.eligibleProposalCount}</span>
                             </button>
-                            {#if op.eligibleProposalCount > 0}
+                            <button
+                              type="button"
+                              class="tab-btn"
+                              class:active={activeDrawerTab === 'operational'}
+                              on:click={() => setDrawerTab(op.operatorAddress, 'operational')}
+                              title="Active operational Mimir votes cast by this operator's nodes in the current churn (purged automatically on each churn)"
+                            >
+                              OP MIMIRS <span class="tab-count">{op.operationalVoteKeyCount}</span>
+                            </button>
+                            {#if activeDrawerTab === 'operational'}
+                              <div class="subtype-pills">
+                                {#if model.lastChurnHeight > 0}
+                                  <span class="mini-stat">CHURN <strong>#{formatWhole(model.lastChurnHeight)}</strong></span>
+                                {/if}
+                                <span class="mini-stat">ACTIVE KEYS: <strong>{op.operationalVoteKeyCount}</strong></span>
+                                <span class="mini-stat">NODE VOTES: <strong>{op.operationalVoteNodeCount}</strong></span>
+                                <span class="mini-stat">RESETS ON CHURN</span>
+                              </div>
+                            {:else if op.eligibleProposalCount > 0}
                               <div class="subtype-pills">
                                 <span class="mini-stat">UPGRADES: <strong>{formatVoteResponseDuration(op.voteBySubtype.upgrade.avg_ms)}</strong> ({op.voteBySubtype.upgrade.count}/{op.voteBySubtype.upgrade.eligible ?? op.voteBySubtype.upgrade.count})</span>
                                 {#if (op.voteBySubtype.version?.eligible ?? op.voteBySubtype.version?.count ?? 0) > 0}
@@ -1053,6 +1073,75 @@
                                 </tbody>
                               </table>
                             </div>
+                          {:else if activeDrawerTab === 'operational'}
+                            <div class="sub-table-wrap">
+                              <table class="sub-table">
+                                <thead>
+                                  <tr>
+                                    <th>MIMIR KEY</th>
+                                    <th class="num">VOTE</th>
+                                    <th>OP NODES</th>
+                                    <th class="num">NETWORK TALLY</th>
+                                    <th class="num">ACTIVE VALUE</th>
+                                    <th>STATUS</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {#if !model.operationalVotesAvailable}
+                                    <tr>
+                                      <td colspan="6" class="empty-row">Live operational Mimir vote state is currently unavailable.</td>
+                                    </tr>
+                                  {:else if op.operationalVotes.length === 0}
+                                    <tr>
+                                      <td colspan="6" class="empty-row">No active operational Mimir votes for this operator in the current churn.</td>
+                                    </tr>
+                                  {:else}
+                                    {#each op.operationalVotes as ov (ov.id)}
+                                      <tr>
+                                        <td>
+                                          <a class="addr-link" href="/vote-tracker?key={encodeURIComponent(ov.mimirKey)}">
+                                            {ov.mimirKey}
+                                          </a>
+                                          {#if ov.isSplit}
+                                            <span class="tag amber" title="This operator has active nodes voting different values on {ov.mimirKey}">SPLIT</span>
+                                          {/if}
+                                        </td>
+                                        <td class="num">
+                                          <strong class={ov.isActiveValue ? 'accent' : 'amber'}>{ov.voteValue}</strong>
+                                        </td>
+                                        <td class="op-nodes-cell">
+                                          <span class="accent">{ov.opNodeCount}</span><span class="dim">/{op.activeNodeCount || op.totalNodeCount}</span>
+                                          <span class="op-node-chips">
+                                            {#each ov.opNodes as vn, idx (vn.nodeAddress)}
+                                              {#if idx > 0}<span class="dim op-node-sep">,</span>{/if}<a
+                                                class="addr-link dim-link"
+                                                href="https://thorchain.net/node/{vn.nodeAddress}"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                              >.{vn.shortNode}</a>
+                                            {/each}
+                                          </span>
+                                        </td>
+                                        <td class="num">
+                                          <span class={ov.networkCount >= ov.threshold ? 'accent' : 'dim'}>{ov.networkCount}</span>
+                                          <span class="dim">/ {ov.threshold}</span>
+                                        </td>
+                                        <td class="num dim">{ov.currentValue !== null ? ov.currentValue : '—'}</td>
+                                        <td>
+                                          {#if ov.isActiveValue}
+                                            <span class="tag ok" title="Matches current active network Mimir value">ACTIVE</span>
+                                          {:else if ov.networkCount >= ov.threshold}
+                                            <span class="tag amber" title="Meets operational threshold ({ov.networkCount}/{ov.threshold}) but differs from current active value">MET</span>
+                                          {:else}
+                                            <span class="tag dim" title="{ov.votesToConsensus} more active validator vote{ov.votesToConsensus === 1 ? '' : 's'} needed to reach threshold ({ov.threshold})">{ov.votesToConsensus} NEEDED</span>
+                                          {/if}
+                                        </td>
+                                      </tr>
+                                    {/each}
+                                  {/if}
+                                </tbody>
+                              </table>
+                            </div>
                           {:else}
                             <div class="sub-table-wrap">
                               <table class="sub-table">
@@ -1061,7 +1150,7 @@
                                     <th>PROPOSAL</th>
                                     <th>TYPE</th>
                                     <th>OUTCOME</th>
-                                    <th class="num">NODES VOTED</th>
+                                    <th class="num" title="Operator nodes that voted out of nodes active when this proposal launched">NODES VOTED</th>
                                     <th class="num">RESPONSE DELAY</th>
                                     <th>FIRST OPERATOR VOTE</th>
                                   </tr>
@@ -1093,9 +1182,11 @@
                                         </td>
                                         <td class="num">
                                           {#if p.voted}
-                                            <span class="accent">{p.nodesVoted}</span> <span class="dim">/ {op.totalNodeCount}</span>
+                                            <span class="accent">{p.nodesVoted}</span> <span class="dim">/ {p.nodesEligible}</span>
+                                          {:else if p.nodesEligible > 0}
+                                            <span class="dim">0 / {p.nodesEligible}</span>
                                           {:else}
-                                            <span class="dim">0 / {op.totalNodeCount}</span>
+                                            <span class="dim">—</span>
                                           {/if}
                                         </td>
                                         <td class="num">
@@ -1831,6 +1922,11 @@
   .sub-table td { padding: 7px 9px; border-bottom: 1px solid var(--term-border-faint); white-space: nowrap; }
   .sub-table th.num,
   .sub-table td.num { text-align: right; }
+  .sub-table td.op-nodes-cell { white-space: normal; }
+  .op-node-chips { margin-left: 8px; }
+  .op-node-sep { margin-right: 4px; }
+  .addr-link.dim-link { color: var(--term-text-2); font-weight: 500; }
+  .addr-link.dim-link:hover { color: var(--term-accent); }
   .drawer-more { display: flex; justify-content: center; }
 
   /* Breakdown tab */

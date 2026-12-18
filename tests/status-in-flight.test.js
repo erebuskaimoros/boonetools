@@ -1322,3 +1322,89 @@ test('buildInFlightModel excludes single-block rapid swaps and keeps multi-block
   assert.equal(model.marketStreaming.completedCount, 3);
   assert.equal(model.marketStreaming.succeededCompletedCount, 3);
 });
+
+test('buildInFlightModel filters out limit swaps that leak through /thorchain/swaps/streaming when missing from limitSwaps', () => {
+  const height = 29_145_994;
+  const model = buildInFlightModel({
+    currentHeight: height,
+    secondsPerBlock: 6,
+    pools: [
+      { asset: 'ETH.ETH', asset_tor_price: '250000000000' },
+      { asset: 'BASE.ETH', asset_tor_price: '250000000000' },
+      { asset: 'BCH.BCH', asset_tor_price: '50000000000' },
+      { asset: 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T', asset_tor_price: '100000000' },
+      { asset: 'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7', asset_tor_price: '100000000' }
+    ],
+    network: { rune_price_in_tor: '50000000' },
+    mimir: {
+      ENABLEADVSWAPQUEUE: 1,
+      ADVSWAPQUEUERAPIDSWAPMAX: 3,
+      STREAMINGSWAPMAXLENGTH: 14400,
+      STREAMINGSWAPMAXLENGTHNATIVE: 14400
+    },
+    // Empty limitSwaps simulates a truncated/stale limit_swaps snapshot
+    limitSwaps: { limit_swaps: [] },
+    streamingSwaps: [
+      {
+        // Real on-chain limit swap (1FDCE2...): count (6) > quantity (4) AND 4*14400 > 14400
+        tx_id: '1FDCE2A99C8D0082122EC4C8AB9BA8B417C20A71A77AED9F987E801ADB247D1F',
+        interval: 14400,
+        quantity: 4,
+        count: 6,
+        last_height: 29_143_319,
+        initial_height: 29_133_622,
+        source_asset: 'ETH~ETH',
+        target_asset: 'BASE~ETH',
+        deposit: '5491800',
+        in: '0',
+        out: '0',
+        failed_swaps: [0, 1, 2, 3, 4, 5]
+      },
+      {
+        // Unfilled native limit swap with TTL interval=3600 and qty=6 (21,600 > 14,400)
+        tx_id: '8599AB1B_LIMIT_NATIVE',
+        interval: 3600,
+        quantity: 6,
+        count: 0,
+        source_asset: 'TRON~USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+        target_asset: 'ETH~USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7',
+        deposit: '500000000',
+        in: '0',
+        out: '0'
+      },
+      {
+        // Unfilled L1 limit swap with 3-day TTL interval=43200
+        tx_id: '222F7440_LIMIT_L1',
+        interval: 43200,
+        quantity: 141,
+        count: 1,
+        source_asset: 'TRON.USDT-TR7NHQJEKQXGTCI8Q8ZY4PL8OTSZGJLJ6T',
+        target_asset: 'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7',
+        deposit: '1000000000',
+        in: '0',
+        out: '0',
+        failed_swaps: [0]
+      },
+      {
+        // Genuine market streaming swap: 73 * 100 = 7,300 <= 14,400 and count <= quantity
+        tx_id: 'BD4984A6_REAL_MARKET',
+        interval: 100,
+        quantity: 73,
+        count: 1,
+        initial_height: height - 10,
+        last_height: height - 5,
+        source_asset: 'ETH.ETH',
+        target_asset: 'BCH.BCH',
+        deposit: '100000000',
+        in: '1369863',
+        out: '6849315'
+      }
+    ]
+  });
+
+  assert.deepEqual(
+    model.marketStreaming.rows.map((r) => r.txId),
+    ['BD4984A6_REAL_MARKET']
+  );
+  assert.equal(model.marketStreaming.count, 1);
+});

@@ -500,7 +500,12 @@ export function buildConsensusVoteResponse({
     const opAddress = dirEntry?.operatorAddress
       || normalizeAddress(evt?.operator_address || evt?.node_operator_address)
       || '';
-    const wasActive = String(evt?.node_status || '').trim().toLowerCase() === 'active';
+    const rawStatus = String(evt?.node_status || '').trim().toLowerCase();
+    // Only count version updates from nodes that were active at the time (skip Standby/Ready/Disabled).
+    const activeAtEvent = rawStatus
+      ? rawStatus === 'active'
+      : Boolean(dirEntry ? dirEntry.isActive : true);
+    if (!activeAtEvent) continue;
 
     const prev = proposal.firstByNode.get(nodeAddress);
     if (!prev || timeMs < prev.timeMs) {
@@ -509,11 +514,11 @@ export function buildConsensusVoteResponse({
         height,
         operatorAddress: opAddress,
         voteValue: version,
-        wasActive: Boolean(dirEntry?.isActive || wasActive)
+        wasActive: true
       });
     } else {
       if (!prev.operatorAddress && opAddress) prev.operatorAddress = opAddress;
-      if (dirEntry?.isActive || wasActive) prev.wasActive = true;
+      prev.wasActive = true;
     }
   }
 
@@ -625,6 +630,7 @@ export function buildConsensusVoteResponse({
   // Gather all known nodes & operators (including active nodes/operators with 0 votes!).
   const allNodeAddresses = new Set(nodeDirectory.keys());
   const opTenure = new Map();
+  const opActiveNodes = new Map();
 
   const ensureOpTenure = (opAddr) => {
     if (!opAddr) return null;
@@ -639,6 +645,14 @@ export function buildConsensusVoteResponse({
   for (const [nodeAddr, info] of nodeDirectory.entries()) {
     const earliestH = earliestVoteHeightByNode.get(nodeAddr) || 0;
     const rec = ensureOpTenure(info.operatorAddress);
+    if (info.isActive && info.operatorAddress) {
+      let list = opActiveNodes.get(info.operatorAddress);
+      if (!list) {
+        list = [];
+        opActiveNodes.set(info.operatorAddress, list);
+      }
+      list.push({ nodeAddress: nodeAddr, activeBlockHeight: info.activeBlockHeight || 0 });
+    }
     if (info.isActive && info.activeBlockHeight > 0 && rec) {
       rec.hasActiveTenure = true;
       if (info.activeBlockHeight < rec.minActiveHeight) rec.minActiveHeight = info.activeBlockHeight;
@@ -715,10 +729,11 @@ export function buildConsensusVoteResponse({
       let opEntry = opEarliest.get(opAddr);
       const delayMs = Math.max(0, entry.timeMs - proposal.firstVoteMs);
       if (!opEntry) {
-        opEntry = { timeMs: entry.timeMs, delayMs, nodesVoted: 1, voteValue: entry.voteValue };
+        opEntry = { timeMs: entry.timeMs, delayMs, nodesVoted: 1, voterNodes: new Set([nodeAddr]), voteValue: entry.voteValue };
         opEarliest.set(opAddr, opEntry);
       } else {
         opEntry.nodesVoted += 1;
+        opEntry.voterNodes.add(nodeAddr);
         if (entry.timeMs < opEntry.timeMs) {
           opEntry.timeMs = entry.timeMs;
           opEntry.delayMs = delayMs;
@@ -762,6 +777,16 @@ export function buildConsensusVoteResponse({
       const eligible = activeAtLaunch
         || (didVote && (existedAtLaunch || !tenure.hasActiveTenure || !hasProposalHeight));
 
+      // Count operator nodes active at proposal launch (union of currently active nodes whose
+      // tenure started on/before launch and any active nodes that actually voted on the proposal).
+      const eligibleNodeSet = new Set(opEntry ? opEntry.voterNodes : []);
+      for (const activeNode of opActiveNodes.get(opAddr) || []) {
+        if (!hasProposalHeight || activeNode.activeBlockHeight === 0 || activeNode.activeBlockHeight <= proposal.firstVoteHeight) {
+          eligibleNodeSet.add(activeNode.nodeAddress);
+        }
+      }
+      const nodesEligible = eligibleNodeSet.size;
+
       if (eligible) {
         const sub = subAcc[proposal.subtype];
         if (didVote) {
@@ -777,6 +802,7 @@ export function buildConsensusVoteResponse({
               delay_ms: opEntry.delayMs,
               penalty_ms: null,
               nodes_voted: opEntry.nodesVoted,
+              nodes_eligible: nodesEligible,
               voted_at: new Date(opEntry.timeMs).toISOString(),
               vote_value: opEntry.voteValue
             };
@@ -793,6 +819,7 @@ export function buildConsensusVoteResponse({
               delay_ms: null,
               penalty_ms: proposal.missedPenaltyMs,
               nodes_voted: 0,
+              nodes_eligible: nodesEligible,
               voted_at: null,
               vote_value: null
             };
@@ -806,6 +833,7 @@ export function buildConsensusVoteResponse({
             delay_ms: opEntry.delayMs,
             penalty_ms: null,
             nodes_voted: opEntry.nodesVoted,
+            nodes_eligible: nodesEligible,
             voted_at: new Date(opEntry.timeMs).toISOString(),
             vote_value: opEntry.voteValue
           }
@@ -815,6 +843,7 @@ export function buildConsensusVoteResponse({
             delay_ms: null,
             penalty_ms: null,
             nodes_voted: 0,
+            nodes_eligible: 0,
             voted_at: null,
             vote_value: null
           };

@@ -1010,3 +1010,60 @@ export function buildStatusDashboardReadModel(input = {}) {
     warnings: sourceWarnings
   };
 }
+
+const DEFAULT_STREAMING_SWAP_MAX_LENGTH = 14400;
+const DEFAULT_STREAMING_SWAP_MAX_LENGTH_NATIVE = 14400 * 365;
+
+function isNativeThorAsset(rawAsset) {
+  const asset = String(rawAsset || '').trim().toUpperCase();
+  if (!asset) return false;
+  if (asset === 'THOR.RUNE' || asset === 'RUNE' || asset.startsWith('THOR.')) return true;
+  // Synths (`/`), trade assets (`~`), and secured assets (`-` without a chain `.` separator)
+  // are all native THORChain assets in THORNode (`Asset.IsNative()`).
+  if (asset.includes('/') || asset.includes('~')) return true;
+  if (!asset.includes('.') && asset.includes('-')) return true;
+  return false;
+}
+
+function resolveStreamingMaxLength(sourceAsset, targetAsset, mimir) {
+  const bothNative = isNativeThorAsset(sourceAsset) && isNativeThorAsset(targetAsset);
+  const mimirObj = mimir && typeof mimir === 'object' ? mimir : null;
+  if (mimirObj) {
+    const key = bothNative ? 'STREAMINGSWAPMAXLENGTHNATIVE' : 'STREAMINGSWAPMAXLENGTH';
+    for (const [k, v] of Object.entries(mimirObj)) {
+      if (String(k).toUpperCase() === key) {
+        const parsed = Number(v);
+        if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed);
+      }
+    }
+  }
+  return bothNative ? DEFAULT_STREAMING_SWAP_MAX_LENGTH_NATIVE : DEFAULT_STREAMING_SWAP_MAX_LENGTH;
+}
+
+/**
+ * THORNode's `/thorchain/swaps/streaming` endpoint returns every AdvSwapQueue
+ * entry with `quantity > 1`, including multi-tranche limit swaps (`SwapType_limit`).
+ * Normally we deduplicate those by matching `tx_id` against `/thorchain/queue/limit_swaps`,
+ * and this protocol-invariant guard catches any limit swap that misses the cached
+ * limit-swap snapshot (e.g. opened within the 30s cache window or during partial reads):
+ *
+ * 1. Market streaming swaps settle once `count >= quantity` (`msg_swap.go:IsDone`),
+ *    so `count > quantity` is only possible on limit swaps (where failed price-limit
+ *    attempts increment `count` without consuming `quantity`).
+ * 2. Market streaming swaps cap `quantity <= floor(maxLength / interval)`
+ *    (`manager_adv_swap_queue_current.go`), so `interval * quantity > maxLength`
+ *    means `interval` is a limit-swap block TTL rather than a sub-swap interval.
+ */
+export function isLikelyLimitSwapStreamingEntry(swap, mimir = null) {
+  if (!swap || typeof swap !== 'object') return false;
+  const quantity = Math.max(0, Math.floor(Number(swap.quantity) || 0));
+  const count = Math.max(0, Math.floor(Number(swap.count) || 0));
+  if (quantity > 0 && count > quantity) return true;
+
+  const interval = Math.max(0, Math.floor(Number(swap.interval) || 0));
+  if (quantity > 1 && interval > 0) {
+    const maxLength = resolveStreamingMaxLength(swap.source_asset, swap.target_asset, mimir);
+    if (interval * quantity > maxLength) return true;
+  }
+  return false;
+}

@@ -11,6 +11,7 @@ import {
   resolveAffiliateCodeMeta,
   splitAffiliateRoute
 } from '../../../shared/affiliates/catalog.js';
+import { isLikelyLimitSwapStreamingEntry } from '../../../shared/status/model.js';
 
 const E8 = 1e8;
 const DEFAULT_SECONDS_PER_BLOCK = 6;
@@ -626,7 +627,13 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
 
     for (const prevSwap of prevStreaming) {
       const txId = String(prevSwap?.tx_id || '').trim().toUpperCase();
-      if (!txId || nextStreamingIds.has(txId) || nextLimitIds.has(txId) || prevLimitIds.has(txId)) {
+      if (
+        !txId
+        || nextStreamingIds.has(txId)
+        || nextLimitIds.has(txId)
+        || prevLimitIds.has(txId)
+        || isLikelyLimitSwapStreamingEntry(prevSwap, nextRaw.mimir || prevState.raw.mimir)
+      ) {
         continue;
       }
       const quantity = Math.max(0, Math.floor(num(prevSwap?.quantity)));
@@ -835,7 +842,7 @@ export function buildInFlightModel(input = {}) {
   const marketStreamingRows = [];
   for (const swap of rawStreaming) {
     const txId = String(swap?.tx_id || '').trim();
-    if (!txId || limitTxIds.has(txId.toUpperCase())) continue;
+    if (!txId || limitTxIds.has(txId.toUpperCase()) || isLikelyLimitSwapStreamingEntry(swap, input.mimir)) continue;
 
     const source = parseInFlightAsset(swap.source_asset);
     const target = parseInFlightAsset(swap.target_asset);
@@ -951,7 +958,12 @@ export function buildInFlightModel(input = {}) {
   for (const swap of rawCompletedStreaming) {
     const txId = String(swap?.tx_id || '').trim();
     const txUpper = txId.toUpperCase();
-    if (!txId || limitTxIds.has(txUpper) || seenMarketStreamingTxIds.has(txUpper)) continue;
+    if (
+      !txId
+      || limitTxIds.has(txUpper)
+      || seenMarketStreamingTxIds.has(txUpper)
+      || isLikelyLimitSwapStreamingEntry(swap, input.mimir)
+    ) continue;
 
     const source = parseInFlightAsset(swap.source_asset);
     const target = parseInFlightAsset(swap.target_asset);

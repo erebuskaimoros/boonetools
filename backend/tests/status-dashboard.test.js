@@ -644,7 +644,7 @@ test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches liv
       fetchedPaths.push(path);
       if (path === '/thorchain/queue') return { outbound: 1, scheduled_outbound_value: '0' };
       if (path === '/thorchain/swaps/streaming') return [{ tx_id: 'stream1' }];
-      if (path === '/thorchain/queue/limit_swaps?limit=200&offset=0') {
+      if (path === '/thorchain/queue/limit_swaps?limit=1000&offset=0') {
         return { limit_swaps: [{ tx_id: 'LIMIT1' }], pagination: { has_next: false } };
       }
       if (path === '/thorchain/queue/outbound') return [{ in_hash: 'OUT1' }];
@@ -659,7 +659,7 @@ test('buildStatusInFlightSnapshot reuses thornode-core:v1 fields and fetches liv
   assert.deepEqual(fetchedPaths.sort(), [
     '/thorchain/blame/nodes',
     '/thorchain/queue',
-    '/thorchain/queue/limit_swaps?limit=200&offset=0',
+    '/thorchain/queue/limit_swaps?limit=1000&offset=0',
     '/thorchain/queue/outbound',
     '/thorchain/queue/scheduled',
     '/thorchain/swaps/streaming',
@@ -1306,7 +1306,7 @@ test('buildStatusInFlightSnapshot reuses warm slow endpoints within cadence and 
 
   assert.deepEqual(fetchedPaths.sort(), [
     '/thorchain/queue',
-    '/thorchain/queue/limit_swaps?limit=200&offset=0',
+    '/thorchain/queue/limit_swaps?limit=1000&offset=0',
     '/thorchain/queue/outbound',
     '/thorchain/queue/scheduled',
     '/thorchain/swaps/streaming',
@@ -2019,4 +2019,98 @@ test('buildStatusChurnSnapshot detects uncredited BTC migrates via observed_tx_i
   assert.equal(snap4.payload.active, false);
   assert.equal(snap4.payload.stage, 'IDLE');
   resetStatusChurnCreditCaches();
+});
+
+test('buildStatusInFlightSnapshot paginates limit_swaps across multiple 1000-row pages and guards limit-swap streaming completions', async () => {
+  const fetchedPaths = [];
+  const core = {
+    payload: {
+      mimir: {
+        ENABLEADVSWAPQUEUE: 1,
+        ADVSWAPQUEUERAPIDSWAPMAX: 3,
+        STREAMINGSWAPMAXLENGTH: 14400,
+        STREAMINGSWAPMAXLENGTHNATIVE: 14400
+      },
+      inbound_addresses: [{ chain: 'ETH', halted: false }],
+      pools: [{ asset: 'ETH.ETH', status: 'Available' }],
+      network: { bond_reward_rune: '0' },
+      lastblock: [{ chain: 'ETH', thorchain: 29_145_001 }]
+    }
+  };
+
+  const snap = await buildStatusInFlightSnapshot({
+    generatedAt: '2026-12-18T06:45:00.000Z',
+    height: 29_145_001,
+    getThorNodeCoreSnapshot: async () => core,
+    loadLatestChainHead: async () => ({ height: 29_145_001, time: '2026-12-18T06:45:00.000Z' }),
+    getPreviousStatusInFlight: async () => ({
+      payload: {
+        height: 29_145_000,
+        raw: {
+          mimir: core.payload.mimir,
+          streamingSwaps: [
+            // Limit swap missed by an older limitSwaps cache (count > quantity + TTL interval)
+            {
+              tx_id: 'LIMIT_LEAKED_6_OF_4',
+              quantity: 4,
+              count: 6,
+              interval: 14400,
+              source_asset: 'ETH~ETH',
+              target_asset: 'BASE~ETH'
+            },
+            // Genuine multi-block market streaming swap
+            {
+              tx_id: 'MARKET_MULTI_BLOCK',
+              quantity: 10,
+              count: 9,
+              interval: 1,
+              initial_height: 29_144_990,
+              source_asset: 'ETH.ETH',
+              target_asset: 'BCH.BCH'
+            }
+          ],
+          limitSwaps: { limit_swaps: [] }
+        }
+      }
+    }),
+    loadSwapFeesByTxId: async () => ({}),
+    fetchThorchain: async (path) => {
+      fetchedPaths.push(path);
+      if (path === '/thorchain/queue/limit_swaps?limit=1000&offset=0') {
+        return {
+          limit_swaps: Array.from({ length: 1000 }, (_, i) => ({ swap: { tx: { id: `LIM_P1_${i}` } } })),
+          pagination: { has_next: true, offset: '0', limit: '1000', total: '2150' }
+        };
+      }
+      if (path === '/thorchain/queue/limit_swaps?limit=1000&offset=1000') {
+        return {
+          limit_swaps: Array.from({ length: 1000 }, (_, i) => ({ swap: { tx: { id: `LIM_P2_${i}` } } })),
+          pagination: { has_next: true, offset: '1000', limit: '1000', total: '2150' }
+        };
+      }
+      if (path === '/thorchain/queue/limit_swaps?limit=1000&offset=2000') {
+        return {
+          limit_swaps: Array.from({ length: 150 }, (_, i) => ({ swap: { tx: { id: `LIM_P3_${i}` } } })),
+          pagination: { has_next: false, offset: '2000', limit: '1000', total: '2150' }
+        };
+      }
+      if (path === '/thorchain/queue') return { outbound: 0 };
+      return [];
+    }
+  });
+
+  assert.equal(snap.payload.raw.limitSwaps.limit_swaps.length, 2150);
+  assert.deepEqual(
+    fetchedPaths.filter((p) => p.includes('limit_swaps')),
+    [
+      '/thorchain/queue/limit_swaps?limit=1000&offset=0',
+      '/thorchain/queue/limit_swaps?limit=1000&offset=1000',
+      '/thorchain/queue/limit_swaps?limit=1000&offset=2000'
+    ]
+  );
+  // Only the genuine market streaming swap promotes to completedStreamingSwaps, not the leaked limit swap.
+  assert.deepEqual(
+    snap.payload.raw.completedStreamingSwaps.map((s) => s.tx_id),
+    ['MARKET_MULTI_BLOCK']
+  );
 });
