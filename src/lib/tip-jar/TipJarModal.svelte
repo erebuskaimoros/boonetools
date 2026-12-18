@@ -7,7 +7,14 @@
   import { planSendRune } from '../position-tracker/memos.js';
   import { fmtAmount, shortAddr, txUrl } from '../position-tracker/format.js';
   import '../position-tracker/tracker.css';
-  import { DEFAULT_NATIVE_FEE_RUNE, TIP_JAR_ADDRESS, TIP_PRESETS_USD, runeForUsd, tipAmountProblem } from './tip-jar.js';
+  import {
+    DEFAULT_NATIVE_FEE_RUNE,
+    TIP_JAR_ADDRESS,
+    TIP_JAR_XMR_ADDRESS,
+    TIP_PRESETS_USD,
+    runeForUsd,
+    tipAmountProblem
+  } from './tip-jar.js';
 
   const dispatch = createEventDispatcher();
   const accountKey = (account) => `${account.provider}:${account.address}`;
@@ -28,6 +35,8 @@
   let errorText = '';
   let copyState = '';
   let copyTimer;
+  let xmrCopyState = '';
+  let xmrCopyTimer;
   let amountInput;
 
   $: thorAccounts = $walletAccounts.filter((account) => account.network === 'THOR');
@@ -53,7 +62,10 @@
     if (!amount && presetUsd) amount = runeForUsd(presetUsd, runePriceUsd);
   });
 
-  onDestroy(() => clearTimeout(copyTimer));
+  onDestroy(() => {
+    clearTimeout(copyTimer);
+    clearTimeout(xmrCopyTimer);
+  });
 
   async function loadBalance(address) {
     const request = ++balanceRequest;
@@ -83,6 +95,17 @@
     }
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => { copyState = ''; }, 2000);
+  }
+
+  async function copyXmrAddress() {
+    try {
+      await navigator.clipboard.writeText(TIP_JAR_XMR_ADDRESS);
+      xmrCopyState = 'copied';
+    } catch {
+      xmrCopyState = 'failed';
+    }
+    clearTimeout(xmrCopyTimer);
+    xmrCopyTimer = setTimeout(() => { xmrCopyState = ''; }, 2000);
   }
 
   async function send() {
@@ -124,9 +147,15 @@
     }
     const tag = event.target?.tagName;
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    if (!typing && !event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'c' && phase === 'form') {
-      event.preventDefault();
-      copyAddress();
+    if (!typing && !event.metaKey && !event.ctrlKey && !event.altKey && phase === 'form') {
+      const lower = event.key.toLowerCase();
+      if (lower === 'c') {
+        event.preventDefault();
+        copyAddress();
+      } else if (lower === 'x') {
+        event.preventDefault();
+        copyXmrAddress();
+      }
     }
   }
 </script>
@@ -153,6 +182,16 @@
             <span class="bracket">[</span><span class="key">c</span><span class="bracket">]</span>
             {copyState === 'copied' ? 'copied' : copyState === 'failed' ? 'copy blocked' : 'copy address'}
           </button>
+        </div>
+        <div class="tip-alt">
+          <span class="modal-label">or send xmr to</span>
+          <div class="tip-to">
+            <code class="tip-address tip-address--xmr">{TIP_JAR_XMR_ADDRESS}</code>
+            <button class="bracket-btn" type="button" on:click={copyXmrAddress}>
+              <span class="bracket">[</span><span class="key">x</span><span class="bracket">]</span>
+              {xmrCopyState === 'copied' ? 'copied' : xmrCopyState === 'failed' ? 'copy blocked' : 'copy xmr'}
+            </button>
+          </div>
         </div>
         <p class="hint">Tips go to boonew, who builds and runs boone.tools. Thank you.</p>
       </div>
@@ -286,6 +325,12 @@
     flex-wrap: wrap;
   }
 
+  .tip-alt {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid #1e1e1e;
+  }
+
   .tip-address {
     flex: 1 1 260px;
     min-width: 0;
@@ -293,6 +338,11 @@
     font-family: 'JetBrains Mono', monospace;
     font-size: 12px;
     word-break: break-all;
+  }
+
+  .tip-address--xmr {
+    font-size: 11px;
+    line-height: 1.45;
   }
 
   .tip-from {

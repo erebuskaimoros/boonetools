@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { TIP_JAR_ADDRESS, TIP_PRESETS_USD, runeForUsd, tipAmountProblem } from '../src/lib/tip-jar/tip-jar.js';
+import { TIP_JAR_ADDRESS, TIP_JAR_XMR_ADDRESS, TIP_PRESETS_USD, runeForUsd, tipAmountProblem } from '../src/lib/tip-jar/tip-jar.js';
 import { planSendRune } from '../src/lib/position-tracker/memos.js';
 
 test('the modal prefills $3 of RUNE, rounded up so the tip is never short', () => {
@@ -29,4 +29,9 @@ test('a tip is a plain MsgSend of RUNE to a thor1 address, with no memo', async 
   );
   assert.throws(() => planSendRune({ amount: '1', recipient: 'bc1qz375gdj6hdd7wr54nfnr2lvssfesna23njrx7a' }), /thor1/);
   assert.throws(() => planSendRune({ amount: '-1', recipient: TIP_JAR_ADDRESS }), /positive/);
+});
+
+test('the tip jar exposes a valid Monero donation address', () => {
+  assert.match(TIP_JAR_XMR_ADDRESS, /^4[0-9A-Za-z]{94}$/);
+  assert.equal(TIP_JAR_XMR_ADDRESS, '48maRQjKoDmah4ZCPnKZaCU5G3Ksh1MmwUVLMeFxfMk2MRwjArV3nW9fHMXkiGhecXJvhugf4DevsbmUh6PFhubd15mjEfQ');
 });

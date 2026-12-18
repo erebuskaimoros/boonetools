@@ -4,6 +4,7 @@
  */
 
 export const TIP_JAR_ADDRESS = 'thor194zytw9em6950gym75psq5qt6f2mt2le2nnnt8';
+export const TIP_JAR_XMR_ADDRESS = '48maRQjKoDmah4ZCPnKZaCU5G3Ksh1MmwUVLMeFxfMk2MRwjArV3nW9fHMXkiGhecXJvhugf4DevsbmUh6PFhubd15mjEfQ';
 
 /** Dollar presets offered in the send modal; the first is prefilled. */
 export const TIP_PRESETS_USD = [3, 5, 10];
