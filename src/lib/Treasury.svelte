@@ -1,22 +1,20 @@
 <script>
-  import { onDestroy, onMount } from 'svelte';
-  import { getAssetLogo, getChainLogo, getAssetDisplayName } from '$lib/constants/assets';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { getAssetLogo, getChainLogo } from '$lib/constants/assets';
   import { formatLocalDateTime } from '$lib/utils/datetime';
   import {
     formatCryptoAmount,
     formatUSD,
     formatUSDWithDecimals,
-    getAddressSuffix,
     shortenAddress
   } from '$lib/utils/formatting';
   import { getExplorerUrl } from '$lib/utils/network';
   import { createVisiblePoll } from '$lib/utils/visible-poll';
   import { fetchTreasurySnapshot } from '$lib/treasury/api';
+  import { accountKey, filterPositions, treasuryView } from './treasury/positions.js';
+  import TerminalAlert from './components/terminal/TerminalAlert.svelte';
 
   const REFRESH_INTERVAL_MS = 5 * 60_000;
-  const NOTE_TEXT =
-    'The Original section shows the live treasury module address, including module balances, LP positions, and any node bonds. Active THOR addresses include THOR balances, TCY staking positions, LP positions, and node bonds. External-chain addresses show native balances, and the New ETH Treasury also lists Ethereum ERC-20 holdings plus supported BSC, Avalanche, and Base balances for the same EVM address.';
-
   let loading = true;
   let refreshing = false;
   let error = null;
@@ -27,13 +25,21 @@
   let observedAt = null;
   let snapshotStale = false;
   let snapshotPartial = false;
-  let viewportWidth = 1440;
+  let scope = '';
+  let category = '';
+  let search = '';
+  let expanded = '';
+  let accountsOpen = false;
+  let dashboard;
+  let positionsWidth = 0;
   let poll = null;
   let activeController = null;
   let destroyed = false;
 
   function formatUsdValue(value) {
+    if (value == null) return 'Unpriced';
     if (!value) return '$0';
+    if (value < 0.01) return '<$0.01';
     return value < 100 ? formatUSDWithDecimals(value, 2) : formatUSD(value);
   }
 
@@ -52,27 +58,6 @@
     useImageFallback(event, '/assets/coins/fallback-logo.svg');
   }
 
-  /** @param {Event} event */
-  function useChainFallback(event) {
-    useImageFallback(event, '/assets/chains/fallback-logo.svg');
-  }
-
-  function hasKnownUsdValue(value) {
-    return value != null && Number.isFinite(value);
-  }
-
-  function formatHoldingUsdValue(holding) {
-    if (holding?.hasMissingPrice) {
-      if (hasKnownUsdValue(holding.usdValue) && holding.usdValue > 0) {
-        return `>= ${formatUsdValue(holding.usdValue)}`;
-      }
-
-      return 'Unpriced';
-    }
-
-    return formatUsdValue(holding?.usdValue || 0);
-  }
-
   function formatAmount(value) {
     if (!value) return '0.00';
 
@@ -81,254 +66,6 @@
     if (absoluteValue >= 1) return formatCryptoAmount(value, 4);
     if (absoluteValue >= 0.01) return formatCryptoAmount(value, 6);
     return formatCryptoAmount(value, 8);
-  }
-
-  function summarizeSection(entries) {
-    return entries.reduce(
-      (summary, entry) => {
-        summary.walletValue += entry.summary.walletValue;
-        summary.stakeValue += entry.summary.stakeValue || 0;
-        summary.lpValue += entry.summary.lpValue;
-        summary.bondValue += entry.summary.bondValue;
-        summary.totalValue += entry.summary.totalValue;
-        return summary;
-      },
-      {
-        addressCount: entries.length,
-        walletValue: 0,
-        stakeValue: 0,
-        lpValue: 0,
-        bondValue: 0,
-        totalValue: 0
-      }
-    );
-  }
-
-  function hasVisibleBalances(entry) {
-    return entry.balances.length > 0;
-  }
-
-  function hasVisibleStakes(entry) {
-    return (entry.stakedPositions || []).length > 0;
-  }
-
-  function hasVisibleBonds(entry) {
-    return entry.bonds.length > 0;
-  }
-
-  function shouldShowEntryEmptyState(entry) {
-    return !hasVisibleBalances(entry)
-      && !hasVisibleStakes(entry)
-      && entry.lpPositions.length === 0
-      && !entry.showLpSection
-      && !hasVisibleBonds(entry);
-  }
-
-  function usesCompactBondLayout(entry) {
-    return Boolean(
-      entry?.compactBondLayout &&
-        hasVisibleBalances(entry) &&
-        hasVisibleBonds(entry) &&
-        (entry.lpPositions.length > 0 || entry.showLpSection)
-    );
-  }
-
-  function sortHoldingsByValue(holdings) {
-    return holdings.slice().sort((left, right) => {
-      const leftValue = left.usdValue ?? left.amount;
-      const rightValue = right.usdValue ?? right.amount;
-      return rightValue - leftValue;
-    });
-  }
-
-  function buildConsolidatedBalances(entries) {
-    const balancesByAsset = new Map();
-
-    for (const entry of entries) {
-      for (const balance of entry.balances) {
-        const existing = balancesByAsset.get(balance.asset) || {
-          asset: balance.asset,
-          chain: balance.chain,
-          amount: 0,
-          usdValue: 0,
-          hasMissingPrice: false
-        };
-
-        existing.amount += Number(balance.amount || 0);
-        existing.usdValue += Number(balance.usdValue || 0);
-        existing.hasMissingPrice ||= balance.hasMissingPrice || !hasKnownUsdValue(balance.usdValue);
-        balancesByAsset.set(balance.asset, existing);
-      }
-    }
-
-    return sortHoldingsByValue(Array.from(balancesByAsset.values()));
-  }
-
-  function buildConsolidatedLpPositions(entries) {
-    const positionsByPool = new Map();
-
-    for (const entry of entries) {
-      for (const position of entry.lpPositions) {
-        const existing = positionsByPool.get(position.fullPool) || {
-          pool: position.pool,
-          fullPool: position.fullPool,
-          assetAmount: 0,
-          runeAmount: 0,
-          assetUsdValue: 0,
-          runeUsdValue: 0,
-          totalUsdValue: 0
-        };
-
-        existing.assetAmount += Number(position.assetAmount || 0);
-        existing.runeAmount += Number(position.runeAmount || 0);
-        existing.assetUsdValue += Number(position.assetUsdValue || 0);
-        existing.runeUsdValue += Number(position.runeUsdValue || 0);
-        existing.totalUsdValue += Number(position.totalUsdValue || 0);
-        positionsByPool.set(position.fullPool, existing);
-      }
-    }
-
-    return Array.from(positionsByPool.values()).sort(
-      (left, right) => right.totalUsdValue - left.totalUsdValue
-    );
-  }
-
-  function buildConsolidatedStakedPositions(entries) {
-    const positionsByAsset = new Map();
-
-    for (const entry of entries) {
-      for (const position of entry.stakedPositions || []) {
-        const existing = positionsByAsset.get(position.asset) || {
-          asset: position.asset,
-          chain: position.chain,
-          amount: 0,
-          usdValue: 0,
-          hasMissingPrice: false
-        };
-
-        existing.amount += Number(position.amount || 0);
-        existing.usdValue += Number(position.usdValue || 0);
-        existing.hasMissingPrice ||= position.hasMissingPrice || !hasKnownUsdValue(position.usdValue);
-        positionsByAsset.set(position.asset, existing);
-      }
-    }
-
-    return sortHoldingsByValue(Array.from(positionsByAsset.values()));
-  }
-
-  function buildConsolidatedBonds(entries) {
-    const bondsByNode = new Map();
-
-    for (const entry of entries) {
-      for (const bond of entry.bonds) {
-        const key = bond.nodeAddress.toLowerCase();
-        const existing = bondsByNode.get(key) || {
-          nodeAddress: bond.nodeAddress,
-          nodeStatus: bond.nodeStatus,
-          amount: 0
-        };
-
-        existing.amount += Number(bond.amount || 0);
-        if (existing.nodeStatus !== bond.nodeStatus) {
-          existing.nodeStatus = 'Mixed';
-        }
-        bondsByNode.set(key, existing);
-      }
-    }
-
-    return Array.from(bondsByNode.values()).sort((left, right) => right.amount - left.amount);
-  }
-
-  function buildConsolidatedSection(sourceSections = []) {
-    const entries = sourceSections.flatMap((section) => section.entries);
-
-    return {
-      key: 'consolidated',
-      title: 'Consolidated Positions',
-      description: `Aggregated balances, staked positions, LP positions, and node bonds across ${entries.length} tracked treasury addresses.`,
-      balances: buildConsolidatedBalances(entries),
-      stakedPositions: buildConsolidatedStakedPositions(entries),
-      lpPositions: buildConsolidatedLpPositions(entries),
-      bonds: buildConsolidatedBonds(entries),
-      summary: summarizeSection(entries)
-    };
-  }
-
-  function countUnpricedBalances(sourceSections = []) {
-    return sourceSections
-      .flatMap((section) => section.entries)
-      .flatMap((entry) => [...entry.balances, ...(entry.stakedPositions || [])])
-      .filter((balance) => balance.hasMissingPrice)
-      .length;
-  }
-
-  function getActiveTileColumnCount(width = viewportWidth) {
-    if (width <= 900) return 1;
-    if (width <= 1320) return 2;
-    return 3;
-  }
-
-  function estimateEntryTileWeight(entry) {
-    let weight = 140;
-
-    if (entry.entryError || shouldShowEntryEmptyState(entry)) {
-      return weight + 40;
-    }
-
-    const balanceWeight = hasVisibleBalances(entry) ? 36 + entry.balances.length * 38 : 0;
-    const stakeWeight = hasVisibleStakes(entry) ? 36 + entry.stakedPositions.length * 38 : 0;
-    const lpWeight =
-      entry.lpPositions.length > 0 || entry.showLpSection
-        ? 32 + Math.max(entry.lpPositions.length, 1) * 52
-        : 0;
-    const bondWeight = hasVisibleBonds(entry) ? 32 + entry.bonds.length * 38 : 0;
-
-    if (usesCompactBondLayout(entry)) {
-      return weight + Math.max(balanceWeight + bondWeight, lpWeight);
-    }
-
-    if (hasVisibleBalances(entry)) {
-      weight += balanceWeight;
-    }
-
-    if (hasVisibleStakes(entry)) {
-      weight += stakeWeight;
-    }
-
-    if (entry.lpPositions.length > 0 || entry.showLpSection) {
-      weight += lpWeight;
-    }
-
-    if (hasVisibleBonds(entry)) {
-      weight += bondWeight;
-    }
-
-    return weight;
-  }
-
-  function buildEntryColumns(entries = [], columnCount = 1) {
-    if (columnCount <= 1) {
-      return [entries];
-    }
-
-    const columns = Array.from({ length: columnCount }, () => []);
-    const columnHeights = Array(columnCount).fill(0);
-
-    for (const entry of entries) {
-      const targetColumn = columnHeights.indexOf(Math.min(...columnHeights));
-      columns[targetColumn].push(entry);
-      columnHeights[targetColumn] += estimateEntryTileWeight(entry);
-    }
-
-    return columns.filter((column) => column.length > 0);
-  }
-
-  function getSectionEntryColumns(section) {
-    if (section?.key !== 'active') {
-      return [section.entries];
-    }
-
-    return buildEntryColumns(section.entries, getActiveTileColumnCount());
   }
 
   function hydrateSnapshotEntry(entry) {
@@ -366,8 +103,9 @@
       sections = payload.sections.map((section) => ({
         ...section,
         entries: (section.entries || []).map(hydrateSnapshotEntry)
+          .sort((a, b) => b.summary.totalValue - a.summary.totalValue)
       }));
-      consolidatedSection = payload.consolidatedSection || buildConsolidatedSection(sections);
+      consolidatedSection = payload.consolidatedSection;
       observedAt = payload.observed_at
         || payload.source_updated_at
         || payload.as_of
@@ -379,13 +117,15 @@
       snapshotWarning = payload.stale
         ? 'Showing the last successful Treasury snapshot while providers recover.'
         : payload.partial
-          ? `${payload.warnings?.length || 1} provider segment${payload.warnings?.length === 1 ? '' : 's'} reused last successful data.`
+          ? payload.warnings?.length && payload.warnings.every(warning => String(warning).startsWith('Token prices:'))
+            ? 'Using cached token prices where available.'
+            : 'Some data is from an earlier snapshot.'
           : '';
     } catch (err) {
       if (destroyed || controller.signal.aborted || err?.name === 'AbortError') return;
       console.error('Failed to load Treasury snapshot:', err);
       if (hasExisting) {
-        snapshotWarning = 'Refresh unavailable; showing the last loaded Treasury snapshot.';
+        snapshotWarning = 'Refresh unavailable. Showing the last loaded snapshot.';
       } else {
         error = 'Failed to load Treasury Tracker.';
         sections = [];
@@ -400,8 +140,6 @@
     }
   }
 
-  $: totalSummary = summarizeSection(sections.flatMap((section) => section.entries));
-  $: unpricedBalanceCount = countUnpricedBalances(sections);
   $: freshnessState = snapshotStale ? 'STALE' : snapshotPartial ? 'PARTIAL' : 'SNAPSHOT';
 
   onMount(() => {
@@ -416,963 +154,506 @@
     poll?.stop();
     activeController?.abort();
   });
+
+  async function chooseScope(key) {
+    scope = key;
+    accountsOpen = false;
+    chooseCategory('');
+    await tick();
+    dashboard?.scrollIntoView({ block: 'start' });
+  }
+
+  function chooseCategory(key) {
+    category = key;
+    expanded = '';
+    search = '';
+  }
+
+  function share(value, total) {
+    if (value == null || !total) return '—';
+    const percent = value * 100 / total;
+    return percent > 0 && percent < 0.1 ? '<0.1%' : percent.toFixed(1) + '%';
+  }
+
+  $: view = treasuryView(sections, consolidatedSection, runePrice, scope);
+  $: positions = filterPositions(view.rows, category, search);
+  $: accounts = sections.flatMap(section => section.entries);
+  $: errors = view.entries.filter(entry => entry.entryError);
 </script>
 
-<svelte:window bind:innerWidth={viewportWidth} />
-
-<div class="tt">
-  {#if loading}
-    <div class="loading-wrap">Loading treasury balances...</div>
-  {:else if error}
-    <div class="loading-wrap err-text">{error}</div>
+{#snippet address(entry)}
+  {#if entry.explorerUrl}
+    <a href={entry.explorerUrl} target="_blank" rel="noreferrer" title={entry.address}
+      aria-label={'Open ' + entry.label + ' in explorer'}>{shortenAddress(entry.address, 5, 4)} ↗</a>
   {:else}
-    <div class="dashboard-header">
-      <div class="freshness-bar">
-        <div class="freshness-left">
-          <span class="status-pill" class:warn={snapshotStale || snapshotPartial}>
-            <span class="status-dot" class:ok={!snapshotStale && !snapshotPartial} class:warn={snapshotStale || snapshotPartial}></span>
-            {freshnessState}
-          </span>
-          <span class="observed-stamp">
-            OBSERVED <strong>{observedAt ? formatObservedAt(observedAt) : '—'}</strong>
-          </span>
-          <span class="cadence-meta">5M CADENCE</span>
-        </div>
-        <button
-          type="button"
-          class="refresh-btn"
-          on:click={() => loadTracker({ silent: true, forceRefresh: true })}
-          disabled={loading || refreshing}
-        >
-          <span class="bracket">[</span><span class="key">R</span><span class="bracket">]</span>
-          {refreshing ? 'refreshing' : 'refresh'}
-        </button>
-      </div>
-      <div class="metrics">
-        <div class="metric">
-          <div class="metric-val accent">{formatUSD(totalSummary.totalValue)}</div>
-          <div class="metric-key">TOTAL VALUE</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val">{formatUSD(sections.find((s) => s.key === 'original')?.summary.totalValue || 0)}</div>
-          <div class="metric-key">ORIGINAL</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val">{formatUSD(sections.find((s) => s.key === 'active')?.summary.totalValue || 0)}</div>
-          <div class="metric-key">ACTIVE</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val">{totalSummary.addressCount}</div>
-          <div class="metric-key">ADDRESSES</div>
-        </div>
-      </div>
-    </div>
+    <span title={entry.address}>{shortenAddress(entry.address, 5, 4)}</span>
+  {/if}
+{/snippet}
 
-    {#if unpricedBalanceCount > 0}
-      <div class="scope-note warn-text">
-        {unpricedBalanceCount} balance{unpricedBalanceCount === 1 ? '' : 's'} lack reliable pricing — excluded from USD totals.
+<div class="treasury" bind:this={dashboard}>
+  <header>
+    <h1>Treasury<span>_</span></h1>
+    {#if !loading && !error}
+      <div class="meta">
+        <span class="signal" class:warn={snapshotStale || snapshotPartial}>{freshnessState}</span>
+        <span>{observedAt ? formatObservedAt(observedAt) : '—'}</span>
+        <span>5m updates</span>
       </div>
     {/if}
+    <button class="refresh" disabled={loading || refreshing}
+      on:click={() => loadTracker({ forceRefresh: true })}>
+      <span>[↻]</span> {refreshing ? 'refreshing' : 'refresh'}
+    </button>
+  </header>
 
-    {#if snapshotWarning}
-      <div class="scope-note warn-text">{snapshotWarning}</div>
-    {/if}
-
-      {#if consolidatedSection}
-        <section class="data-section">
-          <div class="section-head">
-            <h3>CONSOLIDATED POSITIONS</h3>
-            <span class="section-sub">Across {consolidatedSection.summary.addressCount} addresses</span>
-            <div class="head-stats">
-              <span>Wallets <strong>{formatUSD(consolidatedSection.summary.walletValue)}</strong></span>
-              <span class="sep">|</span>
-              <span>Staked <strong>{formatUSD(consolidatedSection.summary.stakeValue || 0)}</strong></span>
-              <span class="sep">|</span>
-              <span>LP <strong>{formatUSD(consolidatedSection.summary.lpValue)}</strong></span>
-              <span class="sep">|</span>
-              <span>Bonds <strong>{formatUSD(consolidatedSection.summary.bondValue)}</strong></span>
-            </div>
-          </div>
-
-          <div class="consol-grid">
-            <div class="consol-col">
-              <div class="col-head">BALANCES</div>
-              {#if consolidatedSection.balances.length > 0}
-                {#each consolidatedSection.balances as balance}
-                  <div class="asset-row">
-                    <div class="asset-left">
-                      <div class="logo-wrap">
-                        <img src={getAssetLogo(balance.asset) || '/assets/coins/fallback-logo.svg'} alt={getAssetDisplayName(balance.asset)} class="asset-icon" on:error={useCoinFallback} />
-                        <div class="chain-badge"><img src={getChainLogo(balance.chain) || '/assets/chains/fallback-logo.svg'} alt={balance.chain} class="chain-icon" on:error={useChainFallback} /></div>
-                      </div>
-                      <span class="asset-name">{getAssetDisplayName(balance.asset)}</span>
-                    </div>
-                    <div class="asset-right">
-                      <span class="mono">{formatAmount(balance.amount)}</span>
-                      <span class="dim">{formatHoldingUsdValue(balance)}</span>
-                    </div>
-                  </div>
-                {/each}
-              {:else}
-                <div class="empty">No balances.</div>
-              {/if}
-            </div>
-
-            <div class="consol-col">
-              <div class="col-head">STAKED POSITIONS</div>
-              {#if (consolidatedSection.stakedPositions || []).length > 0}
-                {#each consolidatedSection.stakedPositions as position}
-                  <div class="asset-row">
-                    <div class="asset-left">
-                      <div class="logo-wrap">
-                        <img src={getAssetLogo(position.asset) || '/assets/coins/fallback-logo.svg'} alt={getAssetDisplayName(position.asset)} class="asset-icon" on:error={useCoinFallback} />
-                        <div class="chain-badge"><img src={getChainLogo(position.chain) || '/assets/chains/fallback-logo.svg'} alt={position.chain} class="chain-icon" on:error={useChainFallback} /></div>
-                      </div>
-                      <span class="asset-name">{getAssetDisplayName(position.asset)}</span>
-                    </div>
-                    <div class="asset-right">
-                      <span class="mono">{formatAmount(position.amount)}</span>
-                      <span class="dim">{formatHoldingUsdValue(position)}</span>
-                    </div>
-                  </div>
-                {/each}
-              {:else}
-                <div class="empty">No staked positions.</div>
-              {/if}
-            </div>
-
-            <div class="consol-col">
-              <div class="col-head">LP POSITIONS</div>
-              {#if consolidatedSection.lpPositions.length > 0}
-                {#each consolidatedSection.lpPositions as position}
-                  <div class="lp-row">
-                    <div class="lp-top">
-                      <div class="asset-left">
-                        <div class="logo-wrap">
-                          <img src={getAssetLogo(position.fullPool) || '/assets/coins/fallback-logo.svg'} alt={position.pool} class="asset-icon" on:error={useCoinFallback} />
-                          <div class="chain-badge"><img src={getChainLogo(position.fullPool.split('.')[0]) || '/assets/chains/fallback-logo.svg'} alt={position.fullPool.split('.')[0]} class="chain-icon" on:error={useChainFallback} /></div>
-                        </div>
-                        <span class="asset-name">{position.pool}</span>
-                      </div>
-                      <strong class="mono">{formatUsdValue(position.totalUsdValue)}</strong>
-                    </div>
-                    <div class="lp-detail">
-                      <span>{formatAmount(position.assetAmount)} {position.pool} <span class="dim">{formatUsdValue(position.assetUsdValue)}</span></span>
-                      <span>{formatAmount(position.runeAmount)} RUNE <span class="dim">{formatUsdValue(position.runeUsdValue)}</span></span>
-                    </div>
-                  </div>
-                {/each}
-              {:else}
-                <div class="empty">No LP positions.</div>
-              {/if}
-            </div>
-
-            <div class="consol-col">
-              <div class="col-head">NODE BONDS</div>
-              {#if consolidatedSection.bonds.length > 0}
-                {#each consolidatedSection.bonds as bond}
-                  <div class="asset-row">
-                    <div class="asset-left">
-                      <span class="bond-tag">{getAddressSuffix(bond.nodeAddress, 4)}</span>
-                      <span class="dim">{bond.nodeStatus}</span>
-                    </div>
-                    <div class="asset-right">
-                      <span class="mono">{formatAmount(bond.amount)} RUNE</span>
-                      <span class="dim">{formatUsdValue(bond.amount * runePrice)}</span>
-                    </div>
-                  </div>
-                {/each}
-              {:else}
-                <div class="empty">No bonds.</div>
-              {/if}
-            </div>
-          </div>
-        </section>
-      {/if}
-
-      {#each sections as section}
-        <section class="data-section">
-          <div class="section-head">
-            <h3>{section.title}</h3>
-            <span class="section-sub">{section.description}</span>
-            <div class="head-stats">
-              <span>W <strong>{formatUSD(section.summary.walletValue)}</strong></span>
-              <span class="sep">|</span>
-              <span>S <strong>{formatUSD(section.summary.stakeValue || 0)}</strong></span>
-              <span class="sep">|</span>
-              <span>LP <strong>{formatUSD(section.summary.lpValue)}</strong></span>
-              <span class="sep">|</span>
-              <span>B <strong>{formatUSD(section.summary.bondValue)}</strong></span>
-              <span class="sep">|</span>
-              <span>Total <strong class="accent">{formatUSD(section.summary.totalValue)}</strong></span>
-            </div>
-          </div>
-
-          <div
-            class="entries-grid"
-            class:entries-grid--tiled={section.key === 'active' && getActiveTileColumnCount() > 1}
-            style={`--entry-columns: ${section.key === 'active' ? getActiveTileColumnCount() : 1};`}
-          >
-            {#each getSectionEntryColumns(section) as column}
-              <div class="entry-column">
-                {#each column as entry}
-                  <div class="entry">
-                    <div class="entry-head">
-                      <div class="entry-id">
-                        <div class="logo-wrap">
-                          <img src={getAssetLogo(entry.primaryAsset) || '/assets/coins/fallback-logo.svg'} alt={entry.label} class="asset-icon" on:error={useCoinFallback} />
-                          <div class="chain-badge"><img src={getChainLogo(entry.chain) || '/assets/chains/fallback-logo.svg'} alt={entry.chain} class="chain-icon" on:error={useChainFallback} /></div>
-                        </div>
-                        <span class="entry-name">{entry.label}</span>
-                        <span class="chain-tag">{entry.chain}</span>
-                        {#if entry.explorerUrl}
-                          <a class="entry-addr" href={entry.explorerUrl} target="_blank" rel="noreferrer" title={entry.address}>{shortenAddress(entry.address, 12, 8)}</a>
-                        {:else}
-                          <span class="entry-addr">{shortenAddress(entry.address, 12, 8)}</span>
-                        {/if}
-                      </div>
-                      <div class="entry-summary">
-                        <span>W {formatUsdValue(entry.summary.walletValue)}</span>
-                        <span class="sep">|</span>
-                        <span>S {formatUsdValue(entry.summary.stakeValue || 0)}</span>
-                        <span class="sep">|</span>
-                        <span>LP {formatUsdValue(entry.summary.lpValue)}</span>
-                        <span class="sep">|</span>
-                        <span>B {formatUsdValue(entry.summary.bondValue)}</span>
-                        <span class="sep">|</span>
-                        <strong class="accent">{formatUsdValue(entry.summary.totalValue)}</strong>
-                      </div>
-                    </div>
-
-                    {#if entry.entryError}
-                      <div class="entry-err">{entry.entryError}</div>
-                    {:else if shouldShowEntryEmptyState(entry)}
-                      <div class="empty">No balances or positions found.</div>
-                    {:else}
-                      <div class="entry-body" class:entry-body--compact-bonds={usesCompactBondLayout(entry)}>
-                        {#if hasVisibleBalances(entry)}
-                          <div class="detail-block detail-block--balances">
-                            <div class="detail-label">BALANCES</div>
-                            {#each entry.balances as balance}
-                              <div class="asset-row">
-                                <div class="asset-left">
-                                  <div class="logo-wrap sm">
-                                    <img src={getAssetLogo(balance.asset) || '/assets/coins/fallback-logo.svg'} alt={getAssetDisplayName(balance.asset)} class="asset-icon" on:error={useCoinFallback} />
-                                    <div class="chain-badge"><img src={getChainLogo(balance.chain) || '/assets/chains/fallback-logo.svg'} alt={balance.chain} class="chain-icon" on:error={useChainFallback} /></div>
-                                  </div>
-                                  <span class="asset-name">{balance.displayName || getAssetDisplayName(balance.asset)}</span>
-                                </div>
-                                <div class="asset-right">
-                                  <span class="mono">{formatAmount(balance.amount)}</span>
-                                  <span class="dim">{formatHoldingUsdValue(balance)}</span>
-                                </div>
-                              </div>
-                            {/each}
-                          </div>
-                        {/if}
-
-                        {#if hasVisibleStakes(entry)}
-                          <div class="detail-block detail-block--stakes">
-                            <div class="detail-label">STAKED POSITIONS</div>
-                            {#each entry.stakedPositions as position}
-                              <div class="asset-row">
-                                <div class="asset-left">
-                                  <div class="logo-wrap sm">
-                                    <img src={getAssetLogo(position.asset) || '/assets/coins/fallback-logo.svg'} alt={getAssetDisplayName(position.asset)} class="asset-icon" on:error={useCoinFallback} />
-                                    <div class="chain-badge"><img src={getChainLogo(position.chain) || '/assets/chains/fallback-logo.svg'} alt={position.chain} class="chain-icon" on:error={useChainFallback} /></div>
-                                  </div>
-                                  <span class="asset-name">{getAssetDisplayName(position.asset)}</span>
-                                </div>
-                                <div class="asset-right">
-                                  <span class="mono">{formatAmount(position.amount)}</span>
-                                  <span class="dim">{formatHoldingUsdValue(position)}</span>
-                                </div>
-                              </div>
-                            {/each}
-                          </div>
-                        {/if}
-
-                        {#if entry.lpPositions.length > 0 || entry.showLpSection}
-                          <div class="detail-block detail-block--lp">
-                            <div class="detail-label">LP POSITIONS</div>
-                            {#if entry.lpPositions.length > 0}
-                              {#each entry.lpPositions as position}
-                                <div class="lp-row">
-                                  <div class="lp-top">
-                                    <div class="asset-left">
-                                      <div class="logo-wrap sm">
-                                        <img src={getAssetLogo(position.fullPool) || '/assets/coins/fallback-logo.svg'} alt={position.pool} class="asset-icon" on:error={useCoinFallback} />
-                                        <div class="chain-badge"><img src={getChainLogo(position.fullPool.split('.')[0]) || '/assets/chains/fallback-logo.svg'} alt={position.fullPool.split('.')[0]} class="chain-icon" on:error={useChainFallback} /></div>
-                                      </div>
-                                      <span class="asset-name">{position.pool}</span>
-                                    </div>
-                                    <strong class="mono">{formatUsdValue(position.totalUsdValue)}</strong>
-                                  </div>
-                                  <div class="lp-detail">
-                                    <span>{formatAmount(position.assetAmount)} {position.pool} <span class="dim">{formatUsdValue(position.assetUsdValue)}</span></span>
-                                    <span>{formatAmount(position.runeAmount)} RUNE <span class="dim">{formatUsdValue(position.runeUsdValue)}</span></span>
-                                  </div>
-                                </div>
-                              {/each}
-                            {:else}
-                              <div class="empty">No active LP positions.</div>
-                            {/if}
-                          </div>
-                        {/if}
-
-                        {#if hasVisibleBonds(entry)}
-                          <div class="detail-block detail-block--bonds">
-                            <div class="detail-label">NODE BONDS</div>
-                            {#each entry.bonds as bond}
-                              <div class="asset-row">
-                                <div class="asset-left">
-                                  <span class="bond-tag">{getAddressSuffix(bond.nodeAddress, 4)}</span>
-                                  <span class="dim">{bond.nodeStatus}</span>
-                                </div>
-                                <div class="asset-right">
-                                  <span class="mono">{formatAmount(bond.amount)} RUNE</span>
-                                  <span class="dim">{formatUsdValue(bond.amount * runePrice)}</span>
-                                </div>
-                              </div>
-                            {/each}
-                          </div>
-                        {/if}
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
+  {#if loading}
+    <p role="status">Loading treasury balances…</p>
+  {:else if error}
+    <TerminalAlert tone="err">{error}</TerminalAlert>
+  {:else}
+    <section class="summary" aria-label="Treasury allocation">
+      <div class="valuation">
+        <div class="caption">{view.scope ? view.name : 'Total treasury value'}</div>
+        <div class="total">{formatUsdValue(view.total)}</div>
+        {#if view.scope}
+          <button class="back" on:click={() => chooseScope('')}>← All addresses</button>
+        {:else}
+          <div class="split">
+            {#each sections as section}
+              <button on:click={() => chooseScope(section.key)}>
+                <span class="caption">{section.title} <small>{share(section.summary.totalValue, view.total)}</small></span>
+                <strong>{formatUsdValue(section.summary.totalValue)}</strong>
+              </button>
             {/each}
           </div>
-        </section>
-      {/each}
-    {/if}
+        {/if}
+      </div>
+      <div class="allocation">
+        <div class="ring" aria-hidden="true">
+          <svg viewBox="0 0 100 100" fill="none" stroke-width="12">
+            <circle cx="50" cy="50" r="43" stroke="var(--term-border)" />
+            {#each view.allocations as part}
+              {#if part.percent > 0}
+                {@const gap = part.percent >= 100 ? 0 : Math.min(0.55, part.percent / 3)}
+                <circle cx="50" cy="50" r="43" pathLength="100" stroke={part.color}
+                  stroke-dasharray={part.percent - gap + ' 100'} stroke-dashoffset={-part.offset - gap / 2} />
+              {/if}
+            {/each}
+          </svg>
+          <div><strong>{view.entries.length}</strong>{view.entries.length === 1 ? 'Address' : 'Addresses'}</div>
+        </div>
+        <div class="key">
+          {#each view.allocations as part}
+            <button class:chosen={category === part.key} aria-pressed={category === part.key}
+              on:click={() => chooseCategory(category === part.key ? '' : part.key)}>
+              <i style:background={part.color}></i>
+              <span>{part.label}</span>
+              <strong>{formatUsdValue(part.value)}</strong>
+              <span>{share(part.value, view.total)}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+      {#if snapshotWarning || view.unpriced || errors.length}
+        <div class="notice">
+          {#if view.unpriced}
+            <button aria-pressed={category === 'unpriced'} on:click={() => chooseCategory(category === 'unpriced' ? '' : 'unpriced')}>
+              {view.unpriced} unpriced balance{view.unpriced === 1 ? '' : 's'}
+            </button> excluded from USD totals.
+          {/if}
+          {snapshotWarning}
+          {#each errors as entry}<div>{entry.label} — {entry.entryError}</div>{/each}
+        </div>
+      {/if}
+    </section>
+
+    <div class="workspace">
+      <aside aria-label="Filter by address">
+        <div class="panel-head desktop">
+          <h2>Addresses</h2>
+          <button class="reset" class:chosen={!view.scope} on:click={() => chooseScope('')}>[All {accounts.length}]</button>
+        </div>
+        <button class="mobile-toggle" aria-expanded={accountsOpen} on:click={() => accountsOpen = !accountsOpen}>
+          <span>Addresses</span> <strong>{view.scope ? view.name : 'All ' + accounts.length}</strong> {accountsOpen ? '▴' : '▾'}
+        </button>
+        <div class="accounts" class:open={accountsOpen}>
+          <button class="mobile-all" on:click={() => chooseScope('')}>All {accounts.length} addresses</button>
+          {#each sections as section}
+            <button class="group" aria-pressed={section.key === view.scope} on:click={() => chooseScope(section.key === view.scope ? '' : section.key)}>
+              <span>{section.title} · {section.entries.length}</span>
+              <strong>{formatUsdValue(section.summary.totalValue)}</strong>
+            </button>
+            {#each section.entries as entry}
+              {@const selected = accountKey(entry) === view.scope}
+              <div class="account" class:selected>
+                <button aria-pressed={selected} on:click={() => chooseScope(selected ? '' : accountKey(entry))}>
+                  <img src={getChainLogo(entry.chain)} on:error={useCoinFallback} alt={entry.chain} />
+                  <span>{entry.label}</span>
+                  <strong>{entry.entryError ? '—' : formatUsdValue(entry.summary.totalValue)}</strong>
+                </button>
+                <div class="link">{@render address(entry)}</div>
+              </div>
+            {/each}
+          {/each}
+        </div>
+      </aside>
+
+      <section class="positions" bind:clientWidth={positionsWidth} aria-label="Treasury positions">
+        <div class="panel-head">
+          <h2>Positions <span>{positions.length}</span></h2>
+          <input type="search" placeholder="Filter…" aria-label="Filter positions" bind:value={search} />
+        </div>
+        <div class="tabs" role="group" aria-label="Position type">
+          <button aria-pressed={!category} on:click={() => chooseCategory('')}>All</button>
+          {#if category !== 'unpriced'}
+            {#each view.allocations as part}
+              <button aria-pressed={category === part.key} on:click={() => chooseCategory(part.key)}>
+                {part.tab} <span>{part.count}</span>
+              </button>
+            {/each}
+          {:else}
+            <button aria-pressed="true" on:click={() => chooseCategory('')}>Unpriced ×</button>
+          {/if}
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Position</th>
+              <th class="kind">Type</th>
+              <th>Amount</th>
+              <th>Value USD</th>
+              <th class="weight">Share</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each positions as row (row.id)}
+              {@const item = row.item}
+              {@const isOpen = expanded === row.id}
+              <tr class="holding" class:expanded={isOpen} style:--color={row.category.color}>
+                <td>
+                  <button class="disclose" aria-expanded={isOpen} on:click={() => expanded = isOpen ? '' : row.id}>
+                    <span class="arrow">{isOpen ? '▾' : '▸'}</span>
+                    <img src={getAssetLogo(item.fullPool || item.asset || 'THOR.RUNE') || '/assets/coins/fallback-logo.svg'} alt="" on:error={useCoinFallback} />
+                    <span class="name">{row.name}
+                      <small><span class="compact-type">{row.category.type} · </span>{item.nodeStatus || row.chain}</small>
+                    </span>
+                  </button>
+                </td>
+                <td class="kind"><i></i>{row.category.type}</td>
+                <td class="quantity">
+                  {#if item.fullPool}
+                    {formatAmount(item.assetAmount)} {item.pool}
+                    <small>{formatAmount(item.runeAmount)} RUNE</small>
+                  {:else}
+                    {formatAmount(item.amount)}{item.nodeAddress ? ' RUNE' : ''}
+                  {/if}
+                </td>
+                <td class="value" class:missing={item.hasMissingPrice || row.value == null}>
+                  {item.hasMissingPrice && row.value ? '≥ ' : ''}{formatUsdValue(row.value)}
+                  <small>{share(row.value, view.total)}</small>
+                </td>
+                <td class="weight">
+                  {share(row.value, view.total)}
+                  {#if row.value && view.total}
+                    <div class="track"><span style:width={row.value * 100 / view.total + '%'}></span></div>
+                  {/if}
+                </td>
+              </tr>
+              {#if isOpen}
+                <tr class="details">
+                  <td colspan={positionsWidth <= 590 ? 3 : 5}>
+                    <div class="identifier">{item.fullPool || item.asset || item.nodeAddress}</div>
+                    {#each row.sources as source}
+                      <div class="source">
+                        <div>{source.entry.label} {@render address(source.entry)}</div>
+                        {#if item.fullPool}
+                          <span>{formatAmount(source.item.assetAmount)} {item.pool}</span>
+                          <strong>{formatUsdValue(source.item.assetUsdValue)}</strong>
+                          <span>{formatAmount(source.item.runeAmount)} RUNE</span>
+                          <strong>{formatUsdValue(source.item.runeUsdValue)}</strong>
+                        {:else}
+                          <span>{formatAmount(source.item.amount)} {item.nodeAddress ? 'RUNE' : row.name}</span>
+                          <strong>{formatUsdValue(source.value)}</strong>
+                        {/if}
+                      </div>
+                    {/each}
+                  </td>
+                </tr>
+              {/if}
+            {:else}
+              <tr><td class="empty" colspan={positionsWidth <= 590 ? 3 : 5}>
+                {#if category || search}
+                  No matching positions. <button class="reset" on:click={() => chooseCategory('')}>[Clear filters]</button>
+                {:else}
+                  No positions to display.
+                {/if}
+              </td></tr>
+            {/each}
+          </tbody>
+        </table>
+      </section>
+    </div>
+  {/if}
 </div>
 
 <style>
-  .tt {
+  .treasury {
+    --line: 1px solid var(--term-border);
+    --muted: var(--term-text-6);
+    --green: var(--term-accent);
+    --pad: clamp(12px, 1.5vw, 22px);
     container: treasury / inline-size;
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    font-family: 'DM Sans', -apple-system, sans-serif;
-    color: var(--term-text-body, #e8e8e8);
+    padding: 20px var(--pad) 48px;
+    max-width: 1440px;
+    margin: 0 auto;
+    color: var(--term-text);
+    font: 500 12px/1.45 var(--term-font-mono);
+    font-variant-numeric: tabular-nums;
   }
-
-  .loading-wrap {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 60px 20px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    color: var(--term-text-3);
-  }
-
-  .err-text { color: #cc4444; }
-
-  .dashboard-header {
-    background: #0d0d0d;
-  }
-
-  .freshness-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 8px 16px;
-    background: #0a0a0a;
-    border-bottom: 1px solid #1a1a1a;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    color: var(--term-text-4);
-  }
-
-  .freshness-left {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 10px 14px;
-  }
-
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 7px;
-    border: 1px solid rgba(0, 204, 102, 0.35);
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    color: #00cc66;
-    text-transform: uppercase;
-  }
-
-  .status-pill.warn {
-    border-color: rgba(212, 160, 23, 0.4);
-    color: #d4a017;
-  }
-
-  .status-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #666;
-  }
-
-  .status-dot.ok {
-    background: #00cc66;
-    box-shadow: 0 0 6px rgba(0, 204, 102, 0.4);
-  }
-
-  .status-dot.warn {
-    background: #d4a017;
-  }
-
-  .observed-stamp strong {
-    color: var(--term-text-2, #d8d8d8);
-    font-weight: 600;
-  }
-
-  .cadence-meta {
-    color: var(--term-text-5);
-  }
-
-  .refresh-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 5px 10px;
-    background: transparent;
-    border: 1px solid #1a1a1a;
-    color: var(--term-text-2, #d8d8d8);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    cursor: pointer;
-    transition: border-color 0.15s ease, color 0.15s ease;
-  }
-
-  .refresh-btn .bracket {
-    color: var(--term-text-5);
-  }
-
-  .refresh-btn .key {
-    color: #00cc66;
-    font-weight: 700;
-  }
-
-  .refresh-btn:hover:not(:disabled) {
-    border-color: #00cc66;
-    color: #00cc66;
-  }
-
-  .refresh-btn:disabled {
-    opacity: 0.5;
-    cursor: wait;
-  }
-
-  .metrics {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-    border-bottom: 1px solid #1a1a1a;
-    background: #0d0d0d;
-  }
-
-  .metric {
-    padding: 20px 16px;
-    border-right: 1px solid #1a1a1a;
-    text-align: center;
-  }
-
-  .metric:last-child { border-right: none; }
-
-  .metric-val {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 26px;
-    font-weight: 700;
-    color: var(--term-text-body, #e8e8e8);
-    letter-spacing: -0.02em;
-    line-height: 1;
-    margin-bottom: 8px;
-  }
-
-  .metric-val.accent { color: #00cc66; }
-
-  .metric-key {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    color: var(--term-text-4);
-    text-transform: uppercase;
-  }
-
-  .scope-note {
-    padding: 8px 16px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-4);
-    line-height: 1.5;
-    background: #0a0a0a;
-    border-bottom: 1px solid #1a1a1a;
-  }
-
-  .warn-text { color: #d4a017; }
-
-  .data-section {
-    border-bottom: 1px solid #1a1a1a;
-  }
-
-  .section-head {
-    display: flex;
-    align-items: baseline;
-    gap: 12px;
-    padding: 14px 16px 10px;
-    background: #0a0a0a;
-    border-bottom: 1px solid #141414;
-    flex-wrap: wrap;
-  }
-
-  .section-head h3 {
+  .treasury :global(*) { font-family: var(--term-font-mono); box-sizing: border-box; }
+  button, input {
+    font: inherit;
+    color: inherit;
     margin: 0;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    color: var(--term-text-2);
-    text-transform: uppercase;
+    border: 0;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
   }
-
-  .section-sub {
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--term-text-5);
-  }
-
-  .head-stats {
-    margin-left: auto;
+  button { cursor: pointer; }
+  button:disabled { cursor: wait; opacity: .7; }
+  button:hover, a:hover, button.chosen, .back, .refresh span, .arrow { color: var(--green); }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 1px solid var(--green); outline-offset: -1px; }
+  a { color: var(--muted); text-decoration: none; }
+  header, .meta, .signal, .panel-head, h2, .tabs, .group, .disclose, .mobile-toggle {
     display: flex;
-    align-items: baseline;
-    gap: 6px;
-    font-family: 'JetBrains Mono', monospace;
+    align-items: center;
+  }
+  header { gap: 16px; margin-bottom: 16px; }
+  h1, h2 { margin: 0; text-transform: uppercase; }
+  h1 { font-size: 28px; font-weight: 800; line-height: 1.2; letter-spacing: .06em; margin-right: auto; }
+  h1 span { color: var(--green); }
+  @media (prefers-reduced-motion: no-preference) {
+    h1 span { animation: cursor 1s steps(1) infinite; }
+    @keyframes cursor { 50% { opacity: 0; } }
+  }
+  .meta, .caption, .group, th, .ring, .mobile-toggle, .reset {
     font-size: 11px;
-    color: var(--term-text-4);
-  }
-
-  .head-stats strong { color: var(--term-text-2, #d8d8d8); }
-  .sep { color: var(--term-text-7); margin: 0 2px; }
-  .accent { color: #00cc66; }
-
-  .consol-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 1px;
-    background: #1a1a1a;
-  }
-
-  .consol-col {
-    container: treasury-entry / inline-size;
-    background: #0d0d0d;
-  }
-
-  .col-head {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: .08em;
     font-weight: 600;
-    letter-spacing: 0.1em;
-    color: var(--term-text-4);
-    text-transform: uppercase;
-    padding: 10px 14px 8px;
-    border-bottom: 1px solid #141414;
   }
-
-  .asset-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 14px;
-    border-bottom: 1px solid #111;
-    transition: background 0.1s;
+  .meta { gap: 14px; letter-spacing: .03em; }
+  .signal { gap: 7px; color: var(--green); }
+  .signal::before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+  .signal.warn, .missing, .notice { color: var(--term-amber); }
+  .refresh, .back { border: var(--line); padding: 8px 12px; }
+  .refresh:hover, .back:hover { border-color: var(--green); }
+  .summary, aside, .positions { background: var(--term-surface); border: var(--line); min-width: 0; }
+  .summary { display: grid; grid-template-columns: 39% 1fr; }
+  .valuation { display: flex; flex-direction: column; justify-content: center; padding: 20px 24px; border-right: var(--line); }
+  .caption { letter-spacing: .1em; }
+  .total { color: var(--green); font-size: 30px; line-height: 1.2; font-weight: 800; margin: 6px 0 22px; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; }
+  .split button { text-align: left; }
+  .split button + button { border-left: var(--line); padding-left: 18px; }
+  .split button:hover .caption { color: var(--green); }
+  .split strong { display: block; font-size: 15px; margin-top: 3px; }
+  .split small { letter-spacing: 0; font-size: 11px; margin-left: 4px; }
+  .back { align-self: flex-start; }
+  .allocation { display: flex; align-items: center; gap: 2.6cqw; padding: 14px 2.3cqw; }
+  .ring { width: clamp(126px,14cqw,164px); position: relative; flex-shrink: 0; text-align: center; }
+  .ring svg { display: block; width: 100%; transform: rotate(-90deg); }
+  .ring div { position: absolute; inset: 0; display: grid; align-content: center; letter-spacing: .04em; }
+  .ring strong { color: var(--term-text); font-size: 23px; line-height: 1.25; }
+  .key { flex: 1; }
+  .key button {
+    width: 100%; display: grid; grid-template-columns: auto 1fr auto 52px;
+    align-items: center; gap: 12px; text-align: left; padding: 9px 0;
+    border-bottom: var(--line);
   }
-
-  .asset-row:hover { background: #141414; }
-  .asset-row:last-child { border-bottom: none; }
-
-  .asset-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .asset-name {
-    font-size: 13px;
-    color: var(--term-text-2, #d8d8d8);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .asset-right {
-    text-align: right;
-    flex-shrink: 0;
-  }
-
-  .asset-right .mono {
-    display: block;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    color: var(--term-text-2, #d8d8d8);
-  }
-
-  .asset-right .dim {
-    display: block;
+  .key button:last-child { border: 0; }
+  .key button span:last-child { text-align: right; color: var(--muted); }
+  .key strong { font-size: 13px; }
+  i { display: inline-block; background: var(--color); width: 8px; height: 8px; }
+  .notice {
+    grid-column: 1 / -1;
+    background: var(--term-amber-soft);
+    border-top: 1px solid var(--term-amber-edge);
+    padding: 8px var(--pad);
     font-size: 11px;
-    color: var(--term-text-4);
   }
-
-  .logo-wrap {
-    position: relative;
-    width: 24px;
-    height: 24px;
-    flex-shrink: 0;
-  }
-
-  .logo-wrap.sm {
-    width: 20px;
-    height: 20px;
-  }
-
-  .asset-icon {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  .chain-badge {
-    position: absolute;
-    right: -3px;
-    bottom: -3px;
-    width: 12px;
-    height: 12px;
-  }
-
-  .logo-wrap.sm .chain-badge {
-    width: 10px;
-    height: 10px;
-    right: -2px;
-    bottom: -2px;
-  }
-
-  .chain-icon {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  .lp-row {
-    padding: 8px 14px;
-    border-bottom: 1px solid #111;
-    transition: background 0.1s;
-  }
-
-  .lp-row:last-child { border-bottom: none; }
-  .lp-row:hover { background: #141414; }
-
-  .lp-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 4px;
-  }
-
-  .lp-top strong {
-    color: var(--term-text-2, #d8d8d8);
-    font-size: 12px;
-  }
-
-  .lp-detail {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding-left: 32px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-3);
-    line-height: 1.4;
-  }
-
-  .bond-tag {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    padding: 1px 6px;
-    background: rgba(85, 136, 204, 0.15);
-    color: #5588cc;
-    border-radius: 2px;
-  }
-
-  .entries-grid {
-    border-top: 1px solid #1a1a1a;
-  }
-
-  .entries-grid--tiled {
+  .notice button { color: inherit; border-bottom: 1px dashed; }
+  .notice button:hover { border-bottom-style: solid; }
+  .workspace {
     display: grid;
-    grid-template-columns: repeat(var(--entry-columns), minmax(0, 1fr));
-    gap: 14px;
-    padding: 14px;
-    background: #0a0a0a;
-    border-top: 1px solid #1a1a1a;
-  }
-
-  .entry-column {
-    container: treasury-entry / inline-size;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .entry {
-    background: #0d0d0d;
-    border-bottom: 1px solid #1a1a1a;
-  }
-
-  .entries-grid--tiled .entry {
-    margin: 0 0 14px;
-    border: 1px solid #1a1a1a;
-    box-sizing: border-box;
-  }
-
-  .entries-grid--tiled .entry:last-child {
-    margin-bottom: 0;
-  }
-
-  .entry-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px 16px;
-    background: #0a0a0a;
-    border-bottom: 1px solid #141414;
-    flex-wrap: wrap;
-  }
-
-  .entry-id {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .entry-name {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--term-text-2, #d8d8d8);
-    letter-spacing: 0.03em;
-  }
-
-  .chain-tag {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 2px;
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--term-text-3);
-  }
-
-  .entry-addr {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: #5588cc;
-    text-decoration: none;
-  }
-
-  .entry-addr:hover { color: #77aaee; text-decoration: underline; }
-
-  .entry-summary {
-    margin-left: auto;
-    display: flex;
-    align-items: baseline;
-    gap: 4px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    color: var(--term-text-4);
-    flex-shrink: 0;
-  }
-
-  .entry-summary strong { color: var(--term-text-2, #d8d8d8); }
-
-  .entry-err {
-    padding: 10px 16px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    color: #cc4444;
-    background: rgba(204, 68, 68, 0.08);
-  }
-
-  .entry-body {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    gap: 1px;
-    background: #1a1a1a;
-  }
-
-  .entry-body--compact-bonds {
-    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
-    grid-template-areas:
-      'balances lp'
-      'bonds lp';
+    grid-template-columns: clamp(300px, 31%, 390px) minmax(0, 1fr);
     align-items: start;
+    margin-top: 16px;
+    gap: 16px;
   }
-
-  .entry-body--compact-bonds .detail-block--balances {
-    grid-area: balances;
+  .positions { container: positions / inline-size; }
+  .panel-head { padding: 8px 16px; min-height: 52px; justify-content: space-between; gap: 8px; border-bottom: var(--line); }
+  h2, .mobile-toggle { color: white; font-weight: 700; letter-spacing: .08em; font-size: 13px; gap: 10px; }
+  h2::before, .mobile-toggle::before { content: ''; background: var(--green); width: 5px; height: 13px; }
+  h2 span { color: var(--muted); font-size: 11px; }
+  .reset { padding: 7px 0; }
+  .group {
+    width: 100%; justify-content: space-between; padding: 10px 14px;
+    background: var(--term-surface-deep); border-bottom: var(--line);
   }
-
-  .entry-body--compact-bonds .detail-block--bonds {
-    grid-area: bonds;
+  .group[aria-pressed=true], .group:hover, .selected button { color: var(--green); }
+  .group strong { letter-spacing: 0; font-size: 12px; }
+  .account { position: relative; border-bottom: var(--line); }
+  .account:last-child { border: 0; }
+  .account button {
+    display: grid; grid-template-columns: 24px minmax(0,1fr) auto;
+    gap: 10px; width: 100%; text-align: left; align-items: start;
+    padding: 12px 14px 29px;
   }
-
-  .entry-body--compact-bonds .detail-block--lp {
-    grid-area: lp;
-    align-self: stretch;
+  .account button span { font-weight: 600; overflow-wrap: anywhere; grid-column: 2; }
+  .account button img { position: absolute; top: calc(50% - 11px); }
+  .account button strong { align-self: center; }
+  .link { position: absolute; bottom: 8px; left: 48px; font-size: 11px; }
+  .link a { padding: 4px 0; }
+  .account:hover, .holding:hover, .source:hover { background: var(--term-surface-hover); }
+  .account.selected, .expanded { background: var(--term-accent-soft); }
+  .account.selected { border-left: 2px solid var(--green); }
+  .mobile-toggle, .mobile-all { display: none; }
+  input { min-width: 0; width: min(48%,220px); padding: 7px 10px; background: var(--term-surface-deep); border: var(--line); }
+  input::placeholder { color: var(--term-text-7); }
+  .tabs { padding: 0 12px; gap: 4px; flex-wrap: wrap; border-bottom: var(--line); }
+  .tabs button { font-size: 12px; font-weight: 600; padding: 12px; border-bottom: 2px solid transparent; }
+  .tabs span { font-size: 11px; color: var(--muted); margin-left: 3px; }
+  .tabs button[aria-pressed=true] { color: var(--green); border-color: var(--green); }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+  th, td { text-align: right; border-bottom: var(--line); padding: 9px 12px; }
+  th { position: sticky; top: 0; background: var(--term-surface-deep); z-index: 2; }
+  th:first-child, td:first-child, .kind { text-align: left; }
+  th:first-child { width: 28%; padding-left: 16px; }
+  th.kind { width: 15%; }
+  th:nth-child(3) { width: 26%; }
+  th.weight { width: 12%; }
+  td { overflow-wrap: anywhere; }
+  tr:last-child td { border-bottom: 0; }
+  .holding { position: relative; }
+  .holding td:first-child { padding: 0; }
+  .disclose { gap: 10px; padding: 10px 0 10px 14px; text-align: left; }
+  .disclose::after { content: ''; position: absolute; inset: 0; }
+  .disclose:focus-visible::after { outline: 1px solid var(--green); outline-offset: -1px; }
+  img { width: 23px; height: 23px; object-fit: contain; flex-shrink: 0; }
+  .name { font-size: 13px; font-weight: 700; min-width: 0; }
+  .name small, .quantity small, .value small { display: block; font-weight: 500; font-size: 11px; color: var(--muted); }
+  td.kind { font-size: 11px; white-space: nowrap; }
+  .kind i { width: 6px; height: 6px; margin-right: 7px; vertical-align: 1px; }
+  .value { font-weight: 700; }
+  .value small, .compact-type { display: none; }
+  .weight { font-size: 11px; color: var(--muted); }
+  .track { background: var(--term-border); height: 3px; margin-top: 5px; }
+  .track span { display: block; height: 100%; background: var(--color); }
+  .details td, .empty { padding: 12px 18px; text-align: left; background: var(--term-surface-deep); }
+  .identifier { color: var(--muted); font-size: 11px; }
+  .source { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 14px; padding-top: 10px; align-items: center; }
+  .source div { grid-row: 1 / 3; }
+  .source span { overflow-wrap: anywhere; }
+  .source a { display: block; font-size: 11px; }
+  .source span, .source strong { text-align: right; }
+  .source span { grid-column: 2; }
+  .empty { text-align: center; }
+  @container positions (max-width: 690px) {
+    td, th { padding: 9px 7px; }
+    .tabs button { padding: 12px 8px; }
+    .disclose { gap: 7px; padding-left: 9px; }
+    .name { font-size: 12px; }
+    .quantity { font-size: 11px; }
   }
-
-  .entry-body--compact-bonds .detail-block--bonds .asset-row {
-    padding-top: 6px;
-    padding-bottom: 6px;
+  @container positions (max-width: 590px) {
+    .kind, .weight { display: none; }
+    .name .compact-type { display: inline; color: var(--color); }
+    .value small { display: block; }
+    th:first-child { width: 39%; }
+    th:nth-child(3) { width: 34%; }
+    .source { grid-template-columns: 1fr auto; gap: 5px; }
+    .source div { grid-column: 1 / -1; grid-row: auto; }
+    .source a { display: inline; }
+    .source span { grid-column: 1; text-align: left; }
   }
+  @container positions (max-width: 440px) {
+    .tabs { gap: 0; padding: 0 5px; justify-content: space-between; }
+    .tabs button { padding: 12px 6px; font-size: 11px; }
+    .tabs span { display: none; }
 
-  .entry-body--compact-bonds .detail-block--bonds .detail-label {
-    padding-bottom: 2px;
+    .panel-head { padding: 7px 10px; }
+    .quantity, .value { padding: 6px 5px; font-size: 11px; }
+    .value { white-space: nowrap; }
+    .disclose { gap: 5px; padding-left: 5px; }
+    img { width: 18px; height: 18px; }
+    .name small { font-size: 11px; }
+    th { padding: 8px 5px; letter-spacing: .02em; }
+    .arrow { font-size: 10px; }
   }
-
-  .detail-block {
-    background: #0d0d0d;
+  @container treasury (max-width: 960px) {
+    .workspace { grid-template-columns: 1fr; gap: 10px; }
+    .desktop, .accounts { display: none; }
+    .accounts.open, .mobile-all { display: block; }
+    .mobile-all { color: var(--green); padding: 10px 14px; width: 100%; text-align: left; }
+    .mobile-toggle { display: flex; width: 100%; padding: 12px; font-size: 11px; text-align: left; }
+    .mobile-toggle strong { margin-left: auto; font-size: 11px; color: var(--green); letter-spacing: 0; }
+    .valuation { padding: 16px; }
+    .split button + button { padding-left: 10px; }
+    .key button { gap: 8px; }
   }
-
-  .detail-label {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    color: var(--term-text-5);
-    text-transform: uppercase;
-    padding: 8px 14px 4px;
+  @container treasury (max-width: 780px) {
+    .summary { grid-template-columns: 1fr; }
+    .valuation { display: grid; grid-template-columns: 1fr 1.5fr; border-right: 0; border-bottom: var(--line); align-items: center; }
+    .split, .back { grid-row: 1 / 3; grid-column: 2; }
+    .back { justify-self: end; align-self: center; }
+    .total { margin: 5px 0 0; font-size: 24px; }
+    .allocation { gap: 5cqw; padding: 10px 5cqw; }
+    .ring { width: 120px; }
+    .key button { padding: 7px 0; }
+    .meta span:last-child { display: none; }
   }
-
-  .empty {
-    padding: 16px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px;
-    color: var(--term-text-5);
+  @container treasury (max-width: 560px) {
+    header { flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    h1 { font-size: 22px; }
+    .meta { order: 1; width: 100%; justify-content: space-between; gap: 5px; font-size: 11px; }
+    .meta span:last-child { display: inline; }
+    .summary { grid-template-columns: minmax(0,1fr) clamp(82px, 28cqw, 120px); }
+    .allocation { display: contents; }
+    .ring { grid-area: 1 / 2; width: 100%; padding: 0 9px 0 0; align-self: center; }
+    .ring div { right: 9px; font-size: 0; }
+    .ring strong { display: none; }
+    .ring div::after { content: 'USD'; font-size: 11px; letter-spacing: .06em; }
+    .valuation { display: block; padding: 12px 6px 12px 12px; border: 0; }
+    .split small { display: none; }
+    .total { margin: 3px 0 12px; }
+    .split strong { font-size: 13px; }
+    .key { display: grid; grid-column: 1 / -1; grid-template-columns: 1fr 1fr; border-top: var(--line); }
+    .key button { grid-template-columns: auto 1fr auto; padding: 8px 11px; font-size: 11px; gap: 3px 6px; text-align: left; }
+    .key button:nth-child(odd) { border-right: var(--line); }
+    .key button:nth-child(3) { border-bottom: 0; }
+    .key button span:first-of-type { grid-column: 2 / -1; }
+    .key strong { grid-column: 1 / 3; }
+    .key strong { font-size: 11px; }
+    .workspace { margin-top: 10px; }
+    .notice { padding: 7px 10px; }
   }
-
-  .mono { font-family: 'JetBrains Mono', monospace; }
-  .dim { color: var(--term-text-4); }
-
-  @container treasury (max-width: 1180px) {
-    .consol-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @container treasury (max-width: 370px) {
+    .meta span:last-child { display: none; }
+    .key button { padding: 7px 9px; }
+    .total { font-size: 22px; }
+    .split strong { font-size: 12px; }
+    .split button + button { padding-left: 6px; }
+    .name { font-size: 11px; }
   }
-
-  @container treasury (max-width: 640px) {
-    .consol-grid { grid-template-columns: minmax(0, 1fr); }
+  @container positions (max-width: 345px) {
+    th:first-child { width: 36%; }
+    th:nth-child(3) { width: 35%; }
+    .disclose img { display: none; }
   }
-
-  @container treasury-entry (max-width: 600px) {
-    .entry-body {
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: none;
-    }
-
-    .entry-body--compact-bonds .detail-block--balances,
-    .entry-body--compact-bonds .detail-block--lp,
-    .entry-body--compact-bonds .detail-block--bonds {
-      grid-area: auto;
-    }
-
-    .asset-row, .lp-top { flex-wrap: wrap; }
-    .asset-right { margin-left: auto; }
-    .asset-name { white-space: normal; overflow-wrap: anywhere; }
-  }
-
-  @media (max-width: 900px) {
-    .entries-grid--tiled {
-      grid-template-columns: 1fr;
-      padding: 0;
-      background: transparent;
-      gap: 0;
-    }
-
-    .entries-grid--tiled .entry {
-      margin: 0;
-      border-left: none;
-      border-right: none;
-      border-top: none;
-    }
-
-    .metrics {
-      grid-template-columns: repeat(2, 1fr);
-    }
-
-    .metric:nth-child(n+3) {
-      border-top: 1px solid #1a1a1a;
-    }
-
-    .head-stats {
-      margin-left: 0;
-      flex-basis: 100%;
-    }
-
-    .entry-head {
-      flex-direction: column;
-      align-items: flex-start;
-    }
-
-    .entry-summary { margin-left: 0; }
-  }
-
   @media (max-width: 600px) {
-    .metric-val { font-size: 20px; }
-    .metric { padding: 14px 12px; }
-    .lp-detail { padding-left: 0; }
-  }
-
-  /* A desktop tile can be as narrow as a phone. */
-  @container treasury-entry (max-width: 500px) {
-    .entry-summary {
-      display: grid;
-      width: 100%;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 6px 12px;
-      overflow-wrap: anywhere;
-    }
-    .entry-summary .sep { display: none; }
-    .entry-summary strong { grid-column: 1 / -1; }
-    .entry-id { flex-wrap: wrap; width: 100%; }
-    .entry-addr { flex-basis: 100%; padding-block: 4px; }
-  }
-
-  @media (max-width: 640px) {
-    .head-stats {
-      display: grid;
-      width: 100%;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 6px 12px;
-      overflow-wrap: anywhere;
-    }
-    .head-stats .sep { display: none; }
-    .head-stats > span:not(.sep) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; }
-    .head-stats > span:last-child:nth-child(9) { grid-column: 1 / -1; }
-    .metric-val { font-size: clamp(16px, 5.4vw, 20px); }
-    .refresh-btn { min-height: 40px; }
+    .treasury { padding: 12px 8px 32px; }
   }
 </style>
