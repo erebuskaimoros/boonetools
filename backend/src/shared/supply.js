@@ -111,7 +111,8 @@ function extractTreasuryLiquidRuneByAddress(treasuryModel) {
       if (entry?.error) continue;
       const balances = Array.isArray(entry?.balances) ? entry.balances : [];
       const runeHolding = balances.find((item) => (
-        String(item?.denom || '').toLowerCase() === 'rune'
+        String(item?.asset || '').toUpperCase() === 'THOR.RUNE'
+        || String(item?.denom || '').toLowerCase() === 'rune'
         || String(item?.symbol || '').toUpperCase() === 'RUNE'
       ));
       const amount = runeHolding ? Number(runeHolding.amount) : 0;

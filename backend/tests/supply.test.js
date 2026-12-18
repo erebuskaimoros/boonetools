@@ -47,7 +47,9 @@ test('fetchLiveSupplySnapshot reuses thornode-core and treasury read models and 
 
   const treasuryEntries = SUPPLY_TREASURY_WALLETS.map((wallet, index) => ({
     address: wallet.address,
-    balances: index === 0 ? [{ denom: 'rune', symbol: 'RUNE', amount: 2_610_000 }] : []
+    balances: index === 0
+      ? [{ asset: 'THOR.RUNE', chain: 'THOR', amount: 2_590_000 }]
+      : (index === 1 ? [{ asset: 'THOR.RUNE', chain: 'THOR', amount: 20_000 }] : [])
   }));
 
   const live = await fetchLiveSupplySnapshot(null, {
