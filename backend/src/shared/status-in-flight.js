@@ -173,10 +173,68 @@ function extractMaxStreamingSwapHeight(streamingSwaps) {
   return maxHeight;
 }
 
+const DEFAULT_RAPID_SWAP_MAX_FALLBACK = 3;
+
+function resolveRapidSwapMaxFromMimir(mimir, fallback = DEFAULT_RAPID_SWAP_MAX_FALLBACK) {
+  if (!mimir || typeof mimir !== 'object') return fallback;
+  const upper = new Map(
+    Object.entries(mimir).map(([key, value]) => [String(key).toUpperCase(), Number(value)])
+  );
+  const enabled = Number(upper.get('ENABLEADVSWAPQUEUE') || 0) > 0;
+  if (!enabled) return 1;
+  const configured = Number(upper.get('ADVSWAPQUEUERAPIDSWAPMAX'));
+  if (Number.isFinite(configured) && configured >= 1) {
+    return Math.trunc(configured);
+  }
+  return 1;
+}
+
+function isMultiBlockCompletedStreamingSwap(swap, {
+  currentHeight = 0,
+  wasOpenPreviously = false,
+  rapidSwapMax = DEFAULT_RAPID_SWAP_MAX_FALLBACK
+} = {}) {
+  if (!swap || typeof swap !== 'object') return false;
+  if (swap.single_block === true) return false;
+
+  const quantity = positiveInt(swap.quantity, 0);
+  if (quantity <= 1) return false;
+
+  const count = positiveInt(swap.count, 0) || quantity;
+  const completedHeight = positiveInt(swap.completed_height, 0) || positiveInt(currentHeight, 0);
+  const initialHeight = positiveInt(swap.initial_height, 0);
+
+  if (initialHeight > 0 && completedHeight > 0) {
+    return initialHeight < completedHeight;
+  }
+  if (wasOpenPreviously) return true;
+  if (swap.started_in_block === true) return false;
+  if (swap.multi_block === true) return true;
+
+  const interval = Number.isFinite(Number(swap.interval)) && Number(swap.interval) >= 0
+    ? Math.trunc(Number(swap.interval))
+    : 0;
+  if (interval > 0 && count > 1) return true;
+
+  const failedSwaps = Array.isArray(swap.failed_swaps) ? swap.failed_swaps : [];
+  if (failedSwaps.length >= 2 || failedSwaps.some((idx) => Number(idx) > 0)) {
+    return true;
+  }
+
+  const maxPerBlock = positiveInt(rapidSwapMax, DEFAULT_RAPID_SWAP_MAX_FALLBACK);
+  if (interval === 0 && count > maxPerBlock) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
- * Resolve market streaming swaps that completed on the current block `height`
- * so viewers see the finished state (e.g. `3/3`) for exactly 1 block before
- * the card clears on `height + 1`.
+ * Resolve multi-block market streaming swaps that completed on the current
+ * block `height` so viewers see the finished state (e.g. `3/3`) for exactly
+ * 1 block before the card clears on `height + 1`. Swaps that started and
+ * completed within a single block (e.g. a rapid swap executing 3/3 sub-swaps
+ * in one block) are excluded.
  */
 export function resolveCompletedStreamingSwaps({
   currentStreamingSwaps = [],
@@ -184,6 +242,8 @@ export function resolveCompletedStreamingSwaps({
   previousPayload = null,
   recentCompletions = [],
   recentCompletionsHeight = 0,
+  mimir = null,
+  rapidSwapMax = 0,
   height = 0
 } = {}) {
   const currentList = Array.isArray(currentStreamingSwaps) ? currentStreamingSwaps : [];
@@ -191,6 +251,9 @@ export function resolveCompletedStreamingSwaps({
   if (currentHeight <= 0) {
     return { streamingSwaps: currentList, completedStreamingSwaps: [] };
   }
+
+  const effectiveRapidSwapMax = positiveInt(rapidSwapMax, 0)
+    || resolveRapidSwapMaxFromMimir(mimir ?? previousPayload?.raw?.mimir, DEFAULT_RAPID_SWAP_MAX_FALLBACK);
 
   const prevHeight = positiveInt(previousPayload?.height, 0);
   const prevRaw = previousPayload?.raw && typeof previousPayload.raw === 'object'
@@ -213,14 +276,24 @@ export function resolveCompletedStreamingSwaps({
 
   /** @type {Map<string, Record<string, any>>} */
   const completedByTxId = new Map();
+  /** @type {Set<string>} */
+  const settledAtHeightTxIds = new Set();
 
-  // Same-block re-reads preserve completions from this exact block height.
+  // Same-block re-reads preserve multi-block completions from this exact block height.
   if (prevHeight > 0 && currentHeight === prevHeight && Array.isArray(prevRaw?.completedStreamingSwaps)) {
     for (const swap of prevRaw.completedStreamingSwaps) {
       const id = String(swap?.tx_id || '').trim().toUpperCase();
       const completedHeight = positiveInt(swap?.completed_height, 0);
       if (!id || completedHeight !== currentHeight) continue;
       if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      settledAtHeightTxIds.add(id);
+      if (!isMultiBlockCompletedStreamingSwap(swap, {
+        currentHeight,
+        wasOpenPreviously: false,
+        rapidSwapMax: effectiveRapidSwapMax
+      })) {
+        continue;
+      }
       completedByTxId.set(id, { ...swap, tx_id: id, completed_height: currentHeight });
     }
   }
@@ -233,19 +306,23 @@ export function resolveCompletedStreamingSwaps({
       const quantity = positiveInt(item?.quantity, 0);
       if (!id || completedHeight !== currentHeight || quantity <= 1) continue;
       if (currentLimitTxIds.has(id) || prevLimitTxIds.has(id)) continue;
+      settledAtHeightTxIds.add(id);
 
+      const wasOpenPreviously = prevByTxId.has(id) && prevHeight > 0 && prevHeight < currentHeight;
       const prior = prevByTxId.get(id) || currentByTxId.get(id) || null;
       const count = positiveInt(item?.count, 0) || quantity;
       const interval = Number.isFinite(Number(item?.interval)) && Number(item.interval) >= 0
         ? Math.trunc(Number(item.interval))
         : (Number.isFinite(Number(prior?.interval)) && Number(prior.interval) >= 0 ? Math.trunc(Number(prior.interval)) : 0);
+      const explicitInitialHeight = positiveInt(prior?.initial_height, 0) || positiveInt(item?.initial_height, 0);
+      const resolvedInitialHeight = explicitInitialHeight || (wasOpenPreviously ? prevHeight : 0);
 
-      completedByTxId.set(id, {
+      const candidate = {
         tx_id: id,
         interval,
         quantity,
         count,
-        initial_height: positiveInt(prior?.initial_height, 0) || positiveInt(item?.initial_height, 0),
+        initial_height: resolvedInitialHeight,
         last_height: positiveInt(item?.last_height, 0) || currentHeight,
         source_asset: String(item?.source_asset || prior?.source_asset || '').trim(),
         target_asset: String(item?.target_asset || prior?.target_asset || '').trim(),
@@ -255,7 +332,24 @@ export function resolveCompletedStreamingSwaps({
         out: String(item?.out ?? '0'),
         failed_swaps: Array.isArray(item?.failed_swaps) ? item.failed_swaps : [],
         failed_swap_reasons: Array.isArray(item?.failed_swap_reasons) ? item.failed_swap_reasons : [],
-        completed_height: currentHeight
+        completed_height: currentHeight,
+        ...(item?.single_block === true ? { single_block: true } : {}),
+        ...(item?.started_in_block === true ? { started_in_block: true } : {}),
+        ...(item?.multi_block === true ? { multi_block: true } : {})
+      };
+
+      if (!isMultiBlockCompletedStreamingSwap(candidate, {
+        currentHeight,
+        wasOpenPreviously,
+        rapidSwapMax: effectiveRapidSwapMax
+      })) {
+        continue;
+      }
+
+      const { single_block: _sb, started_in_block: _sib, ...cleanCandidate } = candidate;
+      completedByTxId.set(id, {
+        ...cleanCandidate,
+        ...(cleanCandidate.initial_height <= 0 ? { multi_block: true } : {})
       });
     }
   } else if (prevHeight > 0 && currentHeight === prevHeight + 1) {
@@ -266,11 +360,13 @@ export function resolveCompletedStreamingSwaps({
       const quantity = positiveInt(prevSwap?.quantity, 0);
       if (quantity <= 1) continue;
       const prevCount = positiveInt(prevSwap?.count, 0);
+      settledAtHeightTxIds.add(id);
       completedByTxId.set(id, {
         ...prevSwap,
         tx_id: id,
         quantity,
         count: Math.max(prevCount, quantity),
+        initial_height: positiveInt(prevSwap?.initial_height, 0) || prevHeight,
         last_height: currentHeight,
         completed_height: currentHeight
       });
@@ -278,9 +374,10 @@ export function resolveCompletedStreamingSwaps({
   }
 
   // If finalized consensus already completed a swap at `height`, strip any
-  // lagging REST duplicate from the active list so it renders once as finished.
-  const filteredStreamingSwaps = completedByTxId.size > 0
-    ? currentList.filter((swap) => !completedByTxId.has(String(swap?.tx_id || '').trim().toUpperCase()))
+  // lagging REST duplicate from the active list so it renders once as finished
+  // (or disappears immediately if it was a single-block swap).
+  const filteredStreamingSwaps = settledAtHeightTxIds.size > 0
+    ? currentList.filter((swap) => !settledAtHeightTxIds.has(String(swap?.tx_id || '').trim().toUpperCase()))
     : currentList;
 
   return {
@@ -467,6 +564,7 @@ export async function buildStatusInFlightSnapshot(options = {}) {
     previousPayload,
     recentCompletions: streamCompletions.completions,
     recentCompletionsHeight: streamCompletions.lastSeenHeight,
+    mimir: raw.mimir,
     height
   });
   if (Array.isArray(raw.streamingSwaps)) {

@@ -880,6 +880,7 @@ test('buildInFlightModel ranks active > done > refunded > stalled > halted, sepa
         interval: 0,
         quantity: 3,
         count: 3,
+        initial_height: 29_084_530,
         last_height: 29_084_531,
         completed_height: 29_084_531,
         source_asset: 'BTC~BTC',
@@ -887,6 +888,21 @@ test('buildInFlightModel ranks active > done > refunded > stalled > halted, sepa
         deposit: '20000000', // $10,000 (larger than active)
         in: '20000000',
         out: '10000000000',
+        failed_swaps: []
+      },
+      {
+        tx_id: 'ONE_BLOCK_RAPID_EXCLUDED',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        initial_height: 29_084_531,
+        last_height: 29_084_531,
+        completed_height: 29_084_531,
+        source_asset: 'BTC~BTC',
+        target_asset: 'SOL~SOL',
+        deposit: '80000000', // $40,000 single-block rapid swap -> must drop
+        in: '80000000',
+        out: '40000000000',
         failed_swaps: []
       },
       {
@@ -1087,6 +1103,7 @@ test('buildInFlightModel resolves affiliate logos/names for streaming, completed
         interval: 0,
         quantity: 3,
         count: 3,
+        initial_height: 29_098_499,
         last_height: 29_098_500,
         completed_height: 29_098_500,
         source_asset: 'SOL.SOL',
@@ -1193,4 +1210,115 @@ test('buildHaltsModel and buildInFlightModel do not treat trading-only inbound.h
     6
   );
   assert.equal(signingHalt.signingHaltedChains.has('BTC'), true);
+});
+
+test('buildInFlightModel excludes single-block rapid swaps and keeps multi-block completions', () => {
+  const height = 29_143_500;
+  const model = buildInFlightModel({
+    currentHeight: height,
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+    network: { rune_price_in_tor: '50000000' },
+    pools: [
+      { asset: 'BTC.BTC', status: 'Available', asset_tor_price: '5000000000000' },
+      { asset: 'ETH.ETH', status: 'Available', asset_tor_price: '200000000000' }
+    ],
+    streamingSwaps: [
+      {
+        // Still open at end of block -> spans > 1 block -> keep.
+        tx_id: 'OPEN_MULTI_BLOCK',
+        interval: 0,
+        quantity: 3,
+        count: 1,
+        initial_height: height,
+        last_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '1000000',
+        in: '333333',
+        out: '8000000'
+      }
+    ],
+    completedStreamingSwaps: [
+      {
+        // Same-block rapid 3/3 (initial_height === completed_height) -> drop.
+        tx_id: 'SAME_BLOCK_EXPLICIT',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        initial_height: height,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '1000000',
+        in: '1000000',
+        out: '24000000'
+      },
+      {
+        // Untagged 3/3 rapid swap with no multi-block proof under rapidSwapMax=3 -> drop.
+        tx_id: 'SAME_BLOCK_UNTAGGED',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '1000000',
+        in: '1000000',
+        out: '24000000'
+      },
+      {
+        // 2-block rapid 3/3 (initial_height < completed_height) -> keep.
+        tx_id: 'TWO_BLOCK_RAPID',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        initial_height: height - 1,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '2000000',
+        in: '2000000',
+        out: '48000000'
+      },
+      {
+        // Rapid 4/4 (> rapidSwapMax=3) -> mathematically > 1 block -> keep.
+        tx_id: 'RAPID_OVER_MAX',
+        interval: 0,
+        quantity: 4,
+        count: 4,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '1500000',
+        in: '1500000',
+        out: '36000000'
+      },
+      {
+        // Standard interval=1 swap -> mathematically > 1 block -> keep.
+        tx_id: 'STANDARD_INTERVAL_1',
+        interval: 1,
+        quantity: 2,
+        count: 2,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC.BTC',
+        target_asset: 'ETH.ETH',
+        deposit: '1000000',
+        in: '1000000',
+        out: '24000000'
+      }
+    ]
+  });
+
+  assert.deepEqual(
+    model.marketStreaming.rows.map((r) => r.txId),
+    ['OPEN_MULTI_BLOCK', 'TWO_BLOCK_RAPID', 'RAPID_OVER_MAX', 'STANDARD_INTERVAL_1']
+  );
+  assert.equal(model.marketStreaming.count, 1);
+  assert.equal(model.marketStreaming.completedCount, 3);
+  assert.equal(model.marketStreaming.succeededCompletedCount, 3);
 });

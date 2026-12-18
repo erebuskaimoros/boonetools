@@ -369,12 +369,12 @@
               {#if model.marketStreaming.succeededCompletedCount > 0 || model.marketStreaming.refundedCount > 0 || model.marketStreaming.rapidCount > 0}
                 <div class="if-bar-meta-right">
                   {#if model.marketStreaming.succeededCompletedCount > 0}
-                    <em class="if-done-count" title="Market streaming swaps completed in the latest block · shown for 1 block">
+                    <em class="if-done-count" title="Multi-block streaming swaps completed in the latest block · shown for 1 block">
                       +{number.format(model.marketStreaming.succeededCompletedCount)} done
                     </em>
                   {/if}
                   {#if model.marketStreaming.refundedCount > 0}
-                    <em class="if-refunded-count" title="Market streaming swaps fully refunded (all sub-swaps failed) in the latest block · shown for 1 block">
+                    <em class="if-refunded-count" title="Multi-block streaming swaps fully refunded (all sub-swaps failed) in the latest block · shown for 1 block">
                       +{number.format(model.marketStreaming.refundedCount)} refunded
                     </em>
                   {/if}

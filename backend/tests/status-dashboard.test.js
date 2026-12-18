@@ -919,13 +919,181 @@ test('resolveCompletedStreamingSwaps holds finished market swaps for exactly 1 b
   assert.equal(fallbackMultiBlockGap.completedStreamingSwaps.length, 0);
 });
 
-test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC fee lookup', async () => {
+test('resolveCompletedStreamingSwaps excludes single-block rapid swaps while preserving multi-block and previously halted swaps', () => {
+  const height = 29_143_500;
+  const previousPayload = {
+    height: height - 1,
+    raw: {
+      mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+      streamingSwaps: [
+        {
+          tx_id: 'HALTED_THEN_BURST_3_OF_3',
+          interval: 0,
+          quantity: 3,
+          count: 0,
+          initial_height: height - 5,
+          last_height: 0,
+          source_asset: 'ETH.ETH',
+          target_asset: 'BTC.BTC',
+          deposit: '500000000',
+          in: '0',
+          out: '0'
+        }
+      ],
+      limitSwaps: { limit_swaps: [] },
+      completedStreamingSwaps: []
+    }
+  };
+
+  const resolved = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [],
+    currentLimitSwaps: { limit_swaps: [] },
+    previousPayload,
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+    recentCompletionsHeight: height,
+    height,
+    recentCompletions: [
+      {
+        // Single-block L1 3/3 rapid swap: started_in_block=true and never open at H-1 -> drop.
+        tx_id: 'SINGLE_BLOCK_L1_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC.BTC',
+        target_asset: 'ETH.ETH',
+        deposit: '1000000',
+        in: '1000000',
+        out: '20000000',
+        failed_swaps: [],
+        failed_swap_reasons: [],
+        started_in_block: true
+      },
+      {
+        // Single-block 3/3 rapid swap without swap-event tags or prior open state -> drop.
+        tx_id: 'SINGLE_BLOCK_UNTAGGED_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'SOL~SOL',
+        target_asset: 'BTC~BTC',
+        deposit: '1000000',
+        in: '1000000',
+        out: '100000',
+        failed_swaps: [],
+        failed_swap_reasons: []
+      },
+      {
+        // Explicit initial_height === completed_height -> drop.
+        tx_id: 'SINGLE_BLOCK_EXPLICIT_HEIGHT',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        initial_height: height,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BTC~BTC',
+        target_asset: 'ETH~ETH',
+        deposit: '1000000',
+        in: '1000000',
+        out: '20000000',
+        failed_swaps: [],
+        failed_swap_reasons: []
+      },
+      {
+        // Was sitting halted since H-5, then executed 1..3 when unhalted at H -> keep (6 blocks total).
+        tx_id: 'HALTED_THEN_BURST_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'ETH.ETH',
+        target_asset: 'BTC.BTC',
+        deposit: '500000000',
+        in: '500000000',
+        out: '15000000',
+        failed_swaps: [],
+        failed_swap_reasons: [],
+        started_in_block: true
+      },
+      {
+        // Multi-block rapid swap proven via WS multi_block even if prior REST lagged -> keep.
+        tx_id: 'MULTI_BLOCK_RAPID_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'SOL.SOL',
+        target_asset: 'BTC.BTC',
+        deposit: '500000000',
+        in: '500000000',
+        out: '1000000',
+        failed_swaps: [],
+        failed_swap_reasons: [],
+        multi_block: true
+      },
+      {
+        // 100%-refunded rapid swap (3 failed sub-swaps = 3 blocks) -> keep.
+        tx_id: 'MULTI_BLOCK_REFUNDED_3_OF_3',
+        interval: 0,
+        quantity: 3,
+        count: 3,
+        last_height: height,
+        completed_height: height,
+        source_asset: 'BSC~USDT',
+        target_asset: 'ETH~ETH',
+        deposit: '500000000',
+        in: '0',
+        out: '0',
+        failed_swaps: [0, 1, 2],
+        failed_swap_reasons: ['price limit', 'price limit', 'price limit']
+      }
+    ]
+  });
+
+  assert.deepEqual(
+    resolved.completedStreamingSwaps.map((swap) => swap.tx_id),
+    ['HALTED_THEN_BURST_3_OF_3', 'MULTI_BLOCK_RAPID_3_OF_3', 'MULTI_BLOCK_REFUNDED_3_OF_3']
+  );
+  assert.equal(resolved.completedStreamingSwaps[0].initial_height, height - 5);
+
+  // Same-block re-read strips any stale single-block entry from a previous cached snapshot.
+  const reread = resolveCompletedStreamingSwaps({
+    currentStreamingSwaps: [],
+    currentLimitSwaps: { limit_swaps: [] },
+    mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
+    previousPayload: {
+      height,
+      raw: {
+        streamingSwaps: [],
+        completedStreamingSwaps: [
+          { tx_id: 'STALE_SINGLE_BLOCK', interval: 0, quantity: 3, count: 3, completed_height: height },
+          resolved.completedStreamingSwaps[0]
+        ]
+      }
+    },
+    recentCompletions: [],
+    recentCompletionsHeight: 0,
+    height
+  });
+  assert.deepEqual(
+    reread.completedStreamingSwaps.map((swap) => swap.tx_id),
+    ['HALTED_THEN_BURST_3_OF_3']
+  );
+});
+
+test('buildStatusInFlightSnapshot includes multi-block completed streaming swap tx_ids in TC fee lookup and excludes 1-block rapid swaps', async () => {
   const feeLookupIds = [];
   const snapshot = await buildStatusInFlightSnapshot({
     height: 29_080_101,
     getThorNodeCoreSnapshot: async () => ({
       payload: {
-        mimir: { ENABLEADVSWAPQUEUE: 1 },
+        mimir: { ENABLEADVSWAPQUEUE: 1, ADVSWAPQUEUERAPIDSWAPMAX: 3 },
         inbound_addresses: [{ chain: 'BTC' }],
         pools: [{ asset: 'BTC.BTC', status: 'Available' }],
         network: { rune_price_in_tor: '50000000' }
@@ -940,6 +1108,7 @@ test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC
           interval: 0,
           quantity: 3,
           count: 3,
+          initial_height: 29_080_100,
           last_height: 29_080_101,
           source_asset: 'BTC~BTC',
           target_asset: 'SOL~SOL',
@@ -949,6 +1118,22 @@ test('buildStatusInFlightSnapshot includes completed streaming swap tx_ids in TC
           failed_swaps: [],
           failed_swap_reasons: [],
           completed_height: 29_080_101
+        },
+        {
+          tx_id: 'ONE_BLOCK_RAPID_SKIP',
+          interval: 0,
+          quantity: 3,
+          count: 3,
+          last_height: 29_080_101,
+          source_asset: 'BTC~BTC',
+          target_asset: 'ETH~ETH',
+          deposit: '500000',
+          in: '500000',
+          out: '10000000',
+          failed_swaps: [],
+          failed_swap_reasons: [],
+          completed_height: 29_080_101,
+          started_in_block: true
         }
       ]
     }),

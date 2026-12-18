@@ -632,11 +632,13 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
       const quantity = Math.max(0, Math.floor(num(prevSwap?.quantity)));
       if (quantity <= 1) continue;
       const count = Math.max(Math.floor(num(prevSwap?.count)), quantity);
+      const prevInitialHeight = Math.max(0, Math.floor(num(prevSwap?.initial_height)));
       completed.push({
         ...prevSwap,
         tx_id: txId,
         quantity,
         count,
+        initial_height: prevInitialHeight > 0 ? prevInitialHeight : prevHeight,
         last_height: height,
         completed_height: height
       });
@@ -648,6 +650,49 @@ export function advanceCompletedStreamingFallbackState(prevState, nextRaw, nextH
     raw: nextRaw,
     completedStreamingSwaps: completed
   };
+}
+
+/**
+ * Only show completed streaming swaps that lasted for more than one block
+ * (exclude rapid swaps that started and completed all sub-swaps in a single block).
+ */
+export function isMultiBlockCompletedStreamingSwap(swap, { completedHeight = 0, rapidSwapMax = 1 } = {}) {
+  if (!swap || typeof swap !== 'object') return false;
+  if (swap.single_block === true) return false;
+
+  const quantity = Math.max(0, Math.floor(num(swap.quantity)));
+  if (quantity <= 1) return false;
+
+  const rawCount = Math.max(0, Math.floor(num(swap.count)));
+  const count = rawCount > 0 ? rawCount : quantity;
+  const resolvedCompletedHeight = Math.max(
+    0,
+    Math.floor(num(completedHeight || swap.completed_height || swap.last_height))
+  );
+  const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
+
+  if (initialHeight > 0 && resolvedCompletedHeight > 0) {
+    return initialHeight < resolvedCompletedHeight;
+  }
+  if (swap.started_in_block === true) return false;
+  if (swap.multi_block === true) return true;
+
+  const interval = swap.interval === undefined || swap.interval === null
+    ? 0
+    : Math.max(0, Math.floor(num(swap.interval)));
+  if (interval > 0 && count > 1) return true;
+
+  const failedSwaps = Array.isArray(swap.failed_swaps) ? swap.failed_swaps : [];
+  if (failedSwaps.length >= 2 || failedSwaps.some((idx) => Number(idx) > 0)) {
+    return true;
+  }
+
+  const maxPerBlock = Math.max(1, Math.floor(num(rapidSwapMax)) || 1);
+  if (interval === 0 && count > maxPerBlock) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -907,7 +952,6 @@ export function buildInFlightModel(input = {}) {
     const txId = String(swap?.tx_id || '').trim();
     const txUpper = txId.toUpperCase();
     if (!txId || limitTxIds.has(txUpper) || seenMarketStreamingTxIds.has(txUpper)) continue;
-    seenMarketStreamingTxIds.add(txUpper);
 
     const source = parseInFlightAsset(swap.source_asset);
     const target = parseInFlightAsset(swap.target_asset);
@@ -922,11 +966,17 @@ export function buildInFlightModel(input = {}) {
     const initialHeight = Math.max(0, Math.floor(num(swap.initial_height)));
     const lastHeight = Math.max(0, Math.floor(num(swap.last_height)));
     const completedHeight = Math.max(0, Math.floor(num(swap.completed_height || lastHeight || observedSnapshotHeight)));
+    // Exclude swaps that started and finished within a single block (e.g. a
+    // rapid swap executing 3/3 sub-swaps in one block).
+    if (!isMultiBlockCompletedStreamingSwap(swap, { completedHeight, rapidSwapMax })) {
+      continue;
+    }
     // Drop completed rows from an older block if open swaps in this same snapshot
     // are already past that height (e.g. WS listener temporarily lagged REST).
     if (maxOpenStreamingHeight > 0 && completedHeight > 0 && completedHeight < maxOpenStreamingHeight) {
       continue;
     }
+    seenMarketStreamingTxIds.add(txUpper);
 
     const depositE8 = num(swap.deposit);
     const inE8 = num(swap.in);

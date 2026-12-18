@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { fetchThorchainRpc } from './rpc.js';
 import { safePgNotify } from './live-events.js';
 
@@ -13,12 +14,14 @@ const RPC_REPAIR_BATCH_DELAY_MS = 25;
 const UPSERT_CHUNK_SIZE = 500;
 const RECENT_STREAMING_COMPLETION_MAX_ENTRIES = 50;
 const STREAMING_COMPLETION_PLAINTEXT_KEYS = new Set([
+  'id',
   'tx_id',
   'tx_hash',
   'txid',
   'interval',
   'quantity',
   'count',
+  'streaming_swap_count',
   'last_height',
   'deposit',
   'in',
@@ -100,11 +103,38 @@ function parseStreamingFailedSwapReasons(value) {
     .filter(Boolean);
 }
 
+function extractSuccessfulBlockTxHashes(data = {}) {
+  const rawTxs = data?.block?.data?.txs || data?.result?.block?.data?.txs || null;
+  if (!Array.isArray(rawTxs) || rawTxs.length === 0) return new Set();
+  const finalize = data?.result_finalize_block || data?.result_end_block || {};
+  const txResults = Array.isArray(finalize.tx_results)
+    ? finalize.tx_results
+    : Array.isArray(finalize.txs_results)
+      ? finalize.txs_results
+      : null;
+  const hasMatchingResults = Array.isArray(txResults) && txResults.length === rawTxs.length;
+  const hashes = new Set();
+  for (let index = 0; index < rawTxs.length; index += 1) {
+    if (hasMatchingResults && Number(txResults[index]?.code ?? 0) !== 0) continue;
+    const encoded = rawTxs[index];
+    if (typeof encoded !== 'string' || !encoded) continue;
+    try {
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.length === 0) continue;
+      hashes.add(createHash('sha256').update(bytes).digest('hex').toUpperCase());
+    } catch {
+      // Ignore malformed tx bytes.
+    }
+  }
+  return hashes;
+}
+
 /**
- * Extract completed market streaming swaps from a finalized CometBFT `NewBlock`
- * payload (`result_finalize_block.events`). Excludes limit swaps (matched via
- * `limit_swap_close` events in the same block) and non-streaming `quantity <= 1`
- * swaps so the Status In-flight panel can retain completed cards for 1 block.
+ * Extract completed multi-block market streaming swaps from a finalized
+ * CometBFT `NewBlock` payload (`result_finalize_block.events`). Excludes limit
+ * swaps (matched via `limit_swap_close`), non-streaming `quantity <= 1` swaps,
+ * and swaps that both entered and completed in this single block so the Status
+ * In-flight panel only tracks swaps lasting more than one block.
  */
 export function parseCompletedStreamingSwapsFromNewBlock(data = {}, height = 0) {
   const blockHeight = Math.max(0, finiteInteger(height || data?.block?.header?.height));
@@ -117,12 +147,40 @@ export function parseCompletedStreamingSwapsFromNewBlock(data = {}, height = 0) 
       ? finalize.txs_results
       : [];
 
+  const enteredInBlockTxIds = extractSuccessfulBlockTxHashes(data);
   const limitCloseTxIds = new Set();
+  const firstSubSwapInBlockTxIds = new Set();
+  /** @type {Map<string, number>} */
+  const minSubSwapCountByTxId = new Map();
+  let scanScheduleDepth = 0;
   for (const event of finalizeEvents) {
-    if (String(event?.type || '').toLowerCase() !== 'limit_swap_close') continue;
+    const type = String(event?.type || '').toLowerCase();
+    if (type === 'schedule_start') {
+      scanScheduleDepth += 1;
+      continue;
+    }
+    if (type === 'schedule_end') {
+      scanScheduleDepth = Math.max(0, scanScheduleDepth - 1);
+      continue;
+    }
+    if (type === 'limit_swap_close') {
+      const attrs = decodeStreamingEventAttributes(event);
+      const txId = String(attrs.txid || attrs.tx_id || '').trim().toUpperCase();
+      if (txId) limitCloseTxIds.add(txId);
+      continue;
+    }
+    if (scanScheduleDepth > 0 || type !== 'swap') continue;
     const attrs = decodeStreamingEventAttributes(event);
-    const txId = String(attrs.txid || attrs.tx_id || '').trim().toUpperCase();
-    if (txId) limitCloseTxIds.add(txId);
+    const txId = String(attrs.id || attrs.tx_id || '').trim().toUpperCase();
+    const subSwapCount = finiteInteger(attrs.streaming_swap_count);
+    if (!txId || subSwapCount <= 0) continue;
+    if (subSwapCount === 1) {
+      firstSubSwapInBlockTxIds.add(txId);
+    }
+    const prevMin = minSubSwapCountByTxId.get(txId);
+    if (prevMin === undefined || subSwapCount < prevMin) {
+      minSubSwapCountByTxId.set(txId, subSwapCount);
+    }
   }
   for (const txResult of txResults) {
     if (Number(txResult?.code ?? 0) !== 0) continue;
@@ -151,12 +209,13 @@ export function parseCompletedStreamingSwapsFromNewBlock(data = {}, height = 0) 
 
     const attrs = decodeStreamingEventAttributes(event);
     const txId = String(attrs.tx_id || attrs.tx_hash || '').trim().toUpperCase();
-    if (!txId || limitCloseTxIds.has(txId)) continue;
+    if (!txId || limitCloseTxIds.has(txId) || enteredInBlockTxIds.has(txId)) continue;
 
     const quantity = Math.max(0, finiteInteger(attrs.quantity));
     if (quantity <= 1) continue;
 
     const count = Math.max(0, finiteInteger(attrs.count));
+    const resolvedCount = count > 0 ? count : quantity;
     const interval = Math.max(0, finiteInteger(attrs.interval));
     const lastHeight = Math.max(0, finiteInteger(attrs.last_height)) || blockHeight;
     const depositCoin = parseStreamingEventCoin(attrs.deposit);
@@ -166,20 +225,32 @@ export function parseCompletedStreamingSwapsFromNewBlock(data = {}, height = 0) 
     const targetAsset = outCoin?.asset || '';
     if (!sourceAsset) continue;
 
+    const failedSwaps = parseStreamingFailedSwaps(attrs.failed_swaps);
+    const startedInBlock = firstSubSwapInBlockTxIds.has(txId);
+    const minSubSwapCount = minSubSwapCountByTxId.get(txId) || 0;
+    const multiBlock = !startedInBlock && (
+      (minSubSwapCount >= 2 && !failedSwaps.includes(0))
+      || (interval > 0 && resolvedCount > 1)
+      || failedSwaps.length >= 2
+      || failedSwaps.some((idx) => idx > 0)
+    );
+
     byTxId.set(txId, {
       tx_id: txId,
       interval,
       quantity,
-      count: count > 0 ? count : quantity,
+      count: resolvedCount,
       last_height: lastHeight,
       source_asset: sourceAsset,
       target_asset: targetAsset,
       deposit: depositCoin?.amount || inCoin?.amount || '0',
       in: inCoin?.amount || '0',
       out: outCoin?.amount || '0',
-      failed_swaps: parseStreamingFailedSwaps(attrs.failed_swaps),
+      failed_swaps: failedSwaps,
       failed_swap_reasons: parseStreamingFailedSwapReasons(attrs.failed_swap_reasons),
-      completed_height: blockHeight
+      completed_height: blockHeight,
+      ...(startedInBlock ? { started_in_block: true } : {}),
+      ...(multiBlock ? { multi_block: true } : {})
     });
   }
 

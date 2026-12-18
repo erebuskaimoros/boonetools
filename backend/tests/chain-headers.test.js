@@ -694,15 +694,121 @@ test('parseCompletedStreamingSwapsFromNewBlock extracts market completions, excl
     out: '802530000',
     failed_swaps: [2],
     failed_swap_reasons: ['emit asset less than price limit'],
-    completed_height: 29_080_101
+    completed_height: 29_080_101,
+    multi_block: true
   });
   assert.equal(parsed[1].tx_id, 'TX_B64_DONE');
   assert.equal(parsed[1].quantity, 4);
   assert.equal(parsed[1].source_asset, 'LTC~LTC');
   assert.equal(parsed[1].target_asset, 'ZEC~ZEC');
+  assert.equal(parsed[1].multi_block, true);
 
   const retainedAtNextBlock = mergeRecentStreamingCompletions(parsed, [], 29_080_102);
   assert.equal(retainedAtNextBlock.length, 2);
   const prunedAfterTwoBlocks = mergeRecentStreamingCompletions(retainedAtNextBlock, [], 29_080_103);
   assert.equal(prunedAfterTwoBlocks.length, 0);
+});
+
+test('parseCompletedStreamingSwapsFromNewBlock excludes same-block MsgDeposit rapid swaps and tags L1 single-block vs multi-block rapid swaps', async () => {
+  const { createHash } = await import('node:crypto');
+  const nativeTxBytes = Buffer.from('same-block-rapid-deposit-tx', 'utf8');
+  const nativeTxId = createHash('sha256').update(nativeTxBytes).digest('hex').toUpperCase();
+
+  const blockData = newBlockData(29_143_500, '2026-12-17T22:00:00Z', {
+    events: [
+      // Native MsgDeposit rapid swap that entered and finished 3/3 in this single block -> excluded.
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: nativeTxId },
+          { key: 'streaming_swap_count', value: '1' }
+        ]
+      },
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: nativeTxId },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '3' },
+          { key: 'count', value: '3' },
+          { key: 'last_height', value: '29143500' },
+          { key: 'deposit', value: '1000000 BTC~BTC' },
+          { key: 'in', value: '1000000 BTC~BTC' },
+          { key: 'out', value: '20000000 ETH~ETH' }
+        ]
+      },
+      // L1 rapid swap executing sub-swaps 1, 2, 3 in this single block -> tagged started_in_block.
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: 'L1_SINGLE_BLOCK_RAPID' },
+          { key: 'streaming_swap_count', value: '1' }
+        ]
+      },
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: 'L1_SINGLE_BLOCK_RAPID' },
+          { key: 'streaming_swap_count', value: '2' }
+        ]
+      },
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: 'L1_SINGLE_BLOCK_RAPID' },
+          { key: 'streaming_swap_count', value: '3' }
+        ]
+      },
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'L1_SINGLE_BLOCK_RAPID' },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '3' },
+          { key: 'count', value: '3' },
+          { key: 'last_height', value: '29143500' },
+          { key: 'deposit', value: '1000000 BTC.BTC' },
+          { key: 'in', value: '1000000 BTC.BTC' },
+          { key: 'out', value: '20000000 ETH.ETH' }
+        ]
+      },
+      // Multi-block rapid swap that ran sub-swap 1 earlier and finishes 2 & 3 here -> tagged multi_block.
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: 'MULTI_BLOCK_RAPID' },
+          { key: 'streaming_swap_count', value: '2' }
+        ]
+      },
+      {
+        type: 'swap',
+        attributes: [
+          { key: 'id', value: 'MULTI_BLOCK_RAPID' },
+          { key: 'streaming_swap_count', value: '3' }
+        ]
+      },
+      {
+        type: 'streaming_swap',
+        attributes: [
+          { key: 'tx_id', value: 'MULTI_BLOCK_RAPID' },
+          { key: 'interval', value: '0' },
+          { key: 'quantity', value: '3' },
+          { key: 'count', value: '3' },
+          { key: 'last_height', value: '29143500' },
+          { key: 'deposit', value: '5000000 SOL.SOL' },
+          { key: 'in', value: '5000000 SOL.SOL' },
+          { key: 'out', value: '100000 BTC.BTC' }
+        ]
+      }
+    ],
+    txResults: [{ code: 0, events: [] }]
+  });
+  blockData.block.data = { txs: [nativeTxBytes.toString('base64')] };
+
+  const parsed = parseCompletedStreamingSwapsFromNewBlock(blockData);
+  assert.deepEqual(parsed.map((item) => item.tx_id), ['L1_SINGLE_BLOCK_RAPID', 'MULTI_BLOCK_RAPID']);
+  assert.equal(parsed[0].started_in_block, true);
+  assert.equal(parsed[0].multi_block, undefined);
+  assert.equal(parsed[1].started_in_block, undefined);
+  assert.equal(parsed[1].multi_block, true);
 });
