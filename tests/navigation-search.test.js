@@ -29,7 +29,7 @@ test('every tool routes to an existing component; direct-only tools and aliases 
   assert.deepEqual(apps.map(app => app.path), [
     'status', 'financials', 'pool-analysis', 'vote-tracker', 'thorfolio', 'pol-tracker', 'pol-tvl',
     'affiliates', 'nodes', 'bond-providers', 'operators', 'pool-dislocation', 'tc-fee-dash', 'vault-explorer', 'treasury',
-    'rapid-swaps', 'burn-tracker', 'supply', 'adr26-dynamic-fees', 'app-layer-base-layer', 'briefings'
+    'supply', 'rapid-swaps', 'burn-tracker', 'adr26-dynamic-fees', 'app-layer-base-layer', 'briefings'
   ]);
   assert.deepEqual(Array.from(routes.hiddenApps, app => app.path), ['wasm-arb-economics', 'bond-tracker']);
   assert.deepEqual({ ...routes.routeAliases }, { 'bond-tracker-classic': 'bond-tracker', 'rune-supply': 'supply' });
