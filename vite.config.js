@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { createAffiliatesDevPlugin } from './scripts/dev-affiliates.mjs'
 import { createFinancialsDevPlugin } from './scripts/dev-financials.mjs'
 import { createProtocolFeeComparisonDevPlugin } from './scripts/dev-protocol-fee-comparison.mjs'
+import { createSupplyDevPlugin } from './scripts/dev-supply.mjs'
 import { requestFromProviders } from './shared/provider-client.js'
 import { LIQUIFY_THORNODE, NATIVESWAP_THORNODE, RPC_PUBLIC_URLS, THORNODE_PUBLIC_URLS } from './shared/thorchain-providers.js'
 
@@ -416,6 +417,7 @@ export default defineConfig({
     createAffiliatesDevPlugin(),
     createFinancialsDevPlugin(),
     createProtocolFeeComparisonDevPlugin(),
+    createSupplyDevPlugin(),
     createRujiraBaseLayerDataProxy()
   ],
   // The production SPA is served from the domain root. Root-relative entry

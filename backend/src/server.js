@@ -54,6 +54,7 @@ import { handleStatusChurn } from './handlers/status-churn.js';
 import { handleStatusDashboard } from './handlers/status-dashboard.js';
 import { handleStatusInFlight } from './handlers/status-in-flight.js';
 import { handleStatusLive } from './handlers/status-live.js';
+import { handleSupply } from './handlers/supply.js';
 import { handleSystemIncomePol } from './handlers/system-income-pol.js';
 import { handleTcFeeDash } from './handlers/tc-fee-dash.js';
 import { handleTreasurySnapshot } from './handlers/treasury-snapshot.js';
@@ -95,6 +96,7 @@ const routes = new Map([
   ['/pol-tracker', route(handleSystemIncomePol, 1, 64)],
   ['/pol-tvl', route(handlePolTracker, 1, 64)],
   ['/burn-tracker', route(handleBurnTracker, 1, 64)],
+  ['/supply', route(handleSupply, 1, 64)],
   ['/currency-rates', route(handleCurrencyRates, 1, 64)],
   ['/tc-fee-dash', route(handleTcFeeDash, 1, 64)],
   ['/rapid-swaps', route(handleRapidSwaps, 5, 3)],

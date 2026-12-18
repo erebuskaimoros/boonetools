@@ -1,0 +1,11 @@
+[Unit]
+Description=Seal completed UTC day-end RUNE supply and refresh live snapshot hourly
+
+[Timer]
+OnCalendar=*-*-* *:20:00 UTC
+AccuracySec=1m
+Persistent=true
+Unit=boonetools-supply.service
+
+[Install]
+WantedBy=timers.target

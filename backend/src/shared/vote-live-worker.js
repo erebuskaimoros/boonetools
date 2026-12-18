@@ -24,6 +24,10 @@ import {
   STATUS_IN_FLIGHT_WAKE_KIND,
   createStatusInFlightWakeHandler
 } from './status-in-flight.js';
+import {
+  SUPPLY_WAKE_KIND,
+  createSupplyWakeHandler
+} from './supply.js';
 import { STATUS_LIVE_MODEL_KEY } from './status-live.js';
 import {
   TARGETED_THORNODE_CORE_FIELDS,
@@ -1094,6 +1098,9 @@ export function createVoteLiveWorker(options = {}) {
   const statusChurnEnabled = Boolean(
     options.statusChurnEnabled ?? liveModelHintsEnabled
   );
+  const supplyLiveEnabled = Boolean(
+    options.supplyLiveEnabled ?? liveModelHintsEnabled
+  );
   const chainHeadListening = statusInFlightEnabled || statusChurnEnabled;
 
   const handlersByKind = new Map();
@@ -1130,6 +1137,15 @@ export function createVoteLiveWorker(options = {}) {
     ...(options.statusChurnHandlerOptions || {})
   });
   handlersByKind.set(STATUS_CHURN_WAKE_KIND, statusChurnHandler);
+
+  const supplyHandler = options.supplyHandler || createSupplyWakeHandler({
+    enabled: supplyLiveEnabled,
+    log,
+    ...(options.setTimeoutFn ? { setTimeoutFn: options.setTimeoutFn } : {}),
+    ...(options.clearTimeoutFn ? { clearTimeoutFn: options.clearTimeoutFn } : {}),
+    ...(options.supplyHandlerOptions || {})
+  });
+  handlersByKind.set(SUPPLY_WAKE_KIND, supplyHandler);
 
   if (options.handlersByKind) {
     const entries = options.handlersByKind instanceof Map
@@ -1615,6 +1631,7 @@ export function createVoteLiveWorker(options = {}) {
     appLayerHandler,
     statusInFlightHandler,
     statusChurnHandler,
+    supplyHandler,
     getPeriodicState,
     isConnected: () => Boolean(activeSession && !activeSession.closed)
   };

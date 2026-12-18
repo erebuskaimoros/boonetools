@@ -106,6 +106,15 @@
     description: "Track daily and cumulative RUNE burned through system income"
   };
 
+  const supplyApp = {
+    name: "RUNE Supply",
+    component: () => import("./lib/SupplyDashboard.svelte"),
+    icon: "∑",
+    path: "supply",
+    keywords: ['rune', 'circulating', 'cex', 'binance', 'kraken', 'kucoin', 'bybit', 'burn', 'reserve', 'bonded', 'pooled'],
+    description: "Track live RUNE supply composition, burn cap, daily stacked distribution, and verified CEX wallet holdings"
+  };
+
   const wasmArbEconomicsApp = {
     name: "Wasm Arb Economics",
     component: () => import("./lib/WasmArbEconomics.svelte"),
@@ -241,6 +250,7 @@
     treasuryTrackerApp,
     rapidSwapsApp,
     burnTrackerApp,
+    supplyApp,
     dynamicFeeApp,
     ...(SHOW_LIMIT_ORDERS ? [limitOrdersApp] : []),
     appLayerBaseLayerApp,
@@ -249,7 +259,10 @@
   // Direct-only tools resolve normally but stay out of desktop/mobile nav.
   const hiddenApps = [wasmArbEconomicsApp, bondTrackerApp];
   // Retired paths that keep old links working; they resolve to the app and rewrite to its path.
-  const routeAliases = { "bond-tracker-classic": bondTrackerApp.path };
+  const routeAliases = {
+    "bond-tracker-classic": bondTrackerApp.path,
+    "rune-supply": supplyApp.path
+  };
 
   // The site has no homepage: unknown paths and `/` land on the status page.
   const defaultApp = statusApp;

@@ -819,6 +819,18 @@ missing day, then exits unsuccessfully so systemd retries it every 15 minutes.
 old rows cannot reset the dashboard to healthy; `target_end_date`, coverage,
 warnings, and `stale` expose the gap until the target day succeeds.
 
+Migration `097_rune_supply.sql` adds `public.rune_supply_daily` for same-height
+UTC day-end RUNE supply composition (bonded, pooled, reserve, verified CEX
+wallets, liquid Treasury, and other wallets), reusing the completed day-end
+block anchors already persisted in `pol_tracker_daily` so no RPC binary search
+or Midgard queries are needed. `boonetools-supply.timer` runs hourly at `:20`
+UTC (`supply-scheduler`) to seal any newly completed UTC day after
+`boonetools-pol-tracker.timer` (`00:10` UTC) and publish `rune-supply:v2`.
+Active `/supply` viewers emit throttled `rune_supply_watch` work wakes handled
+by `boonetools-vote-live-worker` (at most once every 5 minutes), reusing
+`thornode-core:v1`, `treasury-snapshot:v1`, and `system-income-burn:v1` from
+Postgres and pushing updates via SSE `model_ready`.
+
 Migrations `054_system_income_pol.sql` through
 `058_system_income_pol_fee_apr.sql` add the block-live System Income POL
 ledger, daily and per-pool rollups, current positions, ownership samples, and
