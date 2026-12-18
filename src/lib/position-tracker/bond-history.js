@@ -57,9 +57,23 @@ export function summarizeBondMetrics(rows = [], history = []) {
   };
 }
 
-function withYield(entry, prev, reward) {
-  const apr = prev.runeStack > 0 ? calculateAPR(reward, prev.runeStack, entry.timestampSec - prev.timestampSec) : 0;
-  return calculateAPY(apr);
+/** Total RUNE earned at a churn in 1e8 base units: bond reward plus verified operator fee. */
+export function churnEarnedRune(entry) {
+  const reward = Number(entry?.reward) || 0;
+  const operatorFee = Number(entry?.operatorFee) > 0 ? Number(entry.operatorFee) : 0;
+  return reward + operatorFee;
+}
+
+function withYield(entry, prev, reward, operatorFee = 0) {
+  const periodSeconds = entry.timestampSec - prev.timestampSec;
+  if (!(prev.runeStack > 0) || !(periodSeconds > 0)) return 0;
+  const bondApr = calculateAPR(reward, prev.runeStack, periodSeconds);
+  // Bond rewards compound automatically inside the bond stack; operator fees
+  // are paid out to the wallet, so add their simple annualized rate rather
+  // than compounding them on top of the bond principal.
+  const fee = Number(operatorFee) > 0 ? Number(operatorFee) : 0;
+  const operatorFeeApr = fee > 0 ? calculateAPR(fee, prev.runeStack, periodSeconds) : 0;
+  return calculateAPY(bondApr) + operatorFeeApr;
 }
 
 /** Turn `/bond-history` rows into per-churn reward, bond change and APY. */
@@ -88,7 +102,7 @@ export function buildChurnHistory(rows) {
       reward = entry.runeStack - entry.userBond;
       bondChange = entry.userBond - prev.runeStack;
     }
-    return { ...entry, earned, reward, bondChange, apy: withYield(entry, prev, reward) };
+    return { ...entry, earned, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee) };
   });
 }
 
@@ -150,7 +164,7 @@ export function combineChurnHistories(histories) {
     };
     const prev = combined[combined.length - 1];
     combined.push(prev
-      ? { ...entry, earned: runeStack - prev.runeStack, reward, bondChange, apy: withYield(entry, prev, reward) }
+      ? { ...entry, earned: runeStack - prev.runeStack, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee) }
       : { ...entry, earned: 0, reward: 0, bondChange: 0, apy: 0 });
   }
   return combined;

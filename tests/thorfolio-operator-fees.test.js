@@ -39,3 +39,19 @@ test('current and historical operators get the fee column, including zero and un
   assert.match(unknown, /title="Payout not yet verified">—<\/td>/);
   assert.match(unknown, /separate from bond rewards and stack/);
 });
+
+test('churn table USD and APY include operator fees when displayed wallets include an operator', () => {
+  const twoChurns = (fee) => buildChurnHistory([
+    { churn_height: 100, churn_timestamp: 1750000000, rune_stack: 1000e8, user_bond: 1000e8, rune_price: 2, operator_fee: 0 },
+    { churn_height: 200, churn_timestamp: 1750000000 + 3 * 86400, rune_stack: 1010e8, user_bond: 1000e8, rune_price: 2, operator_fee: fee }
+  ]);
+  const bpOnly = html({ history: twoChurns(0) });
+  // 10 RUNE reward * $2 = $20; bond APY on 1% over 3d ≈ 237.2%
+  assert.match(bpOnly, />\$20<\/td>/);
+  assert.match(bpOnly, />237\.2%<\/td>/);
+
+  const withOperator = html({ history: twoChurns(50e8), hasOperator: true });
+  // (10 RUNE reward + 50 RUNE operator fee) * $2 = $120; 237.2% + simple 608.8% ≈ 845.9%
+  assert.match(withOperator, />\$120<\/td>/);
+  assert.match(withOperator, />845\.9%<\/td>/);
+});

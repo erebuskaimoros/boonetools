@@ -38,7 +38,6 @@
 
   let activeSwapTab = 'streaming'; // 'streaming' | 'limit'
   let streamingPage = 1;
-  let limitFilter = 'all'; // 'all' | 'streaming'
   let selectedLimitPairKey = '';
   let limitPage = 1;
   let outboundPage = 1;
@@ -98,7 +97,6 @@
   // Standing Limit Swaps filtering + pagination (6 per page)
   $: filteredLimitRows = model
     ? model.limitSwaps.rows.filter((row) => {
-        if (limitFilter === 'streaming' && !row.isStreaming) return false;
         if (selectedLimitPairKey) {
           const rowKey = pairKey(row.source.raw, row.target.raw);
           if (rowKey !== selectedLimitPairKey) return false;
@@ -157,11 +155,6 @@
   function toggleLimitPairFilter(pair) {
     const key = pairKey(pair.source.raw, pair.target.raw);
     selectedLimitPairKey = selectedLimitPairKey === key ? '' : key;
-    limitPage = 1;
-  }
-
-  function setLimitFilter(next) {
-    limitFilter = next;
     limitPage = 1;
   }
 
@@ -583,18 +576,6 @@
                   <strong>{number.format(model.limitSwaps.totalCount)}</strong>
                 </div>
               {/if}
-              <div class="if-seg bar-seg" role="group" aria-label="Filter limit swaps">
-                <button
-                  type="button"
-                  class:active={limitFilter === 'all'}
-                  on:click={() => setLimitFilter('all')}
-                >ALL</button>
-                <button
-                  type="button"
-                  class:active={limitFilter === 'streaming'}
-                  on:click={() => setLimitFilter('streaming')}
-                >STREAM ({number.format(model.limitSwaps.streamingCount)})</button>
-              </div>
             </div>
 
             {#if model.limitSwaps.topPairs.length > 0}
@@ -623,7 +604,7 @@
             {#if filteredLimitRows.length === 0}
               <div class="if-empty clean">
                 <span>✓</span>
-                {#if selectedLimitPairKey || limitFilter !== 'all'}
+                {#if selectedLimitPairKey}
                   No open limit swaps match the current filter.
                 {:else}
                   No open standing limit swaps.
@@ -632,7 +613,7 @@
             {:else}
               <div class="if-swap-list">
                 {#each visibleLimitRows as row (row.txId)}
-                  <div class="if-swap-item" class:item-streaming={row.isStreaming}>
+                  <div class="if-swap-item">
                     <div class="if-swap-top">
                       <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
                         <span class="if-amt">{formatAmount(row.depositAmount)}</span>
@@ -685,9 +666,6 @@
 
                     <div class="if-swap-meta">
                       <div class="if-swap-meta-left">
-                        {#if row.isStreaming}
-                          <span class="if-badge ok mini">STREAMING</span>
-                        {/if}
                         {#if row.tradingHalted}
                           <span class="if-badge warn mini">HALTED</span>
                         {/if}
@@ -1363,7 +1341,6 @@
     margin-left: auto;
   }
   .if-bar-sep { color: #2a2a2a; }
-  .bar-seg { margin-left: auto; }
 
   /* Swap Card-Rows (6 per page) */
   .if-swap-list {
@@ -1387,7 +1364,6 @@
     border-left: 2px solid var(--term-amber, #f2be36);
     background: rgba(242, 190, 54, .04);
   }
-  .if-swap-item.item-streaming { background: rgba(24, 224, 120, .02); }
 
   .if-swap-top {
     display: flex;

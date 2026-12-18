@@ -1198,7 +1198,6 @@ export function buildInFlightModel(input = {}) {
 
   limitRows.sort((a, b) => {
     if (a.tradingHalted !== b.tradingHalted) return a.tradingHalted ? 1 : -1;
-    if (a.isStreaming !== b.isStreaming) return a.isStreaming ? -1 : 1;
     const usdDiff = (b.depositUsd ?? -1) - (a.depositUsd ?? -1);
     if (usdDiff !== 0) return usdDiff;
     return a.ageBlocks - b.ageBlocks || a.txId.localeCompare(b.txId);

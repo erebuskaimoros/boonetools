@@ -4,10 +4,12 @@ import test from 'node:test';
 import {
   buildChurnHistory,
   churnCsvRows,
+  churnEarnedRune,
   combineChurnHistories,
   isBondEvent,
   mergeBondTxMaps
 } from '../src/lib/position-tracker/bond-history.js';
+import { calculateAPR, calculateAPY } from '../src/lib/utils/calculations.js';
 
 const DAY = 86400;
 const row = (height, day, stack, bond, price = 1) => ({
@@ -56,15 +58,38 @@ test('merges bond transaction maps and exports newest churn first', () => {
   assert.equal(rows[1].date, '1970-01-02');
 });
 
-test('operator payouts stay separate from bonded rewards, stack and APY', () => {
+test('operator payouts stay separate from bonded rewards and stack but count toward churn earnings and APY', () => {
   const rows = [row(100, 1, 1000, 1000), row(200, 4, 1010, 1000)];
   const base = buildChurnHistory(rows);
   const operator = buildChurnHistory(rows.map((entry) => ({ ...entry, operator_fee: 5e8 })));
-  assert.deepEqual(operator.map(({ operatorFee, ...entry }) => entry), base.map(({ operatorFee, ...entry }) => entry));
+  assert.deepEqual(
+    operator.map(({ operatorFee, apy, ...entry }) => entry),
+    base.map(({ operatorFee, apy, ...entry }) => entry)
+  );
   assert.deepEqual(operator.map((entry) => entry.operatorFee), [5e8, 5e8]);
-  const combined = combineChurnHistories([operator, buildChurnHistory(rows.map((entry) => ({ ...entry, operator_fee: 2e8 })))]);
-  assert.deepEqual(combined.map((entry) => entry.operatorFee), [7e8, 7e8]);
-  assert.equal(combined[1].reward, 20e8);
+  assert.deepEqual(operator.map((entry) => churnEarnedRune(entry)), [5e8, 15e8]);
+  // Bond rewards compound in the stack while paid-out operator fees add their simple annualized rate.
+  const expectedSingleApy = calculateAPY(calculateAPR(10e8, 1000e8, 3 * DAY)) + calculateAPR(5e8, 1000e8, 3 * DAY);
+  assert.ok(Math.abs(operator[1].apy - expectedSingleApy) < 1e-10);
+  assert.equal(operator[0].apy, 0);
+
+  // Combining an operator wallet with a non-operator BP dilutes the operator-fee yield across the combined bond stack.
+  const provider = buildChurnHistory([row(100, 1, 9000, 9000), row(200, 4, 9090, 9000)].map((entry) => ({ ...entry, operator_fee: 0 })));
+  const combined = combineChurnHistories([operator, provider]);
+  assert.deepEqual(combined.map((entry) => entry.operatorFee), [5e8, 5e8]);
+  assert.equal(combined[1].reward, 100e8);
+  assert.equal(churnEarnedRune(combined[1]), 105e8);
+  const expectedCombinedApy = calculateAPY(calculateAPR(100e8, 10000e8, 3 * DAY)) + calculateAPR(5e8, 10000e8, 3 * DAY);
+  assert.ok(Math.abs(combined[1].apy - expectedCombinedApy) < 1e-10);
+  assert.ok(operator[1].apy > combined[1].apy && combined[1].apy > base[1].apy);
+
+  // Large operator fees on a small own bond stay finite instead of overflowing compound APY.
+  const smallBondNo = buildChurnHistory([
+    { ...row(100, 1, 300, 300), operator_fee: 0 },
+    { ...row(200, 4, 305, 300), operator_fee: 630e8 }
+  ]);
+  assert.ok(Number.isFinite(smallBondNo[1].apy));
+  assert.ok(smallBondNo[1].apy > 200 && smallBondNo[1].apy < 300);
 });
 
 test('missing or lagging operator payouts stay unavailable instead of carrying forward or becoming zero', () => {

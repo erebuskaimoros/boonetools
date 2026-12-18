@@ -15,7 +15,7 @@
   import { formatNumber, simplifyNumber } from '../utils/formatting.js';
   import { fromBaseUnit } from '../utils/blockchain.js';
   import { loadBondHistory } from './data.js';
-  import { churnCsvRows, combineChurnHistories, isBondEvent, mergeBondTxMaps } from './bond-history.js';
+  import { churnCsvRows, churnEarnedRune, combineChurnHistories, isBondEvent, mergeBondTxMaps } from './bond-history.js';
   import { addressUrl, shortAddr } from './format.js';
 
   /** Bonded THOR addresses in view; several merge into one portfolio history. */
@@ -474,10 +474,10 @@
           <tr>
             <th>date</th>
             <th class="right">reward ᚱ</th>
-            {#if showOperatorFee}<th class="right" title="Operator fees paid to the wallet at this churn, separate from bond rewards and stack. A dash means the payout has not been verified.">operator fee ᚱ</th>{/if}
+            {#if showOperatorFee}<th class="right" title="Operator fees paid to the wallet at this churn, separate from bond rewards and stack. Included in earnings value and APY. A dash means the payout has not been verified.">operator fee ᚱ</th>{/if}
             <th class="right">bond ±</th>
-            <th class="right">{$currentCurrency}</th>
-            <th class="right">apy</th>
+            <th class="right" title={showOperatorFee ? 'Churn bond rewards plus operator fees valued at the churn date' : 'Churn bond rewards valued at the churn date'}>{$currentCurrency}</th>
+            <th class="right" title={showOperatorFee ? 'Annualized churn return on the displayed bond stack (compounded bond rewards plus annualized operator fees)' : 'Annualized churn return on the displayed bond stack'}>apy</th>
             <th class="right">stack ᚱ</th>
           </tr>
         </thead>
@@ -486,6 +486,7 @@
             {@const event = isBondEvent(churn.bondChange)}
             {@const changeRune = fromBaseUnit(churn.bondChange)}
             {@const change = `${changeRune > 0 ? '+' : ''}${formatNumber(changeRune, { maximumFractionDigits: Math.abs(changeRune) < 10 ? 2 : 0 })}`}
+            {@const earnedConverted = convertChurnValue(fromBaseUnit(churnEarnedRune(churn)) * churn.runePrice, churn, $currentCurrency, $exchangeRates, historicalRates)}
             <tr>
               <td class="nowrap">{churn.date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</td>
               <td class="right" class:accent={churn.reward > 0}>{churn.reward > 0 ? '+' : ''}{formatNumber(fromBaseUnit(churn.reward), { maximumFractionDigits: 2 })}</td>
@@ -495,8 +496,8 @@
               <td class="right" class:bond-add={event && churn.bondChange > 0} class:bond-remove={event && churn.bondChange < 0} class:nil={!event}>
                 {#if !event}--{:else if txMap[churn.height]?.length}<a href="https://thorchain.net/tx/{txMap[churn.height][0]}" target="_blank" rel="noopener noreferrer">{change}</a>{:else}{change}{/if}
               </td>
-              <td class="right dim-cell">{getCurrencySymbol($currentCurrency)}{formatNumber(convertChurnValue(fromBaseUnit(churn.reward) * churn.runePrice, churn, $currentCurrency, $exchangeRates, historicalRates), { maximumFractionDigits: decimals })}</td>
-              <td class="right" class:accent={churn.apy > 0.15}>{(churn.apy * 100).toFixed(1)}%</td>
+              <td class="right dim-cell">{earnedConverted < 0 ? '-' : ''}{getCurrencySymbol($currentCurrency)}{formatNumber(Math.abs(earnedConverted), { maximumFractionDigits: decimals })}</td>
+              <td class="right" class:accent={churn.apy > 0.15}>{formatNumber(churn.apy * 100, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%</td>
               <td class="right">{formatNumber(fromBaseUnit(churn.runeStack), { maximumFractionDigits: 0 })}</td>
             </tr>
           {/each}
