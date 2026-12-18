@@ -513,3 +513,20 @@ export function voteTrackerSearchWithKey(search, filter) {
   const query = params.toString();
   return query ? `?${query}` : '';
 }
+
+export function isVoteRemovalEvent(vote) {
+  if (vote?.vote_removed === true) return true;
+  const raw = vote?.vote_value ?? vote?.latest_action_value;
+  if (raw === '' || raw == null) return false;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed < 0;
+}
+
+export function formatVoteEventValue(vote, { isUpgrade = false } = {}) {
+  const raw = vote?.vote_value ?? vote?.latest_action_value;
+  if (isVoteRemovalEvent(vote)) {
+    return raw !== '' && raw != null ? String(raw) : '-1';
+  }
+  const value = raw ?? '-';
+  return isUpgrade ? String(value).toUpperCase() : String(value);
+}

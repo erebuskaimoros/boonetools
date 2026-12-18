@@ -15,7 +15,8 @@ import {
   buildConcentrationCurveOption,
   normalizeBondHistoryPoints,
   sliceBondHistoryRange,
-  summarizeBondHistoryWindow
+  summarizeBondHistoryWindow,
+  summarizeTrailingBondingApr
 } from '../src/lib/bond-providers/charts.js';
 import {
   buildBondSources,
@@ -477,4 +478,22 @@ test('bond history normalizer, range slicer, and dual-axis chart builder track T
   assert.equal(zoomedStats.endDay, '2026-12-11');
   assert.equal(zoomedStats.observedDays, 2);
   assert.ok(Math.abs(zoomedStats.deltaRunePct - ((100_400_000 - 99_500_000) / 99_500_000) * 100) < 1e-6);
+
+  // Trailing 30d APR averages completed days only, skipping partial today and null APR rows.
+  const aprPoints = [
+    { day: '2026-11-10', bondingApr: 10, bondingEarningsRune: 100_000, runePriceUsd: 0.5 },
+    { day: '2026-11-11', bondingApr: null, bondingEarningsRune: 0, runePriceUsd: 0.5 },
+    { day: '2026-11-12', bondingApr: 20, bondingEarningsRune: 200_000, runePriceUsd: 0.5 },
+    { day: '2026-11-13', bondingApr: 30, bondingEarningsRune: 300_000, runePriceUsd: 0.5 },
+    { day: '2026-11-14', bondingApr: 999, bondingEarningsRune: 10_000, runePriceUsd: 0.5, partial: true }
+  ];
+  const apr2d = summarizeTrailingBondingApr(aprPoints, 2);
+  assert.equal(apr2d.days, 2);
+  assert.equal(apr2d.startDay, '2026-11-12');
+  assert.equal(apr2d.endDay, '2026-11-13');
+  assert.equal(apr2d.meanAprPct, 25);
+  assert.equal(apr2d.minAprPct, 20);
+  assert.equal(apr2d.maxAprPct, 30);
+  assert.equal(apr2d.earningsRune, 500_000);
+  assert.equal(apr2d.earningsUsd, 250_000);
 });

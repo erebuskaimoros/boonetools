@@ -11,6 +11,8 @@
   import {
     createDrawerController,
     findChangedDashboardIdentities,
+    formatVoteEventValue,
+    isVoteRemovalEvent,
     mergeNodeVotesDashboard,
     voteHistoryEventId,
     voteTrackerKeyFilter,
@@ -1140,9 +1142,7 @@
   }
 
   function displayNodeVote(vote) {
-    if (vote.vote_removed) return 'REMOVED';
-    const value = vote.vote_value ?? '-';
-    return isUpgradeVote(vote) ? String(value).toUpperCase() : value;
+    return formatVoteEventValue(vote, { isUpgrade: isUpgradeVote(vote) });
   }
 
   function isVersionRow(row) {
@@ -1767,7 +1767,7 @@
                                   <tbody>
                                     {#each historyView.rows as vote (voteHistoryEventId(vote))}
                                       <tr
-                                        class:removed={vote.vote_removed}
+                                        class:removed={isVoteRemovalEvent(vote)}
                                         class:bp-bonded-row={Boolean(bpMatch?.nodeAddressSet?.has(String(vote.node_address || '').toLowerCase()))}
                                         class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}
                                       >
@@ -1797,7 +1797,12 @@
                                             -
                                           {/if}
                                         </td>
-                                        <td data-label="Vote"><strong>{displayNodeVote(vote)}</strong></td>
+                                        <td data-label="Vote">
+                                          <strong>{displayNodeVote(vote)}</strong>
+                                          {#if isVoteRemovalEvent(vote)}
+                                            <small>removed</small>
+                                          {/if}
+                                        </td>
                                         <td data-label="Status">{vote.node_status || '-'}</td>
                                         <td data-label="Time">
                                           <strong>{formatDateTime(vote.block_time)}</strong>
@@ -2010,7 +2015,7 @@
                                 </thead>
                                 <tbody>
                                   {#each row.vote_history as vote (voteHistoryEventId(vote))}
-                                    <tr class:removed={vote.vote_removed} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
+                                    <tr class:removed={isVoteRemovalEvent(vote)} class:live-flash={flashedEventIds.has(voteHistoryEventId(vote))}>
                                       <td data-label="Vote key">
                                         <span class="vote-key-line compact">
                                           <strong>{vote.mimir_key}</strong>
@@ -2025,7 +2030,12 @@
                                           aria-label={categoryTooltip(voteCategory(vote))}
                                         >{categoryLabel(voteCategory(vote))}</span>
                                       </td>
-                                      <td data-label="Vote"><strong>{displayNodeVote(vote)}</strong></td>
+                                      <td data-label="Vote">
+                                        <strong>{displayNodeVote(vote)}</strong>
+                                        {#if isVoteRemovalEvent(vote)}
+                                          <small>removed</small>
+                                        {/if}
+                                      </td>
                                       <td data-label="Time">
                                         <strong>{formatDateTime(vote.block_time)}</strong>
                                         <small>height {formatNumber(vote.height || 0)}</small>

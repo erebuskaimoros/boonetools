@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   createDrawerController,
   findChangedDashboardIdentities,
+  formatVoteEventValue,
+  isVoteRemovalEvent,
   mergeDrawerHistoryPage,
   mergeNodeVotesDashboard,
   voteHistoryEventId
@@ -521,4 +523,21 @@ test('bond-provider filter resolves funded nodes, ignores dust/zero slots, and f
   assert.equal(emptyBondedPage.filtered, false);
   assert.equal(emptyBondedPage.bondedCount, 0);
   assert.equal(emptyBondedPage.rows.length, 1);
+});
+
+test('vote event formatter preserves -1 values while flagging removals', () => {
+  assert.equal(isVoteRemovalEvent({ vote_value: '-1', vote_removed: true }), true);
+  assert.equal(formatVoteEventValue({ vote_value: '-1', vote_removed: true }), '-1');
+
+  assert.equal(isVoteRemovalEvent({ vote_value: '-1' }), true);
+  assert.equal(formatVoteEventValue({ vote_value: '-1' }), '-1');
+
+  assert.equal(isVoteRemovalEvent({ vote_value: null, latest_action_value: '-1', vote_removed: true }), true);
+  assert.equal(formatVoteEventValue({ vote_value: null, latest_action_value: '-1', vote_removed: true }), '-1');
+  assert.equal(formatVoteEventValue({ vote_value: null, vote_removed: true }), '-1');
+
+  assert.equal(isVoteRemovalEvent({ vote_value: '0', vote_removed: false }), false);
+  assert.equal(formatVoteEventValue({ vote_value: '0', vote_removed: false }), '0');
+  assert.equal(formatVoteEventValue({ vote_value: 'approve' }, { isUpgrade: true }), 'APPROVE');
+  assert.equal(formatVoteEventValue({ vote_value: null }), '-');
 });

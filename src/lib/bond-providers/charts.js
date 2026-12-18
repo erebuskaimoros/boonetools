@@ -243,6 +243,74 @@ export function sliceBondHistoryRange(points = [], rangeId = '1y') {
 }
 
 /**
+ * Computes trailing N completed UTC days mean daily bonding APR (%) and total
+ * bonding rewards from raw `/financials` daily points (excluding partial today).
+ * @param {Array<Record<string, any>>} rawPoints
+ * @param {number} [days=30]
+ */
+export function summarizeTrailingBondingApr(rawPoints = [], days = 30) {
+  const windowDays = Math.max(1, Math.trunc(Number(days)) || 30);
+  const completed = (Array.isArray(rawPoints) ? rawPoints : [])
+    .filter((pt) => {
+      if (!pt || pt.partial) return false;
+      const day = String(pt.day || '').slice(0, 10);
+      const apr = pt.bondingApr === null || pt.bondingApr === undefined ? NaN : Number(pt.bondingApr);
+      return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(apr) && apr >= 0;
+    })
+    .map((pt) => ({
+      day: String(pt.day).slice(0, 10),
+      apr: Number(pt.bondingApr),
+      earningsRune: Number.isFinite(Number(pt.bondingEarningsRune)) ? Number(pt.bondingEarningsRune) : 0,
+      runePriceUsd: positive(pt.runePriceUsd)
+    }))
+    .sort((a, b) => a.day.localeCompare(b.day));
+
+  const slice = completed.slice(-windowDays);
+  if (!slice.length) {
+    return {
+      meanAprPct: null,
+      minAprPct: null,
+      maxAprPct: null,
+      days: 0,
+      startDay: '',
+      endDay: '',
+      earningsRune: null,
+      earningsUsd: null
+    };
+  }
+
+  let aprSum = 0;
+  let minApr = slice[0].apr;
+  let maxApr = slice[0].apr;
+  let earningsRune = 0;
+  let earningsUsd = 0;
+  let hasUsd = true;
+
+  for (const row of slice) {
+    aprSum += row.apr;
+    if (row.apr < minApr) minApr = row.apr;
+    if (row.apr > maxApr) maxApr = row.apr;
+    earningsRune += row.earningsRune;
+    if (row.runePriceUsd != null) {
+      earningsUsd += row.earningsRune * row.runePriceUsd;
+    } else {
+      hasUsd = false;
+    }
+  }
+
+  return {
+    meanAprPct: aprSum / slice.length,
+    minAprPct: minApr,
+    maxAprPct: maxApr,
+    days: slice.length,
+    startDay: slice[0].day,
+    endDay: slice.at(-1).day,
+    earningsRune: earningsRune > 0 ? earningsRune : null,
+    earningsUsd: hasUsd && earningsUsd > 0 ? earningsUsd : null
+  };
+}
+
+/**
  * Compact dual-axis ECharts option plotting daily Total or Active Bond in RUNE
  * (left axis, terminal blue) and USD (right axis, terminal amber) over time.
  * Supports drag-to-zoom, pinch-to-zoom, and dynamic Y-axis rescaling for any

@@ -24,7 +24,8 @@
     buildConcentrationCurveOption,
     normalizeBondHistoryPoints,
     sliceBondHistoryRange,
-    summarizeBondHistoryWindow
+    summarizeBondHistoryWindow,
+    summarizeTrailingBondingApr
   } from './bond-providers/charts.js';
   import TimeSeriesChart from './charts/TimeSeriesChart.svelte';
   import { fetchBondHistory, fetchLiveBondModuleRune } from './bond-providers/api.js';
@@ -526,6 +527,7 @@
     liveDay: model?.asOf ? String(model.asOf).slice(0, 10) : ''
   });
   $: bondHistorySlice = sliceBondHistoryRange(normalizedBondHistory, bondHistoryRange);
+  $: trailingApr30d = summarizeTrailingBondingApr(bondHistoryRaw, 30);
   $: bondHistoryStats = bondHistoryZoom
     ? summarizeBondHistoryWindow(bondHistorySlice.points, bondHistoryZoom)
     : bondHistorySlice;
@@ -818,31 +820,54 @@
         </div>
       </div>
 
-      <div class="metric-cell">
+      <div
+        class="metric-cell"
+        title={trailingApr30d.days > 0
+          ? `Trailing ${trailingApr30d.days} completed UTC days mean daily bonding APR (${trailingApr30d.startDay} → ${trailingApr30d.endDay}; daily range ${trailingApr30d.minAprPct.toFixed(1)}%–${trailingApr30d.maxAprPct.toFixed(1)}%).`
+          : 'Trailing 30 completed UTC days mean daily bonding APR from Financials.'}
+      >
         <div class="metric-head">
           <span class="metric-idx">03</span>
-          <span class="metric-label">{scope === 'all' ? 'BONDED' : 'ACTIVE'} NODES</span>
+          <span class="metric-label">LAST 30D APR</span>
         </div>
         <div class="metric-value">
-          {model.summary.nodeCount.toLocaleString('en-US')}
+          <span class="amber">
+            {#if trailingApr30d.meanAprPct !== null}
+              {trailingApr30d.meanAprPct.toFixed(1)}%
+            {:else if bondHistoryLoading}
+              …
+            {:else}
+              —
+            {/if}
+          </span>
         </div>
         <div class="metric-sub">
-          Median {model.summary.medianBpsPerNode.toFixed(0)} BPs/node
-          <span class="sep">·</span>
-          Max {model.summary.maxBpsOnNode}
+          {#if trailingApr30d.days > 0}
+            {trailingApr30d.days}d avg
+            {#if trailingApr30d.earningsRune}
+              <span class="sep">·</span>
+              {formatMoneyCompact(trailingApr30d.earningsRune, trailingApr30d.earningsUsd, currencyMode)} paid
+            {/if}
+          {:else if bondHistoryLoading}
+            Loading 30d history…
+          {:else}
+            Bonding APR unavailable
+          {/if}
         </div>
       </div>
 
       <div class="metric-cell">
         <div class="metric-head">
           <span class="metric-idx">04</span>
-          <span class="metric-label">NODE OPERATORS</span>
+          <span class="metric-label">{scope === 'all' ? 'BONDED' : 'ACTIVE'} NODES / OPS</span>
         </div>
         <div class="metric-value">
-          {model.operatorSummary.uniqueCount.toLocaleString('en-US')}
+          {model.summary.nodeCount.toLocaleString('en-US')}<span class="metric-slash">/</span>{model.operatorSummary.uniqueCount.toLocaleString('en-US')}<span class="metric-unit">OPS</span>
         </div>
         <div class="metric-sub">
-          {model.operatorSummary.multiNodeOpCount} multi-node ({model.operatorSummary.multiNodeSlotCount} nodes)
+          Med {model.summary.medianBpsPerNode.toFixed(0)} BPs/node (max {model.summary.maxBpsOnNode})
+          <span class="sep">·</span>
+          {model.operatorSummary.multiNodeOpCount} multi-node
         </div>
       </div>
     </section>
@@ -2131,6 +2156,18 @@
     line-height: 1.15;
     color: var(--term-text);
     font-variant-numeric: tabular-nums;
+  }
+  .metric-slash {
+    color: var(--term-text-3);
+    font-weight: 500;
+    margin: 0 5px;
+  }
+  .metric-unit {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--term-text-2);
+    letter-spacing: 0.06em;
+    margin-left: 5px;
   }
   .metric-sub { font-family: var(--term-font-mono); font-size: 11.5px; color: var(--term-text-3); font-variant-numeric: tabular-nums; }
 
