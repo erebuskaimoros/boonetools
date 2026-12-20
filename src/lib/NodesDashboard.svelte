@@ -473,11 +473,54 @@
         title: `${lag.chain} observed height diff: ${lag.label}`
       });
     }
+    for (const chain of (node.missingPreObsChains || [])) {
+      items.push({
+        key: `preobs:${chain}`,
+        text: `${chain} OFF`,
+        severity: 'warn',
+        title: `${chain} Bifrost scanner not reporting on live probe (pre-observation)`
+      });
+    }
     return {
       visible: items.slice(0, 2),
       overflowCount: Math.max(0, items.length - 2),
       overflowTitle: items.slice(2).map((item) => item.title).join('\n')
     };
+  }
+
+  function chainHeaderTooltip(chain, dashModel) {
+    const info = dashModel?.chainReadiness?.[chain];
+    if (info?.preObservation) {
+      const mode = info.scannerHalted ? 'Pre-observation (scanner paused by Mimir)' : 'Pre-observation (Bifrost scanner)';
+      const tip = info.maxScannerChainHeight ? ` · Tip #${info.maxScannerChainHeight.toLocaleString('en-US')}` : '';
+      const breakdown = `${info.activeSynced}/${info.activeTotal} active synced`
+        + (info.activeMissing > 0 ? `, ${info.activeMissing} off` : '')
+        + (info.activeNoProbe > 0 ? `, ${info.activeNoProbe} no probe` : '');
+      return `${chain} · ${mode} · ${breakdown}${tip}`;
+    }
+    return `Observed height diff & Bifrost scanner health for ${chain}`;
+  }
+
+  function chainCellTooltip(ch, node) {
+    if (ch.preObservation) {
+      if (ch.scannerStatus === 'paused-synced') {
+        return `${ch.chain} · Pre-observation (scanner paused by Mimir) · Daemon synced #${ch.scannerChainHeight?.toLocaleString('en-US') ?? '—'}${ch.scannerBlockHeight ? ` · Scan #${ch.scannerBlockHeight.toLocaleString('en-US')} (diff -${ch.scannerDiff ?? 0})` : ''}`;
+      }
+      if (ch.scannerStatus === 'paused-syncing') {
+        return `${ch.chain} · Pre-observation (scanner paused by Mimir) · Daemon syncing #${ch.scannerChainHeight?.toLocaleString('en-US') ?? '—'} (diff ${ch.diffLabel})`;
+      }
+      if (ch.scannerStatus === 'missing') {
+        return `${ch.chain} · Pre-observation · Bifrost scanner not reporting on live probe`;
+      }
+      if (ch.scannerStatus === 'no-probe') {
+        return `${ch.chain} · Pre-observation · No Bifrost probe`;
+      }
+      return `${ch.chain} · Pre-observation · Bifrost: ${ch.scannerHealthy ? `OK (height ${ch.scannerBlockHeight?.toLocaleString('en-US') ?? '—'}, diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`}`;
+    }
+    if (ch.obsApplicable) {
+      return `${ch.chain} · Observed: ${ch.observedHeight ?? '—'} (diff ${ch.diffLabel}) · Bifrost: ${ch.scannerHealthy === null ? 'n/a' : (ch.scannerHealthy ? `OK (diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`;
+    }
+    return `${ch.chain} · ${node.status} (on-chain obs inactive${ch.observedHeight ? `, last active OBS ${ch.observedHeight.toLocaleString('en-US')}` : ''}) · Bifrost: ${ch.scannerHealthy === null ? 'no probe' : (ch.scannerHealthy ? `OK (height ${ch.scannerBlockHeight?.toLocaleString('en-US') ?? '—'}, diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`;
   }
 
   function formatAgeCell(node) {
@@ -1324,7 +1367,7 @@
                 </th>
               {:else}
                 {#each model.observedChains as chain}
-                  <th class="col-chain-cell num" title="Observed height diff & Bifrost scanner health for {chain}">
+                  <th class="col-chain-cell num" title={chainHeaderTooltip(chain, model)}>
                     {chain}
                   </th>
                 {/each}
@@ -1520,7 +1563,7 @@
                         <span class="dim">—</span>
                       {:else if !node.isActive && !node.hasScannerData}
                         <span class="dim" title="Standby nodes do not submit on-chain chain observations; no live Bifrost probe available">NO PROBE</span>
-                      {:else if node.allChainsSynced && node.allScannersHealthy}
+                      {:else if node.allChainsSynced && node.allScannersHealthy && !(node.missingPreObsChains?.length > 0)}
                         {#if node.isActive}
                           <span class="chain-ok">✓ ALL ({model.observedChains.length})</span>
                         {:else}
@@ -1553,11 +1596,9 @@
                         class:ch-warn={ch.state === 'warn'}
                         class:ch-err={ch.state === 'err'}
                         class:ch-unk={ch.state === 'unknown'}
-                        title={ch.obsApplicable
-                          ? `${ch.chain} · Observed: ${ch.observedHeight ?? '—'} (diff ${ch.diffLabel}) · Bifrost: ${ch.scannerHealthy === null ? 'n/a' : (ch.scannerHealthy ? `OK (diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`
-                          : `${ch.chain} · Standby (on-chain obs inactive${ch.observedHeight ? `, last active OBS ${ch.observedHeight.toLocaleString('en-US')}` : ''}) · Bifrost: ${ch.scannerHealthy === null ? 'no probe' : (ch.scannerHealthy ? `OK (height ${ch.scannerBlockHeight?.toLocaleString('en-US') ?? '—'}, diff ${ch.scannerDiff ?? 0})` : `UNHEALTHY (diff ${ch.scannerDiff ?? '?'})`)}`}
+                        title={chainCellTooltip(ch, node)}
                       >
-                        {ch.scannerHealthy === false ? '!' : ch.diffLabel}
+                        {ch.matrixLabel ?? (ch.scannerHealthy === false ? '!' : ch.diffLabel)}
                       </td>
                     {/each}
                   {/if}
@@ -1883,9 +1924,7 @@
                                   class="chain-card"
                                   class:ch-err={ch.state === 'err'}
                                   class:ch-warn={ch.state === 'warn'}
-                                  title={ch.obsApplicable
-                                    ? `${ch.chain} · Observed ${ch.observedHeight ? ch.observedHeight.toLocaleString('en-US') : '—'} (diff ${ch.diffLabel})`
-                                    : `${ch.chain} · ${node.status} nodes do not submit on-chain observations${ch.observedHeight ? ` (last active OBS: ${ch.observedHeight.toLocaleString('en-US')})` : ''}${ch.scannerBlockHeight ? ` · Live Bifrost scan height: ${ch.scannerBlockHeight.toLocaleString('en-US')}` : ''}`}
+                                  title={chainCellTooltip(ch, node)}
                                 >
                                   <div class="cc-top">
                                     <strong>{ch.chain}</strong>
@@ -1896,6 +1935,8 @@
                                   <div class="cc-sub">
                                     {#if ch.obsApplicable}
                                       <span>OBS {ch.observedHeight ? ch.observedHeight.toLocaleString('en-US') : '—'}</span>
+                                    {:else if ch.preObservation && ch.scannerStatus?.startsWith('paused') && ch.scannerChainHeight}
+                                      <span>TIP {ch.scannerChainHeight.toLocaleString('en-US')}</span>
                                     {:else if ch.scannerBlockHeight}
                                       <span>SCAN {ch.scannerBlockHeight.toLocaleString('en-US')}</span>
                                     {:else if ch.observedHeight}
@@ -1903,7 +1944,13 @@
                                     {:else}
                                       <span class="dim">SCAN —</span>
                                     {/if}
-                                    {#if ch.scannerHealthy !== null}
+                                    {#if ch.preObservation && ch.scannerStatus === 'paused-synced'}
+                                      <span class="dim">BFR PAUSED</span>
+                                    {:else if ch.preObservation && ch.scannerStatus === 'paused-syncing'}
+                                      <span class="warn">SYNCING</span>
+                                    {:else if ch.preObservation && ch.scannerStatus === 'missing'}
+                                      <span class="warn">BFR OFF</span>
+                                    {:else if ch.scannerHealthy !== null}
                                       <span class:ok={ch.scannerHealthy} class:err={!ch.scannerHealthy}>
                                         BFR {ch.scannerHealthy ? (ch.scannerDiff ? `-${ch.scannerDiff}` : 'OK') : 'ERR'}
                                       </span>

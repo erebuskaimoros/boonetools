@@ -606,3 +606,105 @@ test('non-Active standby nodes do not treat stale observe_chains heights as unhe
   const laggingStandby = filterNodes(model.nodes, { tab: 'standby', quickFilter: 'lagging' });
   assert.deepEqual(laggingStandby.map((n) => n.shortAddr), ['badb']);
 });
+
+test('scanner-only pre-observation chains like XMR appear in matrix and evaluate paused vs missing vs unhalted states cleanly', () => {
+  const baseSnapshot = {
+    network: { rune_price_in_tor: '50000000' },
+    lastblock: [{ thorchain: 29_150_000 }],
+    bifrost_scanners: [
+      {
+        node_address: 'thor1act000000000000000000000000000000xmr1',
+        scanner: {
+          BTC: { healthy: true, scanner_height_diff: 0, block_scanner_height: 980_000, chain_height: 980_000 },
+          ETH: { healthy: true, scanner_height_diff: 0, block_scanner_height: 26_600_000, chain_height: 26_600_000 },
+          THOR: { healthy: false, scanner_height_diff: 0, block_scanner_height: 29_150_000, chain_height: 29_150_000 },
+          XMR: { healthy: false, scanner_height_diff: 1200, block_scanner_height: 3_831_150, chain_height: 3_832_350 }
+        }
+      },
+      {
+        node_address: 'thor1act000000000000000000000000000000xmr2',
+        scanner: {
+          BTC: { healthy: true, scanner_height_diff: 0, block_scanner_height: 980_000, chain_height: 980_000 },
+          ETH: { healthy: true, scanner_height_diff: 0, block_scanner_height: 26_600_000, chain_height: 26_600_000 },
+          XMR: { healthy: false, scanner_height_diff: 5000, block_scanner_height: 3_820_000, chain_height: 3_831_000 }
+        }
+      },
+      {
+        node_address: 'thor1act000000000000000000000000000000noxm',
+        scanner: {
+          BTC: { healthy: true, scanner_height_diff: 0, block_scanner_height: 980_000, chain_height: 980_000 },
+          ETH: { healthy: true, scanner_height_diff: 0, block_scanner_height: 26_600_000, chain_height: 26_600_000 }
+        }
+      }
+    ],
+    nodes: [
+      makeNode({
+        node_address: 'thor1act000000000000000000000000000000xmr1',
+        observe_chains: [{ chain: 'BTC', height: 980_000 }, { chain: 'ETH', height: 26_600_000 }]
+      }),
+      makeNode({
+        node_address: 'thor1act000000000000000000000000000000xmr2',
+        observe_chains: [{ chain: 'BTC', height: 980_000 }, { chain: 'ETH', height: 26_600_000 }]
+      }),
+      makeNode({
+        node_address: 'thor1act000000000000000000000000000000noxm',
+        observe_chains: [{ chain: 'BTC', height: 980_000 }, { chain: 'ETH', height: 26_600_000 }]
+      }),
+      makeNode({
+        node_address: 'thor1act000000000000000000000000000000nopb',
+        observe_chains: [{ chain: 'BTC', height: 980_000 }, { chain: 'ETH', height: 26_600_000 }]
+      })
+    ]
+  };
+
+  // Pre-launch with HALTSCANNERXMR=1 & HALTXMRCHAIN=1
+  const halted = normalizeNodesDashboard({
+    snapshot: { ...baseSnapshot, mimir: { HALTSCANNERXMR: 1, HALTXMRCHAIN: 1 } },
+    nowMs: Date.parse('2026-12-20T22:00:00Z')
+  });
+  assert.deepEqual(halted.observedChains, ['BTC', 'ETH', 'XMR'], 'XMR included from scanners; THOR excluded');
+  assert.equal(halted.chainReadiness.XMR.preObservation, true);
+  assert.equal(halted.chainReadiness.XMR.scannerHalted, true);
+  assert.equal(halted.chainReadiness.XMR.activeSynced, 1);
+  assert.equal(halted.chainReadiness.XMR.activeMissing, 1);
+  assert.equal(halted.chainReadiness.XMR.activeNoProbe, 1);
+
+  const synced = halted.nodes.find((n) => n.shortAddr === 'xmr1');
+  const syncing = halted.nodes.find((n) => n.shortAddr === 'xmr2');
+  const missing = halted.nodes.find((n) => n.shortAddr === 'noxm');
+  const noProbe = halted.nodes.find((n) => n.shortAddr === 'nopb');
+
+  assert.equal(synced.healthState, 'ok');
+  assert.deepEqual(synced.unhealthyScanners, []);
+  const syncedXmr = synced.chains.find((c) => c.chain === 'XMR');
+  assert.equal(syncedXmr.state, 'ok');
+  assert.equal(syncedXmr.matrixLabel, '✓');
+  assert.equal(syncedXmr.scannerStatus, 'paused-synced');
+
+  const syncingXmr = syncing.chains.find((c) => c.chain === 'XMR');
+  assert.equal(syncingXmr.state, 'err');
+  assert.equal(syncingXmr.matrixLabel, '-1k+');
+  assert.equal(syncingXmr.scannerStatus, 'paused-syncing');
+
+  assert.equal(missing.healthState, 'ok');
+  assert.deepEqual(missing.missingPreObsChains, ['XMR']);
+  const missingXmr = missing.chains.find((c) => c.chain === 'XMR');
+  assert.equal(missingXmr.state, 'warn');
+  assert.equal(missingXmr.matrixLabel, '×');
+  assert.equal(missingXmr.scannerStatus, 'missing');
+
+  const noProbeXmr = noProbe.chains.find((c) => c.chain === 'XMR');
+  assert.equal(noProbeXmr.state, 'unknown');
+  assert.equal(noProbeXmr.matrixLabel, '—');
+  assert.equal(noProbeXmr.scannerStatus, 'no-probe');
+
+  // Once HALTSCANNERXMR & HALTXMRCHAIN are lifted, unhealthy XMR scanner flags as err
+  const unhalted = normalizeNodesDashboard({
+    snapshot: { ...baseSnapshot, mimir: { HALTSCANNERXMR: 0, HALTXMRCHAIN: 0 } },
+    nowMs: Date.parse('2026-12-20T22:00:00Z')
+  });
+  const unhaltedXmr1 = unhalted.nodes.find((n) => n.shortAddr === 'xmr1');
+  assert.equal(unhaltedXmr1.healthState, 'err');
+  assert.equal(unhaltedXmr1.unhealthyScanners[0].chain, 'XMR');
+  assert.equal(unhaltedXmr1.chains.find((c) => c.chain === 'XMR').matrixLabel, '!');
+});

@@ -803,7 +803,26 @@ function resolveVaultShort(node) {
   return membership.length > 0 ? String(membership[membership.length - 1] || '').trim() : '';
 }
 
-function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scannerByNode) {
+function isMimirHaltActive(value, currentHeight = 0) {
+  const numeric = toFiniteNumber(value, 0);
+  if (numeric <= 0) return false;
+  if (numeric === 1) return true;
+  return currentHeight > 0 ? numeric <= currentHeight : true;
+}
+
+function isChainScannerHalted(chain, mimir, currentHeight = 0) {
+  if (!chain || !mimir || typeof mimir !== 'object') return false;
+  return isMimirHaltActive(mimir[`HALTSCANNER${chain}`], currentHeight)
+    || isMimirHaltActive(mimir[`HALT${chain}CHAIN`], currentHeight);
+}
+
+function buildChainSyncAndHealth(
+  node,
+  observedChains,
+  maxObservedHeights,
+  scannerByNode,
+  { maxScannerChainHeights = {}, mimir = null, currentHeight = 0 } = {}
+) {
   const isActive = node?.status === 'Active';
   const observeMap = new Map();
   for (const entry of (node?.observe_chains || [])) {
@@ -813,25 +832,35 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
   const chains = [];
   const laggingChains = [];
   const unhealthyScanners = [];
+  const missingPreObsChains = [];
   let healthyScannerCount = 0;
 
   for (const chain of observedChains) {
     const maxHeight = maxObservedHeights[chain] || 0;
+    const hasObservedChain = maxHeight > 0;
+    const obsApplicable = isActive && hasObservedChain;
+    const preObservation = !hasObservedChain;
+    const scannerHalted = isChainScannerHalted(chain, mimir, currentHeight);
+    const maxScannerChainHeight = maxScannerChainHeights[chain] || 0;
     const obsHeight = observeMap.has(chain) ? observeMap.get(chain) : null;
     const scan = scannerMap?.[chain] || null;
     const scannerHealthy = scan ? Boolean(scan.healthy) : null;
     const scannerDiff = scan && Number.isFinite(Number(scan.scanner_height_diff))
       ? Number(scan.scanner_height_diff)
       : null;
+    const scannerBlockHeight = scan ? toPositiveInt(scan.block_scanner_height, 0) : null;
+    const scannerChainHeight = scan ? toPositiveInt(scan.chain_height, 0) : null;
 
     if (scannerHealthy === true) healthyScannerCount += 1;
 
     let diff = null;
     let diffLabel = '—';
+    let matrixLabel = '—';
     let obsSynced = false;
     let state = 'ok';
+    let scannerStatus = null;
 
-    if (isActive) {
+    if (obsApplicable) {
       diff = obsHeight !== null && maxHeight > 0 ? obsHeight - maxHeight : null;
       diffLabel = '?';
       if (diff !== null) {
@@ -858,6 +887,61 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
         state = 'warn';
         laggingChains.push({ chain, diff, label: diffLabel });
       }
+      matrixLabel = scannerHealthy === false ? '!' : diffLabel;
+    } else if (preObservation) {
+      // Chain is reported by Bifrost scanners (e.g. XMR rollout before first
+      // on-chain observe_chains height). Evaluate directly from live Bifrost
+      // probes; while halted via HALTSCANNER<CHAIN>/HALT<CHAIN>CHAIN, judge
+      // daemon readiness by chain_height vs network tip rather than paused scan diff.
+      if (scannerHealthy === true) {
+        state = 'ok';
+        diffLabel = '✓';
+        matrixLabel = '✓';
+        scannerStatus = 'ok';
+      } else if (scan && scannerHealthy === false && scannerHalted) {
+        const daemonDiff = scannerChainHeight > 0 && maxScannerChainHeight > 0
+          ? scannerChainHeight - maxScannerChainHeight
+          : null;
+        diff = daemonDiff;
+        if (daemonDiff !== null && daemonDiff >= -5) {
+          state = 'ok';
+          diffLabel = '✓';
+          matrixLabel = '✓';
+          scannerStatus = 'paused-synced';
+        } else if (daemonDiff !== null && daemonDiff <= -50) {
+          state = 'err';
+          diffLabel = daemonDiff < -999 ? '-1k+' : String(daemonDiff);
+          matrixLabel = diffLabel;
+          scannerStatus = 'paused-syncing';
+        } else if (daemonDiff !== null) {
+          state = 'warn';
+          diffLabel = String(daemonDiff);
+          matrixLabel = diffLabel;
+          scannerStatus = 'paused-syncing';
+        } else {
+          state = 'warn';
+          diffLabel = 'PAU';
+          matrixLabel = '!';
+          scannerStatus = 'paused-syncing';
+        }
+      } else if (scan && scannerHealthy === false) {
+        state = 'err';
+        diffLabel = '!BFR';
+        matrixLabel = '!';
+        scannerStatus = 'err';
+        unhealthyScanners.push({ chain, scannerDiff, reason: 'unhealthy' });
+      } else if (scannerMap) {
+        state = 'warn';
+        diffLabel = '×';
+        matrixLabel = '×';
+        scannerStatus = 'missing';
+        missingPreObsChains.push(chain);
+      } else {
+        state = 'unknown';
+        diffLabel = '—';
+        matrixLabel = '—';
+        scannerStatus = 'no-probe';
+      }
     } else {
       // Non-Active nodes (Standby/Ready/Whitelisted/Disabled) cannot submit
       // on-chain observe_chains updates; historical heights stay frozen at
@@ -866,28 +950,35 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
       if (scannerHealthy === false) {
         state = 'err';
         diffLabel = '!BFR';
+        matrixLabel = '!';
         unhealthyScanners.push({ chain, scannerDiff, reason: 'unhealthy' });
       } else if (scannerHealthy === true) {
         state = 'ok';
         diffLabel = '✓';
+        matrixLabel = '✓';
       } else {
         state = 'unknown';
         diffLabel = '—';
+        matrixLabel = '—';
       }
     }
 
     chains.push({
       chain,
-      obsApplicable: isActive,
+      obsApplicable,
+      preObservation,
+      scannerHalted,
+      scannerStatus,
       observedHeight: obsHeight,
       maxHeight,
       diff,
       diffLabel,
+      matrixLabel,
       obsSynced,
       scannerHealthy,
       scannerDiff,
-      scannerBlockHeight: scan ? toPositiveInt(scan.block_scanner_height, 0) : null,
-      scannerChainHeight: scan ? toPositiveInt(scan.chain_height, 0) : null,
+      scannerBlockHeight,
+      scannerChainHeight,
       state
     });
   }
@@ -906,6 +997,7 @@ function buildChainSyncAndHealth(node, observedChains, maxObservedHeights, scann
     chains,
     laggingChains,
     unhealthyScanners,
+    missingPreObsChains,
     healthyScannerCount,
     allChainsSynced,
     allScannersHealthy,
@@ -1082,10 +1174,12 @@ export function normalizeNodesDashboard({
     }
   }
 
-  // Max observed chain heights across Active nodes (fall back to all nodes)
+  // Max observed chain heights across Active nodes (fall back to all nodes),
+  // plus any external chains reported by live Bifrost scanners (e.g. XMR pre-launch).
   const rawActiveNodes = rawNodes.filter((n) => n?.status === 'Active');
   const heightBasisNodes = rawActiveNodes.length > 0 ? rawActiveNodes : rawNodes;
   const maxObservedHeights = {};
+  const maxScannerChainHeights = {};
   const chainSet = new Set();
   for (const node of heightBasisNodes) {
     for (const entry of (node?.observe_chains || [])) {
@@ -1095,6 +1189,18 @@ export function normalizeNodesDashboard({
       chainSet.add(chain);
       if (h > (maxObservedHeights[chain] || 0)) {
         maxObservedHeights[chain] = h;
+      }
+    }
+    const scannerMap = scannerByNode.get(node?.node_address);
+    if (scannerMap) {
+      for (const [rawChain, scan] of Object.entries(scannerMap)) {
+        const chain = String(rawChain || '').toUpperCase();
+        if (!chain || chain === 'THOR') continue;
+        chainSet.add(chain);
+        const ch = toPositiveInt(scan?.chain_height, 0);
+        if (ch > (maxScannerChainHeights[chain] || 0)) {
+          maxScannerChainHeights[chain] = ch;
+        }
       }
     }
   }
@@ -1258,7 +1364,11 @@ export function normalizeNodesDashboard({
       vaultColorIndex = vaultColorMap.get(currentVault);
     }
 
-    const chainHealth = buildChainSyncAndHealth(raw, observedChains, maxObservedHeights, scannerByNode);
+    const chainHealth = buildChainSyncAndHealth(raw, observedChains, maxObservedHeights, scannerByNode, {
+      maxScannerChainHeights,
+      mimir: snapshot?.mimir,
+      currentHeight
+    });
 
     // RUNEBond marketplace metadata
     const rbRaw = runebondByNode.get(address) || null;
@@ -1554,6 +1664,31 @@ export function normalizeNodesDashboard({
     nowMs
   });
 
+  const chainReadiness = {};
+  for (const chain of observedChains) {
+    const preObservation = !(maxObservedHeights[chain] > 0);
+    const scannerHalted = isChainScannerHalted(chain, snapshot?.mimir, currentHeight);
+    let activeSynced = 0;
+    let activeMissing = 0;
+    let activeNoProbe = 0;
+    for (const n of activeNodes) {
+      const ch = n.chains.find((c) => c.chain === chain);
+      if (!ch) continue;
+      if (ch.state === 'ok') activeSynced += 1;
+      else if (ch.scannerStatus === 'missing') activeMissing += 1;
+      else if (ch.scannerStatus === 'no-probe') activeNoProbe += 1;
+    }
+    chainReadiness[chain] = {
+      preObservation,
+      scannerHalted,
+      maxScannerChainHeight: maxScannerChainHeights[chain] || 0,
+      activeSynced,
+      activeMissing,
+      activeNoProbe,
+      activeTotal: activeNodes.length
+    };
+  }
+
   return {
     currentHeight,
     runePriceUsd,
@@ -1562,6 +1697,8 @@ export function normalizeNodesDashboard({
     nextUpgrade: scheduledUpgrades[0] || null,
     observedChains,
     maxObservedHeights,
+    maxScannerChainHeights,
+    chainReadiness,
     governance,
     churn,
     nodes,
