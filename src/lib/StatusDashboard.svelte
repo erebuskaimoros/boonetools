@@ -1,6 +1,6 @@
 <script>
   import { formatLocalDateTime } from './utils/datetime.js';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
 
   import {
     applyChurnTrackerHeadOverlay
@@ -35,6 +35,8 @@
 
   let dashboard = null;
   let activeTab = 'overview';
+  let tabPanel;
+  let churnExpanded = false;
   let chainsExpanded = false;
   let allPausedChainsCollapsed = false;
   let inFlightData = null;
@@ -524,6 +526,10 @@
   }
 
   function selectTab(nextTab) {
+    // The sticky switcher stays accessible even several screens down a list.
+    if (window.matchMedia('(max-width: 1024px)').matches) {
+      tick().then(() => tabPanel?.scrollIntoView({ block: 'start' }));
+    }
     if (activeTab === nextTab) return;
     activeTab = nextTab;
     clearInterval(inFlightRefreshTimer);
@@ -829,7 +835,7 @@
         <p>One live view of chain availability, network changes, and governance activity.</p>
       </div>
       <button class="bracket-button" on:click={refreshStatus} disabled={refreshing}>
-        <span>[</span>R<span>]</span> {refreshing ? 'refreshing' : 'refresh'}
+        <span class="shortcut"><span>[</span>R<span>]</span></span> {refreshing ? 'refreshing' : 'refresh'}
       </button>
     </div>
   </section>
@@ -865,7 +871,7 @@
             <strong>{displayNetworkLabel}</strong>
           </div>
         </div>
-        <div class="network-notes">
+        <div class="network-notes" class:normal={!consensusStalled && !dataDelayed}>
           {#if consensusStalled}
             <p><strong>No new block commits are being finalized.</strong> Network height remains at {number.format(thorchainHeight)}.</p>
             <p>Configured lane state remains visible below for incident context; it does not mean transactions can execute.</p>
@@ -873,6 +879,10 @@
             <p><strong>Live network state could not be verified.</strong></p>
             <p>Last available chain settings are shown below. Delayed data does not establish a network stall.</p>
           {:else}
+            {#if haltedChains.length}
+              <p class="mobile-notes">Trading paused on <span>{haltedChains.join(', ')}</span>.</p>
+            {/if}
+            <p class="mobile-notes">Signing configured on <strong>{networkSummary.signingEnabled}/{networkSummary.total}</strong> chains.</p>
             <p>
               Trading is available on <strong>{networkSummary.tradingEnabled} of {networkSummary.total}</strong> connected chains.
               {#if haltedChains.length}Paused: <span>{haltedChains.join(', ')}</span>.{/if}
@@ -896,50 +906,58 @@
         class:stalled={consensusStalled}
         aria-label="Validator churn status"
       >
-        <div class="churn-main">
-          <div class="churn-head">
-            <span class="churn-dot"></span>
-            <div>
-              <small>VALIDATOR CHURN</small>
-              <strong>{churnDisplayState}</strong>
-              {#if churnCardStageTag}
-                <span class="churn-stage-tag {churnCardStageTone}">{churnCardStageTag}</span>
-              {/if}
-              {#if churnStatus.pausedBySigningHalt && !churnStatus.haltChurning}
-                <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt}]</span>
-                {#if churnSigningHaltBadge}
-                  <span class="churn-mimir">{churnSigningHaltBadge}</span>
+        <button class="churn-toggle" aria-expanded={churnExpanded} aria-controls="churn-details"
+          on:click={() => churnExpanded = !churnExpanded}>
+          <span>Validator churn</span>
+          <strong>{!churnExpanded && churnDisplayState === 'ACTIVE' && churnCountdown !== '-' ? churnCountdown : churnDisplayState}</strong>
+          <span aria-hidden="true">{churnExpanded ? '▴' : '▾'}</span>
+        </button>
+        <div id="churn-details" class="churn-details" class:open={churnExpanded}>
+          <div class="churn-main">
+            <div class="churn-head">
+              <span class="churn-dot"></span>
+              <div>
+                <small>VALIDATOR CHURN</small>
+                <strong>{churnDisplayState}</strong>
+                {#if churnCardStageTag}
+                  <span class="churn-stage-tag {churnCardStageTone}">{churnCardStageTag}</span>
                 {/if}
-              {:else}
-                <span class="churn-mimir">[HALTCHURNING={churnStatus.mimirValue}]</span>
-                {#if churnStatus.pausedBySigningHalt && churnSigningHaltBadge}
-                  <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt} · {churnSigningHaltBadge.slice(1, -1)}]</span>
+                {#if churnStatus.pausedBySigningHalt && !churnStatus.haltChurning}
+                  <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt}]</span>
+                  {#if churnSigningHaltBadge}
+                    <span class="churn-mimir">{churnSigningHaltBadge}</span>
+                  {/if}
+                {:else}
+                  <span class="churn-mimir">[HALTCHURNING={churnStatus.mimirValue}]</span>
+                  {#if churnStatus.pausedBySigningHalt && churnSigningHaltBadge}
+                    <span class="churn-mimir">[PAUSECHURNONSIGNINGHALT={churnStatus.pauseChurnOnSigningHalt} · {churnSigningHaltBadge.slice(1, -1)}]</span>
+                  {/if}
                 {/if}
+              </div>
+            </div>
+            <div class="churn-meta">
+              <span>Next churn</span>
+              <strong class="churn-countdown" aria-live="off">{churnCountdown}</strong>
+              <small>
+                {#if churnStatus.nextChurnHeight > 0}
+                  block {number.format(churnStatus.nextChurnHeight)}
+                  {#if churnStatus.nextChurnSource === 'computed'} · estimated{/if}
+                {:else}
+                  target unavailable
+                {/if}
+              </small>
+              {#if churnDisplayState === 'CHURNING' && !isChurnTrackerActive}
+                <a class="churn-link" href="https://churn.thorchain.org/" target="_blank" rel="noopener noreferrer">
+                  Track churn <span>↗</span>
+                </a>
               {/if}
             </div>
           </div>
-          <div class="churn-meta">
-            <span>Next churn</span>
-            <strong class="churn-countdown" aria-live="off">{churnCountdown}</strong>
-            <small>
-              {#if churnStatus.nextChurnHeight > 0}
-                block {number.format(churnStatus.nextChurnHeight)}
-                {#if churnStatus.nextChurnSource === 'computed'} · estimated{/if}
-              {:else}
-                target unavailable
-              {/if}
-            </small>
-            {#if churnDisplayState === 'CHURNING' && !isChurnTrackerActive}
-              <a class="churn-link" href="https://churn.thorchain.org/" target="_blank" rel="noopener noreferrer">
-                Track churn <span>↗</span>
-              </a>
-            {/if}
-          </div>
+          <small class="churn-last">
+            last {formatElapsed(churnStatus.lastChurnTimestampMs)} ago · block {number.format(churnStatus.lastChurnHeight)}
+            {#if churnStatus.estimated || churnError} · estimated{/if}
+          </small>
         </div>
-        <small class="churn-last">
-          last {formatElapsed(churnStatus.lastChurnTimestampMs)} ago · block {number.format(churnStatus.lastChurnHeight)}
-          {#if churnStatus.estimated || churnError} · estimated{/if}
-        </small>
       </section>
     </div>
 
@@ -951,9 +969,9 @@
         {#if consensusStalled}
           <small>no new block for {formatDurationSeconds(networkConsensus.block_age_seconds)}</small>
         {:else if networkConsensus.block_age_seconds !== null && networkConsensus.block_age_seconds !== undefined}
-          <small>last block {formatDurationSeconds(networkConsensus.block_age_seconds)} ago</small>
+          <small><span class="block-prefix">last block</span> {formatDurationSeconds(networkConsensus.block_age_seconds)} ago</small>
         {:else if networkConsensus.last_block_at}
-          <small>last block {formatAge(networkConsensus.last_block_at)}</small>
+          <small><span class="block-prefix">last block</span> {formatAge(networkConsensus.last_block_at)}</small>
         {:else}
           <small>live height</small>
         {/if}
@@ -991,7 +1009,10 @@
         <span class="metric-index">04</span>
         <span class="metric-label">LP Actions</span>
         <strong>{networkSummary.lpEnabled}/{networkSummary.total}</strong>
-        <small>chains available</small>
+        <small>
+          <span class:hide-mobile={networkSummary.lpPartial > 0}>chains available</span>
+          {#if networkSummary.lpPartial}<span class="partial-count">{networkSummary.lpPartial} partial</span>{/if}
+        </small>
       </div>
     </section>
 
@@ -1018,8 +1039,14 @@
       >In-flight</button>
     </div>
 
+    <div
+      bind:this={tabPanel}
+      role="tabpanel"
+      id="status-panel-{activeTab}"
+      aria-labelledby="status-tab-{activeTab}"
+      class:in-flight-panel={activeTab === 'in-flight'}
+    >
     {#if activeTab === 'overview'}
-      <div role="tabpanel" id="status-panel-overview" aria-labelledby="status-tab-overview">
     {#if activeChurnModel?.active}
       <ChurnTrackerPanel
         model={activeChurnModel}
@@ -1107,11 +1134,11 @@
                 {#each visibleChainStatuses as chain (chain.chain)}
                   <tr class:degraded={chain.degraded}>
                     <td class="chain-cell"><span>{chain.chain.slice(0, 2)}</span><strong>{chain.chain}</strong></td>
-                    <td><span class="state {chain.trading}"><i></i>{stateLabel(chain.trading)}</span></td>
-                    <td><span class="state {chain.lpActions}"><i></i>{stateLabel(chain.lpActions)}</span></td>
-                    <td><span class="state {chain.signing}"><i></i>{stateLabel(chain.signing)}</span></td>
-                    <td class="height">{number.format(chain.lastObservedIn)}</td>
-                    <td class="lag" title={blockLagTitle(chain)}>{formatAverageBlockLag(chain)}</td>
+                    <td data-label="Trading"><span class="state {chain.trading}"><i></i>{stateLabel(chain.trading)}</span></td>
+                    <td data-label="LP actions"><span class="state {chain.lpActions}"><i></i>{stateLabel(chain.lpActions)}</span></td>
+                    <td data-label="Signing"><span class="state {chain.signing}"><i></i>{stateLabel(chain.signing)}</span></td>
+                    <td class="height" data-label="Observed">{number.format(chain.lastObservedIn)}</td>
+                    <td class="lag" data-label="Avg lag (blocks)" title={blockLagTitle(chain)}>{formatAverageBlockLag(chain)}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -1377,9 +1404,7 @@
       SSE {streamStatus === 'live' ? 'stream' : streamStatus} · THORNode live state 15s · stuck-tx scan 60s
       {#if lastUpdated}<em>snapshot {formatDateTime(lastUpdated)}</em>{/if}
     </div>
-      </div>
     {:else}
-      <div role="tabpanel" id="status-panel-in-flight" aria-labelledby="status-tab-in-flight" class="in-flight-panel">
         <InFlightTab
           rawData={inFlightData}
           loading={inFlightLoading}
@@ -1395,8 +1420,8 @@
           {countdownNowMs}
           heightAnchorMs={inFlightHeightAnchorMs}
         />
-      </div>
     {/if}
+    </div>
   {/if}
 </div>
 
@@ -1511,7 +1536,7 @@
     cursor: pointer;
   }
 
-  .bracket-button span { color: #00cc66; }
+  .shortcut span { color: #00cc66; }
   .bracket-button:hover:not(:disabled) { border-color: #00cc66; color: #00cc66; }
   .bracket-button:disabled { cursor: wait; opacity: .5; }
 
@@ -1599,6 +1624,8 @@
   .churn-card.paused { border-left-color: #d4a017; background: rgba(212, 160, 23, .035); }
   .churn-card.churning.paused { border-color: rgba(242, 190, 54, .38); border-left-color: var(--term-amber, #f2be36); background: rgba(242, 190, 54, .05); }
   .churn-card.stalled { border-left-color: var(--term-error); background: rgba(220, 53, 69, .035); }
+  .churn-details { display: contents; }
+  .mobile-notes, .partial-count, .churn-toggle { display: none; }
   .churn-main { display: flex; min-width: 0; align-items: center; gap: 14px; }
   .churn-head { min-width: 118px; gap: 10px; }
   .churn-dot { width: 6px; height: 6px; border-radius: 50%; background: #00cc66; box-shadow: 0 0 6px rgba(0, 204, 102, .4); animation: pulse-dot 2s infinite; }
@@ -1670,6 +1697,7 @@
     gap: 10px;
     margin-top: 20px;
   }
+  .block-prefix { font: inherit; }
   .metric-main {
     min-width: 0;
   }
@@ -2089,7 +2117,161 @@
     .churn-meta { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid #1a1a1a; }
   }
 
-  @media (max-width: 640px) {
-    .status-dashboard { width: calc(100% - 24px); padding-top: 14px; }
+  /* A phone can report a tablet-sized layout viewport. Scale reading sizes
+     with both axes so tall phones stay legible and landscape stays compact. */
+  @media (max-width: 1024px) {
+    .status-dashboard {
+      --status-body: clamp(15px, min(3.65vw, 2.1svh), 30px);
+      --status-meta: calc(var(--status-body) * .88);
+      --status-label: calc(var(--status-body) * .82);
+      --status-touch: calc(var(--status-body) * 3);
+      --status-gap: calc(var(--status-body) * .66);
+      --status-tab-offset: calc(var(--status-touch) + var(--status-gap));
+      font-size: var(--status-body);
+      width: calc(100% - 2 * var(--status-gap));
+      padding: .5em 0 1em;
+    }
+    .command-line, .title-row p, .shortcut, .network-state small,
+    .network-notes.normal p:not(.mobile-notes), .metric-index, .hide-mobile { display: none; }
+    .terminal-header { border: 0; margin-bottom: var(--status-gap); }
+    .title-row { padding: 0; flex-wrap: nowrap; align-items: center; gap: .4em; }
+    h1 { margin: 0; font-size: clamp(18px, 5.55vw, 1.55em); letter-spacing: .025em; }
+    .bracket-button, .tab-btn, .chain-expand-btn {
+      font-size: var(--status-meta);
+      padding: .5em .8em;
+      min-height: var(--status-touch);
+    }
+    .loading-panel, .alert, .inline-alert {
+      font-size: var(--status-meta);
+      overflow-wrap: anywhere;
+      padding: .65em .8em;
+      margin-bottom: var(--status-gap);
+    }
+    .overview-grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+      margin-bottom: var(--status-gap);
+    }
+    .network-callout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 0 .4em;
+      min-height: 0;
+      padding: 0 .85em .65em;
+      overflow: visible;
+    }
+    .network-state { gap: .5em; min-width: 0; }
+    .network-state strong { font-size: 1.05em; }
+    .network-callout.warn .network-state strong, .paused .churn-toggle strong { color: var(--term-amber); }
+    .network-callout.err .network-state strong, .stalled .churn-toggle strong { color: var(--term-error); }
+    .state-dot { flex: 0 0 .5em; height: .5em; }
+    .text-link { display: flex; align-items: center; gap: .35em; min-height: var(--status-touch); font-size: var(--status-label); }
+    .network-notes {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      padding: 0;
+      border: 0;
+    }
+    .network-notes p { font-size: 1em; line-height: 1.4; margin: 0; }
+    .network-notes span { color: var(--term-amber); }
+    .mobile-notes { display: block; }
+    .churn-card { min-height: 0; padding: 0; border-top: 0; overflow: visible; gap: 0; }
+    .churn-toggle {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: .45em;
+      min-height: var(--status-touch);
+      width: 100%;
+      padding: .45em .9em;
+      border: 0;
+      background: transparent;
+      color: var(--term-text-2);
+      font: 600 var(--status-meta)/1.4 var(--term-font-mono);
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .churn-toggle strong { margin-left: auto; color: var(--term-accent); }
+    .churn-toggle :is(strong, span) { font: inherit; }
+    .churn-details { display: none; }
+    .churn-details.open { display: grid; gap: .6em; border-top: 1px solid var(--term-border); padding: .8em; }
+    .churn-head, .churn-meta, .churn-head > div { min-width: 0; }
+    .churn-head { flex: 1; }
+    .churn-head small, .churn-head strong, .churn-dot { display: none; }
+    .churn-meta > span, .churn-meta small, .churn-last,
+    .churn-stage-tag, .churn-mimir, .churn-link { font-size: var(--status-label); white-space: normal; }
+    .churn-meta .churn-countdown { font-size: 1em; white-space: normal; }
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: var(--status-gap); }
+    .metric { min-height: 0; padding: .6em .8em; min-width: 0; }
+    .metric:nth-child(2) { border-right: 0; }
+    .metric:nth-child(-n + 2) { border-bottom: 1px solid var(--term-border); }
+    .metric-label { font-size: var(--status-label); letter-spacing: .05em; }
+    .metric strong { margin: .22em 0 .12em; font-size: clamp(18px, 5.55vw, 1.52em); }
+    .metric-split { margin-top: 0; flex-wrap: wrap; gap: .5em; }
+    .metric small { display: block; font-size: var(--status-label); white-space: normal; }
+    @container status-dash (max-width: 22em) {
+      .block-prefix { display: none; }
+    }
+    .metric-upgrade { padding-left: 0; border: 0; }
+    .upgrade-line { flex-wrap: wrap; }
+    .upgrade-line, .upgrade-timer, .stuck-count { font-size: var(--status-label); white-space: normal; }
+    .partial-count { display: inline; color: var(--term-amber); }
+    .tab-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      position: sticky;
+      top: 0;
+      z-index: 4;
+      background: var(--term-bg);
+      margin-bottom: var(--status-gap);
+    }
+    .tab-btn { font-size: var(--status-body); }
+    [role="tabpanel"] {
+      scroll-margin-top: var(--status-tab-offset);
+      min-height: calc(100dvh - var(--topbar-height) - var(--footer-height) - var(--status-tab-offset));
+    }
+    .block-title { padding: .45em .7em; flex-wrap: wrap; gap: .25em; }
+    .block-title-main, .block-title-actions { gap: .6em; flex-wrap: wrap; }
+    .block-title h2 { font-size: var(--status-meta); letter-spacing: .035em; }
+    .block-title a, .chain-count-pill { font-size: var(--status-label); }
+    .chain-toggle { min-height: var(--status-touch); }
+    .chain-block .block-title-actions { flex: 1 0 auto; justify-content: space-between; }
+    .chain-block table, .chain-block tbody, .chain-block tr { display: block; min-width: 0; }
+    .chain-block thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .chain-block tr {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: .5em .25em;
+      padding: .75em;
+      border-bottom: 1px solid var(--term-border);
+    }
+    .chain-block td {
+      position: static;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      font-size: var(--status-meta);
+    }
+    .chain-cell { grid-area: 1 / 1; }
+    .chain-cell strong { font-size: var(--status-body); }
+    .chain-cell > span { display: none; }
+    .chain-block .height { grid-area: 1 / 2; }
+    .chain-block .lag { grid-area: 1 / 3; }
+    .chain-block td:nth-child(3), .chain-block .height { text-align: center; }
+    .chain-block td:nth-child(4), .chain-block .lag { text-align: right; }
+    .chain-block td[data-label]::before { content: attr(data-label); display: block; color: var(--term-text-5); font-size: var(--status-label); font-weight: 500; white-space: normal; }
+    .state { font-size: var(--status-meta); gap: .35em; }
+    .state i { width: .4em; height: .4em; }
+    .chain-collapsed-summary, .stuck-criteria, .source-line, .empty-state,
+    .timeline-content strong, .vote-main strong { font-size: var(--status-meta); }
+    .timeline-content small, .update-key, .vote-main small, .vote-state,
+    .vote-time, .vote-progress > span { font-size: var(--status-label); }
+    .vote-main > div { min-width: 0; }
+    .vote-main strong { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+    .timeline-content > div { display: block; }
+    .update-key { max-width: none; margin-top: .25em; white-space: normal; overflow-wrap: anywhere; }
+    .source-line { flex-wrap: wrap; }
   }
 </style>

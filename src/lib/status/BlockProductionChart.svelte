@@ -35,7 +35,9 @@
   const HEALTHY_REPAIR_INTERVAL_MS = 5 * 60_000;
 
   let containerWidth = 0;
-  $: chartWidth = Math.max(MIN_WIDTH, Math.floor(containerWidth || 960));
+  let containerHeight = 0;
+  // Scale the axes and tooltip with the plot when mobile text is enlarged.
+  $: chartWidth = Math.max(MIN_WIDTH, Math.floor((containerWidth || 960) * HEIGHT / (containerHeight || HEIGHT)));
 
   /** @type {number | null} */
   let activePointIndex = null;
@@ -421,7 +423,7 @@
 
   {#if points.length > 1}
     <div class="chart-scroll">
-      <div class="chart-frame" bind:clientWidth={containerWidth}>
+      <div class="chart-frame" bind:clientWidth={containerWidth} bind:clientHeight={containerHeight}>
         <svg
           bind:this={chartElement}
           viewBox={`0 0 ${chartWidth} ${HEIGHT}`}
@@ -441,10 +443,9 @@
           {/each}
 
           <line class="target-line" x1={LEFT} x2={chartWidth - RIGHT} y1={targetY} y2={targetY} />
-          <text class="target-label" x={chartWidth - RIGHT - 4} y={targetY - 6}>6S TARGET</text>
-
           <path class="series-area" d={areaPath}></path>
           <path class="series-line" d={linePath}></path>
+          <text class="target-label" x={chartWidth - RIGHT - 4} y={targetY - 6}>6S TARGET</text>
 
           <rect
             class="zoom-capture"
@@ -625,8 +626,21 @@
 
   @keyframes loader { 50% { opacity: .35; } }
 
-  @media (max-width: 560px) {
-    .chart-source { display: block; }
-    .chart-source em { display: block; margin-top: 3px; }
+  @media (max-width: 1024px) {
+    .block-title, .window-actions { flex-wrap: wrap; gap: .4em; }
+    .block-title { min-height: var(--status-touch); padding: .6em .75em; }
+    h2 { font-size: var(--status-meta); letter-spacing: .04em; }
+    .window-label, .chart-source, .chart-warning, .empty-chart, .reset-zoom,
+    .block-production :global(.range-summary dt),
+    .block-production :global(.range-summary p) { font-size: var(--status-label); }
+    .reset-zoom { min-height: var(--status-touch); }
+    .block-production :global(.range-summary dl) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .block-production :global(.summary-card) { padding: .65em; }
+    .block-production :global(.summary-card small) { display: none; }
+    .block-production :global(.summary-card dd) { margin: .25em 0 0; font-size: 1.25em; }
+    .block-production :global(.range-summary p) { padding: .4em .85em 0; }
+    .chart-source { flex-wrap: wrap; gap: .25em 1em; padding: .75em .85em; }
+    .target-label { paint-order: stroke; stroke: var(--term-surface); stroke-width: 3px; }
+    svg { height: calc(var(--status-body) * 16); }
   }
 </style>

@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   import { getAssetLogo, getChainLogo } from '../constants/assets.js';
   import { formatLocalDateTime } from '../utils/datetime.js';
   import {
@@ -52,6 +53,15 @@
   let outboundAssetShowAll = {};
   /** @type {Record<string, boolean>} */
   let failedAffiliateLogos = {};
+
+  async function changePage(button, setPage, nextPage) {
+    setPage(nextPage);
+    if (!window.matchMedia('(max-width: 1024px)').matches) return;
+    const panel = button.closest('.if-panel-body');
+    await tick();
+    const list = panel?.querySelector('.if-swap-list') ?? panel;
+    list?.scrollIntoView({ block: 'start' });
+  }
 
   function markAffiliateLogoFailed(src) {
     if (!src || failedAffiliateLogos[src]) return;
@@ -275,6 +285,64 @@
   }
 </script>
 
+{#snippet pager(label, page, pages, setPage)}
+  <div class="if-pager" role="group" aria-label="{label} pagination">
+    <button
+      type="button"
+      class="if-more-btn"
+      disabled={page <= 1}
+      on:click={(event) => changePage(event.currentTarget, setPage, page - 1)}
+    >[&lt; prev]</button>
+    <span class="if-page-num">{page} / {pages}</span>
+    <button
+      type="button"
+      class="if-more-btn"
+      disabled={page >= pages}
+      on:click={(event) => changePage(event.currentTarget, setPage, page + 1)}
+    >[next &gt;]</button>
+  </div>
+{/snippet}
+
+{#snippet swapAsset(asset, amount)}
+  <span class="if-asset-side">
+    {#if amount != null}<span class="if-amt">{formatAmount(amount)}</span>{/if}
+    <span class="if-asset-token">
+      <img class="if-coin-icon" src={resolveCoinLogo(asset)} alt="" aria-hidden="true" />
+      <strong>{asset.label}</strong>
+    </span>
+    {#if assetKindTag(asset.kind)}
+      <span class="if-kind-tag">{assetKindTag(asset.kind)}</span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet swapHeader(row, targetAmount)}
+  <div class="if-swap-top" class:long-route={row.source.label.length > 5 || row.target.label.length > 5}>
+    <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
+      {@render swapAsset(row.source, row.depositAmount)}
+      <span class="if-arrow">→</span>
+      {@render swapAsset(row.target, targetAmount)}
+      {#if row.affiliates?.length > 0}
+        <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
+          {#each row.affiliates as aff (aff.brandId)}
+            {#if aff.logo && !failedAffiliateLogos[aff.logo]}
+              <img class="if-aff-logo" src={aff.logo} alt={aff.name} on:error={() => markAffiliateLogoFailed(aff.logo)} />
+            {:else}
+              <span class="if-aff-name">{aff.name}</span>
+            {/if}
+          {/each}
+        </span>
+      {/if}
+    </div>
+    <div class="if-swap-right">
+      <strong class="if-usd">{formatUsd(row.depositUsd)}</strong>
+      <a class="if-tx" href={txUrl(row.txId)} target="_blank" rel="noopener noreferrer" title={row.txId}>
+        {shortHash(row.txId, 6, 4)} <span>↗</span>
+      </a>
+    </div>
+  </div>
+{/snippet}
+
 <div class="in-flight-root">
   {#if error && !model}
     <div class="if-alert err"><span>ERR</span>{error}</div>
@@ -306,7 +374,7 @@
             class:active={activeSwapTab === 'streaming'}
             on:click={() => (activeSwapTab = 'streaming')}
           >
-            Streaming Swaps <span class="tab-count">{number.format(model.marketStreaming.count)}</span>
+            <span>Streaming<span class="if-swap-word">{' Swaps'}</span></span> <span class="tab-count">{number.format(model.marketStreaming.count)}</span>
           </button>
           <button
             type="button"
@@ -318,7 +386,7 @@
             class:active={activeSwapTab === 'limit'}
             on:click={() => (activeSwapTab = 'limit')}
           >
-            Limit Swaps <span class="tab-count">{number.format(model.limitSwaps.totalCount)}</span>
+            <span>Limit<span class="if-swap-word">{' Swaps'}</span></span> <span class="tab-count">{number.format(model.limitSwaps.totalCount)}</span>
           </button>
           <span class="if-live-dot" title="Live THORNode swap queue"></span>
         </div>
@@ -391,51 +459,7 @@
                     class:item-refunded={row.isCompleted && row.isRefunded}
                     class:item-warn={!row.isCompleted && (row.isPaused || row.failedCount > 0)}
                   >
-                    <div class="if-swap-top">
-                      <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
-                        <span class="if-amt">{formatAmount(row.depositAmount)}</span>
-                        <span class="if-asset-token">
-                          <img class="if-coin-icon" src={resolveCoinLogo(row.source)} alt="" aria-hidden="true" />
-                          <strong>{row.source.label}</strong>
-                        </span>
-                        {#if assetKindTag(row.source.kind)}
-                          <span class="if-kind-tag">{assetKindTag(row.source.kind)}</span>
-                        {/if}
-                        <span class="if-arrow">→</span>
-                        {#if row.outAmount > 0}
-                          <span class="if-amt">{formatAmount(row.outAmount)}</span>
-                        {/if}
-                        <span class="if-asset-token">
-                          <img class="if-coin-icon" src={resolveCoinLogo(row.target)} alt="" aria-hidden="true" />
-                          <strong>{row.target.label}</strong>
-                        </span>
-                        {#if assetKindTag(row.target.kind)}
-                          <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
-                        {/if}
-                        {#if row.affiliates?.length > 0}
-                          <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
-                            {#each row.affiliates as aff (aff.brandId)}
-                              {#if aff.logo && !failedAffiliateLogos[aff.logo]}
-                                <img
-                                  class="if-aff-logo"
-                                  src={aff.logo}
-                                  alt={aff.name}
-                                  on:error={() => markAffiliateLogoFailed(aff.logo)}
-                                />
-                              {:else}
-                                <span class="if-aff-name">{aff.name}</span>
-                              {/if}
-                            {/each}
-                          </span>
-                        {/if}
-                      </div>
-                      <div class="if-swap-right">
-                        <strong class="if-usd">{formatUsd(row.depositUsd)}</strong>
-                        <a class="if-tx" href={txUrl(row.txId)} target="_blank" rel="noopener noreferrer" title={row.txId}>
-                          {shortHash(row.txId, 6, 4)} <span>↗</span>
-                        </a>
-                      </div>
-                    </div>
+                    {@render swapHeader(row, row.outAmount > 0 ? row.outAmount : null)}
 
                     <div class="if-prog-row">
                       <div class="if-prog-bar">
@@ -532,21 +556,7 @@
                 <span class="if-foot-count">
                   {streamingStartIdx + 1}–{Math.min(streamingStartIdx + SWAPS_PAGE_SIZE, streamingRows.length)} of {number.format(streamingRows.length)}{#if model.marketStreaming.completedCount > 0} ({number.format(model.marketStreaming.count)} open{#if model.marketStreaming.succeededCompletedCount > 0} · {number.format(model.marketStreaming.succeededCompletedCount)} done{/if}{#if model.marketStreaming.refundedCount > 0} · {number.format(model.marketStreaming.refundedCount)} refunded{/if}){/if}
                 </span>
-                <div class="if-pager" aria-label="Streaming swaps pagination">
-                  <button
-                    type="button"
-                    class="if-more-btn"
-                    disabled={streamingPage <= 1}
-                    on:click={() => (streamingPage = Math.max(1, streamingPage - 1))}
-                  >[&lt; prev]</button>
-                  <span class="if-page-num">{streamingPage} / {streamingTotalPages}</span>
-                  <button
-                    type="button"
-                    class="if-more-btn"
-                    disabled={streamingPage >= streamingTotalPages}
-                    on:click={() => (streamingPage = Math.min(streamingTotalPages, streamingPage + 1))}
-                  >[next &gt;]</button>
-                </div>
+                {@render pager('Streaming swaps', streamingPage, streamingTotalPages, (n) => streamingPage = n)}
               </div>
             {/if}
           </div>
@@ -614,49 +624,7 @@
               <div class="if-swap-list">
                 {#each visibleLimitRows as row (row.txId)}
                   <div class="if-swap-item">
-                    <div class="if-swap-top">
-                      <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
-                        <span class="if-amt">{formatAmount(row.depositAmount)}</span>
-                        <span class="if-asset-token">
-                          <img class="if-coin-icon" src={resolveCoinLogo(row.source)} alt="" aria-hidden="true" />
-                          <strong>{row.source.label}</strong>
-                        </span>
-                        {#if assetKindTag(row.source.kind)}
-                          <span class="if-kind-tag">{assetKindTag(row.source.kind)}</span>
-                        {/if}
-                        <span class="if-arrow">→</span>
-                        <span class="if-amt">{formatAmount(row.tradeTargetAmount)}</span>
-                        <span class="if-asset-token">
-                          <img class="if-coin-icon" src={resolveCoinLogo(row.target)} alt="" aria-hidden="true" />
-                          <strong>{row.target.label}</strong>
-                        </span>
-                        {#if assetKindTag(row.target.kind)}
-                          <span class="if-kind-tag">{assetKindTag(row.target.kind)}</span>
-                        {/if}
-                        {#if row.affiliates?.length > 0}
-                          <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
-                            {#each row.affiliates as aff (aff.brandId)}
-                              {#if aff.logo && !failedAffiliateLogos[aff.logo]}
-                                <img
-                                  class="if-aff-logo"
-                                  src={aff.logo}
-                                  alt={aff.name}
-                                  on:error={() => markAffiliateLogoFailed(aff.logo)}
-                                />
-                              {:else}
-                                <span class="if-aff-name">{aff.name}</span>
-                              {/if}
-                            {/each}
-                          </span>
-                        {/if}
-                      </div>
-                      <div class="if-swap-right">
-                        <strong class="if-usd">{formatUsd(row.depositUsd)}</strong>
-                        <a class="if-tx" href={txUrl(row.txId)} target="_blank" rel="noopener noreferrer" title={row.txId}>
-                          {shortHash(row.txId, 6, 4)} <span>↗</span>
-                        </a>
-                      </div>
-                    </div>
+                    {@render swapHeader(row, row.tradeTargetAmount)}
 
                     <div class="if-prog-row">
                       <div class="if-prog-bar"><i style={`width: ${row.filledPct}%`}></i></div>
@@ -706,21 +674,7 @@
                 <span class="if-foot-count">
                   {limitStartIdx + 1}–{Math.min(limitStartIdx + SWAPS_PAGE_SIZE, filteredLimitRows.length)} of {number.format(filteredLimitRows.length)}
                 </span>
-                <div class="if-pager" aria-label="Limit swaps pagination">
-                  <button
-                    type="button"
-                    class="if-more-btn"
-                    disabled={limitPage <= 1}
-                    on:click={() => (limitPage = Math.max(1, limitPage - 1))}
-                  >[&lt; prev]</button>
-                  <span class="if-page-num">{limitPage} / {limitTotalPages}</span>
-                  <button
-                    type="button"
-                    class="if-more-btn"
-                    disabled={limitPage >= limitTotalPages}
-                    on:click={() => (limitPage = Math.min(limitTotalPages, limitPage + 1))}
-                  >[next &gt;]</button>
-                </div>
+                {@render pager('Limit swaps', limitPage, limitTotalPages, (n) => limitPage = n)}
               </div>
             {/if}
           </div>
@@ -911,21 +865,7 @@
               <span class="if-foot-count">
                 {outboundStartIdx + 1}–{Math.min(outboundStartIdx + OUTBOUNDS_PAGE_SIZE, outboundGroups.length)} of {number.format(outboundGroups.length)} asset{outboundGroups.length === 1 ? '' : 's'}
               </span>
-              <div class="if-pager" aria-label="Ongoing outbounds pagination">
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={outboundPage <= 1}
-                  on:click={() => (outboundPage = Math.max(1, outboundPage - 1))}
-                >[&lt; prev]</button>
-                <span class="if-page-num">{outboundPage} / {outboundTotalPages}</span>
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={outboundPage >= outboundTotalPages}
-                  on:click={() => (outboundPage = Math.min(outboundTotalPages, outboundPage + 1))}
-                >[next &gt;]</button>
-              </div>
+              {@render pager('Ongoing outbounds', outboundPage, outboundTotalPages, (n) => outboundPage = n)}
             </div>
           {/if}
         </div>
@@ -1016,21 +956,7 @@
               <span class="if-foot-count">
                 {blameStartIdx + 1}–{Math.min(blameStartIdx + BLAME_PAGE_SIZE, activeBlameRows.length)} of {number.format(activeBlameRows.length)}
               </span>
-              <div class="if-pager" aria-label="TSS blame pagination">
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={blamePage <= 1}
-                  on:click={() => (blamePage = Math.max(1, blamePage - 1))}
-                >[&lt; prev]</button>
-                <span class="if-page-num">{blamePage} / {blameTotalPages}</span>
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={blamePage >= blameTotalPages}
-                  on:click={() => (blamePage = Math.min(blameTotalPages, blamePage + 1))}
-                >[next &gt;]</button>
-              </div>
+              {@render pager('TSS blame', blamePage, blameTotalPages, (n) => blamePage = n)}
             </div>
           {/if}
         </div>
@@ -1134,21 +1060,7 @@
               <span class="if-foot-count">
                 {tradeAssetsStartIdx + 1}–{Math.min(tradeAssetsStartIdx + TRADE_ASSETS_PAGE_SIZE, sortedTradeAssetRows.length)} of {number.format(sortedTradeAssetRows.length)}
               </span>
-              <div class="if-pager" aria-label="Trade asset balances pagination">
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={tradeAssetsPage <= 1}
-                  on:click={() => (tradeAssetsPage = Math.max(1, tradeAssetsPage - 1))}
-                >[&lt; prev]</button>
-                <span class="if-page-num">{tradeAssetsPage} / {tradeAssetsTotalPages}</span>
-                <button
-                  type="button"
-                  class="if-more-btn"
-                  disabled={tradeAssetsPage >= tradeAssetsTotalPages}
-                  on:click={() => (tradeAssetsPage = Math.min(tradeAssetsTotalPages, tradeAssetsPage + 1))}
-                >[next &gt;]</button>
-              </div>
+              {@render pager('Trade asset balances', tradeAssetsPage, tradeAssetsTotalPages, (n) => tradeAssetsPage = n)}
             </div>
           {/if}
         </div>
@@ -1261,6 +1173,7 @@
   .if-panel-tab.static-tab {
     cursor: default;
   }
+  .if-panel-tab > span:first-child, .if-swap-word { font-family: inherit; }
   .if-panel-tab:not(.static-tab):hover { color: var(--term-text); }
   .if-panel-tab.active {
     color: var(--term-text, #fff);
@@ -1380,6 +1293,7 @@
     font-size: 11px;
     line-height: 1.35;
   }
+  .if-asset-side { display: contents; }
   .if-asset-token {
     display: inline-flex;
     align-items: center;
@@ -2021,5 +1935,117 @@
 
   @container status-dash (max-width: 520px) {
     .if-source-line em { width: 100%; margin-left: 0; }
+  }
+
+  @media (max-width: 1024px) {
+    .if-main-grid, .if-bottom-grid { grid-template-columns: minmax(0, 1fr); gap: var(--status-gap); }
+    .if-panel-tabs { padding: 0 .75em; gap: 1em; }
+    .if-panel-tab {
+      min-height: var(--status-touch);
+      padding: .6em 0;
+      font-size: var(--status-body);
+      letter-spacing: 0;
+    }
+    .if-panel-tab .tab-count, .if-bar-cnt, .if-rapid-count, .if-done-count,
+    .if-refunded-count, .if-prog-cnt, .if-done-height, .if-kind-tag,
+    .if-badge, .if-badge.mini, .if-fee-pill, .if-fail-pill, .if-aff-name,
+    .if-page-num, .if-foot-count, .if-source-line, .if-chip-label, .if-dim,
+    .if-ob-pause-note, .if-ob-alert, .if-count-pill, .if-chevron::before {
+      font-size: var(--status-label);
+    }
+    .if-live-dot { width: .5em; height: .5em; }
+    .if-alert, .if-loading, .if-empty, .if-total-item, .if-tx, .if-prog-pct,
+    .if-swap-meta, .if-meta-sub, .if-ob-stage-metrics, .if-ob-usd, .if-asset-name,
+    .if-ob-item-sub, .if-ob-item-right, .if-block-title h3 {
+      font-size: var(--status-meta);
+      overflow-wrap: anywhere;
+    }
+    .if-total-item strong, .if-amt-strong, .if-usd, .if-ob-stage-metrics strong { font-size: var(--status-body); }
+    .if-totals-bar { gap: .25em .6em; padding: .6em .75em; }
+    .if-bar-meta-right { gap: .6em; flex-wrap: wrap; }
+    .if-swap-item { padding: .85em .75em; border-bottom-color: var(--term-border); }
+    .if-swap-top { align-items: start; gap: .5em; }
+    .if-swap-route {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 1.5em minmax(0, 1fr);
+      column-gap: .35em;
+      row-gap: .15em;
+      flex: 1;
+      font-size: var(--status-body);
+    }
+    .if-asset-side {
+      grid-row: 1 / 3;
+      align-self: start;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: .15em;
+      overflow-wrap: anywhere;
+      min-width: 0;
+    }
+    .if-asset-token { order: -1; gap: .3em; white-space: normal; max-width: 100%; }
+    .if-coin-icon, .if-ob-coin-icon { width: 1.25em; height: 1.25em; }
+    .if-amt { color: var(--term-text-3); font-size: var(--status-meta); font-weight: 600; }
+    .if-arrow { grid-area: 1 / 2; justify-self: center; font-size: 1.1em; line-height: 1.2; }
+    .if-aff-group {
+      grid-area: 2 / 2;
+      justify-content: center;
+      flex-wrap: wrap;
+      padding: 0;
+      margin: 0;
+      border: 0;
+      background: transparent;
+    }
+    .if-aff-logo { height: 1.1em; width: 1.1em; }
+    .if-aff-group:has(.if-aff-name, .if-aff-logo + .if-aff-logo) {
+      grid-area: 3 / 1 / auto / -1;
+      justify-content: flex-start;
+    }
+    .if-aff-name { white-space: normal; overflow-wrap: anywhere; }
+    .if-swap-right { flex-direction: column; align-items: flex-end; gap: .15em; line-height: 1.35; }
+    .if-swap-right .if-tx { font-size: var(--status-label); padding-block: .6em; margin-block: -.6em; }
+    .if-prog-row { margin-top: .55em; gap: .5em; }
+    .if-prog-bar { height: .35em; background: #272727; }
+    .if-swap-meta { gap: .5em; margin-top: .5em; line-height: 1.45; }
+    .if-swap-meta-left, .if-swap-meta-right { gap: .4em .65em; }
+    .if-swap-meta-right { margin-left: 0; }
+    .if-swap-meta-right:empty { display: none; }
+    .if-badge.mini, .if-fee-pill, .if-fail-pill { padding: .1em .4em; }
+    .if-swap-list, .if-panel-body { scroll-margin-top: var(--status-tab-offset); }
+    .if-table-foot { padding: .55em .75em; }
+    .if-pager { flex: 1; justify-content: space-between; gap: .65em; }
+    .if-more-btn, .if-seg button, .if-sort-btn, .if-clear-chip, .if-pair-chip {
+      font-size: var(--status-meta);
+      min-height: var(--status-touch);
+      padding-inline: .65em;
+    }
+    .if-chip-strip { gap: .35em; padding: .5em .65em; }
+    .if-chip-label { flex-basis: 100%; }
+    .if-pair-chip { flex-wrap: wrap; overflow-wrap: anywhere; }
+    .if-ob-asset summary, .if-ob-flow, .if-ob-item { padding: .75em; }
+    .if-ob-item-top { flex-wrap: wrap; }
+    .if-ob-asset-right { max-width: 45%; flex-wrap: wrap; justify-content: flex-end; }
+    .if-ob-item-right { white-space: normal; flex-wrap: wrap; }
+    .if-ob-arrow span { width: 1.65em; height: 1.65em; font-size: var(--status-label); }
+    .if-table.if-table-compact th, .if-table.if-table-compact td {
+      font-size: var(--status-label);
+      padding: .75em .45em;
+      white-space: normal;
+      letter-spacing: 0;
+    }
+    .if-trade-asset-cell { flex-wrap: wrap; }
+
+    @container status-dash (max-width: 28em) {
+      .if-swap-word { display: none; }
+      .if-panel-tab:not(.static-tab) { flex: 1; justify-content: center; }
+      .if-foot-count { flex-basis: 100%; }
+      .if-swap-meta-left { flex: 1 0 100%; }
+      .if-swap-meta-right { width: 100%; justify-content: flex-start; }
+      .long-route { flex-direction: column; align-items: stretch; }
+      .long-route .if-swap-right { flex-direction: row; align-items: baseline; justify-content: space-between; }
+      .if-pair-chip { width: 100%; gap: .8em; }
+      .if-pair-chip em { margin-left: auto; }
+      .if-pair-chip strong { min-width: 5em; text-align: right; }
+    }
   }
 </style>
