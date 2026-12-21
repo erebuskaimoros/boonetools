@@ -229,3 +229,7 @@ https://boone.tools/functions/v1
 - Configure additional providers only after verifying their availability and API behavior.
 - Avoid pushing browser traffic directly into Midgard-heavy scan paths when a cached backend route exists.
 - New UI work should follow `DESIGN.md`, which reflects the current terminal-style BooneTools interface.
+
+## License
+
+This repository is licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`).
