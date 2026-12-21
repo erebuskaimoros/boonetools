@@ -522,7 +522,7 @@
   </style>
 </svelte:head>
 
-<main class:status-page={selectedApp?.path === 'status'} class:desktop-app={isDesktopApp} class:collapsed={navCollapsed}>
+<main class:compact-mobile={selectedApp?.path === 'status' || selectedApp?.path === 'pol-tracker'} class:desktop-app={isDesktopApp} class:collapsed={navCollapsed}>
   {#if HOLIDAY_MODE}
     <Snow />
   {/if}
@@ -1146,22 +1146,22 @@
     }
   }
 
-  /* Status has its own page title. Leave more room for the live queues. */
+  /* These dashboards have their own page titles. Leave room for data on phones. */
   @media (max-width: 1024px) {
-    main.status-page:not(.desktop-app) {
+    main.compact-mobile:not(.desktop-app) {
       --topbar-height: clamp(60px, min(12vw, 8svh), 104px);
       --footer-height: calc(clamp(42px, 5svh, 68px) + env(safe-area-inset-bottom, 0px));
     }
-    main.status-page .content { background: var(--term-bg); }
-    main.status-page :global(.site-footer) { --term-type-label: clamp(11px, min(2.35vw, 1.65svh), 24px); }
-    main.status-page :global(.swap-launcher span) { font-size: var(--term-type-label); }
-    main.status-page:not(.desktop-app) .topbar {
+    main.compact-mobile .content { background: var(--term-bg); }
+    main.compact-mobile :global(.site-footer) { --term-type-label: clamp(11px, min(2.35vw, 1.65svh), 24px); }
+    main.compact-mobile :global(.swap-launcher span) { font-size: var(--term-type-label); }
+    main.compact-mobile:not(.desktop-app) .topbar {
       display: flex;
       padding: 0 clamp(12px, 3vw, 24px);
     }
-    main.status-page:not(.desktop-app) .brand { min-height: 44px; align-self: center; align-items: center; }
-    main.status-page:not(.desktop-app) .brand span { font-size: clamp(18px, 4.6vw, 36px); }
-    main.status-page:not(.desktop-app) .topbar .bracket-btn {
+    main.compact-mobile:not(.desktop-app) .brand { min-height: 44px; align-self: center; align-items: center; }
+    main.compact-mobile:not(.desktop-app) .brand span { font-size: clamp(18px, 4.6vw, 36px); }
+    main.compact-mobile:not(.desktop-app) .topbar .bracket-btn {
       min-height: clamp(44px, min(8.5vw, 6svh), 76px);
       padding: .35em .6em;
       gap: .25em;
@@ -1169,6 +1169,6 @@
     }
   }
   @media (max-width: 600px) {
-    main.status-page:not(.desktop-app) .topbar-app { display: none; }
+    main.compact-mobile:not(.desktop-app) .topbar-app { display: none; }
   }
 </style>

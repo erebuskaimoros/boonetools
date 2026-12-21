@@ -262,4 +262,13 @@
     .race-fees { display: none; }
     .race-row { grid-template-columns: 18px minmax(0, 1fr) auto; gap: 6px; }
   }
+  @media (max-width: 1024px) {
+    .race-row { grid-template-columns: 1.4em minmax(0, 1fr) auto auto; gap: .5em; font-size: var(--pol-meta); }
+    .race-meta { flex-wrap: wrap; }
+    .race-fees { display: inline; }
+    .race-eta, .race-rank, .race-fees, .race-score--floor, .race-flag { font-size: var(--pol-label); }
+    .race-pool { min-height: 2.5em; }
+    .race-icon { width: 1.25em; height: 1.25em; flex-basis: 1.25em; }
+    .race-name { white-space: normal; overflow-wrap: anywhere; }
+  }
 </style>

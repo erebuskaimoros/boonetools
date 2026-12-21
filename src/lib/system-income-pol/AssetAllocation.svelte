@@ -1,5 +1,4 @@
 <script>
-  import { onMount } from 'svelte';
   import { init, use } from 'echarts/core';
   import { PieChart } from 'echarts/charts';
   import { TooltipComponent } from 'echarts/components';
@@ -10,7 +9,7 @@
   use([PieChart, TooltipComponent, CanvasRenderer]);
   export let inventory = [];
   export let loading = false;
-  let container;
+  export let compact = false;
   let chart;
   let renderError = '';
   $: allocation = buildPolAssetAllocation(inventory);
@@ -21,7 +20,7 @@
     catch { renderError = 'Chart unavailable. Holdings are listed alongside.'; }
   }
 
-  onMount(() => {
+  function mountPie(container) {
     let observer;
     let frame;
     try {
@@ -33,23 +32,39 @@
       });
       observer.observe(container);
     } catch { renderError = 'Chart unavailable. Holdings are listed alongside.'; }
-    return () => {
-      observer?.disconnect();
-      cancelAnimationFrame(frame);
-      chart?.dispose();
-      chart = null;
+    return {
+      destroy() {
+        observer?.disconnect();
+        cancelAnimationFrame(frame);
+        chart?.dispose();
+        chart = null;
+      }
     };
-  });
+  }
 </script>
 
 <div class="allocation" aria-busy={loading}>
   <div class="chart-column">
-    <div class="plot">
-      <div bind:this={container} class="pie-chart" role="img" aria-label="Current POL asset allocation by USD value. Amounts and shares are listed alongside."></div>
-      {#if renderError || !allocation.hasValue}
-        <p class="chart-message" role="status">{renderError || (loading ? 'Loading holdings…' : 'No priced holdings available.')}</p>
+    {#if compact}
+      {#if allocation.hasValue}
+        <div class="allocation-bar" aria-hidden="true">
+          {#each allocation.assets as asset}
+            {#if asset.percent > 0}
+              <span style:width={asset.percent + '%'} style:background-color={asset.color}></span>
+            {/if}
+          {/each}
+        </div>
+      {:else}
+        <p role="status">{loading ? 'Loading holdings…' : 'No priced holdings available.'}</p>
       {/if}
-    </div>
+    {:else}
+      <div class="plot">
+        <div use:mountPie class="pie-chart" role="img" aria-label="Current POL asset allocation by USD value. Amounts and shares are listed alongside."></div>
+        {#if renderError || !allocation.hasValue}
+          <p class="chart-message" role="status">{renderError || (loading ? 'Loading holdings…' : 'No priced holdings available.')}</p>
+        {/if}
+      </div>
+    {/if}
     <p class="allocation-total"><span>{allocation.incomplete ? 'PRICED HOLDINGS' : 'TOTAL HOLDINGS'}</span><strong>{allocation.hasValue ? allocation.totalLabel : '—'}</strong></p>
   </div>
   <div class="allocation-key">
@@ -69,7 +84,11 @@
         </li>
       {/each}
     </ul>
-    <p class="allocation-note">Slices show USD value, not token amounts.{#if allocation.incomplete} Unpriced assets are excluded from the pie and percentages.{/if}</p>
+    {#if !compact}
+      <p class="allocation-note">Slices show USD value, not token amounts.{#if allocation.incomplete} Unpriced assets are excluded from the pie and percentages.{/if}</p>
+    {:else if allocation.incomplete}
+      <p class="allocation-note">Unpriced assets are excluded from the chart and percentages.</p>
+    {/if}
   </div>
 </div>
 
@@ -99,5 +118,20 @@
     .plot { height: 250px; }
     .key-heading { font-size: 11px; letter-spacing: 0; }
     li { gap: 8px; }
+  }
+  @media (max-width: 1024px) {
+    .allocation { grid-template-columns: 1fr; gap: 1em; padding: var(--pol-gap); }
+    .chart-column { display: flex; flex-direction: column-reverse; }
+    .allocation-bar { display: flex; height: 1em; }
+    .allocation-total { justify-content: space-between; margin-bottom: var(--pol-gap); }
+    .allocation-total strong { font-size: 1.25em; }
+    .allocation-total span, .key-heading { font-size: var(--pol-label); letter-spacing: 0; }
+    .asset-name, .asset-share strong { font-size: var(--pol-body); }
+    .asset-amount, .asset-share span, .allocation-note { font-size: var(--pol-meta); }
+    .asset-detail { font-size: var(--pol-label); }
+    .asset-name img { width: 1.25em; height: 1.25em; }
+    li { grid-template-columns: .3em minmax(0, 1fr) auto; gap: var(--pol-gap); padding: var(--pol-gap) 0; }
+    .swatch { width: 100%; height: 100%; }
+    .asset-info, .asset-share { gap: .15em; }
   }
 </style>

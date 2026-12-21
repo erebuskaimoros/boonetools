@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSystemIncomePolDepositOption } from '../src/lib/system-income-pol/charts.js';
+import { buildSystemIncomePolDepositOption, buildSystemIncomePolFeeOption } from '../src/lib/system-income-pol/charts.js';
 
 import {
   SYSTEM_INCOME_POL_RANGES,
@@ -95,6 +95,27 @@ test('System Income POL deposit chart keeps a readable type floor', () => {
   const option = buildSystemIncomePolDepositOption([]);
   assert.ok(option.yAxis.every(axis => axis.axisLabel.fontSize >= 11));
   assert.ok(option.tooltip.textStyle.fontSize >= 12);
+});
+
+test('POL charts scale mobile tick labels and gutters without changing series or desktop layout', () => {
+  for (const build of [buildSystemIncomePolDepositOption, buildSystemIncomePolFeeOption]) {
+    const rows = [{ day: '2026-09-01', value: 10, depositedPlotValue: 10, cumulativeDepositedValue: 10 }];
+    const phone = build(rows, { width: 320, mobile: true });
+    const widePhone = build(rows, { width: 780, mobile: true });
+    const desktop = build(rows, { width: 780 });
+    assert.ok(widePhone.xAxis.axisLabel.fontSize > phone.xAxis.axisLabel.fontSize);
+    assert.ok(widePhone.yAxis[0].axisLabel.fontSize > desktop.yAxis[0].axisLabel.fontSize);
+    assert.ok(widePhone.tooltip.textStyle.fontSize > desktop.tooltip.textStyle.fontSize);
+    assert.ok(widePhone.grid.left > phone.grid.left);
+    assert.ok(phone.grid.left + phone.grid.right < 160);
+    assert.deepEqual(widePhone.series, desktop.series);
+  }
+});
+
+test('mobile POL fees use the pinned daily details without a second tooltip', () => {
+  assert.equal(buildSystemIncomePolFeeOption([], { mobile: true }).tooltip.show, false);
+  assert.equal(buildSystemIncomePolFeeOption([], { mobile: true, analysis: { grain: 'week' } }).tooltip.show, true);
+  assert.equal(buildSystemIncomePolFeeOption([]).tooltip.show, true);
 });
 
 test('System Income POL normalization preserves exact base-unit accounting', () => {

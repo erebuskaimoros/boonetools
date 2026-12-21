@@ -116,7 +116,30 @@ export function polDepositTooltip(row, unit = 'rune', hidden = []) {
     ])].filter(Boolean).join('<br>');
 }
 
-export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window = null, width = 1000, hidden = [], analysis = null } = {}) {
+// Canvas labels don't inherit the dashboard's responsive type. A phone can
+// report a large layout viewport even when its physical screen is narrow.
+function buildPolOption(rows, mobile, config) {
+  const option = buildTimeSeriesOption(rows, config);
+  if (!mobile) return option;
+
+  const size = Math.min(23, Math.max(11, Math.round(config.width / 30)));
+  const scale = size / 11;
+  // Leave space between dates and skip the extra tick at the padded maximum.
+  Object.assign(option.xAxis.axisLabel, { fontSize: size, interval: 'auto' });
+  for (const axis of option.yAxis) {
+    Object.assign(axis.axisLabel, { fontSize: size, showMaxLabel: false });
+  }
+  for (const side of ['left', 'right', 'top', 'bottom']) {
+    option.grid[side] = Math.round(option.grid[side] * scale);
+  }
+  option.toolbox.right = option.grid.right;
+  option.toolbox.itemSize = Math.round(option.toolbox.itemSize * scale);
+  option.tooltip.textStyle.fontSize = size + 1;
+  option.tooltip.textStyle.lineHeight = Math.round(size * 1.5);
+  return option;
+}
+
+export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window = null, width = 1000, mobile = false, hidden = [], analysis = null } = {}) {
   const assets = [...new Set(rows.flatMap(row => (row.poolDeposits || []).map(pool => pool.asset)))].sort();
   const pools = assets.map(polPoolSeries);
   for (const pool of pools) {
@@ -124,8 +147,8 @@ export function buildSystemIncomePolDepositOption(rows, { unit = 'rune', window 
   }
   const needsUnattributed = !pools.length || rows.some(row => (row.unattributedRune ?? row.depositedPlotRune) > 0);
   const needsUndeployed = rows.some(row => (row.undeployedPlotRune ?? 0) > 0);
-  return buildTimeSeriesOption(rows, {
-    width, window, hidden, analysis,
+  return buildPolOption(rows, mobile, {
+    width, compact: mobile, window, hidden, analysis,
     rollingSeries: [{ id: 'total', label: 'TOTAL', color: palette.accent, axis: 'daily',
       data: rows.map(row => row.depositedPlotValue) }],
     tooltip: (row) => polDepositTooltip(row, unit, hidden),
@@ -175,9 +198,10 @@ export function polFeeTooltip(row, unit = 'usd', hidden = []) {
   ]);
 }
 
-export function buildSystemIncomePolFeeOption(rows, { unit = 'usd', width = 1000, selectedDay = '', hidden = [], analysis = null } = {}) {
-  return buildTimeSeriesOption(rows, {
-    width, hidden, analysis, zoom: false, compact: true, tooltipEnabled: !selectedDay,
+export function buildSystemIncomePolFeeOption(rows, { unit = 'usd', width = 1000, mobile = false, selectedDay = '', hidden = [], analysis = null } = {}) {
+  const pinDetails = mobile && (analysis?.grain ?? 'day') === 'day';
+  return buildPolOption(rows, mobile, {
+    width, hidden, analysis, zoom: false, compact: true, tooltipEnabled: !selectedDay && !pinDetails,
     tooltip: (row) => polFeeTooltip(row, unit, hidden),
     axes: [{ id: 'fees', label: 'DAILY EST. FEES', position: 'left', color: palette.amber,
       format: (value) => polChartValue(value, unit, true), tooltipFormat: (value) => polChartValue(value, unit) }],

@@ -1,6 +1,6 @@
 <script>
   import { formatLocalDateTime } from './utils/datetime.js';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { createVisiblePoll } from './utils/visible-poll.js';
   import TerminalAlert from './components/terminal/TerminalAlert.svelte';
   import CurrencySwitch from './components/terminal/CurrencySwitch.svelte';
@@ -47,6 +47,12 @@
   let rangeId = '30d';
   let chartUnit = 'rune';
   let feesExpanded = false;
+  let viewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
+  let sections;
+  // Mount only visible charts initially. Keep chart controls and zoom when switching views.
+  let depositsOpened = false;
+  let feesOpened = false;
+  let view = 'Assets';
   let depositChart;
   let zoomWindow = null;
   let refreshTimer;
@@ -60,6 +66,17 @@
   let loadQueued = false;
   let loadGeneration = 0;
   let lastGapResyncAttemptAt = 0;
+
+  $: compact = viewportWidth <= 1024;
+  $: showFees = compact ? view === 'Fees' : feesExpanded;
+
+  async function selectView(next) {
+    if (next === 'Deposits') depositsOpened = true;
+    if (next === 'Fees') feesOpened = true;
+    view = next;
+    await tick();
+    sections?.scrollIntoView({ block: 'start' });
+  }
 
   $: deploymentPulseDetails = deploymentPulse
     ? `${formatE8Rune(deploymentPulse.runeE8)} RUNE to ${deploymentPulse.asset}` : '';
@@ -259,6 +276,8 @@
   }
 </script>
 
+<svelte:window bind:innerWidth={viewportWidth} />
+
 <svelte:head>
   <title>System Income POL | BooneTools</title>
   <meta
@@ -298,8 +317,12 @@
           {#if dashboard.stale}STALE · {/if}SNAPSHOT {displayTimestamp(dashboard.freshness.positions_as_of || dashboard.asOf)}
         </small>
       </div>
-      <button class="refresh" on:click={() => load(true)} disabled={refreshing}>
-        <span>[{refreshing ? '…' : 'R'}]</span> {refreshing ? 'RECONCILING' : 'REFRESH'}
+      <button type="button" class="refresh" on:click={() => load(true)} disabled={refreshing}>
+        {#if compact}
+          {refreshing ? 'Syncing' : 'Refresh'}
+        {:else}
+          <span>[{refreshing ? '…' : 'R'}]</span> {refreshing ? 'RECONCILING' : 'REFRESH'}
+        {/if}
       </button>
     </div>
   </header>
@@ -329,13 +352,13 @@
           : 'Current POL LP position value plus undeployed RUNE waiting in the POL module.'}
       >{dashboard.summary.undeployedRune > 0 ? 'LP POSITIONS + MODULE RUNE' : 'CURRENT LP POSITION VALUE'}</small>
     </article>
-    <article class="metric">
+    <article class="metric metric--depth">
       <span class="metric-index">02</span>
       <span class="metric-label">POL / POOL DEPTH</span>
       <strong class="metric-value--green">{formatPercent(dashboard.summary.poolDepthSharePercent, 1)}</strong>
       <small title="Current POL LP position value divided by total two-sided THORChain pool depth, including staged pools.">OF TOTAL TC POOL DEPTH</small>
     </article>
-    <article class="metric">
+    <article class="metric metric--deposited">
       <span class="metric-index">03</span>
       <span class="metric-label">RUNE DEPOSITED</span>
       {#if dashboard.moduleAddress}
@@ -361,26 +384,26 @@
             aria-live="polite"
             title={deploymentPulseDetails}
             aria-label={`New POL deployment: ${deploymentPulseDetails}`}
-          >+{formatE8Rune(deploymentPulse.runeE8)} RUNE → {deploymentPulse.label}</span>
+          >+{formatE8Rune(deploymentPulse.runeE8)}{compact ? '' : ' RUNE'} → {deploymentPulse.label}</span>
         {/key}
       {:else}
-        <small>TOTAL · EXACT BLOCK FLOW</small>
+        <small>{compact ? 'Finalized blocks' : 'TOTAL · EXACT BLOCK FLOW'}</small>
       {/if}
     </article>
     <button
       type="button"
       class="metric metric--fees metric-toggle"
-      aria-expanded={feesExpanded}
+      aria-expanded={showFees}
       aria-controls="pol-fees-history"
       aria-label="Estimated fees earned daily chart"
-      on:click={() => feesExpanded = !feesExpanded}
+      on:click={() => compact ? selectView('Fees') : feesExpanded = !feesExpanded}
     >
       <span class="metric-index">04</span>
       <span class="metric-label">EST. FEES EARNED</span>
       <span class="metric-pair fee-metric-pair">
         <span>
           <strong>{formatE8Usd(dashboard.summary.totalEstimatedFeesUsdE8, true)}</strong>
-          <small>TOTAL EST.</small>
+          <small>{compact ? 'EST. FEES ↓' : 'TOTAL EST.'}</small>
         </span>
         <span class="metric-separator" aria-hidden="true">/</span>
         <span>
@@ -390,11 +413,11 @@
       </span>
       <small class="metric-foot">{feeAprCoverageLabel(feeApr24h)}</small>
     </button>
-    <article class="metric">
+    <article class="metric metric--allocation">
       <span class="metric-index">05</span>
-      <span class="metric-label">SYSTEM INCOME → POL</span>
+      <span class="metric-label">{compact ? 'POL ALLOCATION' : 'SYSTEM INCOME → POL'}</span>
       <strong>{formatPercent(dashboard.summary.polReserveSystemIncomePercent, 1)}</strong>
-      <small>POLRESERVESYSTEMINCOMEBPS</small>
+      <small title="POLRESERVESYSTEMINCOMEBPS">{compact ? 'Of system income' : 'POLRESERVESYSTEMINCOMEBPS'}</small>
     </article>
     <article class="metric metric--position">
       <span class="metric-index">06</span>
@@ -422,159 +445,205 @@
     </article>
   </section>
 
-  <div id="pol-fees-history" hidden={!feesExpanded}>
-    {#if feesExpanded}<DailyFeeChart daily={dashboard.daily} />{/if}
-  </div>
-
-  <section class="panel asset-panel" aria-labelledby="assets-title">
-    <div class="panel-heading">
-      <div>
-        <h2 id="assets-title">CURRENT ASSETS HELD BY POL</h2>
-        <p>Redeemable LP inventory plus undeployed RUNE waiting in the POL module, by USD value at the latest position reconciliation.</p>
+  <div class="sections" bind:this={sections}>
+    {#if compact}
+      <div class="views" role="group" aria-label="POL sections">
+        {#each ['Assets', 'Pools', 'Deposits', 'Fees', 'Info'] as item}
+          <button type="button" aria-pressed={view === item} on:click={() => selectView(item)}>{item}</button>
+        {/each}
       </div>
-      <span class="panel-meta">{assetInventory.length} ASSETS · {displayTimestamp(dashboard.freshness.positions_as_of)}</span>
-    </div>
-    <AssetAllocation inventory={assetInventory} {loading} />
-  </section>
-
-  <section class="panel history-panel" aria-label="Daily and cumulative POL deposits">
-    {#if rangeRows.length}
-      <RangeSummary
-        rows={rangeRows}
-        window={zoomWindow}
-        extraCards={1}
-        metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]}
-      >
-        <svelte:fragment slot="extra-card">
-          <SnapshotRaceCard
-            race={feeSnapshotRace}
-            liveHeight={dashboard.liveHeight}
-            {loading}
-          />
-        </svelte:fragment>
-      </RangeSummary>
-      <div class="chart-wrap">
-        <TimeSeriesChart bind:this={depositChart} points={rangeRows} historyPoints={chart.points}
-          options={{ unit: chartUnit }} buildOption={buildSystemIncomePolDepositOption}
-          {zoomWindow} onZoom={(window) => zoomWindow = window}
-          hasData={rangeRows.length > 0} loading={refreshing}
-          deferOnHover={false}
-          ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
-          height="280px" narrowHeight="240px">
-          <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">
-            <div class="unit-group" role="group" aria-label="Chart denomination">
-              <CurrencySwitch unit={chartUnit} usdAvailable={usdChartAvailable}
-                ariaLabel="POL deposits in US dollars"
-                title={usdChartAvailable ? 'Use each UTC day’s closing RUNE/USD price' : 'Historical daily RUNE/USD prices unavailable'}
-                onChange={setChartUnit} />
-            </div>
-            <div class="range-group" role="group" aria-label="History range">
-              {#each SYSTEM_INCOME_POL_RANGES as range}
-                <button class:active={rangeId === range.id} aria-pressed={rangeId === range.id} on:click={() => setChartRange(range.id)}>[{range.label}]</button>
-              {/each}
-              <button aria-label="Zoom in on POL deposits" on:click={() => depositChart?.zoomBy(0.5)}>[+]</button>
-              <button aria-label="Zoom out on POL deposits" disabled={!isChartZoomed} on:click={() => depositChart?.zoomBy(2)}>[−]</button>
-              <button class="zoom-reset" disabled={!isChartZoomed} on:click={resetChartZoom}>[RESET]</button>
-            </div>
-          </div>
-        </TimeSeriesChart>
-      </div>
-      <div class="legend">
-
-        <small>{displayDay(rows[0]?.day)} → {displayDay(rows.at(-1)?.day)} · {chartUnitLabel}{chartUnit === 'usd' ? ' · HISTORICAL DAILY PRICE' : ''}</small>
-      </div>
-      {#if chartUnit === 'usd' && rows.some(point => point.cumulativeDepositedValue === null)}
-        <p class="chart-price-note">Missing daily prices are shown as unavailable. The cumulative USD line stops where historical pricing is incomplete.</p>
-      {/if}
-    {:else}
-      <div class="empty-chart">NO DAILY HISTORY AVAILABLE</div>
     {/if}
-  </section>
 
-  <section class="panel" aria-labelledby="positions-title">
-    <div class="panel-heading">
-      <div>
-        <span class="section-index">[01]</span>
-        <h2 id="positions-title">CURRENT POOL POSITIONS</h2>
-        <p>LP ownership and redeemable pool legs. Deployments update per block; values reconcile with the current pool snapshot.</p>
-      </div>
-      <span class="panel-meta">{dashboard.pools.length} POOLS · {displayTimestamp(dashboard.freshness.positions_as_of)}</span>
+    <div id="pol-fees-history" hidden={!showFees}>
+      {#if showFees || (compact && feesOpened)}<DailyFeeChart daily={dashboard.daily} {compact} />{/if}
     </div>
-    <div class="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>POOL</th>
-            <th>POSITION VALUE</th>
-            <th title="Pool depth added by POL, relative to the remaining non-POL depth.">% DEEPER</th>
-            <th>RUNE HELD</th>
-            <th>ASSET HELD</th>
-            <th>GROSS DEPLOYED</th>
-            <th>EST. FEES</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each dashboard.pools as pool}
-            <tr>
-              <td>
-                <a
-                  class="pool-link"
-                  href={thorchainPoolUrl(pool.asset)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title={pool.asset}
-                  aria-label={`View ${pool.asset} pool on thorchain.net (opens in a new tab)`}
-                >
-                  <img class="table-token-icon" src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />
-                  <strong>{shortPoolLabel(pool.asset)}</strong>
-                  <span class="external-mark" aria-hidden="true">↗</span>
-                </a>
-                <small>{pool.status || 'UNKNOWN'}</small>
-              </td>
-              <td class="accent">{formatE8Usd(pool.positionValueUsdE8)} <small>USD · CURRENT</small></td>
-              <td title="POL liquidity ÷ non-POL liquidity × 100, using current proportional holdings.">{formatPercent(pool.depthIncreasePercent, 1)} <small>VS. WITHOUT POL</small></td>
-              <td>{formatE8Rune(pool.runeHeldE8)} <small class="token-name"><img src={getAssetLogo('THOR.RUNE')} alt="" aria-hidden="true" />RUNE</small></td>
-              <td>{formatE8Asset(pool.assetHeldE8)} <small class="token-name"><img src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />{assetTicker(pool.asset)}</small></td>
-              <td>{formatE8Rune(pool.runeDepositedE8)} <small class="token-name"><img src={getAssetLogo('THOR.RUNE')} alt="" aria-hidden="true" />RUNE</small></td>
-              <td class="fee">{formatE8Usd(pool.estimatedFeesUsdE8)} <small>USD · EST.</small></td>
-            </tr>
+
+    {#if !compact || view === 'Assets'}
+      <section class="panel asset-panel" aria-labelledby="assets-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="assets-title">{compact ? 'ASSETS HELD' : 'CURRENT ASSETS HELD BY POL'}</h2>
+            <p>Redeemable LP inventory plus undeployed RUNE waiting in the POL module, by USD value at the latest position reconciliation.</p>
+          </div>
+          <span class="panel-meta">{assetInventory.length} ASSETS{#if !compact} · {displayTimestamp(dashboard.freshness.positions_as_of)}{/if}</span>
+        </div>
+        <AssetAllocation inventory={assetInventory} {loading} {compact} />
+      </section>
+    {/if}
+
+    {#if !compact || depositsOpened}
+      <section class="panel history-panel" hidden={compact && view !== 'Deposits'} aria-label="Daily and cumulative POL deposits">
+        {#if rangeRows.length}
+          <RangeSummary
+            rows={rangeRows}
+            window={zoomWindow}
+            extraCards={1}
+            metrics={[{ field: 'depositedPlotValue', label: 'Deposits', kind: 'flow', unit: chartUnit === 'usd' ? 'usd' : 'RUNE', statistics: ['total', 'average'] }]}
+          >
+            <svelte:fragment slot="extra-card">
+              <SnapshotRaceCard
+                race={feeSnapshotRace}
+                liveHeight={dashboard.liveHeight}
+                {loading}
+              />
+            </svelte:fragment>
+          </RangeSummary>
+          <div class="chart-wrap pol-plot">
+            <TimeSeriesChart bind:this={depositChart} points={rangeRows} historyPoints={chart.points}
+              options={{ unit: chartUnit, mobile: compact }} buildOption={buildSystemIncomePolDepositOption}
+              {zoomWindow} onZoom={(window) => zoomWindow = window}
+              hasData={rangeRows.length > 0} loading={refreshing}
+              deferOnHover={false}
+              ariaLabel={`POL deposits stacked by recipient pool in ${chartUnitLabel}, with cumulative total. Hover or tap for amounts; drag to zoom; double-click to reset.`}
+              height="280px" narrowHeight="240px">
+              <div slot="controls" class="chart-controls" role="group" aria-label="Deposit plot controls">
+                <div class="unit-group" role="group" aria-label="Chart denomination">
+                  <CurrencySwitch unit={chartUnit} usdAvailable={usdChartAvailable}
+                    ariaLabel="POL deposits in US dollars"
+                    title={usdChartAvailable ? 'Use each UTC day’s closing RUNE/USD price' : 'Historical daily RUNE/USD prices unavailable'}
+                    onChange={setChartUnit} />
+                </div>
+                <div class="range-group" role="group" aria-label="History range">
+                  {#each SYSTEM_INCOME_POL_RANGES as range}
+                    <button class:active={rangeId === range.id} aria-pressed={rangeId === range.id} on:click={() => setChartRange(range.id)}>[{range.label}]</button>
+                  {/each}
+                  <button aria-label="Zoom in on POL deposits" on:click={() => depositChart?.zoomBy(0.5)}>[+]</button>
+                  <button aria-label="Zoom out on POL deposits" disabled={!isChartZoomed} on:click={() => depositChart?.zoomBy(2)}>[−]</button>
+                  <button class="zoom-reset" disabled={!isChartZoomed} on:click={resetChartZoom}>[RESET]</button>
+                </div>
+              </div>
+            </TimeSeriesChart>
+          </div>
+          <div class="legend">
+            <small>{displayDay(rows[0]?.day)} → {displayDay(rows.at(-1)?.day)} · {chartUnitLabel}{chartUnit === 'usd' ? ' · HISTORICAL DAILY PRICE' : ''}</small>
+          </div>
+          {#if chartUnit === 'usd' && rows.some(point => point.cumulativeDepositedValue === null)}
+            <p class="chart-price-note">Missing daily prices are shown as unavailable. The cumulative USD line stops where historical pricing is incomplete.</p>
+          {/if}
+        {:else}
+          <div class="empty-chart">NO DAILY HISTORY AVAILABLE</div>
+        {/if}
+      </section>
+    {/if}
+
+    {#if !compact || view === 'Pools'}
+      <section class="panel" aria-labelledby="positions-title">
+        <div class="panel-heading">
+          <div>
+            <span class="section-index">[01]</span>
+            <h2 id="positions-title">{compact ? 'POOL POSITIONS' : 'CURRENT POOL POSITIONS'}</h2>
+            <p>LP ownership and redeemable pool legs. Deployments update per block; values reconcile with the current pool snapshot.</p>
+          </div>
+          <span class="panel-meta">{dashboard.pools.length} POOLS{#if !compact} · {displayTimestamp(dashboard.freshness.positions_as_of)}{/if}</span>
+        </div>
+        {#if compact}
+          <div class="pool-row pool-labels" aria-hidden="true">
+            <span>POOL</span><span>VALUE</span><span>EST. FEES</span>
+          </div>
+          {#each dashboard.pools as pool (pool.asset)}
+            <details class="pool">
+              <summary class="pool-row">
+                <span class="pool-name">
+                  <img src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" />
+                  {shortPoolLabel(pool.asset)}
+                </span>
+                <span class="position-value"><span class="sr-only">Position value </span>{formatE8Usd(pool.positionValueUsdE8)}</span>
+                <span class="position-fee"><span class="sr-only">Estimated fees </span>{formatE8Usd(pool.estimatedFeesUsdE8)}</span>
+              </summary>
+              <dl>
+                <div><dt>RUNE held</dt><dd>{formatE8Rune(pool.runeHeldE8)}</dd></div>
+                <div><dt>{assetTicker(pool.asset)} held</dt><dd>{formatE8Asset(pool.assetHeldE8)}</dd></div>
+                <div><dt>Gross deployed</dt><dd>{formatE8Rune(pool.runeDepositedE8)} RUNE</dd></div>
+                <div><dt>Depth added by POL</dt><dd>{formatPercent(pool.depthIncreasePercent, 1)}</dd></div>
+              </dl>
+              <a class="pool-link" href={thorchainPoolUrl(pool.asset)} target="_blank" rel="noopener noreferrer">
+                {pool.status || 'UNKNOWN'} · View {shortPoolLabel(pool.asset)} on thorchain.net ↗
+              </a>
+            </details>
           {:else}
-            <tr><td class="empty" colspan="7">NO SYSTEM INCOME POL POSITIONS OBSERVED</td></tr>
+            <p class="empty">NO SYSTEM INCOME POL POSITIONS OBSERVED</p>
           {/each}
-        </tbody>
-      </table>
-    </div>
-  </section>
+        {:else}
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>POOL</th>
+                  <th>POSITION VALUE</th>
+                  <th title="Pool depth added by POL, relative to the remaining non-POL depth.">% DEEPER</th>
+                  <th>RUNE HELD</th>
+                  <th>ASSET HELD</th>
+                  <th>GROSS DEPLOYED</th>
+                  <th>EST. FEES</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each dashboard.pools as pool}
+                  <tr>
+                    <td>
+                      <a
+                        class="pool-link"
+                        href={thorchainPoolUrl(pool.asset)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={pool.asset}
+                        aria-label={`View ${pool.asset} pool on thorchain.net (opens in a new tab)`}
+                      >
+                        <img class="table-token-icon" src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />
+                        <strong>{shortPoolLabel(pool.asset)}</strong>
+                        <span class="external-mark" aria-hidden="true">↗</span>
+                      </a>
+                      <small>{pool.status || 'UNKNOWN'}</small>
+                    </td>
+                    <td class="accent">{formatE8Usd(pool.positionValueUsdE8)} <small>USD · CURRENT</small></td>
+                    <td title="POL liquidity ÷ non-POL liquidity × 100, using current proportional holdings.">{formatPercent(pool.depthIncreasePercent, 1)} <small>VS. WITHOUT POL</small></td>
+                    <td>{formatE8Rune(pool.runeHeldE8)} <small class="token-name"><img src={getAssetLogo('THOR.RUNE')} alt="" aria-hidden="true" />RUNE</small></td>
+                    <td>{formatE8Asset(pool.assetHeldE8)} <small class="token-name"><img src={getAssetLogo(pool.asset) || '/assets/coins/fallback-logo.svg'} alt="" aria-hidden="true" />{assetTicker(pool.asset)}</small></td>
+                    <td>{formatE8Rune(pool.runeDepositedE8)} <small class="token-name"><img src={getAssetLogo('THOR.RUNE')} alt="" aria-hidden="true" />RUNE</small></td>
+                    <td class="fee">{formatE8Usd(pool.estimatedFeesUsdE8)} <small>USD · EST.</small></td>
+                  </tr>
+                {:else}
+                  <tr><td class="empty" colspan="7">NO SYSTEM INCOME POL POSITIONS OBSERVED</td></tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </section>
+    {/if}
 
-  <section class="coverage-grid" aria-label="DATA COVERAGE">
-    <article class="panel coverage-panel">
-      <div class="panel-heading compact">
-        <div><span class="section-index">[02]</span><h2>DATA COVERAGE</h2></div>
-      </div>
-      <dl>
-        <div><dt>EVENT HEIGHT RANGE</dt><dd>{coverageValue(coverage, 'first_height', 'start_height')} → {coverageValue(coverage, 'last_height', 'end_height')}</dd></div>
-        <div><dt>OBSERVED BLOCKS</dt><dd>{coverageValue(coverage, 'observed_blocks', 'blocks_observed')}</dd></div>
-        <div><dt>MISSING / REPAIRED</dt><dd>{coverageValue(coverage, 'missing_blocks')} / {coverageValue(coverage, 'repaired_blocks')}</dd></div>
-        <div><dt>POSITION POOLS</dt><dd>{coverageValue(coverage, 'position_pools', 'pools_observed', 'active_pool_count')}</dd></div>
-        <div><dt>HISTORY THROUGH</dt><dd>{displayDay(coverageValue(coverage, 'through_day', 'history_through_day') === '—' ? latestDay?.day : coverageValue(coverage, 'through_day', 'history_through_day'))}</dd></div>
-        <div><dt>24H EST. FEE APR</dt><dd>{formatPercent(feeApr24h?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr24h)}</dd></div>
-        <div><dt>7D EST. FEE APR</dt><dd>{formatPercent(feeApr7d?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr7d)}</dd></div>
-        <div><dt>30D EST. FEE APR</dt><dd>{formatPercent(feeApr30d?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr30d)}</dd></div>
-      </dl>
-    </article>
-    <article class="panel method-panel">
-      <div class="panel-heading compact">
-        <div><span class="section-index">[03]</span><h2>ACCOUNTING NOTES</h2></div>
-      </div>
-      <p><b>Exact flows:</b> system income funding and deployments are read from finalized block events and replayed after stream gaps.</p>
-      <p><b>Current holdings:</b> LP units, pool ownership, LP RUNE held, and external assets reconcile against THORNode pool state. POL TVL, THOR.RUNE held, and RUNE “burned” also include undeployed RUNE waiting in the <code>pol_reserve</code> module.</p>
-      <p><b>Pool-depth share:</b> current deployed POL LP position value divided by total two-sided THORChain pool depth, including staged pools. Both use pool exchange rates from the position reconciliation; undeployed module RUNE is excluded.</p>
-      <p><b>Fee estimate:</b> pool liquidity fees are multiplied by SIPOL’s time-weighted pool share. This is not position P&amp;L.</p>
-      <p><b>Estimated APR:</b> completed hourly fee estimates are divided by matching average SIPOL position-value hours and annualized without compounding. Seeded hours are labeled until measured values replace them.</p>
-      <p><b>Snapshot race:</b> ranks currently eligible Available L1 pools by cycle liquidity fees divided by pool RUNE depth, matching THORNode’s snapshot selection rules (gas assets and TOR anchors, excluding halted, deposit-paused, or blacklisted pools).</p>
-      <span class="source-line">SOURCE · THORNODE BLOCK EVENTS + CORE POOL SNAPSHOT + POOL ANALYSIS READ MODEL</span>
-    </article>
-  </section>
+    {#if !compact || view === 'Info'}
+      <section class="coverage-grid" aria-label="DATA COVERAGE">
+        <article class="panel coverage-panel">
+          <div class="panel-heading compact">
+            <div><span class="section-index">[02]</span><h2>DATA COVERAGE</h2></div>
+          </div>
+          <dl>
+            <div><dt>EVENT HEIGHT RANGE</dt><dd>{coverageValue(coverage, 'first_height', 'start_height')} → {coverageValue(coverage, 'last_height', 'end_height')}</dd></div>
+            <div><dt>OBSERVED BLOCKS</dt><dd>{coverageValue(coverage, 'observed_blocks', 'blocks_observed')}</dd></div>
+            <div><dt>MISSING / REPAIRED</dt><dd>{coverageValue(coverage, 'missing_blocks')} / {coverageValue(coverage, 'repaired_blocks')}</dd></div>
+            <div><dt>POSITION POOLS</dt><dd>{coverageValue(coverage, 'position_pools', 'pools_observed', 'active_pool_count')}</dd></div>
+            <div><dt>HISTORY THROUGH</dt><dd>{displayDay(coverageValue(coverage, 'through_day', 'history_through_day') === '—' ? latestDay?.day : coverageValue(coverage, 'through_day', 'history_through_day'))}</dd></div>
+            <div><dt>24H EST. FEE APR</dt><dd>{formatPercent(feeApr24h?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr24h)}</dd></div>
+            <div><dt>7D EST. FEE APR</dt><dd>{formatPercent(feeApr7d?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr7d)}</dd></div>
+            <div><dt>30D EST. FEE APR</dt><dd>{formatPercent(feeApr30d?.aprPercent, 1)} · {feeAprCoverageLabel(feeApr30d)}</dd></div>
+          </dl>
+        </article>
+        <article class="panel method-panel">
+          <div class="panel-heading compact">
+            <div><span class="section-index">[03]</span><h2>ACCOUNTING NOTES</h2></div>
+          </div>
+          <p><b>Exact flows:</b> system income funding and deployments are read from finalized block events and replayed after stream gaps.</p>
+          <p><b>Current holdings:</b> LP units, pool ownership, LP RUNE held, and external assets reconcile against THORNode pool state. POL TVL, THOR.RUNE held, and RUNE “burned” also include undeployed RUNE waiting in the <code>pol_reserve</code> module.</p>
+          <p><b>Pool-depth share:</b> current deployed POL LP position value divided by total two-sided THORChain pool depth, including staged pools. Both use pool exchange rates from the position reconciliation; undeployed module RUNE is excluded.</p>
+          <p><b>Fee estimate:</b> pool liquidity fees are multiplied by SIPOL’s time-weighted pool share. This is not position P&amp;L.</p>
+          <p><b>Estimated APR:</b> completed hourly fee estimates are divided by matching average SIPOL position-value hours and annualized without compounding. Seeded hours are labeled until measured values replace them.</p>
+          <p><b>Snapshot race:</b> ranks currently eligible Available L1 pools by cycle liquidity fees divided by pool RUNE depth, matching THORNode’s snapshot selection rules (gas assets and TOR anchors, excluding halted, deposit-paused, or blacklisted pools).</p>
+          <span class="source-line">SOURCE · THORNODE BLOCK EVENTS + CORE POOL SNAPSHOT + POOL ANALYSIS READ MODEL</span>
+        </article>
+      </section>
+    {/if}
+  </div>
 </main>
 
 <style>
@@ -834,33 +903,167 @@
     .metric-pair strong { font-size: 20px; }
     .metric small { font-size: 11px; letter-spacing: 0; }
   }
-  @media (max-width: 900px) {
-    .sipol-shell { padding: 18px 12px 56px; }
-    .terminal-header, .panel-heading { align-items: flex-start; flex-direction: column; }
-    th:first-child, td:first-child:not([colspan]) {
-      position: sticky;
-      left: 0;
-      z-index: 1;
-      background: var(--term-surface);
-      box-shadow: 1px 0 var(--term-border);
+
+  @media (max-width: 1024px) {
+    .sipol-shell {
+      --pol-body: clamp(15px, min(3.7vw, 2.1svh), 30px);
+      --pol-meta: calc(.9 * var(--pol-body));
+      --pol-label: calc(.8 * var(--pol-body));
+      --pol-gap: calc(.7 * var(--pol-body));
+      --pol-touch: calc(3 * var(--pol-body));
+      font-size: var(--pol-body);
+      padding: 1em var(--pol-gap);
     }
-    .coverage-grid { grid-template-columns: 1fr; }
-    .chart-wrap { padding: 8px 0 0; }
+    .terminal-header { flex-flow: row wrap; align-items: center; gap: .6em; margin-bottom: var(--pol-gap); }
+    .eyebrow, .terminal-header p, .section-index, .panel-heading p { display: none; }
+    h1 { font-size: 1.55em; margin: 0; }
+    .header-actions { flex: 1 1 21em; align-items: center; justify-content: space-between; gap: .4em; }
+    .header-status { align-items: flex-start; gap: .35em; }
+    .status-pill, .snapshot-meta {
+      font-size: var(--pol-label);
+      letter-spacing: 0;
+      padding: 0;
+      border: 0;
+      white-space: normal;
+    }
+    .refresh, .inline-action { font-size: var(--pol-meta); min-height: var(--pol-touch); }
+    .refresh { color: var(--term-accent); padding: 0 .75em; }
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: var(--pol-gap); }
+    .metric { min-height: 0; padding: var(--pol-gap); }
+    .metric-index, .metric--accent small, .metric--depth small, .metric-separator,
+    .metric--position .metric-label, .metric--fees .metric-label { display: none; }
+    .metric-label, .metric-pair small {
+      font: 600 var(--pol-label)/1.35 var(--term-font-mono);
+      letter-spacing: .02em;
+      padding: 0;
+      margin: 0 0 .35em;
+      white-space: normal;
+    }
+    .metric strong, .metric-pair.fee-metric-pair strong { font: 700 1.45em/1.1 var(--term-font-mono); }
+    .metric-rune-icon { width: 1.2em; height: 1.2em; flex-basis: 1.2em; }
+    .external-mark { font-size: .9em; }
+    .metric--deposited > small, .metric--allocation > small, .deployment-pulse {
+      display: block;
+      margin-top: .4em;
+      font: 500 var(--pol-label)/1.35 var(--term-font-mono);
+      letter-spacing: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .metric--position, .metric--fees { grid-column: 1 / -1; order: 1; }
+    .metric-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(2 * var(--pol-gap) + 1px); }
+    .metric-pair > span:not(.metric-separator) { display: flex; flex-direction: column-reverse; }
+    .metric .metric-foot { white-space: normal; font-size: var(--pol-label); margin-top: .4em; }
+
+    .sections { min-height: calc(100dvh - var(--topbar-height) - var(--footer-height)); }
+    .views {
+      display: grid;
+      grid-template-columns: repeat(5, auto);
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: var(--term-bg);
+      padding-bottom: var(--pol-gap);
+    }
+    .views button {
+      padding: 0 .25em;
+      min-height: var(--pol-touch);
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid var(--term-border);
+      font: 600 var(--pol-meta)/1 var(--term-font-mono);
+      color: var(--term-text-2);
+      cursor: pointer;
+    }
+    .views button[aria-pressed=true] {
+      background: var(--term-accent-soft);
+      color: var(--term-accent);
+      border-color: currentColor;
+    }
+    .panel-heading, .panel-heading.compact { align-items: center; gap: .4em; padding: .9em var(--pol-gap); }
+    .panel-heading > div:first-child { padding-left: 0; }
+    .panel-heading h2, .panel-heading:not(.compact) h2 { font-size: 1.05em; margin: 0; letter-spacing: .04em; }
+    .panel-meta { font: 600 var(--pol-label) var(--term-font-mono); color: var(--term-accent); }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .pool-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 1.05fr .95fr .6em;
+      align-items: center;
+      gap: .4em;
+      padding: .65em var(--pol-gap);
+      text-align: right;
+      color: var(--term-text);
+      font-size: var(--pol-meta);
+    }
+    .pool-row > span { font-family: var(--term-font-mono); }
+    .position-value, .position-fee { white-space: nowrap; }
+    .pool-row > span:first-child { text-align: left; }
+    .pool-labels { font-size: var(--pol-label); color: var(--term-text-3); }
+    .pool { border-top: 1px solid var(--term-border); }
+    .pool summary { cursor: pointer; list-style: none; min-height: calc(1.2 * var(--pol-touch)); }
+    .pool summary::-webkit-details-marker { display: none; }
+    .pool summary::after { content: '›'; color: var(--term-accent); font-size: 1.3em; }
+    .pool[open] summary::after { transform: rotate(90deg); }
+    .pool[open] { background: var(--term-surface-hover); }
+    .pool-name { display: flex; align-items: center; gap: .4em; overflow-wrap: anywhere; font-weight: 700; }
+    .pool-name img { width: 1.45em; height: 1.45em; }
+    .position-value, .pool-link { color: var(--term-accent); }
+    .position-fee { color: var(--term-amber); }
+    .pool-link { display: flex; align-items: center; min-height: var(--pol-touch); padding: 0 var(--pol-gap); font-size: var(--pol-meta); }
+    .coverage-grid { grid-template-columns: minmax(0, 1fr); gap: var(--pol-gap); }
+    dl > div { flex-wrap: wrap; align-items: baseline; gap: .25em .6em; padding: var(--pol-gap); }
+    dt { font-size: var(--pol-label); letter-spacing: .03em; }
+    dd { margin-left: auto; font: 500 var(--pol-meta)/1.4 var(--term-font-mono); overflow-wrap: anywhere; }
+    .method-panel > p, .source-line { margin: 1em var(--pol-gap); font-size: var(--pol-body); }
+    .method-panel b, .source-line { font-size: var(--pol-label); }
+
+    .sipol-shell :global(.range-summary dl) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sipol-shell :global(.range-summary .summary-card) { padding: var(--pol-gap); }
+    .sipol-shell :global(.range-summary .race-card) { grid-column: 1 / -1; }
+    .sipol-shell :global(.range-summary dt), .sipol-shell :global(.range-summary small),
+    .sipol-shell :global(.range-summary p) { font-size: var(--pol-label); letter-spacing: 0; }
+    .sipol-shell :global(.summary-card:not(.race-card) dd) { font-size: calc(1.18 * var(--pol-body)); }
+    .chart-wrap { padding: 0 var(--pol-gap); }
+    .sipol-shell :global(.pol-plot) { display: grid; grid-template-columns: auto 1fr; gap: .5em; }
+    .sipol-shell :global(.chart-tools) { display: contents; }
+    .sipol-shell :global(.chart-tools details) { justify-self: end; }
+    .sipol-shell :global(.chart-tools details[open]) { grid-column: 1 / -1; width: 100%; }
+    .sipol-shell :global(.chart-tools .options) { position: static; width: 100%; }
+    .sipol-shell :global(.series-legend) {
+      grid-column: 1 / -1;
+      order: 1;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(8em, 1fr));
+      gap: 0 .5em;
+    }
+    .sipol-shell :global(.chart-tools button), .sipol-shell :global(.chart-tools summary),
+    .sipol-shell :global(.currency-switch), .range-group button {
+      min-height: var(--pol-touch);
+      font-size: var(--pol-meta);
+      padding: 0 .25em;
+    }
+    .sipol-shell :global(.chart-tools summary) { font-size: var(--pol-label); }
+    .sipol-shell :global(.currency-switch .switch-track) { overflow: hidden; flex-basis: 2.8em; height: 1.4em; }
+    .sipol-shell :global(.currency-switch .switch-thumb) { width: 1em; height: 1em; top: calc(.2em - 1px); left: calc(.2em - 1px); }
+    .sipol-shell :global(.currency-switch[aria-checked=true] .switch-thumb) { transform: translateX(1.4em); }
+    .sipol-shell :global(.chart-tools .buckets button) { min-width: var(--pol-touch); }
+    .sipol-shell :global(.options label), .sipol-shell :global(.options p),
+    .sipol-shell :global(.options legend) { font-size: var(--pol-label); }
+    .sipol-shell :global(.time-series-frame) { grid-column: 1 / -1; height: calc(16 * var(--pol-body)); }
+    .chart-controls { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35em; }
+    .unit-group { grid-row: 2; grid-column: span 2; padding: 0; border: 0; }
+    .range-group { display: contents; }
+    .range-group .zoom-reset { grid-column: 1 / -1; }
+    .range-group .zoom-reset:disabled { display: none; }
+    .legend { padding: var(--pol-gap); }
+    .legend small, .chart-price-note { font-size: var(--pol-label); }
   }
-  @media (max-width: 560px) {
-    h1 { font-size: 24px; }
-    .header-actions { width: 100%; flex-direction: column; align-items: stretch; }
-    .header-status { align-items: flex-start; }
-    .terminal-header .refresh { width: 100%; min-height: 40px; }
-    .metric { min-height: 0; padding: 10px 12px; }
-    .metric-label { margin-bottom: 6px; }
-    .metric strong { font-size: 21px; }
-    .metric small { margin-top: 4px; }
-    .range-group button { min-height: 40px; }
-    .chart-controls { padding: 0 8px 8px; }
-    .range-group { width: 100%; justify-content: flex-end; }
-    .unit-group { padding: 0; border: 0; }
-    .legend { flex-wrap: wrap; }
-    .legend small { width: 100%; margin-left: 0; }
+  @media (max-width: 374px) {
+    .views button, .pool-row { font-size: var(--pol-label); }
+    .pool-row { padding-inline: .55em; }
+    .pool-name img { display: none; }
+    .sipol-shell :global(.summary-card:not(.race-card) dd) { font-size: var(--pol-body); }
+    .metric strong, .metric-pair.fee-metric-pair strong { font-size: 1.25em; }
   }
 </style>

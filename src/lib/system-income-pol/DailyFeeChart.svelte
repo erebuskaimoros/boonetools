@@ -11,6 +11,7 @@
   import { buildSystemIncomePolFeeOption, polChartValue, polFeeDetails } from './charts.js';
 
   export let daily = [];
+  export let compact = false;
   let rangeId = '30d';
   let unit = 'usd';
   let selectedDay = '';
@@ -47,8 +48,8 @@
   {#if rows.length}
     <div class="chart-container" bind:this={chartElement}>
       <RangeSummary rows={chart.points} metrics={[{ field: 'value', label: 'Estimated fees', kind: 'flow', unit: unit === 'usd' ? 'usd' : 'RUNE' }]} />
-      <div class="chart">
-        <TimeSeriesChart points={chart.points} {historyPoints} onGrainChange={value => { grain = value; dismissTooltip(); }} options={{ unit, selectedDay }} buildOption={buildSystemIncomePolFeeOption}
+      <div class="chart pol-plot">
+        <TimeSeriesChart points={chart.points} {historyPoints} onGrainChange={value => { grain = value; dismissTooltip(); }} options={{ unit, selectedDay, mobile: compact }} buildOption={buildSystemIncomePolFeeOption}
           hasData={chart.points.length > 0} onSelect={pinDay}
           ariaLabel={`Daily estimated POL fees in ${unit.toUpperCase()}. Tap a day to pin details.`}
           height="240px" narrowHeight="240px">
@@ -80,7 +81,11 @@
       <span><i></i> DAILY EST. FEES · {unit.toUpperCase()}</span>
       <span><i class="provisional"></i> PARTIAL / PROVISIONAL</span>
       {#if chart.missingDays}<span>× {chart.missingDays} UNAVAILABLE {chart.missingDays === 1 ? 'DAY' : 'DAYS'}</span>{/if}
-<span>{grain === 'day' ? 'HOVER FOR DETAILS · TAP TO PIN · ESC TO DISMISS' : 'HOVER CALENDAR BUCKETS FOR TOTALS · D FOR DAILY DETAILS'}</span>
+      {#if compact}
+        <span>{grain === 'day' ? 'TAP A DAY TO PIN DETAILS' : 'TAP A BAR FOR TOTALS · D FOR DAILY DETAILS'}</span>
+      {:else}
+        <span>{grain === 'day' ? 'HOVER FOR DETAILS · TAP TO PIN · ESC TO DISMISS' : 'HOVER CALENDAR BUCKETS FOR TOTALS · D FOR DAILY DETAILS'}</span>
+      {/if}
     </footer>
     {#if chart.points.every(point => point.value === null)}
       <p class="note">No {unit.toUpperCase()} fee estimates are available in this range. Unavailable days are not zero-fee days.</p>
@@ -123,6 +128,19 @@
   i.provisional { background: transparent; border: 1px dashed var(--term-amber); }
   .note { padding: 0 18px 14px; font-size: 13px; }
   .empty { padding: 36px 18px; text-align: center; }
-  @media (max-width: 900px) { header { flex-direction: column; } }
-  @media (max-width: 560px) { .chart-container { padding: 8px 8px 0; } .controls { width: 100%; } .unit-controls { padding: 0; border: 0; } }
+  @media (max-width: 1024px) {
+    .fee-panel { font-size: var(--pol-body); }
+    header, footer { padding: var(--pol-gap); }
+    h2 { font-size: 1.05em; }
+    header p, .note, .fee-tooltip { font-size: var(--pol-meta); }
+    .note { padding: 0 var(--pol-gap) var(--pol-gap); }
+    .fee-tooltip { width: calc(100% - 16px); }
+    .tooltip-value b { font-size: var(--pol-body); }
+    .chart-container { padding: 0 var(--pol-gap); }
+    .controls { grid-column: 1 / -1; justify-content: space-between; }
+    .unit-controls { padding: 0; border: 0; }
+    .range-controls { flex: 1 1 13em; flex-wrap: nowrap; }
+    button { flex: 1; padding: 0 .2em; min-height: var(--pol-touch); font-size: var(--pol-meta); }
+    footer { font-size: var(--pol-label); gap: .4em 1em; }
+  }
 </style>
