@@ -280,6 +280,53 @@ test('THORNode 3.21.6 and 3.22.0 anchors, transitions, and production upgrade bl
     [[29048001, '4758'], [29048000, '4758'], [29047999, '4773']]);
 });
 
+test('THORNode 3.22.2 and 3.22.3 anchors, transitions, and production upgrade blocks replay exactly', async () => {
+  for (const version of ['3.22.2', '3.22.3']) {
+    const result = await fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
+      '/types.Query/Version': abciResponse(BinaryWriter.create().uint32(10).string(version).finish())
+    }) });
+    assert.equal(result.version, version);
+    assert.equal(calculateFinancialReserveEmissionE8('2534440353693046', { ...anchor, version }),
+      calculateFinancialReserveEmissionE8('2534440353693046', anchor));
+  }
+
+  // Verified mainnet 3.22.0 -> 3.22.2 activation at block 29124245 (3.22.1 skipped).
+  const obs3222 = [
+    { schemaVersion: 1, height: 29124246, reserveDeltaE8: '1995221', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '2836445', rewardEventCount: 1, configChanges: [] },
+    { schemaVersion: 1, height: 29124245, reserveDeltaE8: '1995221', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '7685390', rewardEventCount: 1, configChanges: [{ type: 'version', version: '3.22.2' }] },
+    { schemaVersion: 1, height: 29124244, reserveDeltaE8: '9995220', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '373318348', rewardEventCount: 1, configChanges: [] }
+  ];
+  const replay3222 = replayFinancialReserveEmissions(obs3222, {
+    height: 29124246, reserveBalanceE8: '2511595175878384', version: '3.22.2',
+    emissionCurve: '100000', reserveMaxCapE8: '0', blocksPerYear: '5256000'
+  });
+  assert.equal(replay3222.previousHeight, 29124243);
+  assert.equal(replay3222.previousReserveBalanceE8, '2511595161892722');
+  assert.deepEqual(replay3222.blocks.map((block) => [block.height, block.reserveEmissionsE8]),
+    [[29124246, '4779'], [29124245, '4779'], [29124244, '4779']]);
+
+  // Verified mainnet 3.22.2 -> 3.22.3 activation at block 29133196.
+  const obs3223 = [
+    { schemaVersion: 1, height: 29133197, reserveDeltaE8: '7995221', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '154840961', rewardEventCount: 1, configChanges: [] },
+    { schemaVersion: 1, height: 29133196, reserveDeltaE8: '9995221', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '311141086', rewardEventCount: 1, configChanges: [{ type: 'version', version: '3.22.3' }] },
+    { schemaVersion: 1, height: 29133195, reserveDeltaE8: '11995221', afterRewardsDeltaE8: '0',
+      rewardTransfersE8: '314928752', rewardEventCount: 1, configChanges: [] }
+  ];
+  const replay3223 = replayFinancialReserveEmissions(obs3223, {
+    height: 29133197, reserveBalanceE8: '2511725787308208', version: '3.22.3',
+    emissionCurve: '100000', reserveMaxCapE8: '0', blocksPerYear: '5256000'
+  });
+  assert.equal(replay3223.previousHeight, 29133194);
+  assert.equal(replay3223.previousReserveBalanceE8, '2511725757322545');
+  assert.deepEqual(replay3223.blocks.map((block) => [block.height, block.reserveEmissionsE8]),
+    [[29133197, '4779'], [29133196, '4779'], [29133195, '4779']]);
+});
+
 test('3.22.0 anchor fails closed when BLOCKTIMEMS deviates from 6000ms or STABLERESERVEENABLED is turned on', async () => {
   const version3220 = abciResponse(BinaryWriter.create().uint32(10).string('3.22.0').finish());
   // Default 6000ms and disabled StableReserve pass cleanly.
@@ -302,8 +349,8 @@ test('3.22.0 anchor fails closed when BLOCKTIMEMS deviates from 6000ms or STABLE
   }) }), /Unsupported Reserve STABLERESERVEENABLED/);
 });
 
-test('unobserved 3.21.4 and future 3.22.1 remain unsupported', async () => {
-  for (const version of ['3.21.4', '3.22.1']) {
+test('unobserved 3.21.4, 3.22.1 and future 3.22.4 remain unsupported', async () => {
+  for (const version of ['3.21.4', '3.22.1', '3.22.4']) {
     assert.throws(() => calculateFinancialReserveEmissionE8('2534440353693046', { ...anchor, version }), /Unsupported/);
     await assert.rejects(fetchFinancialReserveAnchor(height, { getJson: anchorGetJson({
       '/types.Query/Version': abciResponse(BinaryWriter.create().uint32(10).string(version).finish())
@@ -311,7 +358,7 @@ test('unobserved 3.21.4 and future 3.22.1 remain unsupported', async () => {
     const [top, boundary, below] = upgradeObservations;
     assert.throws(() => replayFinancialReserveEmissions([
       top, { ...boundary, configChanges: [{ type: 'version', version }] }, below
-    ], { ...upgradeAnchor, version: '3.22.0' }), /configuration/);
+    ], { ...upgradeAnchor, version: '3.22.3' }), /configuration/);
   }
 });
 

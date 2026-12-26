@@ -3,10 +3,11 @@ import { QueryBalanceRequest, QueryBalanceResponse } from 'cosmjs-types/cosmos/b
 
 export const FINANCIAL_RESERVE_ADDRESS = 'thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt';
 const METHOD = 'historical-reserve-formula-v1';
-const REVIEWED_VERSIONS = new Set(['3.20.3', '3.21.0', '3.21.1', '3.21.2', '3.21.3', '3.21.5', '3.21.6', '3.22.0']);
+const REVIEWED_VERSIONS = new Set(['3.20.3', '3.21.0', '3.21.1', '3.21.2', '3.21.3', '3.21.5', '3.21.6', '3.22.0', '3.22.2', '3.22.3']);
 // Reviewed upgrade -> predecessor whose formula governs the blocks before it.
 const REVIEWED_TRANSITIONS = new Map([['3.21.0', '3.20.3'], ['3.21.1', '3.21.0'], ['3.21.2', '3.21.1'],
-  ['3.21.3', '3.21.2'], ['3.21.5', '3.21.3'], ['3.21.6', '3.21.5'], ['3.22.0', '3.21.6']]);
+  ['3.21.3', '3.21.2'], ['3.21.5', '3.21.3'], ['3.21.6', '3.21.5'], ['3.22.0', '3.21.6'],
+  ['3.22.2', '3.22.0'], ['3.22.3', '3.22.2']]);
 const BLOCKS_PER_YEAR = '5256000';
 const DEFAULT_BLOCK_TIME_MS = 6000n;
 const PRECISION = 10n ** 18n;
@@ -62,6 +63,17 @@ const RELEVANT_MIMIRS = new Set(['EMISSIONCURVE', 'RESERVEMAXCAP', 'BLOCKTIMEMS'
 // 100-block replay (29048050→29047951) reproduced the height-verified 3.21.6
 // Reserve balance at 29047950 exactly, and EndBlock rewards minus fees on
 // upgrade block 29048000 matched the formula (4758 vs 4759 e8) within 1 unit.
+// Reviewed v3.22.2 and v3.22.3 by production replay (no public tags as of
+// 2026-12-26; 3.22.1 was skipped on mainnet): v3.22.2 activated at 29124245
+// directly from 3.22.0 (100-block replay 29124295→29124196 reproduced the
+// height-verified 3.22.0 Reserve balance 2511595119863862 at 29124195 exactly;
+// all 18/18 pre-upgrade and 9/9 post-upgrade net-outflow blocks matched within
+// 2 base units, 0 error on 29124245/29124246). v3.22.3 activated at 29133196
+// from 3.22.2 (100-block replay 29133246→29133147 reproduced the verified
+// 3.22.2 Reserve balance 2511726377933449 at 29133146 exactly; 20/20 clean
+// tx-fee blocks near head 29267400 matched within 2 base units; BLOCKTIMEMS
+// and STABLERESERVEENABLED remain unset/default). Do not infer support for
+// unobserved 3.22.1 or future patch releases.
 // Unknown protocol versions/config transitions intentionally require review.
 function integer(value, label, { signed = false } = {}) {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) throw new Error(`Invalid ${label}`);
