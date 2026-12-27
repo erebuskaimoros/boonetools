@@ -724,11 +724,13 @@ export function formatE8Asset(value) {
   return formatE8(value, { maximumFractionDigits: 6 });
 }
 
-export function formatE8Usd(value, compact = false) {
+export function formatE8Usd(value, compact = false, fractionDigits) {
+  const hasFixedPrecision = Number.isInteger(fractionDigits);
+  const digits = hasFixedPrecision ? Math.max(0, Math.min(20, fractionDigits)) : 2;
   const formatted = formatE8(value, {
     compact,
-    minimumFractionDigits: compact ? 0 : 2,
-    maximumFractionDigits: 2
+    minimumFractionDigits: hasFixedPrecision ? digits : (compact ? 0 : 2),
+    maximumFractionDigits: digits
   });
   return formatted === '—' ? formatted : `$${formatted}`;
 }

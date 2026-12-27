@@ -229,6 +229,9 @@ test('System Income POL normalization preserves exact base-unit accounting', () 
   assert.equal(formatE8Rune('1200000000'), '12.00');
   assert.equal(formatE8Asset('1234567'), '0.012346');
   assert.equal(formatE8Usd('1920000000'), '$19.20');
+  assert.equal(formatE8Usd('249705939057535', true, 3), '$2.497M');
+  assert.equal(formatE8Usd('250000000000000', true, 3), '$2.500M');
+  assert.equal(formatE8Usd(null, true, 3), '—');
   assert.equal(formatPercent(9.94, 1), '9.9%');
   assert.equal(formatPercent(9.9883, 1), '10.0%');
   assert.deepEqual(buildSystemIncomePolAssetInventory(dashboard.summary, dashboard.pools), [{

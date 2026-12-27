@@ -345,7 +345,7 @@
     <article class="metric metric--accent">
       <span class="metric-index">01</span>
       <span class="metric-label">POL TVL</span>
-      <strong class="metric-value--green">{formatE8Usd(dashboard.summary.totalTvlUsdE8, true)}</strong>
+      <strong class="metric-value--green">{formatE8Usd(dashboard.summary.totalTvlUsdE8, true, 3)}</strong>
       <small
         title={dashboard.summary.undeployedRune > 0
           ? `Deployed LP positions (${formatE8Usd(dashboard.summary.totalPositionValueUsdE8, true)}) + undeployed RUNE waiting in module (${formatE8Usd(dashboard.summary.undeployedRuneUsdE8, true)})`
