@@ -5,10 +5,12 @@ import {
   advanceCompletedStreamingFallbackState,
   buildAssetUsdPriceMap,
   buildHaltsModel,
+  buildInFlightAffiliateTooltip,
   buildInFlightModel,
   classifyOutboundMemo,
   parseInFlightAsset,
-  priceAssetAmountUsd
+  priceAssetAmountUsd,
+  resolveInFlightAffiliates
 } from '../src/lib/status/in-flight.js';
 
 test('parseInFlightAsset handles L1, trade, secured, synth, and contract addresses cleanly', () => {
@@ -1163,6 +1165,27 @@ test('buildInFlightModel resolves affiliate logos/names for streaming, completed
   assert.equal(limit.affiliateRoute, 'v0');
   assert.equal(limit.affiliates[0].brandId, 'vultisig');
   assert.equal(limit.affiliates[0].name, 'Vultisig');
+
+  // Tooltip displays all affiliate codes across mixed brands, same-brand aliases, and raw thor1 addresses
+  const stoX3 = resolveInFlightAffiliates('sto/x3');
+  const stoX3Tip = buildInFlightAffiliateTooltip(stoX3, 'sto/x3');
+  assert.deepEqual(stoX3Tip.codes, ['sto', 'x3']);
+  assert.equal(stoX3Tip.route, 'sto / x3');
+  assert.equal(stoX3Tip.text, 'Affiliate codes: sto / x3 — swap.THORChain.org (sto) + x3');
+
+  const sameBrand = resolveInFlightAffiliates('t1/ti');
+  assert.equal(sameBrand.length, 1);
+  assert.deepEqual(sameBrand[0].codes, ['t1', 'ti']);
+  const sameBrandTip = buildInFlightAffiliateTooltip(sameBrand, 't1/ti');
+  assert.deepEqual(sameBrandTip.codes, ['t1', 'ti']);
+  assert.equal(sameBrandTip.route, 't1 / ti');
+  assert.equal(sameBrandTip.text, 'Affiliate codes: t1 / ti — Trust Wallet (t1, ti)');
+
+  const rawAddr = 'thor1upuw8abcd1234567890kyzarc';
+  const rawAff = resolveInFlightAffiliates(`sto/${rawAddr}`);
+  const rawTip = buildInFlightAffiliateTooltip(rawAff, `sto/${rawAddr}`);
+  assert.deepEqual(rawTip.codes, ['sto', rawAddr]);
+  assert.equal(rawTip.text, `Affiliate codes: sto / ${rawAddr} — swap.THORChain.org (sto) + ${rawAddr}`);
 });
 
 test('buildHaltsModel and buildInFlightModel do not treat trading-only inbound.halted as a signing halt', () => {

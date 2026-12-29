@@ -4,6 +4,7 @@
   import { formatLocalDateTime } from '../utils/datetime.js';
   import {
     advanceCompletedStreamingFallbackState,
+    buildInFlightAffiliateTooltip,
     buildInFlightModel
   } from './in-flight.js';
 
@@ -66,13 +67,6 @@
   function markAffiliateLogoFailed(src) {
     if (!src || failedAffiliateLogos[src]) return;
     failedAffiliateLogos = { ...failedAffiliateLogos, [src]: true };
-  }
-
-  function affiliateTooltip(affiliates) {
-    if (!Array.isArray(affiliates) || affiliates.length === 0) return '';
-    return `Affiliate: ${affiliates
-      .map((a) => (a.known ? `${a.name} (${a.code})` : a.name))
-      .join(' + ')}`;
   }
 
   /** @type {{ height: number, raw: Record<string, any> | null, completedStreamingSwaps: Array<any> }} */
@@ -317,13 +311,19 @@
 {/snippet}
 
 {#snippet swapHeader(row, targetAmount)}
+  {@const affTip = buildInFlightAffiliateTooltip(row.affiliates, row.affiliateRoute)}
   <div class="if-swap-top" class:long-route={row.source.label.length > 5 || row.target.label.length > 5}>
     <div class="if-swap-route" title={`${row.source.raw} → ${row.target.raw}`}>
       {@render swapAsset(row.source, row.depositAmount)}
       <span class="if-arrow">→</span>
       {@render swapAsset(row.target, targetAmount)}
       {#if row.affiliates?.length > 0}
-        <span class="if-aff-group" title={affiliateTooltip(row.affiliates)}>
+        <button
+          type="button"
+          class="if-aff-group"
+          title=""
+          aria-label={affTip.text}
+        >
           {#each row.affiliates as aff (aff.brandId)}
             {#if aff.logo && !failedAffiliateLogos[aff.logo]}
               <img class="if-aff-logo" src={aff.logo} alt={aff.name} on:error={() => markAffiliateLogoFailed(aff.logo)} />
@@ -331,7 +331,21 @@
               <span class="if-aff-name">{aff.name}</span>
             {/if}
           {/each}
-        </span>
+          <span class="if-aff-tooltip" role="tooltip">
+            <span class="if-aff-tip-head">
+              <span class="if-aff-tip-label">{affTip.codes.length > 1 ? 'AFFILIATE CODES' : 'AFFILIATE CODE'}</span>
+              <code class="if-aff-tip-codes">{affTip.route}</code>
+            </span>
+            {#if affTip.details.some((d) => d.known)}
+              <span class="if-aff-tip-detail">
+                {#each affTip.details as item, i}
+                  {#if i > 0}<span class="if-aff-tip-sep">+</span>{/if}
+                  <span>{item.known ? `${item.name} (${item.codes.join(', ')})` : item.codes.join(', ')}</span>
+                {/each}
+              </span>
+            {/if}
+          </span>
+        </button>
       {/if}
     </div>
     <div class="if-swap-right">
@@ -1319,15 +1333,89 @@
   .if-arrow { color: var(--term-text-5); }
 
   .if-aff-group {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    margin-left: 4px;
+    margin: 0 0 0 4px;
     padding: 1px 5px;
     border: 1px solid #242424;
+    border-radius: 0;
     background: #0d0d0d;
+    color: inherit;
+    font: inherit;
     vertical-align: middle;
     cursor: help;
+  }
+  .if-aff-group:hover,
+  .if-aff-group:focus-visible {
+    border-color: var(--term-border-strong, #2a2a2a);
+    outline: none;
+  }
+  .if-aff-group:focus-visible {
+    border-color: var(--term-accent, #18e078);
+  }
+  .if-aff-tooltip {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: max-content;
+    max-width: min(340px, calc(100vw - 32px));
+    padding: 6px 9px;
+    border: 1px solid var(--term-border-strong, #2a2a2a);
+    background: var(--term-inset, #060606);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .75);
+    color: var(--term-text-body, #f5f5f5);
+    text-align: left;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .12s ease, visibility .12s ease;
+  }
+  .if-aff-group:hover .if-aff-tooltip,
+  .if-aff-group:focus-visible .if-aff-tooltip {
+    opacity: 1;
+    visibility: visible;
+  }
+  .if-aff-tip-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 7px;
+  }
+  .if-aff-tip-label {
+    color: var(--term-text-4, #b4b4b4);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .1em;
+    white-space: nowrap;
+  }
+  .if-aff-tip-codes {
+    color: var(--term-accent, #18e078);
+    font-family: var(--term-font-mono, 'JetBrains Mono', monospace);
+    font-size: 10.5px;
+    font-weight: 700;
+    word-break: break-all;
+    white-space: normal;
+  }
+  .if-aff-tip-detail {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    color: var(--term-text-2, #ececec);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: normal;
+  }
+  .if-aff-tip-sep {
+    color: var(--term-text-4, #888);
   }
   .if-aff-logo {
     width: 14px;
@@ -2000,6 +2088,10 @@
     .if-aff-group:has(.if-aff-name, .if-aff-logo + .if-aff-logo) {
       grid-area: 3 / 1 / auto / -1;
       justify-content: flex-start;
+    }
+    .if-aff-group:has(.if-aff-name, .if-aff-logo + .if-aff-logo) .if-aff-tooltip {
+      left: 0;
+      transform: none;
     }
     .if-aff-name { white-space: normal; overflow-wrap: anywhere; }
     .if-swap-right { flex-direction: column; align-items: flex-end; gap: .15em; line-height: 1.35; }

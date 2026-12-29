@@ -213,23 +213,99 @@ export function extractSwapMemoAffiliateRoute(memo) {
 
 /**
  * Resolves a canonical affiliate route string (`-_/t1`, `mcp`, etc.) into
- * display-ready affiliate brand entries deduplicated by brandId.
+ * display-ready affiliate brand entries deduplicated by brandId while
+ * preserving every matching affiliate code on each entry (`codes`).
  *
  * @param {string} routeKey
  */
 export function resolveInFlightAffiliates(routeKey) {
   const codes = splitAffiliateRoute(routeKey);
   if (codes.length === 0) return [];
-  /** @type {Array<{ code: string, brandId: string, name: string, logo: string, color: string, known: boolean }>} */
+  /** @type {Array<{ code: string, codes: string[], brandId: string, name: string, logo: string, color: string, known: boolean }>} */
   const entries = [];
-  const seenBrands = new Set();
+  /** @type {Map<string, { code: string, codes: string[], brandId: string, name: string, logo: string, color: string, known: boolean }>} */
+  const byBrand = new Map();
   for (const code of codes) {
     const meta = resolveAffiliateCodeMeta(code);
-    if (!meta || seenBrands.has(meta.brandId)) continue;
-    seenBrands.add(meta.brandId);
-    entries.push(meta);
+    if (!meta) continue;
+    const existing = byBrand.get(meta.brandId);
+    if (existing) {
+      if (!existing.codes.includes(meta.code)) {
+        existing.codes.push(meta.code);
+      }
+      continue;
+    }
+    const entry = { ...meta, codes: [meta.code] };
+    byBrand.set(meta.brandId, entry);
+    entries.push(entry);
   }
   return entries;
+}
+
+/**
+ * Builds tooltip metadata displaying every affiliate code on a swap (including
+ * multiple codes that map to the same brand and full raw `thor1...` codes).
+ *
+ * @param {Array<{ code?: string, codes?: string[], name?: string, known?: boolean }> | null | undefined} affiliates
+ * @param {string} [affiliateRoute]
+ * @returns {{
+ *   codes: string[],
+ *   route: string,
+ *   details: Array<{ name: string, codes: string[], known: boolean }>,
+ *   text: string
+ * }}
+ */
+export function buildInFlightAffiliateTooltip(affiliates, affiliateRoute = '') {
+  const list = Array.isArray(affiliates) ? affiliates : [];
+  /** @type {string[]} */
+  const codes = [];
+  const seenCodes = new Set();
+  const pushCode = (raw) => {
+    const code = String(raw || '').trim();
+    if (!code || seenCodes.has(code)) return;
+    seenCodes.add(code);
+    codes.push(code);
+  };
+
+  for (const code of splitAffiliateRoute(affiliateRoute)) {
+    pushCode(code);
+  }
+
+  /** @type {Array<{ name: string, codes: string[], known: boolean }>} */
+  const details = [];
+  for (const aff of list) {
+    const affCodes = Array.isArray(aff?.codes) && aff.codes.length > 0
+      ? aff.codes.map((c) => String(c || '').trim()).filter(Boolean)
+      : (aff?.code ? [String(aff.code).trim()] : []);
+    for (const c of affCodes) pushCode(c);
+    const known = Boolean(aff?.known);
+    const name = known
+      ? String(aff?.name || affCodes[0] || '').trim()
+      : (affCodes[0] || String(aff?.name || '').trim());
+    if (name || affCodes.length > 0) {
+      details.push({
+        name,
+        codes: affCodes.length > 0 ? affCodes : (name ? [name] : []),
+        known
+      });
+    }
+  }
+
+  if (codes.length === 0) {
+    return { codes: [], route: '', details: [], text: '' };
+  }
+
+  const route = codes.join(' / ');
+  const detailText = details
+    .map((d) => (d.known ? `${d.name} (${d.codes.join(', ')})` : d.codes.join(', ')))
+    .join(' + ');
+  const prefix = codes.length > 1 ? 'Affiliate codes' : 'Affiliate code';
+  const hasKnown = details.some((d) => d.known);
+  const text = hasKnown && detailText
+    ? `${prefix}: ${route} — ${detailText}`
+    : `${prefix}: ${route}`;
+
+  return { codes, route, details, text };
 }
 
 /**
