@@ -543,6 +543,10 @@
     "isp": "DigitalOcean, LLC",
     "countryCode": "IN"
   },
+  "69.67.172.215": {
+    "isp": "BL Networks",
+    "countryCode": "RO"
+  },
   "70.34.247.166": {
     "isp": "The Constant Company, LLC",
     "countryCode": "PL"
@@ -602,6 +606,10 @@
   "89.116.167.88": {
     "isp": "HOSTINGER",
     "countryCode": "US"
+  },
+  "89.125.255.145": {
+    "isp": "RoyaleHosting BV",
+    "countryCode": "NL"
   },
   "93.127.200.130": {
     "isp": "Hostinger International Limited",
@@ -1199,9 +1207,17 @@
     "isp": "MEVSPACE sp. z o.o.",
     "countryCode": "PL"
   },
+  "195.85.115.126": {
+    "isp": "BL Networks",
+    "countryCode": "GB"
+  },
   "195.154.74.220": {
     "isp": "Online S.A.S.",
     "countryCode": "FR"
+  },
+  "198.13.158.87": {
+    "isp": "BL Networks",
+    "countryCode": "NL"
   },
   "198.244.203.248": {
     "isp": "OVH SAS",
@@ -1214,6 +1230,10 @@
   "202.182.101.145": {
     "isp": "The Constant Company, LLC",
     "countryCode": "JP"
+  },
+  "206.188.197.109": {
+    "isp": "BL Networks",
+    "countryCode": "NL"
   },
   "206.189.112.48": {
     "isp": "DigitalOcean, LLC",
