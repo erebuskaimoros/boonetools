@@ -75,11 +75,25 @@
         {#if historyNote}<span>{historyNote}</span>{/if}
       </span>
     </div>
-    <div class="bond-metric m-apy" title="APY projected from newly accrued rewards across nodes, excluding rewards carried over from earlier churns and assuming daily compounding. Paid-out rewards do not compound in the bond.">
+    <div
+      class="bond-metric m-apy"
+      title={summary.annualOperatorFeeRune > 0
+        ? 'Bond APY projected from newly accrued bond rewards (assuming daily compounding). Node operator fees are paid to the wallet, do not compound in the bond, and are shown separately as a simple annualized rate.'
+        : 'APY projected from newly accrued bond rewards across nodes, excluding rewards carried over from earlier churns and assuming daily compounding. Paid-out rewards do not compound in the bond.'}
+    >
       <span class="bond-index">05</span>
       <span class="bond-label">apy</span>
       <strong class="bond-value accent">{currentAvailable && summary.apy != null ? fmtPct(summary.apy * 100, 2) : '—'}</strong>
-      <span class="bond-sub">{currentAvailable && summary.apy != null ? `${money(summary.annualRewardRune * runePriceUsd)}/yr` : currentAvailable ? 'yield unavailable' : ''}</span>
+      <span class="bond-sub">
+        {#if currentAvailable && summary.apy != null}
+          <span>{money(summary.annualRewardRune * runePriceUsd)}/yr</span>
+          {#if summary.annualOperatorFeeRune > 0}
+            <span class="op-fee-sub">+{money(summary.annualOperatorFeeRune * runePriceUsd)}/yr op fees</span>
+          {/if}
+        {:else if currentAvailable}
+          yield unavailable
+        {/if}
+      </span>
     </div>
     <div class="bond-metric m-price">
       <span class="bond-index">06</span>
@@ -163,6 +177,7 @@
   .bond-value { font-family: inherit; font-size: 24px; line-height: 1.1; font-weight: 800; color: var(--term-text); white-space: nowrap; }
   .bond-sub { font-size: 11px; color: var(--term-text-4); line-height: 1.4; }
   .bond-sub > span { display: block; }
+  .op-fee-sub { color: var(--term-text-3); }
   .accent { color: var(--term-accent); }
   .amber, .warning { color: var(--term-amber); }
   .added { color: var(--term-info); }

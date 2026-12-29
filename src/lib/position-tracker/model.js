@@ -56,6 +56,8 @@ export function churnEstimateInput(churnState) {
 // Bonds
 // ============================================
 
+const YEAR_SECONDS = 365 * 24 * 60 * 60;
+
 /**
  * One row per (tracked address, node) with a bond above 1 RUNE.
  * `getLeave` is an optional (node, allNodes) → leave-status callback.
@@ -80,10 +82,20 @@ export function buildBondRows({ nodes, addresses, runePriceUsd = 0, churnState =
       const share = totalBond > 0 ? bond / totalBond : 0;
       const isOperator = lower(node.node_operator_address) === address;
       // The operator fee comes off the whole award before the pro-rata split.
-      const netAward = isOperator
-        ? award * (fee + (1 - fee) * share)
-        : award * share * (1 - fee);
-      const { apr, apy } = estimateCurrentChurnYields({ reward: netAward * (rewardFraction ?? 0), principal: bond, ...estimate });
+      // Bond rewards compound inside the bond stack, whereas operator fees are
+      // paid out as liquid RUNE to the operator wallet and scale with total
+      // node bond rather than the operator's own bond, so keep them separate.
+      const bondAward = award * (1 - fee) * share;
+      const operatorFeeAward = isOperator ? award * fee : 0;
+      const netAward = bondAward + operatorFeeAward;
+      const { apr, apy, effectivePeriodSeconds } = estimateCurrentChurnYields({
+        reward: bondAward * (rewardFraction ?? 0),
+        principal: bond,
+        ...estimate
+      });
+      const annualOperatorFeeRune = rewardFraction !== null && effectivePeriodSeconds > 0
+        ? units(operatorFeeAward * rewardFraction) * (YEAR_SECONDS / effectivePeriodSeconds)
+        : null;
 
       rows.push({
         key: `${address}:${node.node_address}`,
@@ -99,8 +111,12 @@ export function buildBondRows({ nodes, addresses, runePriceUsd = 0, churnState =
         bondYield: readBondYieldConfig(provider),
         pendingReward: units(netAward),
         pendingRewardUsd: units(netAward) * num(runePriceUsd),
+        pendingBondReward: units(bondAward),
+        pendingOperatorFee: units(operatorFeeAward),
         apr: rewardFraction !== null && Number.isFinite(apr) ? apr : null,
         apy: rewardFraction !== null && Number.isFinite(apy) ? apy : null,
+        annualOperatorFeeRune: annualOperatorFeeRune !== null && Number.isFinite(annualOperatorFeeRune) ? annualOperatorFeeRune : null,
+        annualOperatorFeeUsd: annualOperatorFeeRune !== null && Number.isFinite(annualOperatorFeeRune) ? annualOperatorFeeRune * num(runePriceUsd) : null,
         requestedToLeave: !!node.requested_to_leave,
         forcedToLeave: !!node.forced_to_leave,
         slashPoints: num(node.slash_points),

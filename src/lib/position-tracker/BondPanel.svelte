@@ -112,8 +112,8 @@
                   <div><dt>bond ᚱ</dt><dd class="accent">{fmtAmount(row.bond, 0)}</dd></div>
                   <div><dt>value</dt><dd>{money(row.bondUsd)}</dd></div>
                   <div><dt>share</dt><dd>{fmtPct(row.share * 100, 1)}</dd></div>
-                  <div><dt>pending ᚱ</dt><dd>{fmtAmount(row.pendingReward, 2)}</dd></div>
-                  <div title={row.isOperator ? 'Includes the operator fee earned on other providers\' bond' : ''}><dt>apy</dt><dd>{fmtApy(row.apy)}</dd></div>
+                  <div title={row.pendingOperatorFee > 0 ? `Bond reward ${fmtAmount(row.pendingBondReward, 2)} ᚱ + operator fee ${fmtAmount(row.pendingOperatorFee, 2)} ᚱ` : ''}><dt>pending ᚱ</dt><dd>{fmtAmount(row.pendingReward, 2)}</dd></div>
+                  <div title={row.isOperator ? (row.annualOperatorFeeUsd > 0 ? `Bond APY only; excludes ~${money(row.annualOperatorFeeUsd)}/yr in uncompounded operator fees` : 'Bond APY only; excludes operator fees') : ''}><dt>apy</dt><dd>{fmtApy(row.apy)}</dd></div>
                   <div><dt>fee</dt><dd>{fmtPct(row.operatorFee * 100, 1)}</dd></div>
                 </dl>
                 <div class="manage-buttons">
@@ -169,8 +169,8 @@
                   <td class="right">{money(row.bondUsd)}</td>
                   <td class="right">{fmtPct(row.share * 100, 1)}</td>
                   <td class="right">{fmtPct(row.operatorFee * 100, 1)}</td>
-                  <td class="right">{fmtAmount(row.pendingReward, 2)}</td>
-                  <td class="right" title={row.isOperator ? 'Includes the operator fee earned on other providers\' bond' : ''}>{fmtApy(row.apy)}</td>
+                  <td class="right" title={row.pendingOperatorFee > 0 ? `Bond reward ${fmtAmount(row.pendingBondReward, 2)} ᚱ + operator fee ${fmtAmount(row.pendingOperatorFee, 2)} ᚱ` : ''}>{fmtAmount(row.pendingReward, 2)}</td>
+                  <td class="right" title={row.isOperator ? (row.annualOperatorFeeUsd > 0 ? `Bond APY only; excludes ~${money(row.annualOperatorFeeUsd)}/yr in uncompounded operator fees` : 'Bond APY only; excludes operator fees') : ''}>{fmtApy(row.apy)}</td>
                   <td class="right" title={row.bondYield?.target || 'Native RUNE to the bond provider'}>
                     {#if row.bondYield?.bps == null}—
                     {:else if row.bondYield.bps === 0}off

@@ -149,27 +149,50 @@ test('reward fraction rejects missing, malformed and mismatched baselines and su
   assert.equal(currentChurnRewardFraction({ ...valid, currentBondRewardRune: '0', carryoverBondRewardRune: '0' }, state), 0);
 });
 
-test('carryover exclusion retains operator fees and full pending rewards, with unavailable yields on missing context', () => {
+test('carryover exclusion separates uncompounded operator fees from bond APY while retaining full pending awards', async () => {
   const churnState = { lastChurnHeight: 100, nextChurnHeight: 43300, currentHeight: 21700, secondsPerBlock: 6 };
   const nodes = [{ node_address: 'node', node_operator_address: 'operator', status: 'Active', current_award: String(1000e8),
     bond_providers: { node_operator_fee: '1000', providers: [
       { bond_address: 'operator', bond: String(10000e8) }, { bond_address: 'provider', bond: String(90000e8) }
     ] } }];
-  const input = { nodes, addresses: ['operator', 'provider'], churnState };
+  const input = { nodes, addresses: ['operator', 'provider'], runePriceUsd: 2, churnState };
   const corrected = buildBondRows({ ...input, bondRewardContext: {
     lastChurnHeight: 100, currentBondRewardRune: '1000', carryoverBondRewardRune: '800'
   } });
   const operator = corrected.find((row) => row.isOperator);
+  const provider = corrected.find((row) => !row.isOperator);
+  // Operator still gets full pending award (90 bond + 100 fee = 190 RUNE),
+  // but APY measures only bond capital (90 * 0.2 = 18 RUNE on 10,000 bond),
+  // matching a regular bond provider's rate on the same node.
   assert.equal(operator.pendingReward, 190);
-  const expected = estimateCurrentChurnYields({ principal: 10000, reward: 38, ...churnEstimateInput(churnState) });
-  assert.ok(Math.abs(operator.apy - expected.apy) < 1e-10);
+  assert.equal(operator.pendingBondReward, 90);
+  assert.equal(operator.pendingOperatorFee, 100);
+  const expectedBondYield = estimateCurrentChurnYields({ principal: 10000, reward: 18, ...churnEstimateInput(churnState) });
+  assert.ok(Math.abs(operator.apy - expectedBondYield.apy) < 1e-10);
+  assert.ok(Math.abs(operator.apy - provider.apy) < 1e-10, 'operator and provider bond APY match on the same node');
+  const expectedAnnualOpFeeRune = 20 * ((365 * 86400) / expectedBondYield.effectivePeriodSeconds);
+  assert.ok(Math.abs(operator.annualOperatorFeeRune - expectedAnnualOpFeeRune) < 1e-8);
+  assert.equal(provider.annualOperatorFeeRune, 0);
+
+  const summaryWithOp = bondHistory.summarizeBondMetrics(corrected, []);
+  assert.ok(Math.abs(summaryWithOp.apy - expectedBondYield.apy) < 1e-10);
+  assert.ok(Math.abs(summaryWithOp.annualOperatorFeeRune - expectedAnnualOpFeeRune) < 1e-8);
+  assert.equal(summaryWithOp.pendingOperatorFeeRune, 100);
+
+  const html = await renderPanel('BondMetrics', {
+    rows: corrected, history: [], loaded: true, loadedOnce: true, runePriceUsd: 2,
+    money: (value) => `$${Math.round(value)}`
+  });
+  assert.match(html, /\+\$\d+\/yr op fees/);
+
   const unavailable = buildBondRows(input);
-  assert.ok(unavailable.every((row) => row.apr === null && row.apy === null));
+  assert.ok(unavailable.every((row) => row.apr === null && row.apy === null && row.annualOperatorFeeRune === null));
   const summary = bondHistory.summarizeBondMetrics(unavailable);
   assert.equal(summary.pendingRewardRune, 1000);
   assert.equal(summary.bondRune, 100000);
   assert.equal(summary.apy, null);
   assert.equal(summary.annualRewardRune, null);
+  assert.equal(summary.annualOperatorFeeRune, null);
 });
 
 test('reward loader pins observations, caches only the churn baseline and switches baselines after churn', async () => {

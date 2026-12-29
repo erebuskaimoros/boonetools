@@ -33,6 +33,10 @@ export function summarizeBondMetrics(rows = [], history = []) {
   const yieldAvailable = rows.every((row) => row.apy != null && Number.isFinite(Number(row.apy)));
   const apr = yieldAvailable ? (bondRune > 0 ? weightedApr / bondRune : 0) : null;
   const apy = yieldAvailable ? number(calculateAPY(apr)) : null;
+  const annualOperatorFeeRune = yieldAvailable
+    ? rows.reduce((total, row) => total + number(row.annualOperatorFeeRune), 0)
+    : null;
+  const pendingOperatorFeeRune = rows.reduce((total, row) => total + number(row.pendingOperatorFee), 0);
   const nodes = [...new Set(rows.map((row) => row.nodeAddress).filter(Boolean))];
   const node = nodes.length === 1 ? rows.find((row) => row.nodeAddress === nodes[0]) : null;
   const netBondChange = history.reduce((total, entry) => total + (isBondEvent(entry.bondChange) ? number(entry.bondChange) : 0), 0);
@@ -42,9 +46,11 @@ export function summarizeBondMetrics(rows = [], history = []) {
   return {
     bondRune,
     pendingRewardRune,
+    pendingOperatorFeeRune,
     apr,
     apy,
     annualRewardRune: yieldAvailable ? bondRune * apy : null,
+    annualOperatorFeeRune,
     nodeCount: nodes.length,
     nodeFee: node ? number(node.operatorFee) : null,
     nodeAddress: node?.nodeAddress || '',
