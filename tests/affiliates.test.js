@@ -51,6 +51,7 @@ test('catalog splits composite routes, groups multi-code brands, and formats unk
   const sto = resolveAffiliateCodeMeta('sto');
   assert.equal(sto.brandId, 'thorchain-org');
   assert.equal(sto.name, 'swap.THORChain.org');
+  assert.equal(sto.logo, '/assets/services/thorchain.svg');
 
   // Vultisig owns only v0/va/vi; independent codes like v7 and v stay standalone.
   for (const code of ['v0', 'va', 'vi']) {
@@ -289,7 +290,8 @@ test('frontend model and chart builders normalize, sort, filter, and construct v
     },
     brands: [
       { id: 'gem-wallet', name: 'Gem Wallet', logo: '', known: true, codes: ['g1'], period_metrics: {} },
-      { id: 'kns', name: 'kns', logo: '', known: false, codes: ['kns'], period_metrics: {} }
+      { id: 'kns', name: 'kns', logo: '', known: false, codes: ['kns'], period_metrics: {} },
+      { id: 'thorchain-org', name: 'swap.THORChain.org', logo: '/assets/coins/RUNE-ICON.svg', known: true, codes: ['sto'], period_metrics: {} }
     ],
     codes: []
   });
@@ -297,6 +299,7 @@ test('frontend model and chart builders normalize, sort, filter, and construct v
   assert.equal(enriched.brands[1].name, 'Keystone');
   assert.equal(enriched.brands[1].logo, '/assets/services/keystone.png');
   assert.equal(enriched.brands[1].known, true);
+  assert.equal(enriched.brands[2].logo, '/assets/services/thorchain.svg');
   assert.equal(enriched.modelRevision, 'aff:h29050005:deadbeef');
   assert.equal(enriched.live.active, true);
   assert.equal(enriched.live.throughHeight, 29050005);

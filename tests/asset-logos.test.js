@@ -52,6 +52,22 @@ test('the direct chain icon URL has a local vector asset', async () => {
   assert.doesNotMatch(svg, /<script\b|<foreignObject\b|<image\b|https?:\/\/(?!www\.w3\.org\/2000\/svg)/i);
 });
 
+test('official THORChain brand kit logos are self-contained vector assets', async () => {
+  for (const assetPath of [
+    '/assets/coins/RUNE-ICON.svg',
+    '/assets/coins/fallback-logo.svg',
+    '/assets/coins/thorchain-rune-logo.svg',
+    '/assets/chains/THOR.svg',
+    '/assets/services/thorchain.svg'
+  ]) {
+    const svg = await readFile(new URL(`../public${assetPath}`, import.meta.url), 'utf8');
+    assert.match(svg, /<svg\b/, assetPath);
+    assert.match(svg, /viewBox=/, assetPath);
+    assert.match(svg, /<path\b/, assetPath);
+    assert.doesNotMatch(svg, /RUNE-TOKEN-ICON|<script\b|<foreignObject\b|<image\b/i, assetPath);
+  }
+});
+
 test('existing asset logos and unknown-asset fallbacks are preserved', () => {
   assert.equal(getAssetLogo('BTC.BTC'), '/assets/coins/bitcoin-btc-logo.svg');
   assert.equal(getAssetLogo('ETH.ETH'), '/assets/coins/ethereum-eth-logo.svg');

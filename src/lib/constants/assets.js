@@ -17,6 +17,7 @@ export const ASSET_LOGOS = {
   'AVAX.AVAX': '/assets/coins/avalanche-avax-logo.svg',
   'GAIA.ATOM': '/assets/coins/cosmos-atom-logo.svg',
   'DOGE.DOGE': '/assets/coins/dogecoin-doge-logo.svg',
+  // Official THORChain Brand Kit: https://thorchain.org/brand-assets
   'THOR.RUNE': '/assets/coins/RUNE-ICON.svg',
   'BASE.ETH': '/assets/coins/ethereum-eth-logo.svg',
   'TRON.TRX': '/assets/coins/TRON.svg',

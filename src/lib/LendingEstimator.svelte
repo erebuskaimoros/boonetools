@@ -128,7 +128,7 @@
 
   // Maps asset names to logos
   const assetLogos = {
-    RUNE: "https://raw.githubusercontent.com/thorchain/Resources/b3cbd8f6e8a9d455b2b66e90581082e30e1e8859/Assets/Rune/RUNE-ICON.svg",
+    RUNE: "/assets/coins/RUNE-ICON.svg",
     USDC: "https://cryptologos.cc/logos/usd-coin-usdc-logo.svg",
     USDT: "https://cryptologos.cc/logos/tether-usdt-logo.svg",
     ETH: "https://cryptologos.cc/logos/ethereum-eth-logo.svg",

@@ -122,7 +122,7 @@ function normalizeEntity(raw = {}, isCode = false) {
     brandId,
     name: resolvedName,
     brandName: resolvedBrandName,
-    logo: String(raw.logo || catalogBrand?.logo || ''),
+    logo: String(catalogBrand?.logo || raw.logo || ''),
     color: String(raw.color || catalogBrand?.color || '#18e078'),
     known: Boolean(raw.known || catalogBrand?.known),
     codes,
@@ -142,12 +142,16 @@ export function normalizeAffiliatesSummary(payload = {}) {
     .map((row) => normalizeEntity(row, true))
     .filter((row) => row.id);
 
-  const overviewSeries = (Array.isArray(payload.overview?.series) ? payload.overview.series : []).map((s) => ({
-    id: String(s.id || ''),
-    name: String(s.name || s.id || ''),
-    color: String(s.color || '#78b0ff'),
-    logo: String(s.logo || '')
-  })).filter((s) => s.id);
+  const overviewSeries = (Array.isArray(payload.overview?.series) ? payload.overview.series : []).map((s) => {
+    const id = String(s.id || '');
+    const seriesBrand = getAffiliateBrandById(id);
+    return {
+      id,
+      name: String(s.name || s.id || ''),
+      color: String(s.color || '#78b0ff'),
+      logo: String(seriesBrand?.logo || s.logo || '')
+    };
+  }).filter((s) => s.id);
 
   const overviewDaily = (Array.isArray(payload.overview?.daily) ? payload.overview.daily : []).map((row) => ({
     day: String(row.day || ''),
@@ -303,7 +307,7 @@ export function normalizeAffiliateSeries(payload = {}) {
     affiliate,
     viewMode: payload.view_mode === 'code' ? 'code' : 'brand',
     name: String(payload.name || payload.affiliate || ''),
-    logo: String(payload.logo || catalogBrand?.logo || ''),
+    logo: String(catalogBrand?.logo || payload.logo || ''),
     color: String(payload.color || catalogBrand?.color || '#18e078'),
     codes: Array.isArray(payload.codes) ? payload.codes.map(String) : [],
     range: String(payload.range || '90d'),

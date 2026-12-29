@@ -7,7 +7,7 @@
  */
 
 export const AFFILIATE_BRANDS = Object.freeze([
-  { id: 'thorchain-org', name: 'swap.THORChain.org', codes: ['sto'], logo: '/assets/coins/RUNE-ICON.svg', color: '#18e078' },
+  { id: 'thorchain-org', name: 'swap.THORChain.org', codes: ['sto'], logo: '/assets/services/thorchain.svg', color: '#18e078' },
   { id: 'trust-wallet', name: 'Trust Wallet', codes: ['t1', 'ti', 'te', 'te-ios', 'tb', 'td', 'tr'], logo: '/assets/services/trustwallet.svg', color: '#3375bb' },
   { id: 'thorwallet', name: 'THORWallet', codes: ['w1', 'tw', 'wr', 'tgt', 'thorwallet'], logo: '/assets/coins/tgt-logo.png', color: '#00d2a0' },
   { id: 'swapkit', name: 'SwapKit', codes: ['-_', '_', 'sk'], logo: '/assets/services/swapkit.svg', color: '#8b7cf6' },
