@@ -55,11 +55,31 @@ export function churnEstimateInput(churnState) {
 
 /**
  * Derive next-churn countdown / overdue display state from churn timing.
+ *
+ * After a scheduled churn (`lastChurnHeight + churnIntervalBlocks`) is missed,
+ * Midgard rolls `nextChurnHeight` forward in 720-block retry increments. Use the
+ * scheduled target (`lastChurnTimestamp + churnIntervalBlocks * secondsPerBlock`)
+ * whenever it is earlier or already passed so overdue churns show how long they
+ * have been overdue instead of counting down to the next retry window.
  */
 export function formatThorfolioChurnStatus(churnState, nowSec) {
   const halted = Boolean(churnState?.isHalted);
   const start = num(churnState?.lastChurnTimestamp);
-  const end = num(churnState?.nextChurnTimestamp);
+  const rawEnd = num(churnState?.nextChurnTimestamp);
+  const lastHeight = num(churnState?.lastChurnHeight);
+  const currentHeight = num(churnState?.currentHeight);
+  const intervalBlocks = num(churnState?.churnIntervalBlocks);
+  const spb = num(churnState?.secondsPerBlock);
+  const scheduledHeight = lastHeight > 0 && intervalBlocks > 0
+    ? lastHeight + intervalBlocks
+    : 0;
+  const scheduledEnd = start > 0 && intervalBlocks > 0 && spb > 0
+    ? start + (intervalBlocks * spb)
+    : 0;
+  const hasPassedScheduledHeight = scheduledHeight > 0 && currentHeight >= scheduledHeight;
+  const end = scheduledEnd > 0 && (hasPassedScheduledHeight || !(rawEnd > 0) || scheduledEnd < rawEnd)
+    ? scheduledEnd
+    : rawEnd;
   const now = num(nowSec);
   const progress = start > 0 && end > start
     ? Math.min(1, Math.max(0, (now - start) / (end - start)))

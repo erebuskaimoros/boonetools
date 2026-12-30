@@ -167,6 +167,41 @@ test('Thorfolio churn card and header show overdue state and elapsed overdue dur
     churnHalted: multiDay.halted
   });
   assert.match(panelHtml, /\[churning halted · overdue 10d 17h 29m\]/);
+
+  // Midgard rolls nextChurnHeight forward in 720-block retry steps once a scheduled churn is missed.
+  // Overdue duration must track the missed scheduled target (lastChurnHeight + churnIntervalBlocks),
+  // not count down to the next retry window.
+  const retryRolloverState = {
+    isHalted: true,
+    lastChurnHeight: 29_125_592,
+    lastChurnTimestamp: start,
+    churnIntervalBlocks: 43_200,
+    currentHeight: 29_326_781,
+    nextChurnHeight: 29_327_192,
+    nextChurnTimestamp: start + (201_600 * 6),
+    secondsPerBlock: 6
+  };
+  const retryNow = start + (201_189 * 6);
+  const retryOverdue = formatThorfolioChurnStatus(retryRolloverState, retryNow);
+  assert.equal(retryOverdue.overdue, true);
+  assert.equal(retryOverdue.nextChurnIn, 'Overdue');
+  assert.equal(retryOverdue.overdueText, '10d 23h 18m');
+  assert.equal(retryOverdue.progress, 1);
+
+  // Earlier forced churn target (< lastChurnHeight + churnIntervalBlocks) stays on the earlier target.
+  const forcedEarlierState = {
+    isHalted: false,
+    lastChurnHeight: 29_125_592,
+    lastChurnTimestamp: start,
+    churnIntervalBlocks: 43_200,
+    currentHeight: 29_135_592,
+    nextChurnHeight: 29_145_592,
+    nextChurnTimestamp: start + (20_000 * 6),
+    secondsPerBlock: 6
+  };
+  const forcedUpcoming = formatThorfolioChurnStatus(forcedEarlierState, start + (10_000 * 6));
+  assert.equal(forcedUpcoming.overdue, false);
+  assert.equal(forcedUpcoming.nextChurnIn, '16h 40m');
 });
 
 test('Thorfolio excludes carried-over bond rewards from yield but preserves the full pending award', () => {
