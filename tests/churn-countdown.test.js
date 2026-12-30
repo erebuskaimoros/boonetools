@@ -49,6 +49,16 @@ test('Thorfolio churn timing comes from live status with the observed block aver
   assert.equal(state.currentHeight, 28_215_000);
   assert.equal(state.blocksRemaining, 33_200);
   assert.equal(state.nextChurnTimestamp, lastChurnMs / 1000 + 43_200 * 6.2);
+  // Paused status-live payloads omit nextChurnHeight; derive the scheduled target from churnIntervalBlocks.
+  const haltedLive = {
+    network: { height: 28_300_000, consensus: { last_block_at: new Date(lastChurnMs + 95_000 * 6_000).toISOString() } },
+    churn: { isPaused: true, estimated: false, lastChurnHeight: 28_205_000, lastChurnTimestampMs: lastChurnMs,
+      nextChurnHeight: 0, churnIntervalBlocks: 43_200 }
+  };
+  const haltedState = churnStateFromStatusLive({ data: haltedLive });
+  assert.equal(haltedState.isHalted, true);
+  assert.equal(haltedState.nextChurnHeight, 28_248_200);
+  assert.equal(haltedState.nextChurnTimestamp, lastChurnMs / 1000 + 43_200 * 6);
   // Estimated or incomplete churn data falls back to direct provider reads.
   assert.equal(churnStateFromStatusLive({ ...live, churn: { ...live.churn, estimated: true } }), null);
   assert.equal(churnStateFromStatusLive({ ...live, network: { height: 28_205_000 } }), null);

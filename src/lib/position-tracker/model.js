@@ -4,6 +4,7 @@
  */
 
 import { estimateCurrentChurnYields } from '../bond-tracker/apy.js';
+import { formatCountdown } from '../utils/formatting.js';
 import { currentChurnRewardFraction } from './bond-rewards.js';
 import { readBondYieldConfig } from './bond-yield.js';
 import { isThorAddress } from './addresses.js';
@@ -49,6 +50,44 @@ export function churnEstimateInput(churnState) {
     progressedBlocks,
     totalBlocks,
     secondsPerBlock
+  };
+}
+
+/**
+ * Derive next-churn countdown / overdue display state from churn timing.
+ */
+export function formatThorfolioChurnStatus(churnState, nowSec) {
+  const halted = Boolean(churnState?.isHalted);
+  const start = num(churnState?.lastChurnTimestamp);
+  const end = num(churnState?.nextChurnTimestamp);
+  const now = num(nowSec);
+  const progress = start > 0 && end > start
+    ? Math.min(1, Math.max(0, (now - start) / (end - start)))
+    : null;
+  if (!(end > 0)) {
+    return { nextChurnIn: '', overdue: false, overdueText: '', halted, progress };
+  }
+  const remaining = end - now;
+  if (remaining > 0) {
+    return {
+      nextChurnIn: formatCountdown(remaining),
+      overdue: false,
+      overdueText: '',
+      halted,
+      progress
+    };
+  }
+  const overdueSeconds = Math.floor(-remaining);
+  if (overdueSeconds < 1) {
+    return { nextChurnIn: 'Now!', overdue: false, overdueText: '', halted, progress };
+  }
+  const overdueText = overdueSeconds < 60 ? `${overdueSeconds}s` : formatCountdown(overdueSeconds);
+  return {
+    nextChurnIn: 'Overdue',
+    overdue: true,
+    overdueText,
+    halted,
+    progress
   };
 }
 

@@ -10,6 +10,8 @@
   export let loadedOnce = false;
   export let hasThor = false;
   export let nextChurnIn = '';
+  export let churnOverdue = false;
+  export let churnOverdueText = '';
   export let churnHalted = false;
   export let expanded = false;
   export let gates = {};
@@ -66,7 +68,7 @@
     <div class="block-actions">
       {#if !compact}
         <span class="block-meta">
-          {#if churnHalted}[churning halted]{:else if nextChurnIn}[next churn {nextChurnIn}]{/if}
+          {#if churnHalted && churnOverdue && churnOverdueText}[churning halted · overdue {churnOverdueText}]{:else if churnHalted}[churning halted]{:else if churnOverdue && churnOverdueText}[churn overdue {churnOverdueText}]{:else if nextChurnIn}[next churn {nextChurnIn}]{/if}
         </span>
       {/if}
       <button class="bracket-btn" disabled={!hasThor} on:click={() => dispatch('action', { kind: 'bond' })}>

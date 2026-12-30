@@ -667,7 +667,11 @@ export function churnStateFromStatusLive(live) {
   const lastBlockMs = Date.parse(payload?.network?.consensus?.last_block_at || '');
   const lastChurnHeight = Number(churn?.lastChurnHeight);
   const lastChurnMs = Number(churn?.lastChurnTimestampMs);
-  const nextChurnHeight = Number(churn?.nextChurnHeight);
+  const churnIntervalBlocks = Number(churn?.churnIntervalBlocks) || 0;
+  const rawNextChurnHeight = Number(churn?.nextChurnHeight);
+  const nextChurnHeight = rawNextChurnHeight > 0
+    ? rawNextChurnHeight
+    : (lastChurnHeight > 0 && churnIntervalBlocks > 0 ? lastChurnHeight + churnIntervalBlocks : 0);
   const elapsedBlocks = currentHeight - lastChurnHeight;
   if (!churn || churn.estimated || !(lastChurnHeight > 0) || !(nextChurnHeight > 0) || !(elapsedBlocks > 0)
     || !(lastChurnMs > 0) || !(lastBlockMs > lastChurnMs)) return null;
@@ -676,7 +680,7 @@ export function churnStateFromStatusLive(live) {
     lastChurnHeight,
     lastChurnTimestamp: lastChurnMs / 1000,
     nextChurnHeight,
-    churnIntervalBlocks: Number(churn.churnIntervalBlocks) || 0,
+    churnIntervalBlocks,
     currentHeight,
     secondsPerBlock: (lastBlockMs - lastChurnMs) / 1000 / elapsedBlocks
   });

@@ -27,11 +27,10 @@
   import { loadActionGates, loadBonds, loadLiquidity, loadMarket, loadNodes, loadTcy } from './position-tracker/data.js';
   import { findActiveCensorBondExposure } from './nodes/model.js';
   import { COMPACT_MAX_WIDTH, getTrackerStorage, isCompactLayout, loadLayoutPreference, saveLayoutPreference } from './position-tracker/layout.js';
-  import { buildRuneRows, rowsFor, summarize, summarizeByAddress } from './position-tracker/model.js';
+  import { buildRuneRows, formatThorfolioChurnStatus, rowsFor, summarize, summarizeByAddress } from './position-tracker/model.js';
   import { copyToClipboard, fmtAmount, fmtPct, fmtRuneAmount, shortAddr } from './position-tracker/format.js';
   import { walletAccounts, connectedWallets } from './limit-orders/store.js';
   import { currentCurrency, exchangeRates, formatCurrency, formatCurrencyWithDecimals, initCurrency } from './stores/currency.js';
-  import { formatCountdown } from './utils/formatting.js';
 
   const TABS = [
     { id: 'bond', key: '1', label: 'bond' },
@@ -134,8 +133,9 @@
   $: thorTracked = addresses.filter(isThorAddress);
   $: hasThor = focusAddress ? isThorAddress(focusAddress) : thorTracked.length > 0;
   $: connectedNew = $walletAccounts.filter((account) => !addresses.includes(account.address.toLowerCase()) && !addresses.includes(account.address));
-  $: nextChurnIn = market.churnState?.nextChurnTimestamp ? formatCountdown(market.churnState.nextChurnTimestamp - now) : '';
-  $: churnProgress = churnElapsed(market.churnState, now);
+  $: churnStatus = formatThorfolioChurnStatus(market.churnState, now);
+  $: nextChurnIn = churnStatus.nextChurnIn;
+  $: churnProgress = churnStatus.progress;
   $: tabCounts = { bond: view.bondRows.length, lp: view.lpRows.length, tcy: view.tcyRows.length + view.claimRows.length };
   $: statusLabel = loading ? 'SYNCING' : errors.length ? 'DEGRADED' : loadedOnce ? 'LIVE' : 'IDLE';
   $: compact = isCompactLayout(viewportWidth, layoutPreference);
@@ -158,17 +158,12 @@
     runePriceUsd: market.runePriceUsd,
     money,
     nextChurnIn,
+    churnOverdue: churnStatus.overdue,
+    churnOverdueText: churnStatus.overdueText,
     churnProgress,
-    churnHalted: !!market.churnState?.isHalted,
+    churnHalted: churnStatus.halted,
     nodesExpanded
   };
-
-  function churnElapsed(churnState, nowSec) {
-    const start = Number(churnState?.lastChurnTimestamp) || 0;
-    const end = Number(churnState?.nextChurnTimestamp) || 0;
-    if (!start || end <= start) return null;
-    return Math.min(1, Math.max(0, (nowSec - start) / (end - start)));
-  }
 
   function persist(list) {
     tracked = list;
@@ -879,7 +874,9 @@
         {hasThor}
         {compact}
         {nextChurnIn}
-        churnHalted={!!market.churnState?.isHalted}
+        churnOverdue={churnStatus.overdue}
+        churnOverdueText={churnStatus.overdueText}
+        churnHalted={churnStatus.halted}
         bind:expanded={nodesExpanded}
         on:action={openAction}
       />

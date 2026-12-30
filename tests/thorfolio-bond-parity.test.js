@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as bondHistory from '../src/lib/position-tracker/bond-history.js';
-import { buildBondRows, churnEstimateInput } from '../src/lib/position-tracker/model.js';
+import { buildBondRows, churnEstimateInput, formatThorfolioChurnStatus } from '../src/lib/position-tracker/model.js';
 import { estimateCurrentChurnYields } from '../src/lib/bond-tracker/apy.js';
 import { createBondRewardLoader, currentChurnRewardFraction, heightCheckedFetch } from '../src/lib/position-tracker/bond-rewards.js';
 import { calculateAPY } from '../src/lib/utils/calculations.js';
@@ -119,6 +119,54 @@ test('Bond tab restores all eight tracker metric cards above the history plot', 
   }
   assert.match(html, /19\.12%/);
   assert.match(html.toLowerCase(), /halted/);
+});
+
+test('Thorfolio churn card and header show overdue state and elapsed overdue duration', async () => {
+  const start = 1_700_000_000;
+  const end = start + (3 * 86_400);
+  const state = { lastChurnTimestamp: start, nextChurnTimestamp: end, isHalted: true };
+
+  const upcoming = formatThorfolioChurnStatus(state, end - 7_200);
+  assert.equal(upcoming.overdue, false);
+  assert.equal(upcoming.nextChurnIn, '2h');
+  assert.equal(upcoming.overdueText, '');
+
+  const dueNow = formatThorfolioChurnStatus(state, end);
+  assert.equal(dueNow.overdue, false);
+  assert.equal(dueNow.nextChurnIn, 'Now!');
+
+  const justOverdue = formatThorfolioChurnStatus(state, end + 42);
+  assert.equal(justOverdue.overdue, true);
+  assert.equal(justOverdue.nextChurnIn, 'Overdue');
+  assert.equal(justOverdue.overdueText, '42s');
+
+  const multiDay = formatThorfolioChurnStatus(state, end + (10 * 86_400) + (17 * 3_600) + (29 * 60));
+  assert.equal(multiDay.overdue, true);
+  assert.equal(multiDay.nextChurnIn, 'Overdue');
+  assert.equal(multiDay.overdueText, '10d 17h 29m');
+  assert.equal(multiDay.progress, 1);
+
+  const metricsHtml = await renderPanel('BondMetrics', {
+    rows, history, loaded: true, loadedOnce: true, runePriceUsd: 2,
+    money: (value) => `$${value}`,
+    nextChurnIn: multiDay.nextChurnIn,
+    churnOverdue: multiDay.overdue,
+    churnOverdueText: multiDay.overdueText,
+    churnHalted: multiDay.halted,
+    churnProgress: multiDay.progress
+  });
+  assert.match(metricsHtml, />Overdue<\/strong>/);
+  assert.match(metricsHtml, /by 10d 17h 29m/);
+  assert.match(metricsHtml, />HALTED</);
+
+  const panelHtml = await renderPanel('BondPanel', {
+    rows, hasThor: true, loadedOnce: true,
+    nextChurnIn: multiDay.nextChurnIn,
+    churnOverdue: multiDay.overdue,
+    churnOverdueText: multiDay.overdueText,
+    churnHalted: multiDay.halted
+  });
+  assert.match(panelHtml, /\[churning halted · overdue 10d 17h 29m\]/);
 });
 
 test('Thorfolio excludes carried-over bond rewards from yield but preserves the full pending award', () => {

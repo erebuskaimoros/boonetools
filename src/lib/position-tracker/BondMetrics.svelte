@@ -14,6 +14,8 @@
   export let runePriceUsd = 0;
   export let money = (value) => String(value);
   export let nextChurnIn = '';
+  export let churnOverdue = false;
+  export let churnOverdueText = '';
   export let churnHalted = false;
   export let churnProgress = null;
   export let nodesExpanded = false;
@@ -100,11 +102,21 @@
       <span class="bond-label">rune price</span>
       <strong class="bond-value">{runePriceUsd > 0 ? money(runePriceUsd) : '—'}</strong>
     </div>
-    <div class="bond-metric m-churn">
+    <div
+      class="bond-metric m-churn"
+      title={churnOverdue && churnOverdueText
+        ? `Scheduled churn passed ${churnOverdueText} ago${churnHalted ? ' (churning halted)' : ''}`
+        : ''}
+    >
       <span class="bond-index">07</span>
       <span class="bond-label">next churn</span>
-      <strong class="bond-value amber">{nextChurnIn || '—'}</strong>
-      {#if churnHalted}<span class="bond-sub warning">HALTED</span>{/if}
+      <strong class="bond-value amber">{churnOverdue ? 'Overdue' : (nextChurnIn || '—')}</strong>
+      {#if churnOverdue || churnHalted}
+        <span class="bond-sub">
+          {#if churnOverdue && churnOverdueText}<span class="overdue-sub">by {churnOverdueText}</span>{/if}
+          {#if churnHalted}<span class="warning">HALTED</span>{/if}
+        </span>
+      {/if}
       <!-- The next award accrues across this cycle and pays out when it fills. -->
       {#if churnProgress != null}
         <span
@@ -115,7 +127,7 @@
           aria-valuemin="0"
           aria-valuemax="100"
           aria-valuenow={churnPct}
-          title="{churnPct}% of this churn cycle elapsed"
+          title={churnOverdue && churnOverdueText ? `Churn overdue by ${churnOverdueText}` : `${churnPct}% of this churn cycle elapsed`}
         ><span class="churn-fill" style="width: {churnPct}%"></span></span>
       {/if}
     </div>
@@ -177,7 +189,7 @@
   .bond-value { font-family: inherit; font-size: 24px; line-height: 1.1; font-weight: 800; color: var(--term-text); white-space: nowrap; }
   .bond-sub { font-size: 11px; color: var(--term-text-4); line-height: 1.4; }
   .bond-sub > span { display: block; }
-  .op-fee-sub { color: var(--term-text-3); }
+  .op-fee-sub, .overdue-sub { color: var(--term-text-3); }
   .accent { color: var(--term-accent); }
   .amber, .warning { color: var(--term-amber); }
   .added { color: var(--term-info); }
