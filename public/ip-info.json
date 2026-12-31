@@ -395,6 +395,22 @@
     "isp": "Hetzner Online GmbH",
     "countryCode": "DE"
   },
+  "48.103.144.113": {
+    "isp": "Moula World LLC",
+    "countryCode": "FR"
+  },
+  "48.103.144.214": {
+    "isp": "Moula World LLC",
+    "countryCode": "FR"
+  },
+  "48.103.145.17": {
+    "isp": "Moula World LLC",
+    "countryCode": "NL"
+  },
+  "48.103.145.250": {
+    "isp": "Moula World LLC",
+    "countryCode": "NL"
+  },
   "50.172.56.1": {
     "isp": "Comcast Cable Communications, LLC",
     "countryCode": "US"
@@ -686,6 +702,10 @@
   "108.61.168.206": {
     "isp": "The Constant Company",
     "countryCode": "AU"
+  },
+  "108.61.189.97": {
+    "isp": "The Constant Company",
+    "countryCode": "NL"
   },
   "128.199.7.130": {
     "isp": "DigitalOcean, LLC",
@@ -1022,6 +1042,10 @@
   "164.132.247.226": {
     "isp": "OVH SAS",
     "countryCode": "FR"
+  },
+  "167.17.33.243": {
+    "isp": "RCS Technologies FZE LLC",
+    "countryCode": "NL"
   },
   "167.99.28.69": {
     "isp": "DigitalOcean, LLC",
