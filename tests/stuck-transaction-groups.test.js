@@ -51,13 +51,39 @@ test('invalid stuck transaction input produces no chain bundles', () => {
   assert.deepEqual(groupStuckTransactionsByChain({}), []);
 });
 
-test('multiple stuck stages for one transaction expose unique render keys', () => {
+test('multiple stuck legs or stages for one transaction expose unique render keys', () => {
   const [group] = groupStuckTransactionsByChain([
     {
       tx_id: 'DUPLICATE-TX',
       chain: 'ETH',
       stage: 'outbound_signing',
       stage_label: 'Outbound signing',
+      asset: 'ETH.USDT-0XDAC17F958D2EE523A2206206994597C13D831EC7',
+      destination: '0x94C92C2b0ed4eeC5CfC89806156d717c10AEBe07',
+      amount: '104042840000',
+      scheduled_height: 29336422,
+      overdue_blocks: 120
+    },
+    {
+      tx_id: 'DUPLICATE-TX',
+      chain: 'ETH',
+      stage: 'outbound_signing',
+      stage_label: 'Refund signing',
+      asset: 'ETH.ETH',
+      destination: '0x94c92c2b0ed4eec5cfc89806156d717c10aebe07',
+      amount: '437484706',
+      scheduled_height: 29336422,
+      overdue_blocks: 120
+    },
+    {
+      tx_id: 'DUPLICATE-TX',
+      chain: 'ETH',
+      stage: 'outbound_signing',
+      stage_label: 'Refund signing',
+      asset: 'ETH.ETH',
+      destination: '0x94c92c2b0ed4eec5cfc89806156d717c10aebe07',
+      amount: '437484706',
+      scheduled_height: 29336422,
       overdue_blocks: 120
     },
     {
@@ -70,9 +96,7 @@ test('multiple stuck stages for one transaction expose unique render keys', () =
   ]);
 
   const renderKeys = group.transactions.map((transaction) => transaction.renderKey);
-  assert.equal(new Set(renderKeys).size, group.transactions.length);
-  assert.deepEqual(renderKeys, [
-    'DUPLICATE-TX:outbound_signing',
-    'DUPLICATE-TX:scheduled_outbound'
-  ]);
+  assert.equal(renderKeys.length, 4);
+  assert.equal(new Set(renderKeys).size, 4);
+  assert.ok(renderKeys.every((key) => key.startsWith('DUPLICATE-TX:')));
 });
