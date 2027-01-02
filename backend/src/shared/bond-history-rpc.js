@@ -26,7 +26,8 @@ export function validHistoricalNode(observation, address, height) {
     && unsigned(node.total_bond) && unsigned(node.current_award)
     && unsigned(node.bond_providers?.node_operator_fee) && Number(node.bond_providers.node_operator_fee) <= 10000
     && Array.isArray(providers) && providers.every((provider) => typeof provider?.bond_address === 'string'
-      && provider.bond_address.length > 0 && unsigned(provider.bond))
+      && provider.bond_address.length > 0 && unsigned(provider.bond)
+      && (provider.bps == null || (Number.isSafeInteger(provider.bps) && provider.bps >= 0 && provider.bps <= 10000)))
     && new Set(providers.map((provider) => provider.bond_address)).size === providers.length;
 }
 
@@ -54,7 +55,8 @@ function decodeProvider(bytes) {
   const provider = {};
   readFields(bytes, {
     1: [2, (reader) => { provider.bond_address = reader.string(); }],
-    2: [2, (reader) => { provider.bond = reader.string(); }]
+    2: [2, (reader) => { provider.bond = reader.string(); }],
+    3: [0, (reader) => { provider.bps = Number(reader.uint64()); }]
   });
   return provider;
 }

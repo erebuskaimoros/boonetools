@@ -18,8 +18,11 @@
   }
 </script>
 
-<ChartTools series={metrics} {hidden} {rolling} {grain} allowNative
-  onHidden={(ids) => hidden = ids} onRolling={changeRolling} onGrain={(value) => grain = value} />
+<ChartTools series={metrics} {hidden} {rolling} {grain} allowNative inlineControls={Boolean($$slots.controls)}
+  onHidden={(ids) => hidden = ids} onRolling={changeRolling} onGrain={(value) => grain = value}>
+  <slot name="legend-extra" slot="legend-extra" />
+  <slot name="controls" slot="controls" />
+</ChartTools>
 <div style:display={grain === 'native' ? 'contents' : 'none'}><slot /></div>
 {#if grain !== 'native'}
   <p class="calendar-note">UTC calendar view · observed samples only; empty days are gaps. Rolling averages switch to calendar view and require consecutive observed days.</p>

@@ -13,6 +13,13 @@ import {
 
 process.env.DATABASE_URL ||= 'postgresql://test:test@127.0.0.1:1/test';
 const {
+  BOND_SLASH_MIN_TOR,
+  backfillBondSlashes,
+  computeChurnBondSlash,
+  extractNodeBondActionDeltas,
+  extractProviderNodeSnapshot
+} = await import('../src/shared/bond-slashes.js');
+const {
   BOND_TX_EVENT_SYNC_TTL_MS,
   MAX_CHURNS_PER_PASS,
   currentChurns,
@@ -435,8 +442,10 @@ test('Postgres bond_history node_addresses migration supports atomic recomputati
       '006_bond_history_user_bond.sql',
       '007_bond_history_rates.sql',
       '011_bond_history_scope.sql',
+      '012_midgard_usage_cache.sql',
       '071_bond_operator_fees.sql',
-      '081_bond_history_node_addresses.sql'
+      '081_bond_history_node_addresses.sql',
+      '098_bond_slashes.sql'
     ]) {
       const sql = await readFile(new URL(`../migrations/${migration}`, import.meta.url), 'utf8');
       await admin.query(sql.replace(/^begin;|commit;\s*$/gim, '').replaceAll('public.', ''));
@@ -810,4 +819,193 @@ test('handleBondHistory returns 200 empty history without requeuing when an empt
   assert.equal(staleEmpty.status, 202);
   assert.equal(staleEmpty.body.refresh_status, 'queued');
   assert.equal(enqueued, 1);
+});
+
+test('direct bond slash detection isolates bond_cost shortfalls while ignoring unbonds, rebonds, operator removals, and bond-yield payouts', async () => {
+  const addr = 'thor1fkd9rm6fkehrk3phupq7c2vsef0xqv448j7j9y';
+  const nodeA = 'thor1j5u2axcf8ud2sa8zvmnz3xny2p5r0qvxf49yap';
+  const nodeB = 'thor1d7rerzkzus2t6v2yv9wuw9xg8a8aqse8p6nvm8';
+  const makeNode = (nodeAddress, myBond, award = 0, bps = 0, status = 'Active') => ({
+    node_address: nodeAddress,
+    status,
+    current_award: String(award),
+    bond_providers: {
+      node_operator_fee: '0',
+      providers: myBond > 0
+        ? [{ bond_address: addr, bond: String(myBond), ...(bps ? { bps } : {}) }]
+        : [{ bond_address: 'thor1other', bond: String(1000e8) }]
+    }
+  });
+
+  // 1) Pure direct bond slash (-52.71 RUNE) with zero unbonds on Active node.
+  const pureSlash = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeA, makeNode(nodeA, 9640e8, 20.78e8)]]),
+    curNodesByAddress: new Map([[nodeA, makeNode(nodeA, 9608.07e8, 13.74e8)]]),
+    bondTxEvents: [],
+    prevHeight: 20505630,
+    churnHeight: 20548830
+  });
+  assert.equal(pureSlash, Math.round(52.71e8));
+
+  // 2) Mid-churn entry with bond adds (+15,700.93) and -10.71 RUNE direct slash (actual 15,690.22).
+  const midChurnEvents = [
+    {
+      action_height: 27391179,
+      action_type: 'bond',
+      node_address: nodeB,
+      raw_action: { type: 'bond', in: [{ address: addr, coins: [{ amount: String(Math.round(13500.93e8)) }] }], metadata: { bond: { nodeAddress: nodeB } } }
+    },
+    {
+      action_height: 27564567,
+      action_type: 'bond',
+      node_address: nodeB,
+      raw_action: { type: 'bond', in: [{ address: addr, coins: [{ amount: String(Math.round(2200e8)) }] }], metadata: { bond: { nodeAddress: nodeB } } }
+    }
+  ];
+  const midChurnSlash = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeB, makeNode(nodeB, 0, 0)]]),
+    curNodesByAddress: new Map([[nodeB, makeNode(nodeB, Math.round(15690.22e8), Math.round(320.29e8))]]),
+    bondTxEvents: midChurnEvents,
+    prevHeight: 26771307,
+    churnHeight: 27633978
+  });
+  assert.equal(midChurnSlash, Math.round(10.71e8));
+
+  // 3) User unbond + outgoing rebond are accounted for and never flagged as slashes.
+  const transferEvents = [
+    {
+      action_height: 21000100,
+      action_type: 'unbond',
+      node_address: nodeA,
+      raw_action: { type: 'unbond', out: [{ address: addr, coins: [{ amount: String(500e8) }] }], metadata: { bond: { nodeAddress: nodeA } } }
+    },
+    {
+      action_height: 21000200,
+      action_type: 'rebond',
+      node_address: nodeA,
+      raw_action: {
+        type: 'rebond',
+        in: [{ address: addr, coins: [{ amount: String(250e8) }] }],
+        metadata: { rebond: { nodeAddress: nodeA, newBondAddress: 'thor1recipient' } }
+      }
+    }
+  ];
+  const { deltasByNode } = extractNodeBondActionDeltas(addr, transferEvents, 21000000, 21050000);
+  assert.equal(deltasByNode.get(nodeA), -750e8);
+  const noSlashAfterTransfers = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8, 50e8)]]),
+    curNodesByAddress: new Map([[nodeA, makeNode(nodeA, 9300e8, 40e8)]]),
+    bondTxEvents: transferEvents,
+    prevHeight: 21000000,
+    churnHeight: 21050000
+  });
+  assert.equal(noSlashAfterTransfers, 0);
+
+  // 4) Bond Yield payout (100% bps=10000) does not compound into user_bond and is never flagged as a slash.
+  const yieldSnap = extractProviderNodeSnapshot(makeNode(nodeA, 10000e8, 100e8, 10000), addr);
+  assert.equal(yieldSnap.reward, 100e8);
+  assert.equal(yieldSnap.rebonded, 0);
+  const noSlashWithYield = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8, 100e8, 10000)]]),
+    curNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8, 80e8, 10000)]]),
+    bondTxEvents: [],
+    prevHeight: 29000000,
+    churnHeight: 29043200
+  });
+  assert.equal(noSlashWithYield, 0);
+
+  // 5) Operator full removal (cur.bond === 0) and sub-0.1 RUNE gas dust produce zero slash.
+  const noSlashRemoval = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8, 0)]]),
+    curNodesByAddress: new Map([[nodeA, makeNode(nodeA, 0, 0)]]),
+    bondTxEvents: [],
+    prevHeight: 26771307,
+    churnHeight: 27633978
+  });
+  assert.equal(noSlashRemoval, 0);
+  const noSlashDust = computeChurnBondSlash({
+    bondAddress: addr,
+    prevNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8, 0)]]),
+    curNodesByAddress: new Map([[nodeA, makeNode(nodeA, 10000e8 - (BOND_SLASH_MIN_TOR - 1), 0)]]),
+    bondTxEvents: [],
+    prevHeight: 29000000,
+    churnHeight: 29043200
+  });
+  assert.equal(noSlashDust, 0);
+
+  // 6) Legacy sync state with includes_unbonds: false forces a one-time full rescan.
+  const nowMs = Date.parse('2026-10-20T20:00:00Z');
+  assert.equal(
+    isFreshBondTxSync({ synced_at: '2026-10-20T19:00:00Z', complete: true, includes_unbonds: false }, { nowMs }),
+    false
+  );
+  assert.equal(
+    isFreshBondTxSync({ synced_at: '2026-10-20T19:00:00Z', complete: true, includes_unbonds: true }, { nowMs }),
+    true
+  );
+
+  // 7) backfillBondSlashes skips uncached zero-bond nodes when cached snapshots cover row.user_bond.
+  const rows = [
+    { churn_height: 20505630, user_bond: 9640e8, rune_stack: 9660.78e8, bond_slash: null, node_addresses: null },
+    { churn_height: 20548830, user_bond: 9608.07e8, rune_stack: 9621.81e8, bond_slash: null, node_addresses: null }
+  ];
+  const rpcCalls = [];
+  const backfill = await backfillBondSlashes(addr, [nodeA, nodeB], rows, [], {
+    bondTxComplete: true,
+    loadNode: async (node, height, opts) => {
+      if (node === nodeA && height === 20548829) return makeNode(nodeA, 9608.07e8, 13.74e8);
+      if (node === nodeA && height === 20505629) return makeNode(nodeA, 9640e8, 20.78e8);
+      if (opts?.cacheOnly) return null;
+      rpcCalls.push(`${node}:${height}`);
+      return null;
+    }
+  });
+  assert.equal(backfill.complete, true);
+  assert.deepEqual(rpcCalls, [], 'must not fetch uncached zero-bond nodes when cache covers user_bond');
+  assert.equal(rows[0].bond_slash, 0);
+  assert.equal(rows[1].bond_slash, Math.round(52.71e8));
+
+  // 8) handleBondHistory persists and serves bond_slash in the normalized response.
+  const db = createMemoryBondHistoryDb([
+    {
+      bond_address: BOND_ADDR, scope: 'current', churn_height: 100, churn_timestamp: 1700000100,
+      rune_stack: 10000e8, user_bond: 9950e8, rune_price: 1, rates_json: null,
+      operator_fee: 0, bond_slash: null, node_addresses: [NODE_PRIMARY]
+    },
+    {
+      bond_address: BOND_ADDR, scope: 'current', churn_height: 200, churn_timestamp: 1700259300,
+      rune_stack: 10010e8, user_bond: 9989e8, rune_price: 1, rates_json: null,
+      operator_fee: 0, bond_slash: null, node_addresses: [NODE_PRIMARY]
+    }
+  ]);
+  const res = await handleBondHistory(
+    { headers: {} },
+    new URL(`http://127.0.0.1/bond-history?bond_address=${BOND_ADDR}&refresh=sync`),
+    {
+      allowSync: true,
+      query: db.query,
+      getClient: db.getClient,
+      getAllNodeAddresses: async () => ({
+        current: [NODE_PRIMARY], all: [NODE_PRIMARY], bondTxEvents: [], discoveryComplete: true, includesUnbonds: true, discoveryError: ''
+      }),
+      backfillOperatorFees: async () => ({ updated: [], complete: true, continuing: false }),
+      backfillBondSlashes: async (_a, _n, targetRows) => {
+        targetRows[0].bond_slash = 0;
+        targetRows[1].bond_slash = 11e8;
+        return { updated: targetRows, complete: true, continuing: false, archiveUnavailable: false };
+      },
+      fetchChurns: async () => [
+        { height: '100', date: String(1700000100 * 1e9) },
+        { height: '200', date: String(1700259300 * 1e9) }
+      ],
+      fetchRatesJson: async () => null
+    }
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.history.map((r) => r.bond_slash), [0, 11e8]);
 });

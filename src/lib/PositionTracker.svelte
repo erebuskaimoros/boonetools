@@ -887,6 +887,10 @@
         <BondHistory
           addresses={bondedAddresses}
           hasOperator={view.bondRows.some((row) => row.isOperator)}
+          pendingBondRewardRune={view.bondRows.reduce((sum, row) => sum + (Number(row.pendingBondReward ?? row.pendingReward) || 0), 0)}
+          pendingOperatorFeeRune={view.bondRows.reduce((sum, row) => sum + (Number(row.pendingOperatorFee) || 0), 0)}
+          liveBondRune={view.bondRows.reduce((sum, row) => sum + (Number(row.bond) || 0), 0)}
+          runePriceUsd={market.runePriceUsd}
           scope={bondedAddresses.length === 1 ? labels[bondedAddresses[0]] || shortAddr(bondedAddresses[0]) : `${bondedAddresses.length} addresses combined`}
           fileTag={bondedAddresses.length === 1 ? bondedAddresses[0].slice(-4) : 'portfolio'}
           refreshKey={requestId}

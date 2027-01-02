@@ -4,6 +4,13 @@ import { readFile } from 'node:fs/promises';
 import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as bondHistory from '../src/lib/position-tracker/bond-history.js';
+import {
+  buildBondHistoryChartModel,
+  formatChurnBarLabel,
+  resolveBondHistoryZoomRange,
+  selectBarLabelIndices,
+  sliceBondHistoryChartModel
+} from '../src/lib/position-tracker/bond-history-chart.js';
 import { buildBondRows, churnEstimateInput, formatThorfolioChurnStatus } from '../src/lib/position-tracker/model.js';
 import { estimateCurrentChurnYields } from '../src/lib/bond-tracker/apy.js';
 import { createBondRewardLoader, currentChurnRewardFraction, heightCheckedFetch } from '../src/lib/position-tracker/bond-rewards.js';
@@ -328,4 +335,109 @@ test('height verification requires exact exposed metadata and preserves the resp
     assert.equal(await fetchPinned('/thorchain/nodes'), response);
     assert.equal(verified, observed === '200');
   }
+});
+
+test('bond history chart model splits positive rewards, negative slashes, and live Pending earnings bars', () => {
+  const entries = bondHistory.buildChurnHistory([
+    { churn_height: 100, churn_timestamp: 1750000000, rune_stack: 1000e8, user_bond: 1000e8, rune_price: 2, operator_fee: 0, bond_slash: 0 },
+    { churn_height: 200, churn_timestamp: 1750259200, rune_stack: 1248e8, user_bond: 1000e8, rune_price: 2, operator_fee: 0, bond_slash: 0 },
+    // Same churn with +320 bond reward AND 11 RUNE direct bond slash (user_bond dropped 1248 -> 1237 without unbond).
+    { churn_height: 300, churn_timestamp: 1750518400, rune_stack: 1557e8, user_bond: 1237e8, rune_price: 2, operator_fee: 0, bond_slash: 11e8 },
+    { churn_height: 400, churn_timestamp: 1750777600, rune_stack: 2055e8, user_bond: 1557e8, rune_price: 2, operator_fee: 0, bond_slash: 0 }
+  ]);
+
+  // Direct bond slash is separated from bondChange (not miscounted as an unbond) and netted in summary earnings.
+  assert.equal(entries[2].reward, 320e8);
+  assert.equal(entries[2].bondSlash, 11e8);
+  assert.equal(entries[2].bondChange, 0);
+  assert.equal(bondHistory.churnEarnedRune(entries[2]), 309e8);
+  const summary = bondHistory.summarizeBondMetrics([], entries);
+  assert.equal(summary.netBondChangeRune, 0);
+  assert.equal(summary.totalRewardsRune, 1055);
+  assert.equal(summary.totalRewardsUsd, 2110);
+
+  const model = buildBondHistoryChartModel(entries, {
+    pendingBondRewardRune: 183,
+    pendingOperatorFeeRune: 300,
+    liveBondRune: 2055,
+    runePriceUsd: 3
+  });
+
+  assert.equal(model.points.length, 5);
+  assert.equal(model.hasPending, true);
+  assert.equal(model.hasNegative, true);
+  assert.equal(model.hasBars, true);
+
+  // First churn is baseline (no bar).
+  assert.equal(model.points[0].positiveRune, null);
+  assert.equal(model.points[0].negativeRune, null);
+
+  // Positive reward churn.
+  assert.equal(model.points[1].positiveRune, 248);
+  assert.equal(model.points[1].negativeRune, null);
+
+  // Same churn with +320 bond reward and 11 RUNE direct slash draws both green (+320) and amber (-11) bars.
+  assert.equal(model.points[2].positiveRune, 320);
+  assert.equal(model.points[2].negativeRune, -11);
+  assert.equal(model.points[2].bondSlashRune, 11);
+  assert.equal(model.points[2].netEarnedRune, 309);
+
+  // Pending bar sums accruing bond reward + operator fee, while projected stack excludes paid-out op fee.
+  const pending = model.points[4];
+  assert.equal(pending.label, 'Pending');
+  assert.equal(pending.isPending, true);
+  assert.equal(pending.positiveRune, 483);
+  assert.equal(pending.runeStack, 2238);
+  assert.equal(pending.currencyValue, 2238 * 3);
+
+  // Cumulative net equals 248 + 309 + 498 + 483 = 1538.
+  assert.equal(model.completedNetRune, 1055);
+  assert.equal(model.pendingNetRune, 483);
+  assert.equal(model.cumulativeNetRune, 1538);
+  assert.ok(model.barAxisBounds.min < -11);
+  assert.ok(model.barAxisBounds.max > 498);
+
+  // Label formatter and collision-free label picker.
+  assert.equal(formatChurnBarLabel(498), '498');
+  assert.equal(formatChurnBarLabel(-11), '-11');
+  assert.equal(formatChurnBarLabel(1434.4), '1,434');
+  assert.equal(formatChurnBarLabel(12400), '12.4k');
+  assert.equal(formatChurnBarLabel(0.05), '');
+
+  const densePoints = Array.from({ length: 24 }, (_, idx) => ({
+    positiveRune: idx === 5 ? 87 : idx === 16 ? 320 : idx === 22 ? 498 : idx === 23 ? 483 : 12,
+    negativeRune: idx === 16 ? -11 : null,
+    isPending: idx === 23
+  }));
+  const xCoords = densePoints.map((_, idx) => 50 + idx * 35);
+  const picked = selectBarLabelIndices(densePoints, xCoords, { minGapPx: 30 });
+  assert.ok(picked.positiveIndices.has(23), 'Pending bar is labeled');
+  assert.ok(picked.positiveIndices.has(22), 'Tallest bar is labeled');
+  assert.ok(picked.positiveIndices.has(16), 'Peak bar is labeled');
+  assert.ok(picked.positiveIndices.has(5), 'Local peak bar is labeled');
+  assert.ok(!picked.positiveIndices.has(1), 'Small non-peak bars stay unlabeled in dense view');
+  assert.ok(picked.negativeIndices.has(16), 'Negative bar is labeled below zero');
+
+  // Tight spacing enforces horizontal clearance between adjacent positive labels.
+  const crowded = selectBarLabelIndices(densePoints, densePoints.map((_, idx) => 50 + idx * 10), { minGapPx: 30 });
+  assert.ok(crowded.positiveIndices.has(23), 'Pending keeps priority when crowded');
+  assert.ok(!crowded.positiveIndices.has(22), 'Adjacent bar within minGapPx is skipped to prevent overlap');
+
+  // Drag-to-zoom range resolution and slice rescaling (including nested zoom).
+  assert.deepEqual(resolveBondHistoryZoomRange(5, null, 1, 3), { start: 1, end: 3 });
+  assert.deepEqual(resolveBondHistoryZoomRange(5, { start: 1, end: 3 }, 1, 2), { start: 2, end: 3 });
+  assert.equal(resolveBondHistoryZoomRange(5, null, 0, 4), null, 'Full-span selection resets zoom');
+  assert.deepEqual(resolveBondHistoryZoomRange(5, null, 2, 2), { start: 2, end: 3 }, 'Single-slot selection expands to 2 points');
+
+  const sliced = sliceBondHistoryChartModel(model, { start: 1, end: 2 });
+  assert.equal(sliced.isZoomed, true);
+  assert.equal(sliced.points.length, 2);
+  assert.equal(sliced.hasPending, false);
+  assert.equal(sliced.hasNegative, true);
+  assert.equal(sliced.completedNetRune, 557);
+  assert.equal(sliced.pendingNetRune, 0);
+  assert.equal(sliced.cumulativeNetRune, 557);
+  assert.ok(sliced.barAxisBounds.max < model.barAxisBounds.max, 'Bar y-axis rescales tightly to zoomed slice');
+  assert.ok(sliced.rangeLabel.includes('—'), 'Zoomed slice exposes human-readable range label');
+  assert.equal(sliceBondHistoryChartModel(model, null).isZoomed, false);
 });

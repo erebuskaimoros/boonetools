@@ -140,7 +140,7 @@ export async function scanBondActionWindow(bondAddress, options = {}) {
   const maxPages = Math.max(1, Math.trunc(options.maxPages || 20));
   for (let page = 0; page < maxPages; page++) {
     try {
-      const data = await (options.fetchActions || fetchMidgardActions)({ address: bondAddress, type: 'bond',
+      const data = await (options.fetchActions || fetchMidgardActions)({ address: bondAddress, type: 'bond,unbond,rebond',
         limit: 50, offset: progress.offset, fromTimestamp: progress.from, timestamp: progress.until }, providerOptions);
       if (!Array.isArray(data?.actions) || (options.validateAction && !data.actions.every(options.validateAction))) throw new Error('Malformed bond action page');
       actions.push(...data.actions);

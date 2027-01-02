@@ -80,7 +80,8 @@ export async function runBondHistoryRefreshQueue(options = {}) {
         fetched: Number(outcome?.body?.fetched || 0),
         continuing: outcome?.status !== 404 && (
           outcome?.body?.operator_fee_backfill_pending === true ||
-          outcome?.body?.churn_backfill_pending === true
+          outcome?.body?.churn_backfill_pending === true ||
+          outcome?.body?.bond_slash_backfill_pending === true
         )
       });
       if (completed.status === 'completed') {

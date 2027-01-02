@@ -56,33 +56,40 @@ export function summarizeBondMetrics(rows = [], history = []) {
     nodeAddress: node?.nodeAddress || '',
     totalRewardsRune: totalRewards / 1e8,
     totalRewardsUsd: history.length >= 2
-      ? history.reduce((total, entry) => total + (number(entry.reward) / 1e8) * number(entry.runePrice), 0)
+      ? history.reduce((total, entry, index) => {
+        if (index === 0) return total;
+        const slash = number(entry.bondSlash) > 0 ? number(entry.bondSlash) : 0;
+        return total + ((number(entry.reward) - slash) / 1e8) * number(entry.runePrice);
+      }, 0)
       : 0,
     netBondChangeRune: netBondChange / 1e8,
     rewardPercent: firstStack > 0 ? (totalRewards / firstStack) * 100 : 0
   };
 }
 
-/** Total RUNE earned at a churn in 1e8 base units: bond reward plus verified operator fee. */
+/** Net RUNE earned at a churn in 1e8 base units: bond reward plus verified operator fee minus verified direct bond slashes. */
 export function churnEarnedRune(entry) {
   const reward = Number(entry?.reward) || 0;
   const operatorFee = Number(entry?.operatorFee) > 0 ? Number(entry.operatorFee) : 0;
-  return reward + operatorFee;
+  const bondSlash = Number(entry?.bondSlash) > 0 ? Number(entry.bondSlash) : 0;
+  return reward + operatorFee - bondSlash;
 }
 
-function withYield(entry, prev, reward, operatorFee = 0) {
+function withYield(entry, prev, reward, operatorFee = 0, bondSlash = 0) {
   const periodSeconds = entry.timestampSec - prev.timestampSec;
   if (!(prev.runeStack > 0) || !(periodSeconds > 0)) return 0;
-  const bondApr = calculateAPR(reward, prev.runeStack, periodSeconds);
+  const slash = Number(bondSlash) > 0 ? Number(bondSlash) : 0;
+  const bondApr = calculateAPR(reward - slash, prev.runeStack, periodSeconds);
   // Bond rewards compound automatically inside the bond stack; operator fees
   // are paid out to the wallet, so add their simple annualized rate rather
   // than compounding them on top of the bond principal.
   const fee = Number(operatorFee) > 0 ? Number(operatorFee) : 0;
   const operatorFeeApr = fee > 0 ? calculateAPR(fee, prev.runeStack, periodSeconds) : 0;
-  return calculateAPY(bondApr) + operatorFeeApr;
+  const bondApy = bondApr <= -365 ? -1 : calculateAPY(bondApr);
+  return bondApy + operatorFeeApr;
 }
 
-/** Turn `/bond-history` rows into per-churn reward, bond change and APY. */
+/** Turn `/bond-history` rows into per-churn reward, bond slash, bond change and APY. */
 export function buildChurnHistory(rows) {
   const results = (rows || []).map((row) => ({
     height: row.churn_height,
@@ -93,7 +100,8 @@ export function buildChurnHistory(rows) {
     usdValue: (row.rune_stack / 1e8) * row.rune_price,
     runePrice: row.rune_price,
     ratesJson: row.rates_json || null,
-    operatorFee: row.operator_fee == null ? null : Number(row.operator_fee)
+    operatorFee: row.operator_fee == null ? null : Number(row.operator_fee),
+    bondSlash: row.bond_slash == null ? null : Number(row.bond_slash)
   }));
 
   return results.map((entry, index) => {
@@ -101,14 +109,16 @@ export function buildChurnHistory(rows) {
     const prev = results[index - 1];
     const earned = entry.runeStack - prev.runeStack;
     // With the bond split out, reward is this churn's payout and bondChange is
-    // the user's own bond/unbond (the previous stack already folded in its reward).
+    // the user's own bond/unbond (excluding direct bond slashes, which are
+    // tracked separately so they show as slashes rather than fake unbonds).
+    const slash = entry.bondSlash > 0 ? entry.bondSlash : 0;
     let reward = earned;
     let bondChange = 0;
     if (entry.userBond != null) {
       reward = entry.runeStack - entry.userBond;
-      bondChange = entry.userBond - prev.runeStack;
+      bondChange = entry.userBond - prev.runeStack + slash;
     }
-    return { ...entry, earned, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee) };
+    return { ...entry, earned, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee, slash) };
   });
 }
 
@@ -131,6 +141,8 @@ export function combineChurnHistories(histories) {
     let bondChange = 0;
     let operatorFee = 0;
     let feeUnavailable = false;
+    let bondSlash = 0;
+    let slashUnavailable = false;
     /** @type {ReturnType<typeof buildChurnHistory>[number] | null} */
     let sample = null;
 
@@ -143,10 +155,13 @@ export function combineChurnHistories(histories) {
       runeStack += row.runeStack;
       if (row.height !== height) {
         feeUnavailable = true; // A missing payout is not another copy of the last one.
+        slashUnavailable = true;
         return;
       }
       if (row.operatorFee == null) feeUnavailable = true;
       else operatorFee += row.operatorFee;
+      if (row.bondSlash == null) slashUnavailable = true;
+      else bondSlash += row.bondSlash;
       sample = sample || row;
       if (index > 0) {
         reward += row.reward;
@@ -166,11 +181,12 @@ export function combineChurnHistories(histories) {
       usdValue: (runeStack / 1e8) * sample.runePrice,
       runePrice: sample.runePrice,
       ratesJson: sample.ratesJson,
-      operatorFee: feeUnavailable ? null : operatorFee
+      operatorFee: feeUnavailable ? null : operatorFee,
+      bondSlash: slashUnavailable && bondSlash === 0 ? null : bondSlash
     };
     const prev = combined[combined.length - 1];
     combined.push(prev
-      ? { ...entry, earned: runeStack - prev.runeStack, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee) }
+      ? { ...entry, earned: runeStack - prev.runeStack, reward, bondChange, apy: withYield(entry, prev, reward, entry.operatorFee, entry.bondSlash) }
       : { ...entry, earned: 0, reward: 0, bondChange: 0, apy: 0 });
   }
   return combined;
@@ -187,10 +203,15 @@ export function mergeBondTxMaps(maps) {
   return merged;
 }
 
-export function churnCsvRows(history, includeOperatorFee = history.some((row) => row.operatorFee > 0)) {
+export function churnCsvRows(
+  history,
+  includeOperatorFee = history.some((row) => row.operatorFee > 0),
+  includeBondSlash = history.some((row) => row.bondSlash > 0)
+) {
   return [...history].reverse().map((churn) => ({
     date: churn.date.toISOString().slice(0, 10),
     reward_rune: (churn.reward / 1e8).toFixed(4),
+    ...(includeBondSlash ? { bond_slash_rune: churn.bondSlash == null ? '' : (churn.bondSlash / 1e8).toFixed(4) } : {}),
     ...(includeOperatorFee ? { operator_fee_rune: churn.operatorFee == null ? '' : (churn.operatorFee / 1e8).toFixed(4) } : {}),
     bond_change_rune: (churn.bondChange / 1e8).toFixed(4),
     apy_pct: (churn.apy * 100).toFixed(2),

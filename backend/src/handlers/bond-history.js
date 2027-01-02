@@ -1,4 +1,5 @@
 import { backfillOperatorFees } from '../shared/bond-operator-fees.js';
+import { backfillBondSlashes } from '../shared/bond-slashes.js';
 import { getClient, query } from '../db/pool.js';
 import { upsertRows } from '../db/sql.js';
 import { error, isValidThorAddress, json } from '../lib/http.js';
@@ -95,7 +96,11 @@ async function getCurrentNodeAddresses(bondAddress) {
 function normalizeBondTxEvent(bondAddress, action) {
   const actionHeight = Number(action?.height);
   const txId = String(action?.in?.[0]?.txID || action?.out?.[0]?.txID || '');
-  const nodeAddress = String(action?.metadata?.bond?.nodeAddress || '');
+  const nodeAddress = String(
+    action?.metadata?.bond?.nodeAddress
+    || action?.metadata?.rebond?.nodeAddress
+    || ''
+  );
   if (!txId || !Number.isFinite(actionHeight) || actionHeight <= 0) {
     return null;
   }
@@ -125,7 +130,7 @@ async function loadBondTxEvents(bondAddress, client) {
 
 async function loadBondTxEventSyncState(bondAddress, client) {
   const { rows } = await (client ? client.query.bind(client) : query)(
-    `select synced_at, complete, error, midgard_scanned_through, midgard_source_key, midgard_scan_json, dune_seeded_at
+    `select synced_at, complete, error, midgard_scanned_through, midgard_source_key, midgard_scan_json, dune_seeded_at, includes_unbonds
      from bond_tx_event_sync_state
      where bond_address = $1
      limit 1`,
@@ -140,6 +145,7 @@ export function isFreshBondTxSync(syncState, options = {}) {
   const syncedAtMs = Date.parse(String(syncState?.synced_at || ''));
   const age = nowMs - syncedAtMs;
   if (!Number.isFinite(syncedAtMs) || age < 0) return false;
+  if (syncState?.includes_unbonds === false) return false;
   if (!syncState?.complete) return age < 30_000;
   const latestChurnTimestampMs = Number(options.latestChurnTimestampMs || 0);
   if (latestChurnTimestampMs > 0 && latestChurnTimestampMs > syncedAtMs) {
@@ -152,18 +158,19 @@ async function saveBondTxEventSyncState(client, bondAddress, payload) {
   await client.query(
     `insert into bond_tx_event_sync_state as current (
        bond_address, synced_at, complete, error, midgard_scanned_through,
-       midgard_source_key, midgard_scan_json, dune_seeded_at
-     ) values ($1, now(), $2, $3, $4, $5, $6::jsonb, $7)
+       midgard_source_key, midgard_scan_json, dune_seeded_at, includes_unbonds
+     ) values ($1, now(), $2, $3, $4, $5, $6::jsonb, $7, $8)
      on conflict (bond_address) do update set
        synced_at = excluded.synced_at, complete = excluded.complete, error = excluded.error,
        midgard_scanned_through = coalesce(excluded.midgard_scanned_through, current.midgard_scanned_through),
        midgard_source_key = coalesce(excluded.midgard_source_key, current.midgard_source_key),
        midgard_scan_json = excluded.midgard_scan_json,
-       dune_seeded_at = coalesce(excluded.dune_seeded_at, current.dune_seeded_at)`,
+       dune_seeded_at = coalesce(excluded.dune_seeded_at, current.dune_seeded_at),
+       includes_unbonds = current.includes_unbonds or excluded.includes_unbonds`,
     [bondAddress, Boolean(payload.complete), payload.error || '',
       payload.coveredThrough ? new Date(payload.coveredThrough * 1000).toISOString() : null,
       payload.coveredThrough ? payload.sourceKey : null, JSON.stringify(payload.progress || {}),
-      payload.duneSeededAt || null]
+      payload.duneSeededAt || null, Boolean(payload.complete && payload.includesUnbonds)]
   );
 }
 
@@ -175,32 +182,39 @@ async function scanAndCacheBondTxEvents(bondAddress, latestChurnTimestampMs = 0)
     const previous = await loadBondTxEventSyncState(bondAddress, client);
     // Both scope queues can reach this lane together; recheck after the lock.
     if (isFreshBondTxSync(previous, { latestChurnTimestampMs })) return {
-      events: await loadBondTxEvents(bondAddress, client), complete: Boolean(previous.complete), error: previous.error || ''
+      events: await loadBondTxEvents(bondAddress, client),
+      complete: Boolean(previous.complete),
+      includesUnbonds: Boolean(previous.includes_unbonds),
+      error: previous.error || ''
     };
+    const rescanForUnbonds = previous?.includes_unbonds === false;
     const rows = [];
     let scan;
     try {
       scan = await scanBondActionWindow(bondAddress, {
-        client, coveredThrough: Date.parse(previous?.midgard_scanned_through || '') / 1000,
-        coveredSourceKey: previous?.midgard_source_key, progress: previous?.midgard_scan_json,
+        client,
+        coveredThrough: rescanForUnbonds ? 0 : Date.parse(previous?.midgard_scanned_through || '') / 1000,
+        coveredSourceKey: rescanForUnbonds ? null : previous?.midgard_source_key,
+        progress: rescanForUnbonds ? null : previous?.midgard_scan_json,
         validateAction: (action) => Boolean(normalizeBondTxEvent(bondAddress, action))
       });
     } catch (error) {
       scan = { actions: [], complete: false, coveredThrough: null,
-        progress: previous?.midgard_scan_json, error: error?.message || String(error) };
+        progress: rescanForUnbonds ? null : previous?.midgard_scan_json, error: error?.message || String(error) };
     }
     rows.push(...scan.actions.map((action) => normalizeBondTxEvent(bondAddress, action)).filter(Boolean));
     const rowsByKey = new Map(rows.map((row) => [`${row.tx_id}:${row.action_height}`, row]));
     const error = scan.error || '';
+    const includesUnbonds = Boolean(previous?.includes_unbonds || scan.complete);
     await client.query('begin');
     try {
       await upsertRows(client, 'bond_tx_events', [...rowsByKey.values()], {
         conflictColumns: ['bond_address', 'tx_id', 'action_height'], jsonColumns: ['raw_action']
       });
-      await saveBondTxEventSyncState(client, bondAddress, { ...scan, error });
+      await saveBondTxEventSyncState(client, bondAddress, { ...scan, includesUnbonds: true, error });
       await client.query('commit');
     } catch (error) { await client.query('rollback'); throw error; }
-    return { events: await loadBondTxEvents(bondAddress, client), complete: scan.complete, error };
+    return { events: await loadBondTxEvents(bondAddress, client), complete: scan.complete, includesUnbonds, error };
   } finally {
     try { await client.query('select pg_advisory_unlock(hashtextextended($1, 0))', [lockKey]); }
     finally { client.release(); }
@@ -219,6 +233,7 @@ async function getBondTxEvents(bondAddress) {
     return {
       events: cachedEvents,
       complete: Boolean(syncState.complete),
+      includesUnbonds: Boolean(syncState.includes_unbonds),
       error: syncState.error || ''
     };
   }
@@ -230,6 +245,7 @@ async function getBondTxEvents(bondAddress) {
       return {
         events: cachedEvents,
         complete: false,
+        includesUnbonds: Boolean(syncState?.includes_unbonds),
         error: scanError.message || 'Unable to refresh bond action cache'
       };
     }
@@ -276,6 +292,7 @@ async function getAllNodeAddresses(bondAddress) {
   const nodeSet = new Set(currentNodes);
   let earliestCurrentBondHeight = Infinity;
   let discoveryComplete = true;
+  let discoveryIncludesUnbonds = false;
   let discoveryError = '';
   let bondTxEvents = [];
 
@@ -283,6 +300,7 @@ async function getAllNodeAddresses(bondAddress) {
     const eventResult = await getBondTxEvents(bondAddress);
     bondTxEvents = eventResult.events || [];
     discoveryComplete = Boolean(eventResult.complete);
+    discoveryIncludesUnbonds = Boolean(eventResult.includesUnbonds);
     discoveryError = eventResult.error || '';
 
     for (const event of bondTxEvents) {
@@ -311,6 +329,7 @@ async function getAllNodeAddresses(bondAddress) {
     currentNodesSinceHeight: earliestCurrentBondHeight === Infinity ? 0 : earliestCurrentBondHeight,
     bondTxEvents,
     discoveryComplete,
+    includesUnbonds: discoveryIncludesUnbonds,
     discoveryError
   };
 }
@@ -353,7 +372,8 @@ function normalizeHistoryRows(rows) {
     user_bond: row.user_bond == null ? null : Number(row.user_bond),
     rune_price: Number(row.rune_price),
     rates_json: row.rates_json || null,
-    operator_fee: row.operator_fee == null ? null : Number(row.operator_fee)
+    operator_fee: row.operator_fee == null ? null : Number(row.operator_fee),
+    bond_slash: row.bond_slash == null ? null : Number(row.bond_slash)
   }));
 }
 
@@ -435,6 +455,7 @@ function cachedHistoryResponse({
   warning = '',
   refreshStatus = '',
   operatorFeeBackfillPending = false,
+  bondSlashBackfillPending = false,
   headers = {}
 }) {
   const filtered = filterCachedHistoryRows(cachedRows, minHeight);
@@ -444,7 +465,8 @@ function cachedHistoryResponse({
     has_historical: hasHistorical,
     fetched: 0,
     total: filtered.length,
-    operator_fee_backfill_pending: operatorFeeBackfillPending
+    operator_fee_backfill_pending: operatorFeeBackfillPending,
+    ...(bondSlashBackfillPending ? { bond_slash_backfill_pending: true } : {})
   };
 
   if (includeBondTxs) {
@@ -468,7 +490,7 @@ function cachedHistoryResponse({
 }
 
 const BOND_HISTORY_SELECT_COLUMNS =
-  'churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee, node_addresses';
+  'churn_height, churn_timestamp, rune_stack, user_bond, rune_price, rates_json, operator_fee, bond_slash, node_addresses';
 const EMPTY_HISTORY_FALLBACK_FRESH_MS = 15 * 60 * 1000;
 
 async function getLatestChurnTimestampMs(getCoreSnapshotImpl) {
@@ -508,6 +530,7 @@ export async function handleBondHistory(request, url, options = {}) {
     || ((address, targetScope) => getBondHistoryRefreshState(address, targetScope, { query: queryImpl }));
   const loadBondTxEventsImpl = options.loadBondTxEvents || ((address) => loadBondTxEvents(address));
   const backfillOperatorFeesImpl = options.backfillOperatorFees || backfillOperatorFees;
+  const backfillBondSlashesImpl = options.backfillBondSlashes || backfillBondSlashes;
   const fetchChurnsImpl = options.fetchChurns
     ? options.fetchChurns
     : () => currentChurns({ getCoreSnapshot: options.getCoreSnapshot });
@@ -750,8 +773,10 @@ export async function handleBondHistory(request, url, options = {}) {
     all: allNodes,
     bondTxEvents,
     discoveryComplete,
+    includesUnbonds = false,
     discoveryError
   } = await getAllNodeAddressesImpl(bondAddress);
+  const bondTxCompleteForSlashes = Boolean(discoveryComplete && includesUnbonds);
   const normalizedCurrentNodes = normalizeBondNodeAddresses(currentNodes);
   const normalizedAllNodes = normalizeBondNodeAddresses(allNodes);
   const discoveredHasHistorical = normalizedAllNodes.length > normalizedCurrentNodes.length;
@@ -837,9 +862,35 @@ export async function handleBondHistory(request, url, options = {}) {
     timestampSec: Math.floor(Number(churn.date) / 1e9)
   }));
 
+  const runSlashBackfill = async (targetRows) => {
+    if (!options.backfillBondSlashes && !bondTxCompleteForSlashes) {
+      return { updated: [], complete: true, continuing: false, archiveUnavailable: false };
+    }
+    const result = await backfillBondSlashesImpl(
+      bondAddress,
+      nodeAddresses,
+      targetRows,
+      bondTxEvents,
+      { bondTxComplete: bondTxCompleteForSlashes }
+    );
+    if (result.updated.length) {
+      const dbClient = await getClientImpl();
+      try {
+        await upsertRows(dbClient, 'bond_history', result.updated.map((row) => ({
+          bond_address: bondAddress, scope, ...row
+        })), { conflictColumns: ['bond_address', 'scope', 'churn_height'], updateColumns: ['bond_slash'], jsonColumns: ['rates_json'] });
+      } finally {
+        dbClient.release();
+      }
+    }
+    return result;
+  };
+
   const feeBackfillTransientError = !feeBackfill.complete && !feeBackfill.continuing && !feeBackfill.archiveUnavailable;
   const uncached = churns.filter((churn) => !freshHeights.has(churn.height));
   if (uncached.length === 0 && staleCached.length === 0) {
+    const slashBackfill = await runSlashBackfill(cached);
+    const slashBackfillTransientError = !slashBackfill.complete && !slashBackfill.continuing && !slashBackfill.archiveUnavailable;
     const response = cachedHistoryResponse({
       bondAddress,
       cachedRows: cached,
@@ -848,11 +899,14 @@ export async function handleBondHistory(request, url, options = {}) {
       bondTxEvents,
       includeBondTxs,
       operatorFeeBackfillPending: feeBackfill.continuing,
-      stale: !discoveryComplete || feeBackfillTransientError,
+      bondSlashBackfillPending: slashBackfill.continuing,
+      stale: !discoveryComplete || feeBackfillTransientError || slashBackfillTransientError,
       warning: !discoveryComplete ? `Bond action discovery remains incomplete: ${discoveryError}`
-        : !feeBackfillTransientError ? '' : 'Operator-fee history backfill is incomplete'
+        : feeBackfillTransientError ? 'Operator-fee history backfill is incomplete'
+        : slashBackfillTransientError ? 'Bond-slash history backfill is incomplete'
+        : ''
     });
-    if (feeBackfill.archiveUnavailable) response.body.archive_unavailable = true;
+    if (feeBackfill.archiveUnavailable || slashBackfill.archiveUnavailable) response.body.archive_unavailable = true;
     return response;
   }
 
@@ -925,6 +979,7 @@ export async function handleBondHistory(request, url, options = {}) {
       bond_address: bondAddress,
       scope,
       ...result,
+      bond_slash: null,
       node_addresses: nodeAddresses
     });
   }
@@ -976,6 +1031,7 @@ export async function handleBondHistory(request, url, options = {}) {
       rune_price: row.rune_price,
       rates_json: row.rates_json,
       operator_fee: row.operator_fee,
+      bond_slash: row.bond_slash ?? null,
       node_addresses: row.node_addresses
     }))
   ];
@@ -991,6 +1047,10 @@ export async function handleBondHistory(request, url, options = {}) {
   while (historyWithNodes.length > 0 && Number(historyWithNodes[0].rune_stack) === 0) {
     historyWithNodes.shift();
   }
+
+  const slashBackfill = await runSlashBackfill(historyWithNodes);
+  const slashBackfillTransientError = !slashBackfill.complete && !slashBackfill.continuing && !slashBackfill.archiveUnavailable;
+  if (slashBackfillTransientError) refreshPartial = true;
 
   const history = normalizeHistoryRows(historyWithNodes);
 
@@ -1009,10 +1069,11 @@ export async function handleBondHistory(request, url, options = {}) {
     fetched: newRows.length,
     total: history.length,
     operator_fee_backfill_pending: feeBackfill.continuing,
-    churn_backfill_pending: churnBackfillContinuing
+    churn_backfill_pending: churnBackfillContinuing,
+    ...(slashBackfill.continuing ? { bond_slash_backfill_pending: true } : {})
   };
 
-  if (churnArchiveUnavailable || feeArchiveUnavailable) {
+  if (churnArchiveUnavailable || feeArchiveUnavailable || slashBackfill.archiveUnavailable) {
     payload.archive_unavailable = true;
   }
 
